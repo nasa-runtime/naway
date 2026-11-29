@@ -13,7 +13,7 @@ mod semantic;
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -28,6 +28,7 @@ use http_body_util::BodyExt;
 use parking_lot::Mutex;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use tokio_util::task::AbortOnDropHandle;
 use wasmtime::{
     Caller, Engine, Extern, ExternType, Linker, Memory, Module, Store, StoreLimits,
     StoreLimitsBuilder,
@@ -1814,11 +1815,26 @@ async fn invoke_plugin(plugin: Arc<WasmPlugin>, input: PhaseInput) -> Result<Inv
     // 在进入阻塞队列之前占用实例预算，不能用大量排队调用绕过客体工作集门。
     let lease = super::resources::Lease::acquire(plugin.limits.working_set())?;
     let deadline = tokio::time::Instant::now() + Duration::from_millis(plugin.limits.timeout_ms);
+    let has_started = Arc::new(AtomicBool::new(false));
+    let worker_started = has_started.clone();
     let start_plugin = plugin.clone();
-    let started = tokio::task::spawn_blocking(move || start_plugin.start_invocation(input, lease));
+    let started = AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
+        // 排队已耗尽期限时不实例化客体，避免失去业务资格的任务继续占用执行线程。
+        if tokio::time::Instant::now() >= deadline {
+            return Err(InvocationDeadline("worker_queue").into());
+        }
+        worker_started.store(true, Ordering::Release);
+        start_plugin.start_invocation(input, lease)
+    }));
     let mut progress = tokio::time::timeout_at(deadline, started)
         .await
-        .context("Proxy-Wasm invocation timeout")?
+        .map_err(|_| {
+            InvocationDeadline(if has_started.load(Ordering::Acquire) {
+                "invocation"
+            } else {
+                "worker_queue"
+            })
+        })?
         .context("join Proxy-Wasm worker")??;
     loop {
         let mut paused = match progress {
@@ -1850,6 +1866,56 @@ async fn invoke_plugin(plugin: Arc<WasmPlugin>, input: PhaseInput) -> Result<Inv
             .await
             .context("Proxy-Wasm async callback timeout")?
             .context("join Proxy-Wasm async callback worker")??;
+    }
+}
+
+#[derive(Debug)]
+struct InvocationDeadline(&'static str);
+
+impl std::fmt::Display for InvocationDeadline {
+    /// 业务作用：给资源超时提供只包含受控阶段的诊断。
+    ///
+    /// 参数说明：
+    /// - `output`：接收诊断文本的输出端。
+    ///
+    /// 返回：写出阶段名称和到期原因，不附带客体内容。
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            output,
+            "Proxy-Wasm invocation deadline exceeded in {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for InvocationDeadline {}
+
+/// 业务作用：区分客体、调度和宿主容量拒绝，避免将客体内容写入网关诊断。
+///
+/// 参数说明：
+/// - `error`：当前插件同一次运行产生的错误。
+///
+/// 返回：固定低基数原因，未知运行错误统一归为 `execution`。
+fn invocation_failure(error: &anyhow::Error) -> &'static str {
+    if let Some(deadline) = error.downcast_ref::<InvocationDeadline>() {
+        return deadline.0;
+    }
+    if let Some(trap) = error.downcast_ref::<wasmtime::Trap>() {
+        return match trap {
+            wasmtime::Trap::OutOfFuel => "fuel",
+            wasmtime::Trap::Interrupt => "epoch",
+            wasmtime::Trap::MemoryOutOfBounds => "memory",
+            _ => "guest_trap",
+        };
+    }
+    if super::resources::denied(error) {
+        "capacity"
+    } else if error.is::<tokio::time::error::Elapsed>() {
+        "async_deadline"
+    } else if error.is::<tokio::task::JoinError>() {
+        "worker"
+    } else {
+        "execution"
     }
 }
 
@@ -2419,11 +2485,14 @@ async fn execute_chain(
             }
             Err(error) if plugin.fail_open && !super::resources::denied(&error) => {
                 failed_open = failed_open.saturating_add(1);
-                tracing::warn!(plugin = %plugin.id, %error, "Proxy-Wasm plugin failed open");
+                let reason = invocation_failure(&error);
+                tracing::warn!(plugin = %plugin.id, reason, "Proxy-Wasm plugin failed open");
             }
             Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("Proxy-Wasm plugin `{}` failed", plugin.id));
+                let reason = invocation_failure(&error);
+                return Err(error).with_context(|| {
+                    format!("Proxy-Wasm plugin `{}` failed ({reason})", plugin.id)
+                });
             }
         }
     }

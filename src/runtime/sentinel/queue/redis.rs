@@ -181,7 +181,8 @@ impl Ledger {
             &self.args[6],
         ];
         let keys = self.keys.each_ref().map(String::as_str);
-        let outcome = tokio::time::timeout(remaining.min(Duration::from_millis(500)), async {
+        let command_budget = remaining.min(Duration::from_millis(500));
+        let outcome = tokio::time::timeout(command_budget, async {
             match self.client.eval_sha::<Vec<i64>>(&SHA, &keys, &args).await {
                 // NOSCRIPT 证明本次调用没有产生副作用；超时、断连与其它错误没有此证据。
                 Err(nasa::redis::NasaRedisError::Redis(error))
@@ -193,8 +194,27 @@ impl Ledger {
             }
         })
         .await
-        .map_err(|_| Rejected::Unavailable)?
-        .map_err(|_| Rejected::Unavailable)?;
+        .map_err(|_| {
+            // 命令可能已在服务端提交。只记录阶段和预算，禁止因此重发会改变准入的脚本。
+            tracing::debug!(
+                operation,
+                budget_ms = command_budget.as_millis(),
+                "Sentinel Redis queue command deadline exceeded"
+            );
+            Rejected::Unavailable
+        })?
+        .map_err(|error| {
+            let reason = match error {
+                nasa::redis::NasaRedisError::Redis(error) if error.is_timeout() => "timeout",
+                nasa::redis::NasaRedisError::Redis(error) if error.is_io_error() => "transport",
+                nasa::redis::NasaRedisError::Redis(_) => "redis",
+                nasa::redis::NasaRedisError::ExecutionUnknown(_) => "commit_unknown",
+                nasa::redis::NasaRedisError::Parsing(_) => "invalid_response",
+                _ => "client",
+            };
+            tracing::debug!(operation, reason, "Sentinel Redis queue command failed");
+            Rejected::Unavailable
+        })?;
         match outcome.as_slice() {
             [1] => Ok(None),
             [3] => {

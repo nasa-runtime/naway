@@ -383,6 +383,8 @@ pub fn spawn_with_sighup(
     let initial_snapshot = snap.load();
     let initial_watch = initial_snapshot.config_watch.clone();
     let initial_fingerprint = initial_snapshot.config_fingerprint;
+    let remote_named =
+        initial_snapshot.named_configuration && initial_snapshot.config_bundle_digest.is_some();
     let nacos_config = initial_snapshot.config_source.nacos.clone();
     drop(initial_snapshot);
     #[cfg(feature = "config-providers")]
@@ -392,7 +394,8 @@ pub fn spawn_with_sighup(
         runtime.clone(),
         history.clone(),
     );
-    let config_watcher = spawn_file_watch(initial_watch, initial_fingerprint, tx.clone());
+    let config_watcher =
+        spawn_file_watch(initial_watch, initial_fingerprint, remote_named, tx.clone());
     if let Some(signal) = sighup {
         spawn_sighup(signal, tx.clone());
     }
@@ -1873,12 +1876,14 @@ fn merge_reload_events(current: ReloadEvent, next: ReloadEvent) -> ReloadEvent {
 /// 参数说明：
 /// - `initial_plan`：来自启动成功快照。
 /// - `initial_fingerprint`：与启动快照一起提交的原文指纹。
+/// - `remote_named`：当前快照由具名 Nacos 全量物化时启用精确路径复查。
 /// - `tx`：是统一 reload worker 的有界事件入口。
 ///
 /// 返回：观察线程启动后返回发布前对账句柄；已知初始化失败时返回 `None`，SIGHUP 仍可工作。
 fn spawn_file_watch(
     initial_plan: ConfigWatchPlan,
     initial_fingerprint: Option<u64>,
+    remote_named: bool,
     tx: mpsc::Sender<ReloadEvent>,
 ) -> Option<ConfigWatchReconciler> {
     let (command_tx, command_rx) = thread_channel::sync_channel(1);
@@ -1893,6 +1898,7 @@ fn spawn_file_watch(
             run_file_watch(
                 initial_plan,
                 initial_fingerprint,
+                remote_named,
                 tx,
                 command_rx,
                 ready_tx,
@@ -1922,6 +1928,7 @@ fn spawn_file_watch(
 /// 参数说明：
 /// - `initial_plan`：首个活动快照的观察范围。
 /// - `initial_fingerprint`：首个活动快照的原文指纹。
+/// - `remote_named`：具名 Nacos 推送负责业务原文，本机仍按精确路径复查依赖。
 /// - `tx`：接收本地配置变更的发布队列。
 /// - `commands`：发布前的观察对账请求，发送端关闭即撤销观察权。
 /// - `ready`：只有首个观察范围成功登记才通知启动方。
@@ -1931,6 +1938,7 @@ fn spawn_file_watch(
 fn run_file_watch(
     initial_plan: ConfigWatchPlan,
     initial_fingerprint: Option<u64>,
+    remote_named: bool,
     tx: mpsc::Sender<ReloadEvent>,
     commands: thread_channel::Receiver<ConfigWatchCommand>,
     ready: thread_channel::SyncSender<()>,
@@ -1942,26 +1950,33 @@ fn run_file_watch(
     sources.reconcile(initial_plan.sources().watch_files());
     dependencies.reconcile(initial_plan.dependencies().iter().map(PathBuf::as_path));
     let event_tx = tx.clone();
-    let mut watcher = match YmlWatcher::new(
-        initial_plan.sources(),
-        initial_plan.dependencies(),
-        move |event| {
-            // 同步回调不能等 reload worker 腾出队列，worker 发布前可能正在等 watcher 对账。
-            // 队列满时，由精确路径复查补发仍有变化的候选。
-            let _ = event_tx.try_send(ReloadEvent::from_yml_watch(event));
-        },
-    ) {
-        Ok(watcher) => watcher,
-        Err(error) => {
-            init_failed.store(true, Ordering::Release);
-            tracing::error!(error = %error, "local config watcher init failed; file hot reload disabled");
-            return;
+    let mut watcher = if remote_named {
+        // Nacos 已负责远端原文对账。每代私有目录均不同，重新注册原生目录会把
+        // 已读到的推送阻塞在本机文件通知上。用精确路径复查保留本地证书等依赖的热更。
+        None
+    } else {
+        match YmlWatcher::new(
+            initial_plan.sources(),
+            initial_plan.dependencies(),
+            move |event| {
+                // 同步回调不能等 reload worker 腾出队列，worker 发布前可能正在等 watcher 对账。
+                // 队列满时，由精确路径复查补发仍有变化的候选。
+                let _ = event_tx.try_send(ReloadEvent::from_yml_watch(event));
+            },
+        ) {
+            Ok(watcher) => Some(watcher),
+            Err(error) => {
+                init_failed.store(true, Ordering::Release);
+                tracing::error!(error = %error, "local config watcher init failed; file hot reload disabled");
+                return;
+            }
         }
     };
     tracing::info!(
         base = %initial_plan.sources().base_file().display(),
         profile_candidates = initial_plan.sources().profile_watch_files().len(),
         dependencies = initial_plan.dependencies().len(),
+        native_notifications = watcher.is_some(),
         "watching naml configuration sources"
     );
     let _ = ready.send(());
@@ -2001,7 +2016,10 @@ fn run_file_watch(
                 plan,
                 completed,
             }) => {
-                let result = watcher.reconcile(plan.sources(), plan.dependencies());
+                let result = match &mut watcher {
+                    Some(watcher) => watcher.reconcile(plan.sources(), plan.dependencies()),
+                    None => Ok(()),
+                };
                 if result.is_ok() {
                     // 原生观察就绪后才推进对账基线。失败时发布者继续保留上一快照。
                     sources.reconcile(plan.sources().watch_files());
