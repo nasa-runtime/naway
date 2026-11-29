@@ -23,9 +23,9 @@ pub struct ServerMaterial {
     pub observation: CertificateObservation,
 }
 
-#[cfg(any(test, feature = "xds-server"))]
+#[cfg(feature = "xds-server")]
 pub(crate) use build::build_in_memory_material;
-#[cfg(any(test, feature = "spire-workload"))]
+#[cfg(feature = "spire-workload")]
 pub(crate) use certificate::single_certificate;
 
 /// 业务作用：把完整 TLS 构建产物交给监听器控制面发布门，证书错误时保留在线材料与事实。

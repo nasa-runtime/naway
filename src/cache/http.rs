@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use crate::cache::expiry::ExpiringCache;
 
 mod semantic;
-#[cfg(any(feature = "redis-runtime", test))]
+#[cfg(feature = "redis-runtime")]
 use anyhow::Context as _;
 use anyhow::Result;
 use arc_swap::ArcSwap;
@@ -42,13 +42,13 @@ use crate::observability::metrics::Metrics;
 use crate::{full_body, BoxBody, BoxError};
 
 /// Redis 二进制 entry 格式魔数与版本。版本不认识时 fail-safe 当 miss，绝不尝试猜格式。
-#[cfg(any(feature = "redis-runtime", test))]
+#[cfg(feature = "redis-runtime")]
 const CACHE_ENTRY_MAGIC: &[u8; 4] = b"GWHC";
-#[cfg(any(feature = "redis-runtime", test))]
+#[cfg(feature = "redis-runtime")]
 const CACHE_ENTRY_VERSION: u8 = 2;
 /// route fresh 与 stale window 各最多七天，因此合法 L2 记录的总驻留期最多十四天。
 /// Redis 是不可信共享状态，decoder 不能依赖 encoder 曾经写过合法 TTL。
-#[cfg(any(feature = "redis-runtime", test))]
+#[cfg(feature = "redis-runtime")]
 const MAX_CACHE_RETENTION: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 /// 缓存响应头的独立防御上限。它不替代 HTTP parser 的 header 限制，而是保护 Redis 脏值解码。
 const MAX_CACHE_HEADER_COUNT: usize = 256;
@@ -361,9 +361,7 @@ impl HttpCacheRuntime {
         snap: Arc<arc_swap::ArcSwap<GatewaySnapshot>>,
     ) {
         #[cfg(feature = "redis-runtime")]
-        if matches!(self.backend, HttpCacheBackend::Redis {
-            ..
-        }) {
+        if matches!(self.backend, HttpCacheBackend::Redis { .. }) {
             let runtime = self.clone();
             let shutdown = runtime.shutdown.subscribe();
             tokio::spawn(async move {
@@ -384,6 +382,7 @@ impl HttpCacheRuntime {
     /// - `route_id`: route 稳定 id。
     /// - `policy`: 当前快照中的 route cache。
     /// - `namespace`：可信路由归属的隔离域，平台路由为空。
+    ///
     /// 返回：共享失效确认后的代次，Redis 失败返回错误。
     pub(crate) async fn purge_route(
         &self,
@@ -578,6 +577,7 @@ impl HttpCacheRuntime {
     /// - `route_id`：该入口内失效的路由 ID。
     /// - `owned_scope`：工作区路由的共享键摘要，平台路由为空。
     /// - `generation`：Redis 已确认推进的代次。
+    ///
     /// 返回：完成广播时成功，发送失败由周期对账补回。
     async fn publish_invalidation(
         &self,
@@ -711,6 +711,7 @@ impl HttpCacheRuntime {
     /// 参数说明：
     /// - `snap`：当前已发布的路由及其归属目录。
     /// - `payload`：共享 Redis 通道交付的失效通知原文。
+    ///
     /// 返回：只有代理、路由和隔离域均匹配时才应用代次。
     #[cfg(feature = "redis-runtime")]
     fn apply_invalidation_message(
@@ -757,6 +758,7 @@ impl HttpCacheRuntime {
     /// 业务作用：按共享代号对账活动缓存，弥补通知丢失或重连期间的失效空隙。
     /// 参数说明：
     /// - `snap`：提供本轮对账所用的同一快照与归属目录。
+    ///
     /// 返回：逐路由读取隔离域的当前代次，无法确认时失效对应本地表示。
     #[cfg(feature = "redis-runtime")]
     async fn reconcile_all_generations(&self, snap: &arc_swap::ArcSwap<GatewaySnapshot>) {
@@ -983,6 +985,7 @@ impl SwappableHttpCacheRuntime {
     /// - `route_id`：该代理下的活动路由。
     /// - `policy`：目标路由的缓存策略。
     /// - `namespace`：活动配置校验得到的工作区，未分配时使用平台缓存。
+    ///
     /// 返回：失效成功后返回新代号，共享后端失败时返回错误。
     pub(crate) async fn purge_route(
         &self,
@@ -2243,6 +2246,7 @@ fn query_name(pair: &str) -> &str {
 /// - `proxy_id`：入口的稳定 ID。
 /// - `route_id`：入口内部的路由 ID。
 /// - `namespace`：可信配置目录提供的完整工作区隔离域，平台路由为空。
+///
 /// 返回：固定长度的共享键摘要，平台沿用已有摘要。
 fn cache_scope(proxy_id: &str, route_id: &str, namespace: Option<&str>) -> String {
     let mut hasher = Sha256::new();
@@ -2518,7 +2522,7 @@ fn cache_headers_within_budget(headers: &HeaderMap) -> bool {
 }
 
 /// 业务作用：编码 L2 entry。格式是自描述的有界二进制，不用 JSON/base64 把 body 膨胀 33% 以上。
-#[cfg(any(feature = "redis-runtime", test))]
+#[cfg(feature = "redis-runtime")]
 fn encode_cached_response(entry: &CachedResponse) -> Result<Bytes> {
     anyhow::ensure!(
         cache_headers_within_budget(&entry.headers),
@@ -2595,7 +2599,7 @@ fn encode_cached_response(entry: &CachedResponse) -> Result<Bytes> {
 /// 固定头、每个 header 的长度前缀和 route body 上限都使用 checked arithmetic；配置即使被
 /// 构造到 `usize` 边界也只会拒绝，不能在控制面触发整数回绕。该值同时交给 Redis Lua 和本地
 /// decoder，保证脏大值先在 Redis 内删除、不会先跨网络分配再发现超限。
-#[cfg(any(feature = "redis-runtime", test))]
+#[cfg(feature = "redis-runtime")]
 fn max_cache_wire_bytes(max_body_bytes: usize) -> Result<usize> {
     (4usize + 1 + 2 + 1 + 8 + 8 + 8 + 2 + 4 + 4)
         .checked_add(MAX_CACHE_HEADER_BYTES + MAX_CACHE_HEADER_COUNT * 6)
@@ -2604,7 +2608,7 @@ fn max_cache_wire_bytes(max_body_bytes: usize) -> Result<usize> {
 }
 
 /// 业务作用：解码 L2 entry。Redis `Vec<u8> -> Bytes` 接管分配，header value 与 body 均用 slice 共享它。
-#[cfg(any(feature = "redis-runtime", test))]
+#[cfg(feature = "redis-runtime")]
 fn decode_cached_response(
     raw: Bytes,
     redis_remaining: Duration,
@@ -2704,7 +2708,7 @@ fn decode_cached_response(
 }
 
 /// 业务作用：为缓存序列化提供稳定 HTTP 版本编码，不依赖 Rust 枚举内存布局。
-#[cfg(any(feature = "redis-runtime", test))]
+#[cfg(feature = "redis-runtime")]
 fn encode_http_version(version: Version) -> Result<u8> {
     match version {
         Version::HTTP_09 => Ok(0),
@@ -2717,7 +2721,7 @@ fn encode_http_version(version: Version) -> Result<u8> {
 }
 
 /// 业务作用：恢复缓存记录中的 HTTP 版本，未知编码不会被当作有效响应协议。
-#[cfg(any(feature = "redis-runtime", test))]
+#[cfg(feature = "redis-runtime")]
 fn decode_http_version(encoded: u8) -> Result<Version> {
     match encoded {
         0 => Ok(Version::HTTP_09),
@@ -2730,13 +2734,13 @@ fn decode_http_version(encoded: u8) -> Result<Version> {
 }
 
 /// 只前移索引的 Bytes reader；所有 `take` 返回 slice，共享 Redis GET 的唯一 allocation。
-#[cfg(any(feature = "redis-runtime", test))]
+#[cfg(feature = "redis-runtime")]
 struct CacheCursor {
     raw: Bytes,
     position: usize,
 }
 
-#[cfg(any(feature = "redis-runtime", test))]
+#[cfg(feature = "redis-runtime")]
 impl CacheCursor {
     /// 业务作用：建立受当前记录边界约束的解码游标，所有字段从同一只读缓存实体读取。
     fn new(raw: Bytes) -> Self {

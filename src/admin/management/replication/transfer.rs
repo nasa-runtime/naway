@@ -36,6 +36,7 @@ impl Incoming {
     /// 业务作用：允许接收端在分配原文空间前验证文档名、大小和历史身份。
     /// 参数说明：
     /// - `offer`：已和 mTLS 会话核对的传输头。
+    ///
     /// 返回：经过完整有界校验的接收计划。重复或乱序文档不得进入正文接收。
     pub(super) fn accept(offer: protocol::NamedConfigOffer) -> Result<Self> {
         ensure!(
@@ -85,6 +86,7 @@ impl Incoming {
     /// 业务作用：逐正文段校验索引、偏移、摘要及整组身份，仅完整内容可以提交。
     /// 参数说明：
     /// - `stream`：完成身份和基线验证的当前网络流。
+    ///
     /// 返回：网络流结束且所有文档和目标代匹配时返回候选。
     pub(super) async fn receive(
         &self,
@@ -143,6 +145,7 @@ impl Incoming {
 /// - `sender`：已通过固定管理通道建立并认证的启动会话。
 /// - `lineage`：与原文在同一持久记录中取得的复制历史。
 /// - `generation`：本机当前已完整应用的不可变原文集合。
+///
 /// 返回：一个传输头及每份文档的非空有界正文段。
 pub(super) fn outgoing(
     sender: protocol::NamedConfigSession,
@@ -215,6 +218,7 @@ pub(super) fn outgoing(
 /// 业务作用：限制传输身份的固定 SHA-256 宽度。
 /// 参数说明：
 /// - `bytes`：网络传输的摘要字节。
+///
 /// 返回：精确的摘要值，长度不符时拒绝。
 pub(super) fn hash(bytes: &[u8]) -> Result<Hash> {
     bytes

@@ -35,6 +35,7 @@ impl ConfigHistory {
     /// - `active`：完整候选校验所用的本节点活动配置。
     /// - `changes`：活动清单授予的文件目标及已通过完整候选校验的新原文。
     /// - `snapshot`：唯一配置发布者的实时指针，用于紧邻写入复验活动版本。
+    ///
     /// 返回：给出此次持久替换的精确补偿收据，基线冲突时不写，异常显式返回。
     pub(crate) fn compare_and_publish_named(
         &self,
@@ -103,6 +104,7 @@ impl ConfigHistory {
     /// - `target`：经接收身份和本机语义校验的完整目标代。
     /// - `targets`：本机清单决定的可写目标。
     /// - `snapshot`：唯一发布者的实时快照槽。
+    ///
     /// 返回：全部文件持久替换时返回条件补偿收据，基线或授权漂移返回空。
     #[cfg(feature = "admin-grpc")]
     pub(crate) fn compare_and_replicate_named(

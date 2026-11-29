@@ -608,6 +608,7 @@ impl Service {
     /// - `manager`：接收监听的唯一管理运行态。
     /// - `sender`：对端标识、启动身份和接收端签发的令牌。
     /// - `identity`：TLS 传输验证后的实际节点身份。
+    ///
     /// 返回：活动的本地文件复制所有者。停机、Nacos、会话冲突或身份撤销均拒绝。
     fn authorize_named(
         &self,

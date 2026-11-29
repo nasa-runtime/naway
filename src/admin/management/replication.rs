@@ -61,6 +61,7 @@ impl Local {
     /// 业务作用：建立唯一管理运行态与正式配置事务的弱引用，复制进程不能延长业务生命周期。
     /// 参数说明：
     /// - `owner`：拥有快照与文件事务的管理运行态。
+    ///
     /// 返回：首次绑定成功后该关联在进程生命周期内保持不变。
     pub(super) fn bind(&self, owner: &Arc<AdminState>) {
         let _ = self.owner.set(Arc::downgrade(owner));
@@ -81,6 +82,7 @@ impl Local {
     /// - `node`：本机固定的受信对端身份。
     /// - `snapshot`：本次真实共享原文所使用的快照。
     /// - `result`：对端精确落盘确认、分叉或暂时不可达。
+    ///
     /// 返回：为一个固定目标替换最新低敏状态。
     pub(super) fn observe_peer(
         &self,
@@ -110,6 +112,7 @@ impl Local {
     /// 业务作用：为配置管理页展示当前代的对端应用事实，不泄露业务内容或 TLS 地址。
     /// 参数说明：
     /// - `active`：查询时的唯一活动配置代。
+    ///
     /// 返回：按已配置目标排列的确认，旧代或过期观察显示正在等待。
     pub(super) fn status(&self, active: &Arc<GatewaySnapshot>) -> Option<serde_json::Value> {
         let plan = active
@@ -146,6 +149,7 @@ impl Published {
     /// 参数说明：
     /// - `snapshot`：已活动的本地配置快照。
     /// - `gate`：本节点复制事务的独占许可，必须跟随负责磁盘变更的阻塞任务。
+    ///
     /// 返回：冻结的原文、代次及续办许可；未完成的阻塞任务即使失去 RPC 调用方也持有唯一写权。
     pub(super) async fn capture(
         snapshot: Arc<GatewaySnapshot>,
@@ -162,6 +166,7 @@ impl Published {
     /// 业务作用：在开启业务流量前和获得本机复制槽时使用同一完整原文判定。
     /// 参数说明：
     /// - `snapshot`：已完成完整语义解析且没有向数据面开放中间状态的配置。
+    ///
     /// 返回：当前复制身份与字节。未决方向只承认精确的基线或目标。
     pub(super) fn capture_checked(snapshot: &GatewaySnapshot) -> Result<Self> {
         let generation = Generation::capture(snapshot)?;
@@ -205,6 +210,7 @@ impl Published {
     /// 业务作用：在同一发布槽内保存接收方向，跨重连和重启仍对同一个候选解释应用结果。
     /// 参数说明：
     /// - `history`：从本地活动代向前的完整对端链。
+    ///
     /// 返回：持久保存待处理方向后成功；持久化失败后不得写入受管原文。
     fn stage(&mut self, history: Vec<Revision>) -> Result<()> {
         self.ledger.pending = Some(history);
@@ -225,6 +231,7 @@ impl Published {
 /// - `current`：本机活动原文和持久代次。
 /// - `offer`：已通过节点身份判断的有限原文描述。
 /// - `stream`：同一个对端会话内剩余的正文帧。
+///
 /// 返回：已验证的完整原文与匹配的对端链；未完成前没有配置副作用。
 pub(super) async fn receive_offer(
     current: &Published,
@@ -272,6 +279,7 @@ pub(super) async fn receive_offer(
 /// - `received`：经过全传输校验的对端配置集合及其生命周期链。
 /// - `gate`：接收端为本次提交持有的唯一复制许可。
 /// - `reauthorize`：紧邻持久副作用复验传输与会话权限。
+///
 /// 返回：磁盘原字节已写入且活动快照确认为目标代才成功。
 pub(super) async fn install(
     state: &Arc<AdminState>,
@@ -356,6 +364,7 @@ pub(super) async fn install(
 /// - `client`：已认证的固定 gRPC 节点通道。
 /// - `sender`：本轮管理心跳取得的节点、启动和会话绑定。
 /// - `published`：仅包含本机已应用的配置及其行进历史。
+///
 /// 返回：当前对端身份或完整持久应用得到确认；分叉与失败以协议状态返回。
 pub(super) async fn share(
     mut client: NodeManagementClient<nasa::grpc::Channel>,
@@ -412,6 +421,7 @@ pub(super) async fn share(
 /// 业务作用：用固定网络状态报告内部持久化错误，避免把本地路径或配置正文传给其它节点。
 /// 参数说明：
 /// - `error`：本机有界操作的失败信息。
+///
 /// 返回：统一不确定状态；内部原因只在本机记录。
 pub(super) fn unavailable(error: anyhow::Error) -> Status {
     tracing::warn!(%error, "local named configuration replication unavailable");

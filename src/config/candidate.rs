@@ -128,6 +128,7 @@ pub(crate) fn load_documents(
 /// - `active`：授权、实际加载路径与其它模块原文基线。
 /// - `module`：已从活动模块清单选取的目标。
 /// - `input`：独占工作区中候选 YAML 的物理位置。
+///
 /// 返回：经过统一构建及来源复验的候选。任何目标、归属或来源漂移均拒绝。
 pub(crate) fn load_named_module(
     active: &GatewaySnapshot,
@@ -141,6 +142,7 @@ pub(crate) fn load_named_module(
 /// 参数说明：
 /// - `active`：授权、实际加载路径与模块清单基线。
 /// - `inputs`：从活动清单选出的文档和隔离输入，每个目标只有一份原文。
+///
 /// 返回：所有目标和启动依赖同代时返回候选，规则归属或来源漂移时拒绝。
 pub(crate) fn load_named_modules(
     active: &GatewaySnapshot,
@@ -215,6 +217,7 @@ pub(crate) fn load_named_modules(
 /// - `active`：当前活动配置，用于保留进程和节点专有引导事实。
 /// - `entry_input`：对端入口原文的隔离文件，不参与路径定位。
 /// - `inputs`：按规范名称映射到隔离文件的完整业务 YAML。
+///
 /// 返回：完整语义候选及可写目标。越过配置根、缺文档或角色不匹配时拒绝。
 #[cfg(feature = "admin-grpc")]
 pub(crate) fn load_replicated_named(

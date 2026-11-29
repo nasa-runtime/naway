@@ -32,6 +32,7 @@ impl Action {
     /// 参数说明：
     /// - `method`：实际 HTTP 方法。
     /// - `path`：未经路径解码的请求路径。
+    ///
     /// 返回：匹配规范模块路由时交付操作和名称。多级路径和转义名称不匹配。
     pub(in crate::admin) fn for_request(method: &Method, path: &str) -> Option<Self> {
         let rest = path.strip_prefix("/api/config/modules/")?;
@@ -68,6 +69,7 @@ impl Action {
 /// - `request`：仅接受有界的原始 YAML 正文。
 /// - `state`：当前活动代、持久审计和发布权限。
 /// - `action`：规范路由确定的模块与操作。
+///
 /// 返回：格式化预览、校验收据或发布收据。拒绝时保留原事实源，审计故障不能伪造执行结果。
 pub(in crate::admin) async fn handle(
     request: AdminRequest,
@@ -223,6 +225,7 @@ pub(in crate::admin) async fn handle(
 /// - `etag`：候选预览基于的完整配置条件。
 /// - `bytes`：用户提交的 YAML 原文。
 /// - `active`：当前原文限制与配置版本。
+///
 /// 返回：格式化原文与预览状态，语法或预算失败时返回拒绝。
 async fn format_document(
     state: &AdminState,

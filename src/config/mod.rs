@@ -1721,6 +1721,7 @@ fn build_snapshot_from_config(
 /// - `proxies`：候选 HTTP 监听及其已编译路由。
 /// - `streams`：候选流监听及其已编译路由。
 /// - `upstreams`：同一候选声明的逻辑服务目录。
+///
 /// 返回：固定目标均已声明时成功，服务当前没有实例不影响候选校验。
 fn validate_named_upstream_refs(
     proxies: &[ProxyRuntime],

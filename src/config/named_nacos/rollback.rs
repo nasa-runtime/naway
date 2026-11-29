@@ -7,6 +7,7 @@ impl NamedNacos {
     /// 参数说明：
     /// - `active`：已完成整代构建和授权时的配置基线。
     /// - `target`：匹配当前清单且完整验证过的归档模块。
+    ///
     /// 返回：可安全提交或续办时给出所有比较条件，远端漂移或其它未完成意图时为空。
     pub(crate) async fn prepare_rollback(
         &self,
@@ -20,7 +21,9 @@ impl NamedNacos {
             .context("named Nacos rollback requires a revision marker")?;
         let group = &plan.connection.group;
         let client = connect(&plan).await?;
-        let mut remote = fetch_bundle(&client, &plan.refs).await?;
+        let Some(mut remote) = read_edit_baseline(&client, &plan).await? else {
+            return Ok(None);
+        };
         let (mut head, expected_md5) = read_revision(&client, id, group).await?;
         let documents = target
             .iter()

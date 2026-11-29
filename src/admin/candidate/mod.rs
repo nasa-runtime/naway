@@ -115,6 +115,7 @@ pub(super) async fn build_main(
 /// - `active`：请求授权和 If-Match 使用的快照。
 /// - `module_index`：由活动配置目录选取的目标，不接受请求中的路径。
 /// - `bytes`：待写的精确原文。
+///
 /// 返回：候选语义与启动条件全部通过时成功，异常时保持活动文件和快照。
 pub(super) async fn build_named(
     state: &AdminState,
@@ -154,6 +155,7 @@ pub(super) async fn build_named(
 /// - `state`：本机真实构建预算与配置事务。
 /// - `active`：对端必须匹配的活动配置。
 /// - `target`：已经校验内容身份的完整集群候选。
+///
 /// 返回：完整语义、管理引导和目标路径均通过时返回本机可写目标。
 #[cfg(feature = "admin-grpc")]
 pub(super) async fn validate_replicated_named(
@@ -207,6 +209,7 @@ pub(super) async fn validate_replicated_named(
 /// - `state`：具名归档、候选容量和文件事务。
 /// - `active`：权限复验与模块路径的活动基线。
 /// - `version`：本节点已归档的目标版本。
+///
 /// 返回：通过完整候选和启动边界校验的同一份原文字典。清单变化或归档不可用时拒绝。
 pub(super) async fn build_named_rollback(
     state: &AdminState,
@@ -266,6 +269,7 @@ pub(super) async fn build_named_rollback(
 /// - `active`：当前配置和启动依赖。
 /// - `built`：已完整构建的候选。
 /// - `history`：已有节点身份与发布限制。
+///
 /// 返回：候选与运行时约束一致时成功。
 fn validate_named_transition(
     active: &GatewaySnapshot,

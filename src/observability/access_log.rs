@@ -181,6 +181,7 @@ impl AccessLogger {
     ///
     /// 参数说明：
     /// - `record`：已在请求管线收集好的低基数字段。
+    ///
     /// 返回：冻结来源实例或 AccessLog 模块输出后尝试入队，队列满时只记丢弃。
     pub fn log(&self, record: AccessRecord) {
         let output = self
@@ -195,6 +196,7 @@ impl AccessLogger {
     /// 参数说明：
     /// - `record`：请求结束时收集的访问事实。
     /// - `output`：请求所属快照选出的输出，空值沿用全局输出。
+    ///
     /// 返回：入队失败时增加丢弃指标，队列已停止时不再接收记录。
     pub(crate) fn log_with_output(&self, record: AccessRecord, output: Option<Arc<Output>>) {
         let active = self.active.load_full();

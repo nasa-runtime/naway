@@ -423,6 +423,7 @@ impl SwappableTelemetryRuntime {
     /// 业务作用：让活动遥测代使用本次已经发布的模块日志，单改日志时复用现有出口。
     /// 参数说明：
     /// - `logs`：本次完整发布的范围日志集合。
+    ///
     /// 返回：后续遥测记录使用新目的地，已退休的遥测代保持原有归属。
     pub fn bind_log(&self, logs: &super::logging::scoped::Active) {
         use super::logging::scoped::Module;

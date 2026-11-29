@@ -350,6 +350,7 @@ fn is_forbidden_sink_header(name: &HeaderName) -> bool {
 /// - `specs`：已经验证的访问日志出口计划。
 /// - `metrics`：接收队列和发送结果指标。
 /// - `snapshot`：提供后台出口的活动模块日志目的地。
+///
 /// 返回：出口都能装配时返回发送者与任务；本地装配失败时拒绝候选。
 pub(crate) fn spawn_sink_workers(
     specs: &[LogSinkSpec],
@@ -417,6 +418,7 @@ fn build_backend(spec: &LogSinkSpec) -> Result<Arc<dyn LogSink>> {
 /// - `metrics`：记录本出口交付与错误结果。
 /// - `snapshot`：为可能涵盖多个监听的出口诊断选择模块日志。
 /// - `rx`：只能消费该出口队列中的访问记录。
+///
 /// 返回：队列结束后排空并关停，单个出口失败只影响其交付与诊断。
 async fn run_sink_worker(
     spec: LogSinkSpec,

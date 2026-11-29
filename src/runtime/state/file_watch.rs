@@ -5,8 +5,8 @@ use super::{
     DynamicStoreChangeKind, DynamicStoreWatchGuard, DynamicStoreWatcher, ENCODED_DYNAMIC_KEYS_DIR,
     MAX_DYNAMIC_KEYS,
 };
+use crate::io::file_observation::{watch_native, NativeFileWatch};
 use anyhow::{ensure, Context, Result};
-use notify::Watcher as _;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::fs::{self, Metadata};
@@ -24,7 +24,6 @@ const MAX_EVENT_PATHS: usize = 32;
 const FILE_RECONCILE_INTERVAL: Duration = Duration::from_millis(500);
 
 static FILE_SUBSCRIPTIONS: Mutex<Vec<Subscription>> = parking_lot::const_mutex(Vec::new());
-
 #[derive(Clone, Default)]
 pub(super) struct Subscriptions {
     owner: Arc<()>,
@@ -38,7 +37,7 @@ struct Subscription {
 }
 
 pub(super) struct Guard {
-    _watcher: Option<notify::RecommendedWatcher>,
+    _native: Option<NativeFileWatch>,
     _reconcile: AbortOnDropHandle<()>,
     _sender: Arc<mpsc::Sender<DynamicStoreChange>>,
 }
@@ -334,7 +333,7 @@ impl Subscriptions {
     /// - `root`：已选择的本机动态事实根目录。
     /// - `collection`：仅允许单路径组件的集合名称。
     ///
-    /// 返回：完整注册后返回接收器；原生观察不可用时继续按目录重新对账，容量不足时拒绝注册。
+    /// 返回：进程内提示和目录复查就绪后返回接收器；容量不足时拒绝注册。
     pub(super) fn watch(&self, root: &Path, collection: &str) -> Result<DynamicStoreWatcher> {
         validate_component(collection, "collection")?;
         let owner = Arc::downgrade(&self.owner);
@@ -356,51 +355,7 @@ impl Subscriptions {
         let (sender, rx) = mpsc::channel(MAX_PENDING_CHANGES);
         let sender = Arc::new(sender);
         let weak = Arc::downgrade(&sender);
-        let native_sender = weak.clone();
-        let watched = directory.clone();
-        let name = collection.to_owned();
-        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-            let Some(sender) = native_sender.upgrade() else {
-                return;
-            };
-            let event = match event {
-                Ok(event) => event,
-                Err(error) => {
-                    tracing::warn!(error = %error, "file dynamic watch failed; interval reconciliation retained");
-                    return;
-                }
-            };
-            if !matches!(
-                event.kind,
-                notify::EventKind::Create(_)
-                    | notify::EventKind::Modify(_)
-                    | notify::EventKind::Remove(_)
-            ) {
-                return;
-            }
-            for path in event.paths.iter().take(MAX_EVENT_PATHS) {
-                let Some(key) = business_key(&watched, path) else {
-                    continue;
-                };
-                let kind = if path.is_file() {
-                    DynamicStoreChangeKind::Put
-                } else {
-                    DynamicStoreChangeKind::Delete
-                };
-                send_change(&sender, &name, &key, kind);
-            }
-        })
-        .and_then(|mut watcher| {
-            watcher.watch(&directory, notify::RecursiveMode::Recursive)?;
-            Ok(watcher)
-        });
-        let watcher = match watcher {
-            Ok(watcher) => Some(watcher),
-            Err(error) => {
-                tracing::warn!(%collection, %error, "file dynamic native watch unavailable; directory reconciliation active");
-                None
-            }
-        };
+        // 先开放进程内提示并释放全局订阅锁，避免原生注册拖住已落盘写入的确认。
         subscriptions.push(Subscription {
             directory: directory.clone(),
             collection: collection.to_owned(),
@@ -410,17 +365,48 @@ impl Subscriptions {
         drop(subscriptions);
         // 首次读失败时保持基线未知，不能把尚未观察的旧文件解释成已新增或已删除。
         let baseline = Snapshot::read(&directory, None).ok().flatten();
+        let directory: Arc<Path> = Arc::from(directory.as_path());
         let reconcile = AbortOnDropHandle::new(tokio::spawn(reconcile_files(
-            Arc::from(directory.as_path()),
+            directory.clone(),
             collection.to_owned(),
-            weak,
+            weak.clone(),
             baseline,
         )));
+        let name = collection.to_owned();
+        let native = watch_native(
+            "state",
+            [directory.to_path_buf()],
+            notify::RecursiveMode::Recursive,
+            move |event| {
+                let Some(sender) = weak.upgrade() else {
+                    return;
+                };
+                if !matches!(
+                    event.kind,
+                    notify::EventKind::Create(_)
+                        | notify::EventKind::Modify(_)
+                        | notify::EventKind::Remove(_)
+                ) {
+                    return;
+                }
+                for path in event.paths.iter().take(MAX_EVENT_PATHS) {
+                    let Some(key) = business_key(&directory, path) else {
+                        continue;
+                    };
+                    let kind = if path.is_file() {
+                        DynamicStoreChangeKind::Put
+                    } else {
+                        DynamicStoreChangeKind::Delete
+                    };
+                    send_change(&sender, &name, &key, kind);
+                }
+            },
+        );
         Ok(DynamicStoreWatcher {
             rx,
             _guard: DynamicStoreWatchGuard::File {
                 _guard: Guard {
-                    _watcher: watcher,
+                    _native: native,
                     _reconcile: reconcile,
                     _sender: sender,
                 },

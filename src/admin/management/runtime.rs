@@ -305,6 +305,7 @@ impl Manager {
     /// 业务作用：提供配置管理页所需的逐节点应用和冲突状态。
     /// 参数说明：
     /// - `snapshot`：查询时活动的配置快照。
+    ///
     /// 返回：本地 gRPC 已启用时返回当前代的低敏确认条目。
     pub(in crate::admin) fn file_sync_status(
         &self,

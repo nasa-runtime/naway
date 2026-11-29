@@ -5,9 +5,84 @@ use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::Duration;
 
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use tokio::sync::Semaphore;
+
 pub(crate) const RECHECK_INTERVAL: Duration = Duration::from_millis(250);
+
+// 原生通知注册或回收遇到系统等待时仍占名额，防止频繁换代堆积观察线程。
+static NATIVE_WATCH_SLOTS: Semaphore = Semaphore::const_new(64);
+
+pub(crate) struct NativeFileWatch {
+    _stop: mpsc::Sender<()>,
+}
+
+/// 业务作用：在独立线程持有原生通知，使精确路径或目录对账无需等待系统注册和回收。
+///
+/// 参数说明：
+/// - `scope`：用于本地日志的固定观察类型。
+/// - `directories`：已由调用方选定的文件观察目录。
+/// - `mode`：确定是否观察子目录。
+/// - `on_event`：只交付变化提示，实际事实仍由调用方复查。
+///
+/// 返回：持有句柄时保持原生观察；线程创建或注册失败时，调用方的精确复查继续工作。
+pub(crate) fn watch_native(
+    scope: &'static str,
+    directories: impl IntoIterator<Item = PathBuf> + Send + 'static,
+    mode: RecursiveMode,
+    mut on_event: impl FnMut(notify::Event) + Send + 'static,
+) -> Option<NativeFileWatch> {
+    let slot = NATIVE_WATCH_SLOTS.try_acquire().ok()?;
+    let (stop, stopped) = mpsc::channel();
+    let thread = std::thread::Builder::new()
+        .name(format!("gateway-{scope}-native-watch"))
+        .spawn(move || {
+            let _slot = slot;
+            let result = RecommendedWatcher::new(
+                move |event| match event {
+                    Ok(event) => on_event(event),
+                    Err(error) => {
+                        tracing::warn!(scope, %error, "native file notification failed; periodic recheck active");
+                    }
+                },
+                notify::Config::default(),
+            );
+            let mut watcher = match result {
+                Ok(watcher) => watcher,
+                Err(error) => {
+                    tracing::warn!(scope, %error, "native file watcher unavailable; periodic recheck active");
+                    return;
+                }
+            };
+            let mut registered = false;
+            for dir in directories {
+                // 已撤销的观察可能刚从系统等待恢复，不能继续登记剩余目录。
+                if matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
+                    return;
+                }
+                match watcher.watch(&dir, mode) {
+                    Ok(()) => registered = true,
+                    Err(error) => {
+                        tracing::warn!(scope, %error, "native file registration failed; periodic recheck active");
+                    }
+                }
+            }
+            if registered {
+                // 撤销观察只关闭入口，原生对象的析构留在当前线程，业务线程无需等待。
+                let _ = stopped.recv();
+            }
+        });
+    if let Err(error) = thread {
+        tracing::warn!(scope, %error, "native file watcher thread unavailable; periodic recheck active");
+        return None;
+    }
+    Some(NativeFileWatch {
+        _stop: stop,
+    })
+}
 
 #[derive(PartialEq, Eq)]
 struct Stamp {

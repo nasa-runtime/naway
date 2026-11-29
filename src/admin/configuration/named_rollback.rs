@@ -19,6 +19,7 @@ use crate::config::GatewaySnapshot;
 /// - `identity`：通过管理端认证和 Config/Rollback 门的主体。
 /// - `active`：请求发起时的活动配置及模块权限基线。
 /// - `version`：需要恢复的历史活动版本。
+///
 /// 返回：事实源确认或明确拒绝；未知状态交由配置历史观察，连接取消不会撤销已经调度的回滚。
 pub(in crate::admin) async fn restore(
     request: &AdminRequestParts,

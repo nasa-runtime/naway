@@ -54,6 +54,7 @@ pub(crate) fn same_authority(current: Option<&Plan>, candidate: Option<&Plan>) -
 /// 参数说明：
 /// - `active`：本机已发布的管理引导与目录。
 /// - `candidate`：已完整验证的共享配置候选。
+///
 /// 返回：身份、授权和监听拓扑仍匹配时才可写入其它业务文件。
 pub(super) fn same_file_sync_authority(
     active: &crate::config::GatewaySnapshot,
@@ -68,6 +69,7 @@ pub(super) fn same_file_sync_authority(
 /// 业务作用：在监听开放前初始化本地共享原文的共同代次，拒绝重启时观察到的半成品。
 /// 参数说明：
 /// - `snapshot`：从配置事实源完整装配的启动快照。
+///
 /// 返回：本地具名模式确认精确的持久基线后启动，Nacos 继续由配置中心管理。
 pub fn initialize_local_file_sync(snapshot: &crate::config::GatewaySnapshot) -> anyhow::Result<()> {
     if !replication::enabled() || snapshot.config_bundle_digest.is_some() {

@@ -22,6 +22,7 @@ impl Archive {
     /// 参数说明：
     /// - `parent`：该节点配置历史目录。
     /// - `snapshot`：带有已生效模块路径和原文摘要的快照。
+    ///
     /// 返回：已写入完整、摘要匹配的模块集合。失败时释放此归档独占创建的文件。
     pub(super) fn capture(parent: &Path, snapshot: &GatewaySnapshot) -> Result<Self> {
         ensure!(

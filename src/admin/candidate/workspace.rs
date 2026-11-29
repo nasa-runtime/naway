@@ -114,6 +114,7 @@ impl<'a> Workspace<'a> {
     /// 业务作用：将本次整代候选的附加模块写入独占位置，避免候选解析读取另一份归档原文。
     /// 参数说明：
     /// - `bytes`：已计入整代预算的单个模块原文。
+    ///
     /// 返回：固定物理路径。文件创建后的失败由当前工作区统一清理。
     pub(super) fn write_named(&mut self, bytes: &[u8]) -> Result<PathBuf> {
         use std::os::unix::fs::OpenOptionsExt as _;

@@ -4967,6 +4967,7 @@ impl GatewayProxy {
     /// - `snapshot`：准入本次写请求的配置和归属目录。
     /// - `proxy`：原入口及其不可变路由计划。
     /// - `route`：声明失效目标的写路由。
+    ///
     /// 返回：逐目标尝试失效并记录结果，已经成功的上游写入保持成功。
     async fn invalidate_caches_after_write(
         &self,
@@ -5182,6 +5183,7 @@ impl GatewayProxy {
     /// - `enabled`：原请求快照的访问日志开关。
     /// - `logs`：原请求快照的日志归属。
     /// - `build_record`：启用访问日志时才生成记录。
+    ///
     /// 返回：按原快照的日志归属尝试入队，关闭时不构造记录。
     fn finish_access(
         &self,

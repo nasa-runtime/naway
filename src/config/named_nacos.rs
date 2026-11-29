@@ -193,6 +193,7 @@ impl NamedNacos {
     /// - `active`：完成本地校验和权限判断时的活动快照。
     /// - `name`：活动清单中的具名模块，不能选额外的远端对象。
     /// - `content`：已经完整构建验证的候选原文。
+    ///
     /// 返回：当前远端状态与校验基线一致时返回待提交条件，配置已变化时为空。
     pub(crate) async fn prepare_edit(
         &self,
@@ -202,7 +203,9 @@ impl NamedNacos {
     ) -> Result<Option<Edit>> {
         let plan = self.active_plan.load_full();
         let client = connect(&plan).await?;
-        let mut current = fetch_bundle(&client, &plan.refs).await?;
+        let Some(mut current) = read_edit_baseline(&client, &plan).await? else {
+            return Ok(None);
+        };
         let revision = if let Some(id) = plan.revision.clone() {
             let Some(revision) =
                 prepare_revision_edit(&client, id, &plan, active, name, content, &mut current)
@@ -231,7 +234,8 @@ impl NamedNacos {
             .context("Nacos module is missing a group")?;
         let latest =
             tokio::time::timeout(READ_TIMEOUT, client.fetch_optional_with_md5(name, &group))
-                .await??;
+                .await
+                .context("Nacos module baseline read deadline exceeded")??;
         let Some((baseline, md5)) = latest else {
             return Ok(None);
         };
@@ -452,6 +456,7 @@ impl NamedNacos {
 /// - `watcher`：本配置权威的订阅客户端。
 /// - `plan`：当前业务文档和提交标记清单。
 /// - `changed`：同一观察循环使用的合并通知。
+///
 /// 返回：所有监听均登记成功时返回持有权，失败释放本次已登记的监听。
 async fn watch_sources(
     watcher: &NacosConfigClient,
@@ -479,6 +484,7 @@ impl Edit {
     /// 业务作用：只写已经复验的 Data ID，并在启用提交标记时持有该标记的写入权。
     /// 参数说明：
     /// - `content`：构建时冻结的模块 YAML。
+    ///
     /// 返回：服务端确认后返回预期生效代，冲突返回空，超时不能判定远端是否已提交。
     pub(crate) async fn commit(self, content: &str) -> Result<Option<String>> {
         let revision_md5 = match &self.revision {
@@ -492,8 +498,9 @@ impl Edit {
         };
         if let Some(md5) = &self.md5 {
             // 数据文档 CAS 在标记受理之后执行，任一迟到写者都不能覆盖不同正文。
-            let committed =
-                publish_cas(&self.client, &self.name, &self.group, content, md5).await?;
+            let committed = publish_cas(&self.client, &self.name, &self.group, content, md5)
+                .await
+                .context("Nacos module write unconfirmed")?;
             if !committed && self.revision.is_none() {
                 return Ok(None);
             }
@@ -509,11 +516,15 @@ impl RevisionEdit {
     /// 业务作用：以提交标记 CAS 冻结单模块写入意图，续办时复验同一个未完成意图。
     /// 参数说明：
     /// - `client`：固定分组所在的命名空间客户端。
+    ///
     /// 返回：已取得的提交标记 MD5，或尚未产生写入时的并发冲突。
     async fn claim(&self, client: &NacosConfigClient) -> Result<Option<String>> {
         if !self.claimed {
             let body = document::encode(&serde_json::to_value(&self.head)?, MAX_REVISION_BYTES)?;
-            if !publish_cas(client, &self.id, &self.group, &body, &self.expected_md5).await? {
+            if !publish_cas(client, &self.id, &self.group, &body, &self.expected_md5)
+                .await
+                .context("Nacos revision claim write unconfirmed")?
+            {
                 return Ok(None);
             }
         }
@@ -540,6 +551,7 @@ impl RevisionEdit {
     /// 参数说明：
     /// - `client`：原写入所用的命名空间客户端。
     /// - `md5`：持有的写入意图摘要，用于拒绝替代标记。
+    ///
     /// 返回：提交得到确认时成功。不匹配或响应丢失时保留待确认状态。
     async fn finish(self, client: &NacosConfigClient, md5: &str) -> Result<()> {
         // 同组其它文档被运维改动时保留原活动代，并留下待办供同一意图恢复。
@@ -565,7 +577,10 @@ impl RevisionEdit {
         .await
         .context("Nacos revision candidate is not visible")??;
         let body = document::encode(&serde_json::to_value(&self.next)?, MAX_REVISION_BYTES)?;
-        if !publish_cas(client, &self.id, &self.group, &body, md5).await? {
+        if !publish_cas(client, &self.id, &self.group, &body, md5)
+            .await
+            .context("Nacos revision commit write unconfirmed")?
+        {
             let (observed, _) = read_revision(client, &self.id, &self.group).await?;
             ensure!(
                 observed == self.next,
@@ -802,6 +817,7 @@ async fn connect(plan: &Plan) -> Result<NacosConfigClient> {
 /// - `group`：Data ID 所属分组。
 /// - `content`：已准备的原文。
 /// - `md5`：权威端提供的比较条件。
+///
 /// 返回：明确确认、冲突或结果未知的错误；超时后不重发写入。
 async fn publish_cas(
     client: &NacosConfigClient,
@@ -810,11 +826,11 @@ async fn publish_cas(
     content: &str,
     md5: &str,
 ) -> Result<bool> {
-    Ok(tokio::time::timeout(
+    tokio::time::timeout(
         Duration::from_secs(3),
         client.publish_cas(name, group, content, md5),
     )
-    .await??)
+    .await?
 }
 
 /// 业务作用：取得提交标记的严格结构及对应服务端 CAS 条件。
@@ -822,6 +838,7 @@ async fn publish_cas(
 /// - `client`：远端事实读取客户端。
 /// - `id`：部署配置指定的提交标记。
 /// - `group`：提交标记所在分组。
+///
 /// 返回：有效标记和其 MD5；标记缺失、版本不受支持或读超时会拒绝。
 async fn read_revision(
     client: &NacosConfigClient,
@@ -829,7 +846,8 @@ async fn read_revision(
     group: &str,
 ) -> Result<(Revision, String)> {
     let (raw, md5) = tokio::time::timeout(READ_TIMEOUT, client.fetch_optional_with_md5(id, group))
-        .await??
+        .await
+        .context("Nacos revision read deadline exceeded")??
         .context("Nacos revision is missing")?;
     let head = document::decode::<Revision>(raw.as_bytes(), MAX_REVISION_BYTES)?;
     ensure!(
@@ -870,6 +888,7 @@ fn revision_intent_id() -> Result<String> {
 /// 业务作用：按业务 Data ID 绑定完整远端原文，供提交和读取方使用同一摘要口径。
 /// 参数说明：
 /// - `bundle`：一个读回一致的业务文档集合。
+///
 /// 返回：每份实际存在文档的 SHA-256，原文换行参与摘要。
 fn bundle_digests(bundle: &ConfigBundle) -> BTreeMap<String, String> {
     bundle
@@ -893,6 +912,7 @@ fn bundle_digests(bundle: &ConfigBundle) -> BTreeMap<String, String> {
 /// - `name`：本次请求写入的模块。
 /// - `content`：完整验证过的候选原文。
 /// - `current`：稳定读回的实际集合；续办时恢复一份旧原文用于活动代复验。
+///
 /// 返回：可按同一标记提交时返回比较条件；其它待办或原文漂移时不产生副作用。
 async fn prepare_revision_edit(
     client: &NacosConfigClient,
@@ -1037,6 +1057,7 @@ async fn fetch(client: &NacosConfigClient, plan: &Plan) -> Result<ConfigBundle> 
 /// 参数说明：
 /// - `client`：该清单所属的事实权威。
 /// - `refs`：固定的业务 Data ID 与分组。
+///
 /// 返回：两次读取一致的完整集合；缺席必需文档或观测漂移时拒绝。
 async fn fetch_bundle(client: &NacosConfigClient, refs: &[ConfigRef]) -> Result<ConfigBundle> {
     tokio::time::timeout(READ_TIMEOUT, async {
@@ -1053,10 +1074,30 @@ async fn fetch_bundle(client: &NacosConfigClient, refs: &[ConfigRef]) -> Result<
     .context("Nacos configuration read deadline exceeded")?
 }
 
+/// 业务作用：读取管理写入的整代比较条件，区分已证实的正文漂移与事实读取失败。
+///
+/// 参数说明：
+/// - `client`：当前启动权威的专用读写客户端。
+/// - `plan`：当前活动 Data ID 集合。
+///
+/// 返回：两次真实观测稳定时返回集合，有并发变化证据时返回空，读取失败时返回错误。
+async fn read_edit_baseline(
+    client: &NacosConfigClient,
+    plan: &Plan,
+) -> Result<Option<ConfigBundle>> {
+    match fetch_bundle(client, &plan.refs).await {
+        Ok(bundle) => Ok(Some(bundle)),
+        // 同一组原文在准备期间实际发生变化，必须撤销这次基线而非继续领取写入权。
+        Err(error) if error.is::<UnsettledRead>() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// 业务作用：保持声明顺序和整体字节预算，同时限制单轮读取对连接和调度的占用。
 /// 参数说明：
 /// - `client`：已绑定本组配置权威的 Nacos 客户端。
 /// - `refs`：此次必须复验的原文件清单。
+///
 /// 返回：按声明顺序收集全部文档，任一必需文档缺席、超限或远端失败时拒绝整轮。
 async fn read_documents(client: &NacosConfigClient, refs: &[ConfigRef]) -> Result<ConfigBundle> {
     let mut result = ConfigBundle::default();
@@ -1223,6 +1264,7 @@ impl Storage {
     /// 业务作用：用冻结活动配置验证远端写入所基于的完整内容代。
     /// 参数说明：
     /// - `active`：只读活动配置。
+    ///
     /// 返回：快照确属此进程物化权威时为其完整代路径。
     fn active_directory_for(&self, active: &GatewaySnapshot) -> Option<PathBuf> {
         let parent = active.document_paths.guard.parent()?;

@@ -1,23 +1,23 @@
 //! 无感热重载。
 //!
 //! naml 精确观察主配置、profile 与附加依赖，`SIGHUP` 提供显式重载入口；两类事件汇入唯一
-//! reload worker。候选先完成配置构建、外部资源准备和 watcher 对账，再通过 `ArcSwap` 原子发布；
-//! 任一步失败都保留旧快照和旧观察目标。
+//! reload worker。候选先完成配置构建、外部资源准备和精确路径对账，再通过 `ArcSwap` 原子发布。
+//! 原生文件通知用于加速观察，注册和撤销由独立线程处理。
 
 use std::collections::HashMap;
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc as thread_channel, Arc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use naml::watch::{YmlWatchEvent, YmlWatchKind, YmlWatcher};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, oneshot, Mutex, MutexGuard};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, MutexGuard};
 
 #[cfg(not(feature = "config-providers"))]
 use crate::config::load_snapshot_with_dynamic;
@@ -60,46 +60,36 @@ enum ReloadEvent {
 struct ConfigWatchCommand {
     /// 已完成业务构建、等待发布的候选观察计划。
     plan: ConfigWatchPlan,
-    /// naml 对账结果回执；发送成功结果前 reload worker 不得发布候选快照。
-    completed: oneshot::Sender<Result<()>>,
+    /// 精确路径对账回执；确认前 reload worker 不得发布候选快照。
+    completed: oneshot::Sender<()>,
 }
 
-/// 业务作用：协调本地配置 watcher 的发布前对账，并隔离 `YmlWatcher` 的单 owner 可变状态。
+/// 业务作用：将候选声明的精确路径交给统一的本地配置观察线程。
 struct ConfigWatchReconciler {
-    /// 唯一发布任务向原生观察线程发送的有界命令。
+    /// 唯一发布任务向精确路径观察线程发送的有界命令。
     tx: thread_channel::SyncSender<ConfigWatchCommand>,
-    /// 原生观察器未能建立时，继续允许显式重读已受管的配置。
-    init_failed: Arc<AtomicBool>,
 }
 
 impl ConfigWatchReconciler {
-    /// 业务作用：在候选快照发布前要求 naml watcher 原子切换到同一来源和依赖计划。
+    /// 业务作用：在候选快照发布前使精确路径观察覆盖同一来源和依赖计划。
     ///
     /// 参数说明：
     /// - `plan`：来自已完成全部配置构建和资源 prepare 的候选快照。
     ///
-    /// 返回：观察目标已登记或首次初始化已确认失败时成功；已建立的观察器失联或对账失败时返回错误。
+    /// 返回：精确路径登记后成功，观察线程失联或忙时返回错误。
     async fn reconcile(&self, plan: ConfigWatchPlan) -> Result<()> {
         let (completed, result) = oneshot::channel();
-        let reconciled = match self.tx.try_send(ConfigWatchCommand {
-            plan,
-            completed,
-        }) {
-            Ok(()) => result
-                .await
-                .context("local config watcher stopped during reconcile"),
-            Err(error) => Err(anyhow::anyhow!(
-                "local config watcher is unavailable or busy: {error}"
-            )),
-        };
-        match reconciled {
-            Ok(result) => result,
-            Err(_) if self.init_failed.load(Ordering::Acquire) => {
-                // 首次初始化确认失败后降级到显式重读，已运行观察器失联仍拒绝候选。
-                Ok(())
-            }
-            Err(error) => Err(error),
-        }
+        self.tx
+            .try_send(ConfigWatchCommand {
+                plan,
+                completed,
+            })
+            .map_err(|error| {
+                anyhow::anyhow!("local config watcher is unavailable or busy: {error}")
+            })?;
+        result
+            .await
+            .context("local config watcher stopped during reconcile")
     }
 }
 
@@ -1268,8 +1258,8 @@ async fn apply_reload_input(
                 None
             };
             if let Some(config_watcher) = config_watcher {
-                // 新依赖目录必须在快照可见前完成观察；否则成功换版后立即发生的 Secret/schema
-                // 轮换可能落入空窗。naml 对账失败会保留旧目标，因此此处拒绝候选即可完整回滚。
+                // 新依赖必须在快照可见前纳入精确复查，避免发布后的 Secret/schema 轮换落入空窗。
+                // 原生注册只加速同一观察范围，系统事件循环阻塞时精确复查仍能确认候选。
                 if let Err(error) = config_watcher
                     .reconcile(new_snap.config_watch.clone())
                     .await
@@ -1876,10 +1866,10 @@ fn merge_reload_events(current: ReloadEvent, next: ReloadEvent) -> ReloadEvent {
 /// 参数说明：
 /// - `initial_plan`：来自启动成功快照。
 /// - `initial_fingerprint`：与启动快照一起提交的原文指纹。
-/// - `remote_named`：当前快照由具名 Nacos 全量物化时启用精确路径复查。
+/// - `remote_named`：具名 Nacos 已通过推送观察业务原文，本机只需精确路径复查。
 /// - `tx`：是统一 reload worker 的有界事件入口。
 ///
-/// 返回：观察线程启动后返回发布前对账句柄；已知初始化失败时返回 `None`，SIGHUP 仍可工作。
+/// 返回：精确观察线程启动后返回对账句柄；线程创建失败时返回 `None`，SIGHUP 仍可工作。
 fn spawn_file_watch(
     initial_plan: ConfigWatchPlan,
     initial_fingerprint: Option<u64>,
@@ -1888,29 +1878,28 @@ fn spawn_file_watch(
 ) -> Option<ConfigWatchReconciler> {
     let (command_tx, command_rx) = thread_channel::sync_channel(1);
     let (ready_tx, ready_rx) = thread_channel::sync_channel(1);
-    let init_failed = Arc::new(AtomicBool::new(false));
-    let actor_init_failed = init_failed.clone();
-    // 原生观察器创建、对账和析构始终归独立线程。回收等待不占用 Tokio 线程，
-    // 发布任务退出后关闭命令入口，结束业务观察无需等待原生事件循环退出。
+    let native = if remote_named {
+        None
+    } else {
+        spawn_native_file_watch(initial_plan.clone(), tx.clone())
+    };
     if let Err(error) = std::thread::Builder::new()
         .name("gateway-config-watch".to_owned())
         .spawn(move || {
             run_file_watch(
                 initial_plan,
                 initial_fingerprint,
-                remote_named,
                 tx,
                 command_rx,
                 ready_tx,
-                actor_init_failed,
+                native,
             )
         })
     {
         tracing::error!(%error, "local config watcher thread unavailable; file hot reload disabled");
         return None;
     }
-    // 冷启动已经使用校验后的快照。原生监听迟到时允许数据面进入就绪，
-    // 后续候选仍须等观察线程完成对账，才能替换该快照。
+    // 首个活动代已通过完整校验。只等待精确路径基线，不等待原生事件循环启动。
     if matches!(
         ready_rx.recv_timeout(Duration::from_millis(250)),
         Err(thread_channel::RecvTimeoutError::Disconnected)
@@ -1919,64 +1908,107 @@ fn spawn_file_watch(
     }
     Some(ConfigWatchReconciler {
         tx: command_tx,
-        init_failed,
     })
 }
 
-/// 业务作用：在独立线程持有原生文件观察器，并串行确认依赖变更与补发遗漏事件。
+/// 业务作用：在独立线程管理 naml 原生通知，保留精确路径复查的独立运行权。
+///
+/// 参数说明：
+/// - `initial_plan`：首个活动快照的观察范围。
+/// - `tx`：接收文件变更提示的发布队列。
+///
+/// 返回：最新观察计划的通知端；原生线程创建失败时精确路径继续复查。
+fn spawn_native_file_watch(
+    initial_plan: ConfigWatchPlan,
+    tx: mpsc::Sender<ReloadEvent>,
+) -> Option<watch::Sender<Arc<ConfigWatchPlan>>> {
+    let (plans, updates) = watch::channel(Arc::new(initial_plan));
+    let result = std::thread::Builder::new()
+        .name("gateway-config-native-watch".to_owned())
+        .spawn(move || run_native_file_watch(updates, tx));
+    if let Err(error) = result {
+        tracing::warn!(%error, "native config notification thread unavailable");
+        return None;
+    }
+    Some(plans)
+}
+
+/// 业务作用：增量登记原生目录，过滤落后于精确观察计划的通知。
+///
+/// 参数说明：
+/// - `updates`：发布任务所需的最新观察计划。
+/// - `tx`：接收仍在当前观察计划内的变更提示。
+///
+/// 返回：观察计划入口关闭后退出；注册失败时等待新计划，精确复查仍可触发重载。
+fn run_native_file_watch(
+    mut updates: watch::Receiver<Arc<ConfigWatchPlan>>,
+    tx: mpsc::Sender<ReloadEvent>,
+) {
+    let installed = Arc::new(ArcSwapOption::empty());
+    let requested = updates.clone();
+    let confirmed = installed.clone();
+    let hint = move |event| {
+        // 底层注册可能迟到，只有与当前精确计划一致的原生提示才能触发重载。
+        if confirmed
+            .load()
+            .as_ref()
+            .is_some_and(|plan| Arc::ptr_eq(plan, &requested.borrow()))
+        {
+            // 原生线程不可等待发布队列，队列满时由精确路径复查补发。
+            let _ = tx.try_send(ReloadEvent::from_yml_watch(event));
+        }
+    };
+    let mut watcher: Option<YmlWatcher> = None;
+    loop {
+        let plan = updates.borrow_and_update().clone();
+        let result = match &mut watcher {
+            Some(watcher) => watcher.reconcile(plan.sources(), plan.dependencies()),
+            None => {
+                YmlWatcher::new(plan.sources(), plan.dependencies(), hint.clone()).map(|native| {
+                    watcher = Some(native);
+                })
+            }
+        };
+        match result {
+            Ok(()) => installed.store(Some(plan)),
+            Err(error) => {
+                tracing::warn!(%error, "native config notifications unavailable; precise path checks remain active");
+            }
+        }
+        if futures::executor::block_on(updates.changed()).is_err() {
+            break;
+        }
+    }
+}
+
+/// 业务作用：串行确认精确依赖的变更并补发通知，不让原生监听阻塞配置发布。
 ///
 /// 参数说明：
 /// - `initial_plan`：首个活动快照的观察范围。
 /// - `initial_fingerprint`：首个活动快照的原文指纹。
-/// - `remote_named`：具名 Nacos 推送负责业务原文，本机仍按精确路径复查依赖。
 /// - `tx`：接收本地配置变更的发布队列。
 /// - `commands`：发布前的观察对账请求，发送端关闭即撤销观察权。
 /// - `ready`：只有首个观察范围成功登记才通知启动方。
-/// - `init_failed`：原生观察器无法启动时，用于保留显式重读入口。
+/// - `native`：可选的原生观察计划通知端，发送最新计划无需等待系统事件循环。
 ///
-/// 返回：观察入口关闭或初始化失败时退出，原生资源在本线程回收。
+/// 返回：观察入口关闭时退出，并通知原生线程回收其资源。
 fn run_file_watch(
     initial_plan: ConfigWatchPlan,
     initial_fingerprint: Option<u64>,
-    remote_named: bool,
     tx: mpsc::Sender<ReloadEvent>,
     commands: thread_channel::Receiver<ConfigWatchCommand>,
     ready: thread_channel::SyncSender<()>,
-    init_failed: Arc<AtomicBool>,
+    native: Option<watch::Sender<Arc<ConfigWatchPlan>>>,
 ) {
     // 原生监听注册期间可能错过通知，先为现有和缺失目标建立对照。
     let mut sources = FileObservations::default();
     let mut dependencies = FileObservations::default();
     sources.reconcile(initial_plan.sources().watch_files());
     dependencies.reconcile(initial_plan.dependencies().iter().map(PathBuf::as_path));
-    let event_tx = tx.clone();
-    let mut watcher = if remote_named {
-        // Nacos 已负责远端原文对账。每代私有目录均不同，重新注册原生目录会把
-        // 已读到的推送阻塞在本机文件通知上。用精确路径复查保留本地证书等依赖的热更。
-        None
-    } else {
-        match YmlWatcher::new(
-            initial_plan.sources(),
-            initial_plan.dependencies(),
-            move |event| {
-                // 同步回调不能等 reload worker 腾出队列，worker 发布前可能正在等 watcher 对账。
-                // 队列满时，由精确路径复查补发仍有变化的候选。
-                let _ = event_tx.try_send(ReloadEvent::from_yml_watch(event));
-            },
-        ) {
-            Ok(watcher) => Some(watcher),
-            Err(error) => {
-                init_failed.store(true, Ordering::Release);
-                tracing::error!(error = %error, "local config watcher init failed; file hot reload disabled");
-                return;
-            }
-        }
-    };
     tracing::info!(
         base = %initial_plan.sources().base_file().display(),
         profile_candidates = initial_plan.sources().profile_watch_files().len(),
         dependencies = initial_plan.dependencies().len(),
-        native_notifications = watcher.is_some(),
         "watching naml configuration sources"
     );
     let _ = ready.send(());
@@ -2016,16 +2048,13 @@ fn run_file_watch(
                 plan,
                 completed,
             }) => {
-                let result = match &mut watcher {
-                    Some(watcher) => watcher.reconcile(plan.sources(), plan.dependencies()),
-                    None => Ok(()),
-                };
-                if result.is_ok() {
-                    // 原生观察就绪后才推进对账基线。失败时发布者继续保留上一快照。
-                    sources.reconcile(plan.sources().watch_files());
-                    dependencies.reconcile(plan.dependencies().iter().map(PathBuf::as_path));
+                // 先登记精确目标，发布者收到回执后才能开放使用这些依赖的新快照。
+                sources.reconcile(plan.sources().watch_files());
+                dependencies.reconcile(plan.dependencies().iter().map(PathBuf::as_path));
+                if let Some(native) = &native {
+                    native.send_replace(Arc::new(plan));
                 }
-                let _ = completed.send(result);
+                let _ = completed.send(());
             }
             Err(thread_channel::RecvTimeoutError::Timeout) => {}
             Err(thread_channel::RecvTimeoutError::Disconnected) => return,
@@ -2037,6 +2066,7 @@ fn run_file_watch(
 /// 参数说明：
 /// - `hup`：开放监听前注册的信号流，保存启动阶段已经到达的请求。
 /// - `tx`：配置发布者的有界事件入口。
+///
 /// 返回：启动信号转发任务，事件入口关闭即释放进程接收器。
 fn spawn_sighup(mut hup: tokio::signal::unix::Signal, tx: mpsc::Sender<ReloadEvent>) {
     tokio::spawn(async move {

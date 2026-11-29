@@ -225,6 +225,7 @@ impl AdminState {
     /// 业务作用：把进程实际订阅的 Nacos 权威挂接到具名模块的 Admin 发布链。
     /// 参数说明：
     /// - `source`：启动完成并持有唯一物化目录的配置来源。
+    ///
     /// 返回：第一次绑定成功，已有权威时保留原绑定并返回错误。
     pub fn attach_named_nacos(
         &self,

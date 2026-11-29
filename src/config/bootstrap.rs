@@ -748,7 +748,7 @@ pub fn needs_named_entry(path: &Path) -> bool {
             };
             // 旧入口可能只把监听所有权交给 xDS，不能因此自动开放默认 HTTP 端口。
             let xds_listeners = tree.pointer("/control_plane/xds/ownership/listeners");
-            !xds_listeners.is_some_and(|owner| owner.as_str() != Some("native"))
+            xds_listeners.is_none_or(|owner| owner.as_str() == Some("native"))
                 && ![
                     "application",
                     "yml",

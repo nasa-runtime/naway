@@ -3,7 +3,7 @@
 mod model;
 pub(super) mod read;
 
-#[cfg(any(test, feature = "admin-grpc"))]
+#[cfg(feature = "admin-grpc")]
 pub(in crate::admin) use model::digest;
 #[cfg(feature = "admin-grpc")]
 pub(in crate::admin) use model::MAX_ENTRIES;

@@ -504,6 +504,7 @@ impl Active {
     /// 业务作用：为送入后台队列的子模块记录冻结真实目的地，保留监听实例的优先级。
     /// 参数说明：
     /// - `module`：产生该记录的子模块。
+    ///
     /// 返回：原请求的实例、子模块、原请求的模块输出依次匹配。均缺席时采用全局兜底。
     pub(crate) fn queued_output(&self, module: Module) -> Option<Arc<Output>> {
         let request = current();

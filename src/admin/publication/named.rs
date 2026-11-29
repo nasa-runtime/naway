@@ -18,6 +18,7 @@ use crate::config::GatewaySnapshot;
 /// - `active`：模块编辑使用的完整活动基线。
 /// - `index`：活动目录中已授权的模块。
 /// - `body`：完整校验过的原始 YAML。
+///
 /// 返回：确认本机生效、仅提交或拒绝的结果。失去基线不能继续写入。
 pub(in crate::admin) async fn publish_named(
     state: &Arc<AdminState>,
@@ -58,6 +59,7 @@ pub(in crate::admin) async fn publish_named(
 /// - `state`：本机文件事务和快照发布权。
 /// - `active`：已验证的活动配置和权限代。
 /// - `writes`：已授权的模块目录索引及完整校验过的 YAML。
+///
 /// 返回：文件写入只确认本节点，重载拒绝时保留上一代，应用结果未观察到时明确报告等待。
 async fn publish_files(
     state: &Arc<AdminState>,
@@ -79,6 +81,7 @@ async fn publish_files(
 /// - `state`：当前事实源、写入许可和活动代观察。
 /// - `active`：建立写意图时使用的活动基线。
 /// - `write`：待执行的精确文件条件操作。
+///
 /// 返回：本机应用确认或明确等待、拒绝。收到拒绝时只撤销本次文件收据。
 pub(in crate::admin) async fn publish_local(
     state: &Arc<AdminState>,
@@ -177,6 +180,7 @@ pub(in crate::admin) async fn publish_local(
 /// - `active`：已校验的配置与认证代。
 /// - `name`：已授权的模块名。
 /// - `body`：完整校验过的原文。
+///
 /// 返回：Nacos 写入确认及本机观察。远端确认不足时保留结果未知，不能声称集群已生效。
 async fn publish_remote(
     state: &Arc<AdminState>,
@@ -196,13 +200,7 @@ async fn publish_remote(
     let edit = match source.prepare_edit(active, name, content).await {
         Ok(Some(edit)) => edit,
         Ok(None) => return stale(),
-        Err(error) => {
-            tracing::warn!(%error, "Nacos module write preparation failed");
-            return plain(
-                StatusCode::CONFLICT,
-                "cannot prepare Nacos module publication at this revision\n",
-            );
-        }
+        Err(error) => return remote_preparation_unavailable("module", &error),
     };
     commit_remote(state, active, edit.commit(content)).await
 }
@@ -212,6 +210,7 @@ async fn publish_remote(
 /// - `state`：当前配置来源、发布许可和观察入口。
 /// - `active`：授权和恢复候选使用的活动配置代。
 /// - `target`：已整代验证的历史模块原文。
+///
 /// 返回：已应用、已提交、待观察或明确拒绝。集群数据源确认不能当作每节点生效证据。
 pub(in crate::admin) async fn restore_named(
     state: &Arc<AdminState>,
@@ -245,16 +244,17 @@ pub(in crate::admin) async fn restore_named(
                 "configuration authority unavailable\n",
             );
         };
+        // 无提交标记时无法原子恢复多个 Data ID，必须在访问远端或登记写入前拒绝。
+        if !source.has_revision() {
+            return plain(
+                StatusCode::CONFLICT,
+                "named Nacos rollback requires a revision marker\n",
+            );
+        }
         let edit = match source.prepare_rollback(&active, target).await {
             Ok(Some(edit)) => edit,
             Ok(None) => return stale(),
-            Err(error) => {
-                tracing::warn!(%error, "Nacos named rollback preparation failed");
-                return plain(
-                    StatusCode::CONFLICT,
-                    "named Nacos rollback requires a stable committed revision\n",
-                );
-            }
+            Err(error) => return remote_preparation_unavailable("rollback", &error),
         };
         return commit_remote(state, &active, edit.commit()).await;
     }
@@ -276,6 +276,7 @@ pub(in crate::admin) async fn restore_named(
 /// - `state`：当前活动快照、配置发布许可。
 /// - `active`：产生写入意图的冻结权限代。
 /// - `commit`：由实际配置中心提供的条件写入任务，获得权威前不执行。
+///
 /// 返回：提交确认、条件冲突或结果未知，成功时附本机已观察的目标代。
 async fn commit_remote(
     state: &Arc<AdminState>,
@@ -307,7 +308,7 @@ async fn commit_remote(
         Ok(Some(generation)) => generation,
         Ok(None) => return stale(),
         Err(error) => {
-            tracing::warn!(%error, "Nacos module publication outcome unknown");
+            tracing::warn!(error = %format_args!("{error:#}"), "Nacos configuration publication outcome unknown");
             return unknown();
         }
     };
@@ -341,6 +342,7 @@ async fn commit_remote(
 /// - `version`：本节点活动版本。
 /// - `fingerprint`：本节点实际观察到的完整指纹。
 /// - `source`：已确认的事实源名称。
+///
 /// 返回：由活动版本支持的本机生效响应。
 fn applied(version: u64, fingerprint: u64, source: &str) -> Response<BoxBody> {
     let etag = config_etag(fingerprint);
@@ -364,6 +366,25 @@ fn stale() -> Response<BoxBody> {
     plain(
         StatusCode::PRECONDITION_FAILED,
         "configuration baseline changed\n",
+    )
+}
+
+/// 业务作用：报告写入前未能读取完整配置事实，避免运维将依赖故障误判为编辑冲突。
+/// 参数说明：
+/// - `operation`：描述模块发布或整代回滚的固定操作类型。
+/// - `error`：远端读取或准备阶段的诊断，仅记录在服务端。
+///
+/// 返回：带未发出写入标记的 HTTP 503，活动代仍由当前配置权威决定。
+fn remote_preparation_unavailable(
+    operation: &'static str,
+    error: &anyhow::Error,
+) -> Response<BoxBody> {
+    tracing::warn!(operation, error = %format_args!("{error:#}"), "Nacos configuration write preparation failed");
+    json(
+        StatusCode::SERVICE_UNAVAILABLE,
+        value!({
+            "ok": false, "status": "source_unavailable", "operation_may_have_completed": false,
+        }),
     )
 }
 

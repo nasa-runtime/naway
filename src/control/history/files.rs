@@ -57,6 +57,7 @@ pub(crate) fn publish(
 /// 参数说明：
 /// - `baseline`：活动模块实际路径与原文。
 /// - `desired`：同一批路径对应的新原文，不允许新增配置目标。
+///
 /// 返回：条件符合时交付整批文件收据，失败释放已暂存内容或执行条件补偿。
 pub(crate) fn publish_named(
     baseline: &[(&Path, &[u8])],
@@ -81,6 +82,7 @@ pub(crate) fn publish_named(
 /// 参数说明：
 /// - `baseline`：本机活动入口与全部已登记文件的原字节。
 /// - `desired`：完整候选验证确定的新清单目标与原字节，业务文件排在入口前。
+///
 /// 返回：全部文件成功时返回精确补偿收据，未受管且内容不同的文件不会被覆盖。
 #[cfg(feature = "admin-grpc")]
 pub(crate) fn publish_replication(
@@ -101,6 +103,7 @@ pub(crate) fn publish_replication(
 /// - `desired`：同次语义构建给出的目标与原文。
 /// - `limit`：当前发布模型允许的最多目标数。
 /// - `allow_inventory`：允许本轮经过业务校验的目标按真实路径更换清单成员。
+///
 /// 返回：冲突返回空，成功交付条件补偿收据。
 fn publish_bounded(
     baseline: &[(&Path, &[u8])],

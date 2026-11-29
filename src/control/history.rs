@@ -504,6 +504,7 @@ impl ConfigHistory {
     /// 业务作用：按归档版本读取完整的具名配置原文，供 Admin 校验同一代回滚候选。
     /// 参数说明：
     /// - `version`：本节点历史记录所列的归档版本。
+    ///
     /// 返回：全部归档模块的原字节。不存在、归档类型不符或读取摘要变化时拒绝。
     pub(crate) fn read_archived_named(&self, version: u64) -> Result<BTreeMap<String, String>> {
         let Some(ArchivedConfigSet::Named(archive)) =
@@ -554,6 +555,7 @@ impl ConfigHistory {
     /// 参数说明：
     /// - `cfg_path`：本轮已发布的实际配置入口。
     /// - `snap`：用来固定代次和具名模块正文身份的快照。
+    ///
     /// 返回：存储完整且原文字节与活动代匹配时返回归档句柄。
     fn archive_config_set(
         &self,

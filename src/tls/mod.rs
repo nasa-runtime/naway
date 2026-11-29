@@ -1326,8 +1326,8 @@ where
 
 /// 启动随 listener generation 停止的 TLS 材料 watcher。
 ///
-/// 业务作用：为 QUIC 等会被 watcher 间接持有的 transport 提供明确生命周期；generation 停收
-/// 后立即 Drop watcher/发布回调，避免旧 endpoint 被证书事件重新激活或长期泄漏。
+/// 业务作用：为 QUIC 等 transport 提供明确生命周期；generation 停收后停止发布并交回原生观察，
+/// 避免旧 endpoint 被证书事件重新激活。
 ///
 /// 参数说明：
 /// - `tls`：与 [`spawn_cert_material_watcher`] 相同
@@ -1443,45 +1443,27 @@ fn spawn_cert_material_watcher_inner<F>(
         .map(std::path::Path::to_path_buf)
         .collect::<std::collections::HashSet<_>>();
 
-    use crate::io::file_observation::{FileObservations, RECHECK_INTERVAL};
+    use crate::io::file_observation::{watch_native, FileObservations, RECHECK_INTERVAL};
 
     let mut observations = FileObservations::default();
     observations.reconcile(files.iter().map(PathBuf::as_path));
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let file_wake = wake.clone();
+    // 吊销与证书换代的精确复查独立于系统注册，原生通知迟到不能延长旧信任的可用期。
+    let native = watch_native("tls", dirs, RecursiveMode::NonRecursive, move |event| {
+        if matches!(
+            event.kind,
+            EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
+        ) && event.paths.iter().any(|path| watched_files.contains(path))
+        {
+            file_wake.notify_one();
+        }
+    });
     tokio::spawn(async move {
-        let wake = Arc::new(tokio::sync::Notify::new());
-        let file_wake = wake.clone();
-        let watcher = match RecommendedWatcher::new(
-            move |result: notify::Result<notify::Event>| {
-                let Ok(event) = result else {
-                    return;
-                };
-                if matches!(
-                    event.kind,
-                    EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
-                ) && event.paths.iter().any(|path| watched_files.contains(path))
-                {
-                    file_wake.notify_one();
-                }
-            },
-            notify::Config::default(),
-        ) {
-            Ok(mut watcher) => {
-                for dir in &dirs {
-                    if let Err(error) = watcher.watch(dir, RecursiveMode::NonRecursive) {
-                        tracing::warn!(dir = %dir.display(), %error, "native TLS file watch failed; using path recheck");
-                    }
-                }
-                Some(watcher)
-            }
-            Err(error) => {
-                tracing::warn!(%error, "native TLS file watcher unavailable; using path recheck");
-                None
-            }
-        };
+        let _native = native;
         tracing::info!("watching tls certificate files for changes");
         // 先建立复查基线，再启动主动获取，保证 OCSP 响应的首次原子换入也会被观察。
         spawn_ocsp_refreshers(tls.clone(), shutdown.clone());
-        let _keep_alive = watcher;
         let tls = Arc::new(tls);
         let mut shutdown = shutdown;
         let mut interval = tokio::time::interval(RECHECK_INTERVAL);
