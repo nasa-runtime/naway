@@ -30,6 +30,23 @@ const MISSING_CAS: &str = "naway-create-only";
 const MAX_REVISION_BYTES: usize = 64 * 1024;
 const REVISION_VISIBILITY_TIMEOUT: Duration = Duration::from_secs(3);
 
+#[derive(Debug)]
+struct UnsettledRead(&'static str);
+
+impl std::fmt::Display for UnsettledRead {
+    /// 业务作用：区分普通读取漂移与配置中心连接异常。
+    ///
+    /// 参数说明：
+    /// - `formatter`：接收固定原因的错误输出端。
+    ///
+    /// 返回：写入不含远端原文的错误原因。
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for UnsettledRead {}
+
 /// Nacos 引导连接和已校验的业务文档清单。
 struct Plan {
     connection: crate::config::model::NacosConfigSourceCfg,
@@ -85,7 +102,7 @@ struct RevisionEdit {
 /// 持有启动时已取到的 Nacos 配置和该进程的独占物化目录。
 pub struct NamedNacos {
     entry: PathBuf,
-    plan: Plan,
+    active_plan: ArcSwap<Plan>,
     storage: Arc<Storage>,
 }
 
@@ -150,7 +167,7 @@ impl NamedNacos {
         storage.stage(&plan, &bundle)?;
         Ok(Some(Self {
             entry,
-            plan,
+            active_plan: ArcSwap::from_pointee(plan),
             storage,
         }))
     }
@@ -168,7 +185,7 @@ impl NamedNacos {
     /// 参数说明: 无。
     /// 返回：配置了同一命名空间内的提交标记时为真。
     pub(crate) fn has_revision(&self) -> bool {
-        self.plan.revision.is_some()
+        self.active_plan.load().revision.is_some()
     }
 
     /// 业务作用：为单个模块绑定同一 Nacos 权威和完整活动代，再取得 Data ID 的 CAS 条件。
@@ -183,7 +200,7 @@ impl NamedNacos {
         name: &str,
         content: &str,
     ) -> Result<Option<Edit>> {
-        let plan = self.plan.current(&self.entry)?;
+        let plan = self.active_plan.load_full();
         let client = connect(&plan).await?;
         let mut current = fetch_bundle(&client, &plan.refs).await?;
         let revision = if let Some(id) = plan.revision.clone() {
@@ -308,51 +325,125 @@ impl NamedNacos {
     /// - `history`：物化发布使用的共享文件锁。
     /// - `snapshot`：为已发布文档提供精确回读身份。
     ///
-    /// 返回：依赖或清单读取失败时回到重连，同一规则下持续消费变更。
+    /// 返回：持续消费活动清单的变更；连接失败时保留活动清单供重新订阅。
     async fn watch(
         &self,
         reload: &ReloadHandle,
         history: &ConfigHistory,
         snapshot: &ArcSwap<GatewaySnapshot>,
     ) -> Result<()> {
-        let (reader, watcher) = tokio::try_join!(connect(&self.plan), connect(&self.plan))?;
-        let mut plan = self.plan.current(&self.entry)?;
+        let mut plan = self.active_plan.load_full();
+        let (reader, watcher) = tokio::try_join!(connect(&plan), connect(&plan))?;
         let changed = Arc::new(Notify::new());
         let mut subscriptions = watch_sources(&watcher, &plan, &changed).await?;
         let mut interval = tokio::time::interval(RECHECK);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut staged = self.storage.active_directory(snapshot);
+        let mut rejected = None;
         loop {
             tokio::select! {
                 _ = changed.notified() => {}
                 _ = interval.tick() => {}
             }
-            let next = self.plan.current(&self.entry)?;
-            if plan.refs != next.refs {
-                // 先订阅新目录再释放原订阅，随后读回全量，避免切换窗口遗漏变化。
-                subscriptions = watch_sources(&watcher, &next, &changed).await?;
+            match plan.current(&self.entry) {
+                Ok(next) if !plan.same_inventory(&next) => match fetch(&reader, &next).await {
+                    Ok(bundle) => {
+                        if self
+                            .publish(&next, &bundle, reload, history, snapshot, &mut rejected)
+                            .await?
+                        {
+                            // 只有实际发布的清单才拥有读写权限。新订阅就绪前一直保留旧句柄，
+                            // 此处连接失败也从已发布清单重连，不再向被替换的清单取数。
+                            let refs_changed = plan.refs != next.refs;
+                            plan = Arc::new(next);
+                            self.active_plan.store(plan.clone());
+                            if refs_changed {
+                                let next_subscriptions =
+                                    watch_sources(&watcher, &plan, &changed).await?;
+                                drop(std::mem::replace(&mut subscriptions, next_subscriptions));
+                            }
+                            continue;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "named Nacos inventory is not readable yet")
+                    }
+                },
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "named Nacos inventory rejected; retaining active subscriptions")
+                }
             }
-            plan = next;
-            let bundle = fetch(&reader, &plan).await?;
-            let desired = self.storage.generation(&plan, &bundle);
-            if staged.as_ref() != Some(&desired) {
-                // 目录内所有 YAML 完整落盘后才切换选择器。任一写入失败时，旧选择器和活跃代仍可用。
-                history.with_exclusive_local_files(|| {
-                    self.storage.stage(&plan, &bundle)?;
-                    let active = self.storage.active_directory(snapshot);
-                    self.storage.reap(&desired, active.as_deref());
-                    Ok(())
-                })?;
-                staged = Some(desired.clone());
+            match fetch(&reader, &plan).await {
+                Ok(bundle) => {
+                    self.publish(&plan, &bundle, reload, history, snapshot, &mut rejected)
+                        .await?;
+                }
+                Err(error) if error.is::<UnsettledRead>() => {
+                    // 双读漂移和未提交的批次都意味着事实仍在收敛。保持原客户端，
+                    // 继续接收完成变更的推送，并由定期读取兜底。
+                    tracing::debug!(%error, "named Nacos read will retry in place");
+                }
+                Err(error) => return Err(error),
             }
-            if self.storage.active_directory(snapshot).as_ref() != Some(&desired) {
-                ensure!(
-                    reload.trigger_named_nacos(&self.storage.selector).await,
-                    "reload worker stopped"
-                );
-            }
-            let _ = &subscriptions;
         }
+    }
+
+    /// 业务作用：用同一次构建结果约束远端清单换代，拒绝后恢复最后一次可服务的选择器。
+    ///
+    /// 参数说明：
+    /// - `plan`：本轮仅读取和验证的候选清单。
+    /// - `bundle`：经过一致性校验的远端原文。
+    /// - `reload`：应用并返回结果的唯一发布任务。
+    /// - `history`：配置文件对账与写入共用的排他锁。
+    /// - `snapshot`：当前对外生效的配置快照。
+    /// - `rejected`：最近一次被拒绝的配置代及时间，用于限制重复构建。
+    ///
+    /// 返回：该原文已在活动快照发布时为真；拒绝或退避时为假，发布链异常时返回错误。
+    async fn publish(
+        &self,
+        plan: &Plan,
+        bundle: &ConfigBundle,
+        reload: &ReloadHandle,
+        history: &ConfigHistory,
+        snapshot: &ArcSwap<GatewaySnapshot>,
+        rejected: &mut Option<(PathBuf, std::time::Instant)>,
+    ) -> Result<bool> {
+        let desired = self.storage.generation(plan, bundle);
+        let previous_active = self.storage.active_directory(snapshot);
+        if previous_active.as_ref() == Some(&desired) {
+            return Ok(true);
+        }
+        if rejected
+            .as_ref()
+            .is_some_and(|(path, last)| path == &desired && last.elapsed() < RECHECK * 4)
+        {
+            return Ok(false);
+        }
+        let previous = history.with_exclusive_local_files(|| {
+            let previous = fs::read_to_string(&self.storage.selector)?;
+            // 完整原文落盘后才能交给发布任务；原活动目录保留至结果确认。
+            self.storage.stage(plan, bundle)?;
+            Ok(previous)
+        })?;
+        let applied = reload.trigger_named_nacos(&self.storage.selector).await;
+        let active = self.storage.active_directory(snapshot);
+        if active.as_ref() == Some(&desired) {
+            history.with_exclusive_local_files(|| {
+                self.storage.reap(&desired, previous_active.as_deref());
+                Ok(())
+            })?;
+            return Ok(true);
+        }
+        // 候选未发布时，显式重读和后台文件事件都应重新看到已生效的选择器。
+        history.with_exclusive_local_files(|| {
+            self.storage.write_selector(&previous)?;
+            if let Some(active) = active.as_deref() {
+                self.storage.reap(active, None);
+            }
+            Ok(())
+        })?;
+        *rejected = Some((desired, std::time::Instant::now()));
+        applied.map(|_| false)
     }
 }
 
@@ -631,6 +722,19 @@ impl Plan {
             "Nacos revision authority changed and requires restart"
         );
         Ok(next)
+    }
+
+    /// 业务作用：判断具名清单是否需要一次独立于业务原文变动的权威切换。
+    ///
+    /// 参数说明：
+    /// - `next`：连接、命名空间和提交标记已复验一致的清单。
+    ///
+    /// 返回：文档引用、角色和应用身份均相同时为真。
+    fn same_inventory(&self, next: &Self) -> bool {
+        self.refs == next.refs
+            && self.guard == next.guard
+            && self.sentinel == next.sentinel
+            && self.application == next.application
     }
 }
 
@@ -920,10 +1024,11 @@ async fn fetch(client: &NacosConfigClient, plan: &Plan) -> Result<ConfigBundle> 
     if let Some(id) = &plan.revision {
         let (head, _) = read_revision(client, id, &plan.connection.group).await?;
         // 未完成写入只保留之前已经提交的摘要集合。候选在提交标记完成前不能进活动代。
-        ensure!(
-            head.documents == bundle_digests(&bundle),
-            "Nacos configuration does not match its committed revision"
-        );
+        if head.documents != bundle_digests(&bundle) {
+            return Err(
+                UnsettledRead("Nacos configuration does not match its committed revision").into(),
+            );
+        }
     }
     Ok(bundle)
 }
@@ -937,10 +1042,11 @@ async fn fetch_bundle(client: &NacosConfigClient, refs: &[ConfigRef]) -> Result<
     tokio::time::timeout(READ_TIMEOUT, async {
         let first = read_documents(client, refs).await?;
         let second = read_documents(client, refs).await?;
-        ensure!(
-            first == second,
-            "Nacos configuration changed during the complete read"
-        );
+        if first != second {
+            return Err(
+                UnsettledRead("Nacos configuration changed during the complete read").into(),
+            );
+        }
         Ok(first)
     })
     .await
@@ -1084,11 +1190,21 @@ impl Storage {
             }),
             64 * 1024,
         )?;
+        self.write_selector(&yaml)
+    }
+
+    /// 业务作用：一次性提交或恢复已完整写入的业务原文入口。
+    ///
+    /// 参数说明：
+    /// - `yaml`：只指向本进程具名原文代的入口文本。
+    ///
+    /// 返回：入口原子替换成功时返回；写入失败保留原入口。
+    fn write_selector(&self, yaml: &str) -> Result<()> {
         let temporary = self.home.join("selector.next");
         if temporary.exists() {
             fs::remove_file(&temporary)?;
         }
-        private_write(&temporary, &yaml)?;
+        private_write(&temporary, yaml)?;
         fs::rename(temporary, &self.selector)?;
         Ok(())
     }

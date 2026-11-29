@@ -413,7 +413,21 @@ async fn verify_shape(
     let same = tokio::time::timeout(Duration::from_secs(6), read)
         .await
         .map_err(|_| anyhow::anyhow!("operations schema inspection timed out"))?
-        .map_err(|_| anyhow::anyhow!("operations schema evidence unavailable"))?;
+        .map_err(|error| {
+            if error
+                .as_database_error()
+                .and_then(sqlx::error::DatabaseError::code)
+                .as_deref()
+                == Some("57014")
+            {
+                // 取消的结构核对没有给出可信证据，保持就绪门关闭并区分缺表或断连。
+                anyhow::anyhow!(
+                    "operations schema inspection canceled by PostgreSQL (SQLSTATE 57014)"
+                )
+            } else {
+                anyhow::anyhow!("operations schema evidence unavailable")
+            }
+        })?;
     anyhow::ensure!(
         same,
         "operations schema structure differs from migration evidence"

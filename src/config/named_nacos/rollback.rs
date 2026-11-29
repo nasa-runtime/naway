@@ -13,7 +13,7 @@ impl NamedNacos {
         active: &GatewaySnapshot,
         mut target: BTreeMap<String, String>,
     ) -> Result<Option<Rollback>> {
-        let plan = self.plan.current(&self.entry)?;
+        let plan = self.active_plan.load_full();
         let id = plan
             .revision
             .as_ref()
@@ -133,7 +133,7 @@ impl NamedNacos {
             revision: RevisionEdit {
                 id: id.clone(),
                 group: group.clone(),
-                refs: plan.refs,
+                refs: plan.refs.clone(),
                 expected_md5,
                 claimed,
                 head,

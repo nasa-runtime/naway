@@ -9,7 +9,7 @@ use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc as thread_channel, Arc};
 use std::time::{Duration, Instant};
 
@@ -37,7 +37,7 @@ use crate::upstream::discovery::NacosDiscoveryManager;
 use crate::upstream::DynamicUpstreamStore;
 
 /// 业务作用：区分 reload 的内部触发来源；所有变体最终都必须经过同一候选构建和发布门禁。
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 enum ReloadEvent {
     /// 主配置或活动 profile 发生变化。
     File,
@@ -52,6 +52,7 @@ enum ReloadEvent {
     /// Nacos 已把完整配置 bundle 物化到私有候选路径。
     Nacos {
         cfg_path: PathBuf,
+        applied: Option<oneshot::Sender<bool>>,
     },
 }
 
@@ -67,6 +68,8 @@ struct ConfigWatchCommand {
 struct ConfigWatchReconciler {
     /// 唯一发布任务向原生观察线程发送的有界命令。
     tx: thread_channel::SyncSender<ConfigWatchCommand>,
+    /// 原生观察器未能建立时，继续允许显式重读已受管的配置。
+    init_failed: Arc<AtomicBool>,
 }
 
 impl ConfigWatchReconciler {
@@ -75,18 +78,28 @@ impl ConfigWatchReconciler {
     /// 参数说明：
     /// - `plan`：来自已完成全部配置构建和资源 prepare 的候选快照。
     ///
-    /// 返回：新增目录全部可观察且目标集合已发布时成功；watcher 退出或对账失败时返回错误。
+    /// 返回：观察目标已登记或首次初始化已确认失败时成功；已建立的观察器失联或对账失败时返回错误。
     async fn reconcile(&self, plan: ConfigWatchPlan) -> Result<()> {
         let (completed, result) = oneshot::channel();
-        self.tx
-            .try_send(ConfigWatchCommand {
-                plan,
-                completed,
-            })
-            .map_err(|_| anyhow::anyhow!("local config watcher is unavailable or busy"))?;
-        result
-            .await
-            .context("local config watcher stopped during reconcile")?
+        let reconciled = match self.tx.try_send(ConfigWatchCommand {
+            plan,
+            completed,
+        }) {
+            Ok(()) => result
+                .await
+                .context("local config watcher stopped during reconcile"),
+            Err(error) => Err(anyhow::anyhow!(
+                "local config watcher is unavailable or busy: {error}"
+            )),
+        };
+        match reconciled {
+            Ok(result) => result,
+            Err(_) if self.init_failed.load(Ordering::Acquire) => {
+                // 首次初始化确认失败后降级到显式重读，已运行观察器失联仍拒绝候选。
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -134,14 +147,19 @@ impl ReloadHandle {
     /// 参数说明：
     /// - `cfg_path`：本进程独占的原子选择器文件。
     ///
-    /// 返回：成功进入有界重载队列时为真，任务关闭时为假。
-    pub(crate) async fn trigger_named_nacos(&self, cfg_path: &Path) -> bool {
+    /// 返回：候选通过发布门禁时为真，拒绝时为假；发布任务退出时返回错误。
+    pub(crate) async fn trigger_named_nacos(&self, cfg_path: &Path) -> Result<bool> {
+        let (applied, result) = oneshot::channel();
         self.tx
             .send(ReloadEvent::Nacos {
                 cfg_path: cfg_path.to_path_buf(),
+                applied: Some(applied),
             })
             .await
-            .is_ok()
+            .context("reload worker stopped")?;
+        result
+            .await
+            .context("reload worker stopped during publication")
     }
     /// 业务作用：通知唯一 worker 重新校验本地候选文件，禁止调用方绕过构建和发布门禁。
     ///
@@ -209,6 +227,7 @@ impl ReloadEvent {
             }
             | Self::Nacos {
                 cfg_path,
+                ..
             } => cfg_path.clone(),
         }
     }
@@ -373,18 +392,7 @@ pub fn spawn_with_sighup(
         runtime.clone(),
         history.clone(),
     );
-    let config_watcher = spawn_file_watch(initial_watch, tx.clone());
-    match config_fingerprint(&cfg_path) {
-        Ok(current) if initial_fingerprint.is_some_and(|active| active != current) => {
-            // watcher 已先建立；首快照构建到观察启动之间若发生漂移，主动补一条事件，
-            // 不能把尚未发布的新内容误记成 worker 基线而永久跳过。
-            let _ = tx.try_send(ReloadEvent::File);
-        }
-        Ok(_) => {}
-        Err(error) => {
-            tracing::warn!(error = %error, "initial config fingerprint recheck failed; first event will still be validated")
-        }
-    }
+    let config_watcher = spawn_file_watch(initial_watch, initial_fingerprint, tx.clone());
     if let Some(signal) = sighup {
         spawn_sighup(signal, tx.clone());
     }
@@ -1716,7 +1724,7 @@ async fn reload_worker(
         let trigger = drain_reload_events(first, &mut rx);
         let source_cfg_path = trigger.cfg_path(&cfg_path);
 
-        match config_fingerprint(&source_cfg_path) {
+        let applied = match config_fingerprint(&source_cfg_path) {
             Ok(hash)
                 if !matches!(trigger, ReloadEvent::RemoteSecret {
                     ..
@@ -1730,7 +1738,7 @@ async fn reload_worker(
                     cfg = %source_cfg_path.display(),
                     "reload skipped; config unchanged"
                 );
-                continue;
+                true
             }
             Ok(hash) => {
                 // 具名 Nacos 使用同一选择器，但每代模块文件路径不同，必须同步更新依赖观察。
@@ -1750,6 +1758,9 @@ async fn reload_worker(
                 .await
                 {
                     last_hashes.insert(source_cfg_path, hash);
+                    true
+                } else {
+                    false
                 }
             }
             Err(e) => {
@@ -1768,7 +1779,16 @@ async fn reload_worker(
                     active.saturating_add(1),
                     format!("cannot fingerprint config: {e}"),
                 );
+                false
             }
+        };
+        if let ReloadEvent::Nacos {
+            applied: Some(reply),
+            ..
+        } = trigger
+        {
+            // 队列受理没有发布权；观察器必须收到实际结果才能切换远端订阅清单。
+            let _ = reply.send(applied);
         }
     }
 }
@@ -1796,6 +1816,15 @@ fn drain_reload_events(first: ReloadEvent, rx: &mut mpsc::Receiver<ReloadEvent>)
 ///
 /// 返回：Nacos 候选优先，其次主配置、附加依赖、SIGHUP 和远程刷新；保留被选事件路径。
 fn merge_reload_events(current: ReloadEvent, next: ReloadEvent) -> ReloadEvent {
+    if matches!(
+        current,
+        ReloadEvent::Nacos {
+            applied: Some(_),
+            ..
+        }
+    ) {
+        return current;
+    }
     match next {
         ReloadEvent::Nacos {
             ..
@@ -1842,28 +1871,49 @@ fn merge_reload_events(current: ReloadEvent, next: ReloadEvent) -> ReloadEvent {
 /// 业务作用：用同一配置计划建立 naml 通知与精确路径复查，避免首个 profile 创建遗漏后长期停留在旧版。
 ///
 /// 参数说明：
-/// - `initial_plan`：来自启动成功快照
+/// - `initial_plan`：来自启动成功快照。
+/// - `initial_fingerprint`：与启动快照一起提交的原文指纹。
 /// - `tx`：是统一 reload worker 的有界事件入口。
 ///
-/// 返回：初始化成功时返回发布前对账句柄；任一必需目录不可观察时返回 `None`，SIGHUP 仍可工作。
+/// 返回：观察线程启动后返回发布前对账句柄；已知初始化失败时返回 `None`，SIGHUP 仍可工作。
 fn spawn_file_watch(
     initial_plan: ConfigWatchPlan,
+    initial_fingerprint: Option<u64>,
     tx: mpsc::Sender<ReloadEvent>,
 ) -> Option<ConfigWatchReconciler> {
     let (command_tx, command_rx) = thread_channel::sync_channel(1);
-    let (ready_tx, ready_rx) = thread_channel::sync_channel(0);
+    let (ready_tx, ready_rx) = thread_channel::sync_channel(1);
+    let init_failed = Arc::new(AtomicBool::new(false));
+    let actor_init_failed = init_failed.clone();
     // 原生观察器创建、对账和析构始终归独立线程。回收等待不占用 Tokio 线程，
     // 发布任务退出后关闭命令入口，结束业务观察无需等待原生事件循环退出。
     if let Err(error) = std::thread::Builder::new()
         .name("gateway-config-watch".to_owned())
-        .spawn(move || run_file_watch(initial_plan, tx, command_rx, ready_tx))
+        .spawn(move || {
+            run_file_watch(
+                initial_plan,
+                initial_fingerprint,
+                tx,
+                command_rx,
+                ready_tx,
+                actor_init_failed,
+            )
+        })
     {
         tracing::error!(%error, "local config watcher thread unavailable; file hot reload disabled");
         return None;
     }
-    ready_rx.recv().ok()?;
+    // 冷启动已经使用校验后的快照。原生监听迟到时允许数据面进入就绪，
+    // 后续候选仍须等观察线程完成对账，才能替换该快照。
+    if matches!(
+        ready_rx.recv_timeout(Duration::from_millis(250)),
+        Err(thread_channel::RecvTimeoutError::Disconnected)
+    ) {
+        return None;
+    }
     Some(ConfigWatchReconciler {
         tx: command_tx,
+        init_failed,
     })
 }
 
@@ -1871,16 +1921,20 @@ fn spawn_file_watch(
 ///
 /// 参数说明：
 /// - `initial_plan`：首个活动快照的观察范围。
+/// - `initial_fingerprint`：首个活动快照的原文指纹。
 /// - `tx`：接收本地配置变更的发布队列。
 /// - `commands`：发布前的观察对账请求，发送端关闭即撤销观察权。
 /// - `ready`：只有首个观察范围成功登记才通知启动方。
+/// - `init_failed`：原生观察器无法启动时，用于保留显式重读入口。
 ///
 /// 返回：观察入口关闭或初始化失败时退出，原生资源在本线程回收。
 fn run_file_watch(
     initial_plan: ConfigWatchPlan,
+    initial_fingerprint: Option<u64>,
     tx: mpsc::Sender<ReloadEvent>,
     commands: thread_channel::Receiver<ConfigWatchCommand>,
     ready: thread_channel::SyncSender<()>,
+    init_failed: Arc<AtomicBool>,
 ) {
     // 原生监听注册期间可能错过通知，先为现有和缺失目标建立对照。
     let mut sources = FileObservations::default();
@@ -1899,6 +1953,7 @@ fn run_file_watch(
     ) {
         Ok(watcher) => watcher,
         Err(error) => {
+            init_failed.store(true, Ordering::Release);
             tracing::error!(error = %error, "local config watcher init failed; file hot reload disabled");
             return;
         }
@@ -1909,11 +1964,18 @@ fn run_file_watch(
         dependencies = initial_plan.dependencies().len(),
         "watching naml configuration sources"
     );
-    if ready.send(()).is_err() {
-        return;
-    }
-
-    let mut pending = None;
+    let _ = ready.send(());
+    // 监听登记后再比对启动快照，覆盖快照构建与首次目录观察之间的变更。
+    let mut pending = match config_fingerprint(initial_plan.sources().base_file()) {
+        Ok(current) if initial_fingerprint.is_some_and(|active| active != current) => {
+            Some(ReloadEvent::File)
+        }
+        Ok(_) => None,
+        Err(error) => {
+            tracing::warn!(%error, "initial config fingerprint recheck failed");
+            Some(ReloadEvent::File)
+        }
+    };
     let mut next_check = Instant::now();
     loop {
         if Instant::now() >= next_check {
@@ -2072,6 +2134,7 @@ async fn run_nacos_config_watch_once(
     })?;
     tx.send(ReloadEvent::Nacos {
         cfg_path,
+        applied: None,
     })
     .await?;
     let mut reconcile = tokio::time::interval(Duration::from_secs(2));
@@ -2096,6 +2159,7 @@ async fn run_nacos_config_watch_once(
         })?;
         tx.send(ReloadEvent::Nacos {
             cfg_path,
+            applied: None,
         })
         .await?;
         current = next;

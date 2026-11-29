@@ -126,6 +126,8 @@ struct ControlStatusIntent {
     name: String,
     /// ListenerSet 同轮依赖的 Gateway 命名空间及名称。
     parent_gateway: Option<(String, String)>,
+    /// 子资源仍未确认当前代次时，Gateway 先写入本轮待定状态。
+    pending_status: Option<Value>,
     status: Value,
 }
 
@@ -2243,6 +2245,7 @@ fn build_control_status_intents_with_listener_sets(
         })
         .collect::<HashSet<_>>();
     let mut valid_listener_sets = HashSet::new();
+    let mut pending_listener_set_parents = HashSet::new();
     for listener_set in resource_items(listener_sets_value, cfg.max_objects, "ListenerSet")? {
         let (namespace, name) = object_identity(listener_set, "ListenerSet")?;
         let key = (namespace.to_owned(), name.to_owned());
@@ -2250,7 +2253,18 @@ fn build_control_status_intents_with_listener_sets(
             continue;
         };
         if !decision.allowed {
+            // 未获父节点授权的 ListenerSet 不能延迟 Gateway 对外就绪。
             continue;
+        }
+        if listener_set
+            .pointer("/metadata/deletionTimestamp")
+            .is_none()
+            && !listener_set_status_has_current_generation(listener_set)
+        {
+            pending_listener_set_parents.insert((
+                decision.gateway_namespace.as_str(),
+                decision.gateway_name.as_str(),
+            ));
         }
         let listeners = listener_set
             .pointer("/spec/listeners")
@@ -2303,6 +2317,7 @@ fn build_control_status_intents_with_listener_sets(
             namespace: None,
             name: name.to_owned(),
             parent_gateway: None,
+            pending_status: None,
             status: json!({
                 "conditions":[gateway_condition(
                 "Accepted", true, "Accepted", "controller accepts this GatewayClass",
@@ -2604,6 +2619,33 @@ fn build_control_status_intents_with_listener_sets(
                 &transition_time,
             ));
         }
+        let status = json!({
+            "addresses":addresses,
+            "conditions":gateway_conditions,
+            "attachedListenerSets":attached_listener_sets,
+            "listeners":listener_statuses
+        });
+        let pending_status = if (accepted || programmed)
+            && pending_listener_set_parents.contains(&(namespace, name))
+        {
+            let mut pending = status.clone();
+            for condition in pending["conditions"]
+                .as_array_mut()
+                .context("Gateway status missing conditions")?
+            {
+                // 先确认父对象可写，等子对象的当前代次得到确认后再对外公布接纳与就绪。
+                if matches!(condition["type"].as_str(), Some("Accepted" | "Programmed"))
+                    && condition["status"] == "True"
+                {
+                    condition["status"] = json!("Unknown");
+                    condition["reason"] = json!("Pending");
+                    condition["message"] = json!("waiting for current ListenerSet status");
+                }
+            }
+            Some(pending)
+        } else {
+            None
+        };
         output.push(ControlStatusIntent {
             api_version: "gateway.networking.k8s.io/v1".to_owned(),
             kind: "Gateway".to_owned(),
@@ -2611,12 +2653,8 @@ fn build_control_status_intents_with_listener_sets(
             namespace: Some(namespace.to_owned()),
             name: name.to_owned(),
             parent_gateway: None,
-            status: json!({
-                "addresses":addresses,
-                "conditions":gateway_conditions,
-                "attachedListenerSets":attached_listener_sets,
-                "listeners":listener_statuses
-            }),
+            pending_status,
+            status,
         });
     }
     for listener_set in resource_items(listener_sets_value, cfg.max_objects, "ListenerSet")? {
@@ -2788,6 +2826,7 @@ fn build_control_status_intents_with_listener_sets(
                 decision.gateway_namespace.clone(),
                 decision.gateway_name.clone(),
             )),
+            pending_status: None,
             status: json!({
                 "conditions":[
                     gateway_condition("Accepted", valid, accepted_reason, accepted_message, generation, &transition_time),
@@ -2802,6 +2841,33 @@ fn build_control_status_intents_with_listener_sets(
         "Gateway control status updates exceed max_status_updates"
     );
     Ok(output)
+}
+
+/// 业务作用：验证 ListenerSet 的资源级决策是否对应本轮实际观察到的对象版本。
+///
+/// 参数说明：
+/// - `listener_set`：从同一轮 Kubernetes LIST 得到的 ListenerSet。
+///
+/// 返回：Accepted 和 Programmed 两条状态都已覆盖当前代次时为真，合法的拒绝状态也算已确认。
+fn listener_set_status_has_current_generation(listener_set: &Value) -> bool {
+    let Some(generation) = listener_set
+        .pointer("/metadata/generation")
+        .and_then(Value::as_i64)
+    else {
+        return false;
+    };
+    listener_set
+        .pointer("/status/conditions")
+        .and_then(Value::as_array)
+        .is_some_and(|conditions| {
+            ["Accepted", "Programmed"].into_iter().all(|kind| {
+                conditions.iter().any(|condition| {
+                    condition["type"] == kind
+                        && condition["observedGeneration"].as_i64() == Some(generation)
+                        && matches!(condition["status"].as_str(), Some("True" | "False"))
+                })
+            })
+        })
 }
 
 /// 业务作用：复验 Gateway 上游客户端证书引用，避免状态宣称引用已解析而数据面没有可用 mTLS 身份。
@@ -3302,6 +3368,7 @@ fn build_inference_pool_status_intents(
             namespace: Some(pool_namespace.to_owned()),
             name: pool_name.to_owned(),
             parent_gateway: None,
+            pending_status: None,
             status: json!({
                 "parents": parent_statuses
             }),
@@ -3358,7 +3425,7 @@ async fn publish_route_statuses(
     Ok(())
 }
 
-/// 业务作用：逐个发布控制对象状态，使一个 Gateway 的写入失败只阻止其 ListenerSet 更新。
+/// 业务作用：按父对象写入权、子对象代次、父对象就绪的顺序提交控制状态。
 ///
 /// 参数说明：
 /// - `client`：使用固定身份与传输策略的 Kubernetes API 客户端。
@@ -3366,7 +3433,7 @@ async fn publish_route_statuses(
 /// - `cfg`：固定控制器身份、namespace 接管范围、绑定地址与资源预算的配置。
 /// - `intents`：基于同一冻结观察轮生成的外部写入意图。
 ///
-/// 返回：全部状态成功才允许后续 Route 状态发布；Gateway 或 ListenerSet 失败后继续提交独立状态，再返回首个失败。
+/// 返回：全部状态成功才允许后续 Route 状态发布；同一依赖组失败时保留未就绪状态并继续提交独立对象。
 async fn publish_control_statuses(
     client: &reqwest::Client,
     discovery: &KubernetesDiscoveryCfg,
@@ -3374,10 +3441,16 @@ async fn publish_control_statuses(
     intents: &[ControlStatusIntent],
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
-        intents.len() <= cfg.max_status_updates,
+        intents.len()
+            + intents
+                .iter()
+                .filter(|intent| intent.pending_status.is_some())
+                .count()
+            <= cfg.max_status_updates,
         "Gateway control status updates exceed max_status_updates"
     );
     let mut failed_gateways = HashSet::new();
+    let mut failed_children = HashSet::new();
     let mut first_failure = None;
     for intent in intents {
         if intent
@@ -3390,7 +3463,8 @@ async fn publish_control_statuses(
             // 同一父 Gateway 的当前代次尚未确认，不能发布其 ListenerSet 的接纳状态。
             continue;
         }
-        if let Err(error) = publish_control_status(client, discovery, cfg, intent).await {
+        let status = intent.pending_status.as_ref().unwrap_or(&intent.status);
+        if let Err(error) = publish_control_status(client, discovery, cfg, intent, status).await {
             match intent.kind.as_str() {
                 "Gateway" => {
                     let namespace = intent
@@ -3399,10 +3473,33 @@ async fn publish_control_statuses(
                         .context("Gateway status requires namespace")?;
                     failed_gateways.insert((namespace, intent.name.as_str()));
                 }
-                "ListenerSet" => {}
+                "ListenerSet" => {
+                    if let Some((namespace, name)) = &intent.parent_gateway {
+                        failed_children.insert((namespace.as_str(), name.as_str()));
+                    }
+                }
                 _ => return Err(error),
             }
             // 保留首个失败以阻止子 Route 状态前进；无依赖的对象仍可发布本轮结论。
+            first_failure.get_or_insert(error);
+        }
+    }
+    for intent in intents
+        .iter()
+        .filter(|intent| intent.pending_status.is_some())
+    {
+        let namespace = intent
+            .namespace
+            .as_deref()
+            .context("Gateway status requires namespace")?;
+        let key = (namespace, intent.name.as_str());
+        if failed_gateways.contains(&key) || failed_children.contains(&key) {
+            // 跳过未确认的依赖组，保持 Pending，下一次对账重试该组。
+            continue;
+        }
+        if let Err(error) =
+            publish_control_status(client, discovery, cfg, intent, &intent.status).await
+        {
             first_failure.get_or_insert(error);
         }
     }
@@ -3416,6 +3513,7 @@ async fn publish_control_statuses(
 /// - `discovery`：固定 API endpoint 与当前认证凭据。
 /// - `cfg`：单次状态写入的请求时限。
 /// - `intent`：同轮已完成编译的状态意图。
+/// - `status`：该对象本阶段的待定或最终状态。
 ///
 /// 返回：API 确认状态写入时成功；传输或 HTTP 拒绝时附带对象身份供重试诊断。
 async fn publish_control_status(
@@ -3423,6 +3521,7 @@ async fn publish_control_status(
     discovery: &KubernetesDiscoveryCfg,
     cfg: &KubernetesRouteSourceCfg,
     intent: &ControlStatusIntent,
+    status: &Value,
 ) -> anyhow::Result<()> {
     let path = match intent.namespace.as_deref() {
         Some(namespace) => format!(
@@ -3456,7 +3555,7 @@ async fn publish_control_status(
                 "apiVersion":intent.api_version,
                 "kind":intent.kind,
                 "metadata":metadata,
-                "status":intent.status
+                "status":status
             }))
             .context("encode Gateway control status apply")?,
         );
@@ -7361,6 +7460,7 @@ fn build_backend_tls_status_intents(
             namespace: Some(namespace.to_owned()),
             name: name.to_owned(),
             parent_gateway: None,
+            pending_status: None,
             status: json!({
                 "ancestors": ancestor_statuses
             }),
@@ -7443,6 +7543,7 @@ fn build_backend_traffic_status_intents(
             namespace: Some(namespace.to_owned()),
             name: name.to_owned(),
             parent_gateway: None,
+            pending_status: None,
             status: json!({
                 "ancestors": ancestors
             }),

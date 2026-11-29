@@ -227,21 +227,17 @@ impl GatewayProxy {
                 tracing::warn!(%error, source, "auto-ban dynamic store write failed");
                 return;
             }
-            blacklist.record_event(&event, Some(cfg.auto_ban.ban_ttl_ms));
-            blacklist.notifications.publish(&event, notification_plan);
-            // 已确认写入后才刷新和关闭；期限已耗尽时不再向无当前封禁的连接发送关闭信号。
-            if let Err(error) = blacklist
-                .refresh_from_store(store.as_ref(), &cfg.collection)
-                .await
-            {
-                tracing::warn!(%error, source, "auto-ban blacklist refresh failed");
-            }
-            let closed = if blacklist.is_blocked(client_ip) {
+            // 在配置发布权下直接使用事实源确认的到期时间。整表读回与推送可能并发，
+            // 触发请求返回前，本机裁决不能继续引用写入前的缓存。
+            let enforced = blacklist.publish_confirmed_ban(&cfg.collection, client_ip, expires_at);
+            let closed = if enforced {
                 connections.close_by_ip(client_ip)
             } else {
                 0
             };
-            tracing::warn!(ip = %client_ip, source, ttl_ms = cfg.auto_ban.ban_ttl_ms, closed, "client auto-banned after native rejections");
+            blacklist.record_event(&event, Some(cfg.auto_ban.ban_ttl_ms));
+            blacklist.notifications.publish(&event, notification_plan);
+            tracing::warn!(ip = %client_ip, source, ttl_ms = cfg.auto_ban.ban_ttl_ms, enforced, closed, "client auto-banned after native rejections");
         });
         let _ = tokio::time::timeout(Duration::from_secs(6), work).await;
     }

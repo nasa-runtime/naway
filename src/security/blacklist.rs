@@ -51,7 +51,7 @@ pub struct BlacklistAuditEvent {
 ///
 /// 精确 IP 与 CIDR 分开存储，保证网段封禁不会因按单 IP 解析而失效。
 /// 高频单 IP 命中保持 O(1)，少量 CIDR 使用线性扫描，不增加普通哈希查找的成本。
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct BlacklistEntries {
     /// 精确单 IP,O(1) 命中。
     ips: HashMap<IpAddr, Option<i64>>,
@@ -339,6 +339,44 @@ impl BlacklistCache {
         let mut publication = self.publication.lock();
         *publication = Arc::new(());
         self.entries.store(Arc::new(entries));
+    }
+
+    /// 业务作用：把已由事实源确认的自动封禁立即发布给本机请求裁决。
+    ///
+    /// 参数说明：
+    /// - `collection`：持有当前配置发布权时写入的动态集合。
+    /// - `ip`：已持久化的精确客户端地址。
+    /// - `expires_at`：随事实写入的绝对到期毫秒时间。
+    ///
+    /// 返回：新封禁或同地址更长的封禁已生效时为真；配置不匹配、豁免或到期时为假。
+    pub(crate) fn publish_confirmed_ban(
+        &self,
+        collection: &str,
+        ip: IpAddr,
+        expires_at: i64,
+    ) -> bool {
+        let mut publication = self.publication.lock();
+        let ip = crate::io::net::canonical_ip(ip);
+        if !self.is_enabled()
+            || *self.collection.read() != collection
+            || expires_at <= unix_now_ms()
+            || self.is_exempt(ip)
+        {
+            return false;
+        }
+        let current = self.entries.load_full();
+        // 后台读取可能早于事实写入开始，撤销其发布权，防止迟到的整表覆盖刚确认的封禁。
+        *publication = Arc::new(());
+        if current
+            .ips
+            .get(&ip)
+            .is_none_or(|expiry| expiry.is_some_and(|until| until < expires_at))
+        {
+            let mut next = (*current).clone();
+            next.ips.insert(ip, Some(expires_at));
+            self.entries.store(Arc::new(next));
+        }
+        true
     }
 
     /// 业务作用：清空数据面黑名单快照。
