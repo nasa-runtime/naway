@@ -18,10 +18,7 @@ use anyhow::{Context, Result};
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 
-use crate::config::{
-    config_fingerprint, load_gateway_config, resolve_relative, GatewaySnapshot,
-    GatewaySnapshotSummary,
-};
+use crate::config::{config_fingerprint, GatewaySnapshot, GatewaySnapshotSummary};
 
 /// 单份归档配置文档硬上限。归档属于控制面低频路径，但磁盘内容仍可能被外部篡改，
 /// 因此读取和归档都不能按文件声明大小无界分配/复制。
@@ -93,6 +90,10 @@ enum ArchivedConfigSet {
     },
     Named(Arc<named::Archive>),
 }
+
+pub(crate) struct PreparedArchive(Result<ArchivedConfigSet>);
+
+pub(crate) struct PublishedArchive(Result<Option<ArchivedConfigSet>>);
 
 /// 某归档版本的三文件配置原文。
 ///
@@ -302,33 +303,84 @@ impl ConfigHistory {
         old_version: u64,
         snap: &GatewaySnapshot,
     ) {
-        let fingerprint = snap.config_fingerprint;
         let archive_result = self.with_stable_local_files(|| {
+            let fingerprint = snap.config_fingerprint;
             anyhow::ensure!(
                 fingerprint.is_some() && config_fingerprint(cfg_path).ok() == fingerprint,
                 "configuration changed before archive"
             );
-            let archive = self.archive_config_set(cfg_path, snap)?;
+            let archive = self.archive_config_set(snap)?;
             anyhow::ensure!(
                 config_fingerprint(cfg_path).ok() == fingerprint,
                 "configuration changed during archive"
             );
             Ok(archive)
         });
-        let (status, error) = match archive_result {
+        let archive = self.publish_archive(snap.version, PreparedArchive(archive_result), || {});
+        self.record_published(trigger, cfg_path, old_version, snap, archive);
+    }
+
+    /// 业务作用：按候选冻结的原文字节准备归档，使依赖热更无需事后重读另一代的配置材料。
+    ///
+    /// 参数说明：
+    /// - `snapshot`：已经准备资源、尚待最终发布门复验的候选。
+    ///
+    /// 返回：保存归档句柄或归档错误。调用方持有文件事务，只有发布成功才可登记索引。
+    pub(crate) fn prepare_archive(&self, snapshot: &GatewaySnapshot) -> PreparedArchive {
+        PreparedArchive(self.archive_config_set(snapshot))
+    }
+
+    /// 业务作用：在历史读取互斥区内切换活动快照和归档索引，读到新活动代的比较请求可取得同代原文。
+    ///
+    /// 参数说明：
+    /// - `version`：即将开放的本机活动代。
+    /// - `prepared`：从同一候选准备的完整归档或明确的存储失败。
+    /// - `publish`：只执行本次活动快照的原子切换，不能访问历史或等待资源。
+    ///
+    /// 返回：携带归档失败或待回收旧归档的收据，由调用方在发布锁外记录并释放。
+    pub(crate) fn publish_archive(
+        &self,
+        version: u64,
+        prepared: PreparedArchive,
+        publish: impl FnOnce(),
+    ) -> PublishedArchive {
+        let mut state = self.inner.lock();
+        let retired = prepared.0.map(|archive| {
+            let bounded = matches!(&archive, ArchivedConfigSet::Named(_));
+            state.archives.insert(version, archive);
+            if bounded && state.archives.len() > state.max_events {
+                state.archives.pop_first().map(|(_, archive)| archive)
+            } else {
+                None
+            }
+        });
+        // 针对新活动代发起的归档读取只有在索引已登记或已确定失败后才能继续。
+        publish();
+        PublishedArchive(retired)
+    }
+
+    /// 业务作用：在活动代已经切换后追加历史事件，在发布锁外回收不再使用的旧归档。
+    ///
+    /// 参数说明：
+    /// - `trigger`：形成该候选的触发源。
+    /// - `cfg_path`：该活动代的实际入口。
+    /// - `old_version`：先前的活动版本。
+    /// - `snap`：已提交的快照。
+    /// - `archive`：同次切换产生的归档收据。
+    ///
+    /// 返回：追加已发布事件。归档不可用时保留明确失败状态。
+    pub(crate) fn record_published(
+        &self,
+        trigger: &str,
+        cfg_path: &Path,
+        old_version: u64,
+        snap: &GatewaySnapshot,
+        archive: PublishedArchive,
+    ) {
+        let (status, error) = match archive.0 {
             Ok(archive) => {
-                let retired = {
-                    let mut state = self.inner.lock();
-                    let bounded = matches!(&archive, ArchivedConfigSet::Named(_));
-                    state.archives.insert(snap.version, archive);
-                    if bounded && state.archives.len() > state.max_events {
-                        state.archives.pop_first()
-                    } else {
-                        None
-                    }
-                };
                 // 旧归档的文件清理由最后一个使用者在历史锁之外执行。
-                drop(retired);
+                drop(archive);
                 ("applied".to_string(), None)
             }
             Err(err) => (
@@ -347,7 +399,7 @@ impl ConfigHistory {
             candidate_version: Some(snap.version),
             summary: Some(snap.summary()),
             error,
-            fingerprint,
+            fingerprint: snap.config_fingerprint,
         });
     }
 
@@ -515,7 +567,7 @@ impl ConfigHistory {
         archive.read()
     }
 
-    /// 业务作用：在候选构建前冻结活动原文基线，快照已发布但归档尚未完成时仍可安全比较回滚。
+    /// 业务作用：在候选构建前复验磁盘上的活动原文，归档不可用时以同代完整指纹确认原文基线。
     ///
     /// 参数说明：
     /// - `paths`：活动快照经过完整合并后确定的三个真实来源路径。
@@ -553,34 +605,45 @@ impl ConfigHistory {
 
     /// 业务作用：按活动来源归档完整原文，不将具名入口和旧三文档交叉恢复。
     /// 参数说明：
-    /// - `cfg_path`：本轮已发布的实际配置入口。
-    /// - `snap`：用来固定代次和具名模块正文身份的快照。
+    /// - `snap`：含本次编译实际使用的入口、规则路径和原文身份。
     ///
     /// 返回：存储完整且原文字节与活动代匹配时返回归档句柄。
-    fn archive_config_set(
-        &self,
-        cfg_path: &Path,
-        snap: &GatewaySnapshot,
-    ) -> Result<ArchivedConfigSet> {
+    fn archive_config_set(&self, snap: &GatewaySnapshot) -> Result<ArchivedConfigSet> {
         if snap.named_configuration {
             return Ok(ArchivedConfigSet::Named(Arc::new(named::Archive::capture(
                 &self.archive_root,
                 snap,
             )?)));
         }
-        let cfg = load_gateway_config(cfg_path)
-            .with_context(|| format!("read config set for archive {}", cfg_path.display()))?;
-        let guard = resolve_relative(cfg_path, &cfg.interface_guard_file);
-        let sentinel = resolve_relative(cfg_path, &cfg.sentinel_rules_file);
+        use sha2::Digest as _;
+        let paths = &snap.document_paths;
+        let docs = ArchivedDocs::read(&paths.gateway, &paths.guard, &paths.sentinel)?;
+        let documents = [
+            docs.gateway.as_bytes(),
+            docs.interface_guard.as_bytes(),
+            docs.sentinel_rules.as_bytes(),
+        ];
+        let digests =
+            documents.map(|bytes| (bytes.len() as u64, sha2::Sha256::digest(bytes).into()));
+        // 归档只存三个 base 文档。配置依赖可独立轮换，三份正文必须仍精确匹配候选原文。
+        anyhow::ensure!(
+            snap.document_identity
+                .as_ref()
+                .is_some_and(|identity| identity.matches_documents(digests)),
+            "configuration documents changed before archive"
+        );
         let dir = self.archive_root.join(format!("v{}", snap.version));
         fs::create_dir_all(&dir)
             .with_context(|| format!("create config archive dir {}", dir.display()))?;
         let gateway_dst = dir.join("gateway.yml");
         let guard_dst = dir.join("interface-guard.yml");
         let sentinel_dst = dir.join("sentinel-rules.yml");
-        write_bounded_archive(cfg_path, &gateway_dst, "gateway config")?;
-        write_bounded_archive(&guard, &guard_dst, "interface guard")?;
-        write_bounded_archive(&sentinel, &sentinel_dst, "sentinel rules")?;
+        for (path, bytes) in [&gateway_dst, &guard_dst, &sentinel_dst]
+            .into_iter()
+            .zip(documents)
+        {
+            fs::write(path, bytes).with_context(|| format!("write archive {}", path.display()))?;
+        }
         Ok(ArchivedConfigSet::Legacy {
             gateway: gateway_dst,
             interface_guard: guard_dst,
@@ -598,13 +661,6 @@ fn read_archived_text(path: &Path, kind: &str) -> Result<String> {
 /// 业务作用：按历史文件字节上限读取归档，避免归档目录成为无界内存输入。
 fn read_archived_bytes(path: &Path, kind: &str) -> Result<Vec<u8>> {
     crate::io::bounded_io::read_file(path, MAX_ARCHIVED_DOCUMENT_BYTES, kind)
-}
-
-/// 业务作用：在写入历史归档前验证大小，保持归档容量的配置合同。
-fn write_bounded_archive(src: &Path, dst: &Path, kind: &str) -> Result<()> {
-    let bytes = crate::io::bounded_io::read_file(src, MAX_ARCHIVED_DOCUMENT_BYTES, kind)?;
-    fs::write(dst, bytes)
-        .with_context(|| format!("archive {kind} {} to {}", src.display(), dst.display()))
 }
 
 /// 业务作用：提供历史记录的 Unix 毫秒时间，用于排序与过期判断。

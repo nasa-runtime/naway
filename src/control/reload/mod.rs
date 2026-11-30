@@ -1284,7 +1284,10 @@ async fn apply_reload_input(
             let new_snap = Arc::new(new_snap);
             let mut retired_log = None;
             let mut publication_error = None;
+            let mut archive = None;
             let published = history.with_stable_local_files(|| {
+                // 归档的磁盘操作先于最终权威和陈旧期限校验，耗时不能让已过期证据开放路由。
+                let prepared_archive = history.prepare_archive(&new_snap);
                 // 异步资源准备不能延续旧文件的写权；最终复验与快照发布共享文件事务，
                 // 防止并发审批在准备期间撤销成员或 grant 后仍让旧候选开放业务路由。
                 if candidate_fingerprint.is_none()
@@ -1351,7 +1354,9 @@ async fn apply_reload_input(
                     .blacklist
                     .notifications
                     .apply(new_snap.acl_notifications.clone());
-                snap.store(new_snap.clone());
+                archive = Some(history.publish_archive(next, prepared_archive, || {
+                    snap.store(new_snap.clone());
+                }));
                 if !reuse_scoped_log {
                     new_snap.scoped_log.activate();
                 }
@@ -1485,7 +1490,13 @@ async fn apply_reload_input(
                 );
             }
             version.store(next, Ordering::Relaxed);
-            history.record_success(trigger, cfg_path, old_version, new_snap.as_ref());
+            history.record_published(
+                trigger,
+                cfg_path,
+                old_version,
+                &new_snap,
+                archive.expect("published snapshot has an archive receipt"),
+            );
             if retired_log.is_some() {
                 // 文件发布锁外等待旧 writer 刷盘，由唯一重载任务限制同时待回收的日志代。
                 let _ = tokio::task::spawn_blocking(move || drop(retired_log)).await;

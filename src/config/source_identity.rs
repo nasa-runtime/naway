@@ -132,13 +132,12 @@ impl Identity {
         self.documents[0].length == bytes.len() as u64
             && self.documents[0].sha256 == <[u8; 32]>::from(Sha256::digest(bytes))
     }
-    /// 业务作用：将候选构建时冻结的原文绑定到持久文件决定，不依赖展示指纹或重新序列化。
+    /// 业务作用：验证归档或持久文件决定确实使用候选构建时冻结的原文。
     ///
     /// 参数说明：
     /// - `documents`：按主文档、guard、Sentinel排列的完整长度与SHA-256。
     ///
     /// 返回：三个角色的原文身份全部一致时为真，不授予文件覆盖或配置发布权限。
-    #[cfg(feature = "node-journal")]
     pub(crate) fn matches_documents(&self, documents: [(u64, [u8; 32]); 3]) -> bool {
         self.documents
             .iter()
