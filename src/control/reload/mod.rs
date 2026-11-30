@@ -514,12 +514,12 @@ pub(crate) async fn apply_provider(
 /// 业务作用：持有唯一发布权完成本地与动态来源的构建、资源准备、期限复验和原子切换。
 ///
 /// 参数说明：
-/// - `cfg_path`：绑定发布事务
-/// - `snap`：绑定发布事务
-/// - `version`：绑定发布事务
-/// - `runtime`：绑定发布事务
-/// - `trigger`：绑定发布事务
-/// - `history`：绑定发布事务
+/// - `cfg_path`：本轮候选的实际入口，包括已物化的远端配置。
+/// - `snap`：对业务请求与管理读取开放的活动快照。
+/// - `version`：仅在发布成功后推进的本机配置代。
+/// - `runtime`：提供唯一发布权以及需要换代的常驻资源。
+/// - `trigger`：本轮重载来源，决定远端引导限制和历史归因。
+/// - `history`：共享文件事务、原文归档和发布收据。
 /// - `input`：提供 watcher 与可选来源证据。
 ///
 /// 返回：所有安全门通过并发布时为 true；任何失败保留当前快照与来源租期。
@@ -535,7 +535,7 @@ async fn apply_reload_input(
     let config_watcher = input.config_watcher;
     // 从版本分配前就取得写权；否则 xDS 与 reload 可能拿到同一 next version，并以最后 store 者
     // 覆盖对方已经 ACK/审计的快照，破坏“先完整构建、后单点发布”的控制面 fencing。
-    let _apply_guard = runtime.apply_coordinator.lock().await;
+    let apply_guard = Arc::new(runtime.apply_coordinator.lock_owned().await);
     let old_version = version.load(Ordering::Relaxed);
     let Some(next) = old_version.checked_add(1) else {
         tracing::error!(old_version, trigger, "config version space exhausted");
@@ -1282,14 +1282,27 @@ async fn apply_reload_input(
                 }
             }
             let new_snap = Arc::new(new_snap);
+            let archive_snapshot = new_snap.clone();
+            let archive_history = history.clone();
+            let archive_guard = apply_guard.clone();
+            // 慢盘归档不能占用请求工作线程或持有文件事务。即使等待者退出，写权也保留到归档结束，
+            // 避免另一候选在同一归档代上同时落盘。
+            let prepared_archive = tokio::task::spawn_blocking(move || {
+                let _archive_guard = archive_guard;
+                archive_history.prepare_archive(&archive_snapshot)
+            })
+            .await;
+            let (mut prepared_archive, mut publication_error) = match prepared_archive {
+                Ok(prepared) => (Some(prepared), None),
+                Err(error) => (
+                    None,
+                    Some(format!("configuration archive worker stopped: {error}")),
+                ),
+            };
             let mut retired_log = None;
-            let mut publication_error = None;
             let mut archive = None;
-            let published = history.with_stable_local_files(|| {
-                // 归档的磁盘操作先于最终权威和陈旧期限校验，耗时不能让已过期证据开放路由。
-                let prepared_archive = history.prepare_archive(&new_snap);
-                // 异步资源准备不能延续旧文件的写权；最终复验与快照发布共享文件事务，
-                // 防止并发审批在准备期间撤销成员或 grant 后仍让旧候选开放业务路由。
+            let published = prepared_archive.is_some() && history.with_stable_local_files(|| {
+                // 归档完成后仍要在文件事务内复验权威和期限，禁止准备期间失权或到期的候选开放路由。
                 if candidate_fingerprint.is_none()
                     || config_fingerprint(cfg_path).ok() != candidate_fingerprint
                     || snap.load().version != old_version
@@ -1354,9 +1367,11 @@ async fn apply_reload_input(
                     .blacklist
                     .notifications
                     .apply(new_snap.acl_notifications.clone());
-                archive = Some(history.publish_archive(next, prepared_archive, || {
-                    snap.store(new_snap.clone());
-                }));
+                archive = Some(history.publish_archive(
+                    next,
+                    prepared_archive.take().expect("archive worker completed"),
+                    || snap.store(new_snap.clone()),
+                ));
                 if !reuse_scoped_log {
                     new_snap.scoped_log.activate();
                 }
@@ -1378,6 +1393,10 @@ async fn apply_reload_input(
                     if let Err(error) = watcher.reconcile(old_config_watch).await {
                         tracing::error!(%error, "old config observation could not be restored");
                     }
+                }
+                if let Some(archive) = prepared_archive {
+                    // 具名候选撤回需要删除专属原文，释放文件事务后再清理，旧代请求可继续执行。
+                    let _ = tokio::task::spawn_blocking(move || drop(archive)).await;
                 }
                 history.record_rejected(
                     trigger,
@@ -1490,17 +1509,20 @@ async fn apply_reload_input(
                 );
             }
             version.store(next, Ordering::Relaxed);
-            history.record_published(
-                trigger,
-                cfg_path,
-                old_version,
-                &new_snap,
-                archive.expect("published snapshot has an archive receipt"),
-            );
-            if retired_log.is_some() {
-                // 文件发布锁外等待旧 writer 刷盘，由唯一重载任务限制同时待回收的日志代。
-                let _ = tokio::task::spawn_blocking(move || drop(retired_log)).await;
-            }
+            let event_trigger = trigger.to_owned();
+            let event_path = cfg_path.to_owned();
+            // 历史淘汰会删除具名归档，旧 writer 也可能需要刷盘。只在发布锁外的阻塞任务回收。
+            let _ = tokio::task::spawn_blocking(move || {
+                history.record_published(
+                    &event_trigger,
+                    &event_path,
+                    old_version,
+                    &new_snap,
+                    archive.expect("published snapshot has an archive receipt"),
+                );
+                drop(retired_log);
+            })
+            .await;
             tracing::info!(
                 trigger,
                 version = next,

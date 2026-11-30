@@ -325,7 +325,7 @@ impl ConfigHistory {
     /// 参数说明：
     /// - `snapshot`：已经准备资源、尚待最终发布门复验的候选。
     ///
-    /// 返回：保存归档句柄或归档错误。调用方持有文件事务，只有发布成功才可登记索引。
+    /// 返回：归档句柄或归档错误。原文必须匹配候选身份，调用方仍须复验发布条件才可登记索引。
     pub(crate) fn prepare_archive(&self, snapshot: &GatewaySnapshot) -> PreparedArchive {
         PreparedArchive(self.archive_config_set(snapshot))
     }
