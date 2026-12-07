@@ -368,15 +368,22 @@ impl Ticket {
         )
     }
 
-    /// 业务作用：等待原节点完整回报，接收完成不意味着共享结果已经持久确认。
+    /// 业务作用：在原材料签发期限内等待节点回报，失权后让原持久工作按当前资格继续投递。
     ///
     /// 参数说明: 无。
     ///
-    /// 返回：原完整事实与确认权；取消或owner退出保留未确认状态。
+    /// 返回：原材料回报与确认权。停止、换代、过期或通道关闭时保留未确认结果，由票据持有者释放本地槽。
     pub(in crate::admin) async fn receive(&mut self) -> Result<Received, Status> {
-        (&mut self.reply)
-            .await
-            .map_err(|_| Status::unavailable("material result unavailable"))
+        let manager = self
+            .manager
+            .upgrade()
+            .ok_or_else(|| Status::unavailable("material issuer stopped"))?;
+        let received = manager
+            .wait_for_action_reply(&self.offer.snapshot, &self.offer.window, &mut self.reply)
+            .await?;
+        // 等待期间会话与签发资格都可能变化。只有当前原会话的回报才能进入后续共享确认事务。
+        self.authorize()?;
+        Ok(received)
     }
 }
 

@@ -45,6 +45,43 @@ pub(in crate::admin) struct Received {
 }
 
 impl Manager {
+    /// 业务作用：在原快照和签发窗口内等待远端投递回报，停止或失权后及时让出原节点的投递槽。
+    ///
+    /// 参数说明：
+    /// - `snapshot`：本次签发所用的完整配置快照。
+    /// - `window`：首次投递时冻结的墙钟与单调期限。
+    /// - `reply`：仅属于本次投递的回报通道。
+    ///
+    /// 返回：收到的节点事实仍须由调用方复验会话及持久提交权限。窗口到期、换代、停机或通道关闭均保留未知结果。
+    pub(in crate::admin::management) async fn wait_for_action_reply<T>(
+        &self,
+        snapshot: &Arc<GatewaySnapshot>,
+        window: &Window,
+        reply: &mut oneshot::Receiver<T>,
+    ) -> Result<T, Status> {
+        loop {
+            // 节点只接受原快照的签名。即使配置内容后来恢复，旧槽也无法再收到合法回报。
+            if !Arc::ptr_eq(&self.snapshots.load(), snapshot) {
+                return Err(Status::failed_precondition(
+                    "node delivery authority changed",
+                ));
+            }
+            let remaining = window
+                .remaining()
+                .map_err(|_| Status::deadline_exceeded("node delivery expired"))?;
+            tokio::select! {
+                biased;
+                _ = self.stopping.cancelled() => {
+                    return Err(Status::unavailable("node delivery owner stopped"));
+                }
+                reply = &mut *reply => {
+                    return reply.map_err(|_| Status::unavailable("node result unavailable"));
+                }
+                _ = tokio::time::sleep(remaining.min(std::time::Duration::from_millis(500))) => {}
+            }
+        }
+    }
+
     /// 业务作用：把已由共享事务授予租约的命令放入单目标有界槽，发送行为不提前确认 Outbox。
     ///
     /// 参数说明：
@@ -322,15 +359,22 @@ impl Ticket {
         )
     }
 
-    /// 业务作用：等待当前目标回报，不把网络接收解释为 NASA Inbox 已提交。
+    /// 业务作用：在原签发窗口内等待节点回报，配置换代或停机后让原持久事件重新取得投递权。
     ///
     /// 参数说明: 无。
     ///
-    /// 返回：可进入共享事务的有限结果；投递撤销或对端缺席保持失败和可重投状态。
+    /// 返回：当前投递的回报可进入共享事务。失权、超时或通道关闭保留未知结果，由调用方释放本地槽。
     pub(in crate::admin) async fn receive(&mut self) -> Result<Received, Status> {
-        (&mut self.reply)
-            .await
-            .map_err(|_| Status::unavailable("node result unavailable"))
+        let manager = self
+            .manager
+            .upgrade()
+            .ok_or_else(|| Status::unavailable("node delivery owner stopped"))?;
+        let received = manager
+            .wait_for_action_reply(&self.offer.snapshot, &self.offer.window, &mut self.reply)
+            .await?;
+        // 回报与换代可能同时到达，交给共享事务前复验原会话，最终提交仍由事务自己的权限门负责。
+        self.authorize()?;
+        Ok(received)
     }
 }
 
