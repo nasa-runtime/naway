@@ -91,6 +91,11 @@ pub(super) fn read(state: &AdminState, identity: &AdminIdentity) -> Response<Box
         state.mode.full_control_plane() && crate::observability::telemetry::tap::enabled(&snapshot);
     #[cfg(not(feature = "telemetry-otlp"))]
     let diagnostics_enabled = false;
+    // 本机来源接口同时要求完整管理面和活动来源配置，编译能力本身不能开放导航。
+    #[cfg(feature = "config-providers")]
+    let providers_enabled = state.mode.full_control_plane() && snapshot.providers.is_some();
+    #[cfg(not(feature = "config-providers"))]
+    let providers_enabled = false;
     let mut response = super::json(
         StatusCode::OK,
         serde_json::json!({
@@ -100,6 +105,9 @@ pub(super) fn read(state: &AdminState, identity: &AdminIdentity) -> Response<Box
             "permissions": permissions,
             "ownership_enabled": snapshot.ownership.enabled(),
             "operations": operations,
+            "providers": {
+                "enabled": providers_enabled,
+            },
             "diagnostics": {
                 "enabled": diagnostics_enabled,
             },

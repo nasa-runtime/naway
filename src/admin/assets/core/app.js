@@ -140,7 +140,7 @@ function navigate(name, service = "") {
     dispose = routeTraffic(root, session);
   } else if (
     name === "providers" &&
-    session.features?.config_providers &&
+    session.providers?.enabled &&
     (allowed("config") || session.workspaces?.length)
   ) {
     document.getElementById("title").textContent = "配置来源";
@@ -381,7 +381,7 @@ async function login(event) {
       (allowed("diagnostics") || allowed("diagnostics", "write"))
     );
     document.getElementById("providers-nav").disabled = !(
-      session.features?.config_providers &&
+      session.providers?.enabled &&
       (allowed("config") || session.workspaces?.length)
     );
     document.getElementById("services-nav").disabled = !(
