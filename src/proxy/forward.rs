@@ -5752,7 +5752,7 @@ impl super::GatewayProxy {
                     reservation.pool_policy.keepalive_requests,
                     shard_hint,
                 ) {
-                    entry.last_used_ms.store(now_ms, Ordering::Relaxed);
+                    record_pool_use(&entry.last_used_ms, now_ms);
                     let shard = client_shard_index(request_no, entry.clients.len());
                     return entry.clients[shard].clone();
                 }
@@ -5770,7 +5770,7 @@ impl super::GatewayProxy {
                 reservation.pool_policy.keepalive_requests,
                 shard_hint,
             ) {
-                entry.last_used_ms.store(now_ms, Ordering::Relaxed);
+                record_pool_use(&entry.last_used_ms, now_ms);
                 let shard = client_shard_index(request_no, entry.clients.len());
                 return entry.clients[shard].clone();
             }
@@ -5940,7 +5940,7 @@ impl super::GatewayProxy {
                     reservation.pool_policy.keepalive_requests,
                     shard_hint,
                 ) {
-                    entry.last_used_ms.store(now_ms, Ordering::Relaxed);
+                    record_pool_use(&entry.last_used_ms, now_ms);
                     let shard = client_shard_index(request_no, entry.clients.len());
                     return entry.clients[shard].clone();
                 }
@@ -5955,7 +5955,7 @@ impl super::GatewayProxy {
                     reservation.pool_policy.keepalive_requests,
                     shard_hint,
                 ) {
-                    entry.last_used_ms.store(now_ms, Ordering::Relaxed);
+                    record_pool_use(&entry.last_used_ms, now_ms);
                     let shard = client_shard_index(request_no, entry.clients.len());
                     let client = entry.clients[shard].clone();
                     self.h2c_client_hot.store(Some(entry.clone()));
@@ -5972,7 +5972,7 @@ impl super::GatewayProxy {
                 reservation.pool_policy.keepalive_requests,
                 shard_hint,
             ) {
-                entry.last_used_ms.store(now_ms, Ordering::Relaxed);
+                record_pool_use(&entry.last_used_ms, now_ms);
                 let shard = client_shard_index(request_no, entry.clients.len());
                 let client = entry.clients[shard].clone();
                 self.h2c_client_hot.store(Some(entry.clone()));
@@ -6759,6 +6759,19 @@ fn pool_clock_millis() -> u64 {
     static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let elapsed = STARTED.get_or_init(std::time::Instant::now).elapsed();
     elapsed.as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+/// 业务作用：按请求观察到的最晚使用时刻保留旧连接池，使并发请求共享毫秒级时间戳。
+///
+/// 参数说明：
+/// - `last_used_ms`：当前池最近一次被选中的进程内时刻。
+/// - `now_ms`：本次请求在查询连接池前取得的单调时刻。
+///
+/// 返回：同一毫秒内复用既有记录；迟到的请求不能缩短池的保留期。
+fn record_pool_use(last_used_ms: &AtomicU64, now_ms: u64) {
+    if last_used_ms.load(Ordering::Relaxed) < now_ms {
+        last_used_ms.fetch_max(now_ms, Ordering::Relaxed);
+    }
 }
 
 /// 业务作用：为一个不可变 client generation 严格占用请求序号。
