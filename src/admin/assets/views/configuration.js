@@ -258,7 +258,7 @@ export function mount(root, session, page = "configuration") {
     const row = before.split("\n").length;
     const start = before.lastIndexOf("\n") + 1;
     const column = Array.from(before.slice(start)).length + 1;
-    const original = originalLineEndings(value);
+    const original = candidateText(value);
     const bytes = new TextEncoder().encode(original).length;
     position.textContent = `行 ${row} · 字符列 ${column} · ${bytes} / ${capacity} UTF-8字节 · 两空格缩进`;
   }
@@ -572,7 +572,6 @@ export function mount(root, session, page = "configuration") {
         named: target !== definition,
         content: data.content,
         displayedContent: editor.value,
-        crlf: data.content.includes("\r\n") && !data.content.replaceAll("\r\n", "").includes("\n"),
       };
       showPosition();
       if (baseline.named) {
@@ -664,16 +663,16 @@ export function mount(root, session, page = "configuration") {
   }
 
   /**
-   * 业务作用：恢复编辑器规范化之前的统一换行约定，保证无编辑时逐字节返回原文。
+   * 业务作用：按编辑区内容选择候选，使字节计数、校验、预览与保存使用同一份文本。
    * 参数说明：
    * - `value`：浏览器编辑区当前显示的文本。
-   * 返回：原样文本，或按原文统一的 CRLF 约定编码的新文本。
+   * 返回：显示内容与读取时相同时返回服务端原文，实质编辑后返回编辑区当前文本。
    */
-  function originalLineEndings(value) {
+  function candidateText(value) {
     if (baseline?.displayedContent === value) {
       return baseline.content;
     }
-    return baseline?.crlf ? value.replaceAll("\n", "\r\n") : value;
+    return value;
   }
 
   /**
@@ -725,7 +724,7 @@ export function mount(root, session, page = "configuration") {
    */
   function candidate() {
     // textarea会规范化换行；显示内容未变时仍提交原文，避免仅打开页面就改变远端配置字节。
-    const value = originalLineEndings(editor.value);
+    const value = candidateText(editor.value);
     if (!value.trim() || new TextEncoder().encode(value).length > capacity) {
       throw new Error("候选为空或超过管理入口容量。");
     }
