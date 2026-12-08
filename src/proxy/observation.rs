@@ -66,7 +66,8 @@ impl GatewayProxy {
         );
         let response = crate::observability::logging::scoped::route(
             output.clone(),
-            self.handle_inner(
+            // 内层请求状态跨多次轮询，固定后切换日志作用域只需移动指针。
+            Box::pin(self.handle_inner(
                 req,
                 Ingress {
                     conn,
@@ -76,7 +77,7 @@ impl GatewayProxy {
                     snapshot,
                     observation: &mut tracker,
                 },
-            ),
+            )),
         )
         .await?;
         let response = tracker.attach(response, &method);
