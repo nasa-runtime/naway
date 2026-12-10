@@ -46,18 +46,22 @@ impl GatewayProxy {
                 .map_err(Into::into)
                 .boxed()
         });
-        // 普通 listener 删除后的旧连接可按原代排空。逻辑动态监听必须继续拥有当前执行权。
-        let current = self.snap.load_full();
-        let snapshot = if current.proxy(&proxy_id).is_some() {
-            current
-        } else if listener_snapshot.as_ref().is_some_and(|snapshot| {
-            snapshot
-                .proxy(&proxy_id)
-                .is_some_and(|proxy| proxy.allows_removed_listener_drain())
-        }) {
-            listener_snapshot.expect("checked listener drain snapshot")
-        } else {
-            current
+        let snapshot = {
+            let current = self.snap.load();
+            match listener_snapshot {
+                // 同一快照已由接入连接交付，沿用这份引用即可确定本次路由身份。
+                Some(accepted) if Arc::ptr_eq(&current, &accepted) => accepted,
+                // 换版后优先采用当前配置。只有已移除且允许排空的旧监听器可以承接原连接。
+                Some(accepted)
+                    if current.proxy(&proxy_id).is_none()
+                        && accepted
+                            .proxy(&proxy_id)
+                            .is_some_and(|proxy| proxy.allows_removed_listener_drain()) =>
+                {
+                    accepted
+                }
+                _ => arc_swap::Guard::into_inner(current),
+            }
         };
         // 输出与请求采用同一快照。HTTP/2 的独立流任务不继承接入执行器的线程上下文。
         let output = snapshot.scoped_log.output(
