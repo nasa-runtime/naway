@@ -69,7 +69,7 @@ const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto
 const X_ORIGINAL_REQUEST_ID: HeaderName = HeaderName::from_static("x-original-request-id");
 const X_REAL_IP: HeaderName = HeaderName::from_static("x-real-ip");
 const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
-/// direct h2c activity 的终止哨兵；idle worker 只有从 0 CAS 到该值后才能关闭 transport。
+/// direct h2c 连接进入关闭态后不再接纳新流。
 const H2C_ACTIVITY_CLOSING: u64 = u64::MAX;
 /// WS idle 计时精度。默认 idle 上限为分钟级；10ms 把提前/延后判定误差限制在一个 tick，
 /// 同时让所有隧道共享一次单调时钟读取，而不是在每次 socket read/write 时读取时钟。
@@ -251,48 +251,62 @@ impl UpstreamHttpClient {
     }
 }
 
-/// 单条 direct h2c transport 的活跃 stream/idle 状态。
-///
-/// 请求只在 response body 存活期持有一个 RAII guard；payload/trailer 继续由 Hyper `Incoming`
-/// 原样移动。idle worker 只观察两个原子和 `Notify`，不扫描请求表，也不建立周期轮询任务。
+/// 单条 H2c 连接的活跃流和最近排空时刻。二者必须一起发布，回收方才能区分相邻的空闲期。
 struct H2cConnectionActivity {
-    active_streams: AtomicU64,
-    idle_since_ms: AtomicU64,
+    usage: parking_lot::Mutex<H2cConnectionUsage>,
     changed: Notify,
 }
 
+struct H2cConnectionUsage {
+    active_streams: u64,
+    idle_since_ms: u64,
+}
+
 impl H2cConnectionActivity {
-    /// 业务作用：建立 H2c 活动流计数与空闲通知，供传输关闭和请求准入共用。
+    /// 业务作用：从握手完成时开始观察这条连接的首次空闲期。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：签发请求和空闲回收共用的连接状态。
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            active_streams: AtomicU64::new(0),
-            idle_since_ms: AtomicU64::new(pool_clock_millis()),
+            usage: parking_lot::Mutex::new(H2cConnectionUsage {
+                active_streams: 0,
+                idle_since_ms: pool_clock_millis(),
+            }),
             changed: Notify::new(),
         })
     }
 
-    /// 业务作用：在 H2c 连接尚未进入关闭态时占用活动流名额，避免新流进入已经排空的连接。
+    /// 业务作用：在回收决定之前为即将发送的 H2c 流取得名额。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：成功时增加活跃流数；连接已进入关闭态或计数已满时拒绝新流。
     #[inline]
     fn try_begin(&self) -> bool {
-        // 与 idle worker 的 0 -> CLOSING CAS 竞争：请求先成功则计数非零、回收方继续等待；
-        // 回收方先成功则本请求不得把已决定关闭的 transport“复活”，而是让外层重连。
-        self.active_streams
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
-                (active != H2C_ACTIVITY_CLOSING)
-                    .then(|| active.checked_add(1))
-                    .flatten()
-                    .filter(|next| *next != H2C_ACTIVITY_CLOSING)
-            })
-            .is_ok()
+        let mut usage = self.usage.lock();
+        // 回收决定与新流准入互斥，已经排空并关闭的连接不能被重新使用。
+        if usage.active_streams >= H2C_ACTIVITY_CLOSING - 1 {
+            return false;
+        }
+        usage.active_streams += 1;
+        true
     }
 
-    /// 业务作用：由 RAII guard 结束已登记的 stream；最后一个 stream 退出时发布空闲时间并唤醒回收器。
+    /// 业务作用：释放已登记的流，最后一个流退出时为下一次空闲回收确定起点。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：活跃数减一；连接刚排空时通知等待中的回收任务。
     fn finish_stream(&self) {
-        let previous = self.active_streams.fetch_sub(1, Ordering::AcqRel);
-        debug_assert!(previous > 0 && previous != H2C_ACTIVITY_CLOSING);
-        if previous == 1 {
-            self.idle_since_ms
-                .store(pool_clock_millis(), Ordering::Release);
+        let mut usage = self.usage.lock();
+        debug_assert!(usage.active_streams > 0 && usage.active_streams != H2C_ACTIVITY_CLOSING);
+        usage.active_streams -= 1;
+        if usage.active_streams == 0 {
+            // 排空与本次排空时刻一起发布，回收方不能把上一段空闲时间算入新一段。
+            usage.idle_since_ms = pool_clock_millis();
+            drop(usage);
             self.changed.notify_one();
         }
     }
@@ -513,36 +527,37 @@ impl DirectH2cState {
     }
 }
 
-/// 业务作用：等待 direct h2c transport 连续空闲到配置上限；新 stream 与最后一个 body 结束都会唤醒并
-/// 重新核验，timer 与新请求同时就绪时也不会错误关闭活跃 transport。
+/// 业务作用：仅在同一条 H2c 连接连续空闲达到期限后关闭它。
+///
+/// 参数说明：
+/// - `activity`：本连接所有请求和响应共同持有的流状态。
+/// - `idle_timeout_ms`：最后一个流结束后允许连续空闲的毫秒数。
+///
+/// 返回：确认当前空闲期已到期并停止接纳新流，或观察到该连接已经关闭。
 async fn wait_for_h2c_idle(activity: Arc<H2cConnectionActivity>, idle_timeout_ms: u64) {
     loop {
         let changed = activity.changed.notified();
-        let active = activity.active_streams.load(Ordering::Acquire);
-        if active == H2C_ACTIVITY_CLOSING {
-            return;
-        }
-        if active != 0 {
-            changed.await;
-            continue;
-        }
-        let idle_since_ms = activity.idle_since_ms.load(Ordering::Acquire);
-        let elapsed_ms = pool_clock_millis().saturating_sub(idle_since_ms);
-        if elapsed_ms >= idle_timeout_ms {
-            // 单次 CAS 把“确认空闲”和“决定关闭”变成同一个原子动作，避免新 stream
-            // 在空闲检查之后进入、却被连接关闭分支中断。
-            if activity
-                .active_streams
-                .compare_exchange(0, H2C_ACTIVITY_CLOSING, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return;
+        let remaining = {
+            let mut usage = activity.usage.lock();
+            match usage.active_streams {
+                H2C_ACTIVITY_CLOSING => return,
+                0 => {
+                    let elapsed = pool_clock_millis().saturating_sub(usage.idle_since_ms);
+                    if elapsed >= idle_timeout_ms {
+                        // 复验空闲时刻和撤销准入在同一临界区，期间无法插入一次完整的新流。
+                        usage.active_streams = H2C_ACTIVITY_CLOSING;
+                        return;
+                    }
+                    Some(Duration::from_millis(idle_timeout_ms - elapsed))
+                }
+                _ => None,
             }
-            continue;
-        }
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(idle_timeout_ms - elapsed_ms)) => {}
-            _ = changed => {}
+        };
+        if let Some(remaining) = remaining {
+            // 新流只可能延后回收，原定时刻醒来复验即可，无需在每次排空时重建定时器。
+            tokio::time::sleep(remaining).await;
+        } else {
+            changed.await;
         }
     }
 }
