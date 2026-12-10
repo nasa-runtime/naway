@@ -20,7 +20,7 @@ impl<B: Body> Drop for Observed<B> {
     ///
     /// 返回：只补充已知EOF事实；未结束正文由唯一观察器记录提前丢弃。
     fn drop(&mut self) {
-        if self.inner.is_end_stream() {
+        if !self.tracker.finished && self.inner.is_end_stream() {
             self.tracker.finish(Outcome::Eof);
         }
     }
@@ -35,20 +35,24 @@ impl<B: Body> Observed<B> {
     ///
     /// 返回：不读帧的包装，原正文仍控制背压和错误。
     pub(crate) fn request(body: B, metrics: Arc<Metrics>) -> Self {
-        Self::new(body, Tracker::request(metrics))
-    }
-
-    /// 业务作用：把唯一终态权交给正文持有者，已知空体不要求额外poll才能结束。
-    ///
-    /// 参数说明：
-    /// - `inner`：当前方向正文。
-    /// - `tracker`：与该正文对应的唯一结算权。
-    ///
-    /// 返回：空体已结算，其余终态随帧消费或丢弃发生。
-    pub(super) fn new(inner: B, mut tracker: Tracker) -> Self {
-        if inner.is_end_stream() {
+        let mut tracker = Tracker::request(metrics);
+        if body.is_end_stream() {
             tracker.finish(Outcome::Eof);
         }
+        Self {
+            inner: body,
+            tracker,
+        }
+    }
+
+    /// 业务作用：接管响应头交付时已确认仍需消费的正文，沿用这次检查的结束提示。
+    ///
+    /// 参数说明：
+    /// - `inner`：此前已检查结束提示的响应正文。
+    /// - `tracker`：与该正文对应的唯一结算权。
+    ///
+    /// 返回：正文随帧消费或丢弃正常结算；安装观察时无需再次获取 HTTP/2 流状态。
+    pub(super) fn open_response(inner: B, tracker: Tracker) -> Self {
         Self {
             inner,
             tracker,

@@ -108,7 +108,7 @@ impl Tracker {
             self.finish(Outcome::Eof);
             return response;
         }
-        response.map(|body| Observed::new(body, self).boxed())
+        response.map(|body| Observed::open_response(body, self).boxed())
     }
 
     /// 业务作用：只按已交付DATA帧累计实体字节，保持流式背压且不访问正文内容。
