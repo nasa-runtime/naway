@@ -1507,8 +1507,11 @@ impl super::GatewayProxy {
             .extensions
             .get::<crate::runtime::traffic_limit::pacing::RequestPacing>()
             .cloned();
-        let response =
-            with_absolute_deadline(deadline, pacing.as_ref(), self.forward_inner(ctx)).await?;
+        // 计时器只借用固定的转发状态，完成或取消时仍在离开本作用域前释放上游资源。
+        let response = {
+            let operation = std::pin::pin!(self.forward_inner(ctx));
+            with_absolute_deadline(deadline, pacing.as_ref(), operation).await?
+        };
         // 失败响应可能在等待其它尝试时耗尽自己的预算；发布响应头前拒绝，避免交付已失效正文。
         if response
             .extensions()
@@ -2371,7 +2374,8 @@ impl super::GatewayProxy {
             .as_ref()
             .map(|_| std::time::Instant::now());
         let outlier = reservation.outlier.take();
-        let fut = async {
+        // 将实际 I/O 的所有权移入固定位置。各层期限只搬运句柄，撤销尝试仍会先销毁 I/O。
+        let fut = Box::pin(async {
             #[cfg(any(feature = "fastcgi", feature = "uwsgi", feature = "scgi"))]
             if let Some(input) = cgi {
                 return crate::protocols::cgi::send(
@@ -2401,7 +2405,7 @@ impl super::GatewayProxy {
             } else {
                 client.expect("non-h2c client prepared").request(ureq).await
             }
-        };
+        });
         let result = super::health::observe_request(
             outlier,
             // 单次预算到期必须进入健康观察的错误分类，不能只取消外层等待而丢失真实上游超时。
