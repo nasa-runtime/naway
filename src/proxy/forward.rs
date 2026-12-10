@@ -1164,8 +1164,8 @@ struct UpstreamSendContext<'a> {
     upstream: &'a str,
     /// retry 序号，从 1 开始。
     attempt: usize,
-    /// 由本请求权威 request-id 计算的无状态 client 分片提示；retry 保持同一 shard 亲和。
-    client_shard_hint: u64,
+    /// 网关生成的请求标识，重试据此沿用同一分片亲和。
+    request_id: &'a str,
     /// 原生 gRPC 主上游响应的长流治理；内部/插件调用及非 gRPC 请求为空。
     grpc_drain: Option<&'a GrpcDrainContext>,
     /// 原始下游使用的浏览器 RPC wire mode；上游始终看到 native gRPC。
@@ -1616,10 +1616,6 @@ impl super::GatewayProxy {
         #[cfg(not(feature = "grpc-descriptor"))]
         let browser_grpc = BrowserGrpc::detect(&ctx.parts.method, &ctx.parts.headers)
             .map_err(ForwardError::BrowserGrpc)?;
-        // request-id 本来就已为日志/追踪生成；Snowflake 十六进制末字节就是连续变化的 sequence
-        // 低位，可直接作为最多 64 个 H2 shard 的稳定提示。无需再为每请求扫描 16 字节做 FNV，
-        // 也不分配临时对象；非标准内部 ID 才回退完整稳定哈希。
-        let client_shard_hint = super::request_id_shard_hint(ctx.request_id);
         let grpc_drain = (browser_grpc.is_some()
             || (downstream_version == http::Version::HTTP_2 && is_grpc_request(&ctx.parts)))
         .then(|| GrpcDrainContext {
@@ -1866,7 +1862,7 @@ impl super::GatewayProxy {
                         trace: ctx.trace,
                         upstream: primary_upstream.as_ref(),
                         attempt: 1,
-                        client_shard_hint,
+                        request_id: ctx.request_id,
                         grpc_drain: grpc_drain.as_ref(),
                         browser_grpc: browser_grpc.clone(),
                         browser_grpc_unary_limit: ctx.proxy.limits.max_body_bytes,
@@ -1912,7 +1908,7 @@ impl super::GatewayProxy {
                                 trace: ctx.trace,
                                 upstream: secondary_upstream.as_ref(),
                                 attempt: 2,
-                                client_shard_hint,
+                                request_id: ctx.request_id,
                                 grpc_drain: grpc_drain.as_ref(),
                                 browser_grpc: browser_grpc.clone(),
                                 browser_grpc_unary_limit: ctx.proxy.limits.max_body_bytes,
@@ -1947,7 +1943,7 @@ impl super::GatewayProxy {
                         trace: ctx.trace,
                         upstream: secondary_upstream.as_ref(),
                         attempt: 2,
-                        client_shard_hint,
+                        request_id: ctx.request_id,
                         grpc_drain: grpc_drain.as_ref(),
                         browser_grpc: browser_grpc.clone(),
                         browser_grpc_unary_limit: ctx.proxy.limits.max_body_bytes,
@@ -2138,7 +2134,7 @@ impl super::GatewayProxy {
                             trace: ctx.trace,
                             upstream: attempt_upstream.as_ref(),
                             attempt: attempt_count,
-                            client_shard_hint,
+                            request_id: ctx.request_id,
                             grpc_drain: grpc_drain.as_ref(),
                             browser_grpc: browser_grpc.clone(),
                             browser_grpc_unary_limit: ctx.proxy.limits.max_body_bytes,
@@ -2283,7 +2279,7 @@ impl super::GatewayProxy {
                     trace: ctx.trace,
                     upstream: attempt_upstream.as_ref(),
                     attempt: 1,
-                    client_shard_hint,
+                    request_id: ctx.request_id,
                     grpc_drain: grpc_drain.as_ref(),
                     browser_grpc: browser_grpc.clone(),
                     browser_grpc_unary_limit: ctx.proxy.limits.max_body_bytes,
@@ -2400,13 +2396,21 @@ impl super::GatewayProxy {
         #[cfg(not(feature = "http3"))]
         let use_h3 = false;
         let h2_request = ureq.version() == http::Version::HTTP_2;
+        // 有请求数上限的池按预留序号轮换。只有不限次数的多分片 H2 池需要请求标识。
+        let shard_hint = if (use_h2c || h2_request)
+            && reservation.pool_policy.keepalive_requests == 0
+            && reservation.pool_policy.h2_connection_shards_per_upstream > 1
+        {
+            super::request_id_shard_hint(ctx.request_id)
+        } else {
+            0
+        };
         let client = if use_h2c || use_h3 || reservation.protocol.is_cgi() {
             None
         } else {
-            Some(self.http_client_for(&reservation, h2_request, Some(ctx.client_shard_hint)))
+            Some(self.http_client_for(&reservation, h2_request, Some(shard_hint)))
         };
-        let h2c_client =
-            use_h2c.then(|| self.h2c_client_for(&reservation, Some(ctx.client_shard_hint)));
+        let h2c_client = use_h2c.then(|| self.h2c_client_for(&reservation, Some(shard_hint)));
         #[cfg(feature = "http3")]
         let h3_client = if use_h3 {
             Some(

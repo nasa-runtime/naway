@@ -9492,17 +9492,22 @@ fn stable_hash64(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// 业务作用：从网关固定宽度 Snowflake request-id 提取 H2 shard 提示。
+/// 业务作用：为同一请求的各次上游尝试选定稳定的 HTTP/2 连接分片。
 ///
-/// request-id 的末两个十六进制字符保留原 Snowflake 低 8 位，其中 sequence 会随请求连续
-/// 变化，足以均匀覆盖允许的 1..=64 shards。直接解码两个栈上字节比再次扫描 16 字节做 FNV
-/// 更便宜；若内部调用传入非标准 ID，则回退完整稳定哈希，保持确定性而不信任畸形输入。
+/// 参数说明：
+/// - `request_id`：网关固定宽度的 Snowflake 十六进制标识，或内部调用者的标识。
+///
+/// 返回：结合逻辑毫秒和低位序号的分片提示，同一请求重试时取值一致。
 #[inline]
 fn request_id_shard_hint(request_id: &str) -> u64 {
     let bytes = request_id.as_bytes();
     if bytes.len() == 16 {
         if let (Some(high), Some(low)) = (hex_nibble(bytes[14]), hex_nibble(bytes[15])) {
-            return u64::from((high << 4) | low);
+            // 低 12 位保存工作节点及序号。跨毫秒时序号归零，仍须分散同时在途的长流。
+            let millis_hash = stable_hash64(&bytes[..13]);
+            let offset = millis_hash ^ (millis_hash >> 32);
+            // 同一毫秒内保留连续序号，避免同一批请求集中选择少数连接。
+            return offset.wrapping_add(u64::from((high << 4) | low));
         }
     }
     stable_hash64(bytes)
