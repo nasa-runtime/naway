@@ -886,6 +886,31 @@ impl<I: HyperWrite + Unpin> HyperWrite for BudgetedIo<I> {
     ) -> Poll<Result<usize, std::io::Error>> {
         Pin::new(&mut self.inner).poll_write(cx, b)
     }
+
+    /// 业务作用：向上游 HTTP 编码器报告连接是否支持一次写入多个缓冲区。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：与底层连接的分散写能力一致，使协议头和正文可以共用一次写操作。
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    /// 业务作用：在已占用的物理连接上按顺序发送协议头和正文，保留传输层的背压。
+    ///
+    /// 参数说明：
+    /// - `cx`：本次写入任务的唤醒上下文。
+    /// - `buffers`：按线上顺序排列的字节片段。
+    ///
+    /// 返回：底层实际写入的总字节数、等待或错误，部分写入由协议层继续推进。
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffers: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, buffers)
+    }
+
     /// 业务作用：驱动已提交字节的异步刷新，把底层阻塞和传输错误传回连接状态机。
     fn poll_flush(
         mut self: Pin<&mut Self>,
