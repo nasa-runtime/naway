@@ -1199,23 +1199,23 @@ impl GatewayProxy {
         // 客户端提供的同名 header 永远不可信；先清除，再由当前 socket 的不可变 listener
         // 表根据 Host 盖章。Router 只用这枚内部标记隔离共享端口，命中后立即移除，不发送给上游。
         parts.headers.remove(&GATEWAY_LISTENER_HEADER);
-        if let Some(listener_id) = gateway_request_hostname(&parts).and_then(|hostname| {
-            select_gateway_listener(&hostname, proxy_runtime.gateway_listeners.as_slice())
-        }) {
+        let tls_server_name = if downstream_proto == "https" {
+            conn.tls_server_name.as_deref()
+        } else {
+            None
+        };
+        let (listener_id, gateway_misdirected) = gateway_request_listener(
+            &parts,
+            tls_server_name,
+            proxy_runtime.gateway_listeners.as_slice(),
+        );
+        if let Some(listener_id) = listener_id {
             parts.headers.insert(
                 GATEWAY_LISTENER_HEADER.clone(),
                 HeaderValue::from_str(listener_id)
                     .expect("validated Gateway listener id is a legal header value"),
             );
         }
-        // TLS SNI 与 HTTP Host 必须落在同一 Gateway listener。H2 允许客户端在证书覆盖范围内
-        // 合并连接，但不能借此越过 listener 的 hostname、证书与路由隔离边界。
-        let gateway_misdirected = downstream_proto == "https"
-            && gateway_tls_listener_mismatch(
-                &parts,
-                conn.tls_server_name.as_deref(),
-                proxy_runtime.gateway_listeners.as_slice(),
-            );
         // 请求结束标记只从 Hyper 已知的 body 状态取值；
         // 未知/chunked 保守传 false，不为了判定空 body 去 poll 或聚合流。
         let request_end_of_stream = body.is_end_stream();
@@ -10428,30 +10428,33 @@ fn host_allowed(parts: &http::request::Parts, server_names: &[String]) -> bool {
     })
 }
 
-/// 业务作用：判断 TLS 连接 SNI 与当前请求 authority 是否选择了不同的 Gateway HTTPS
-/// listener，阻止 HTTP/2 连接合并绕过 listener 隔离。
+/// 业务作用：为当前请求选择逻辑监听器，并复验 TLS 连接能否承载该请求的 Host。
 ///
 /// 参数说明：
-/// - `parts`：提供可信解析后的请求头
-/// - `tls_server_name`：来自 rustls 握手
-/// - `listeners`：是同一 socket 已裁决冲突的逻辑 listener 表。
+/// - `parts`：已统一 Host 与 HTTP authority 的请求头。
+/// - `tls_server_name`：HTTPS 握手确认的 SNI；明文请求及未提供 SNI 的连接为空。
+/// - `listeners`：当前套接字上已解决名称冲突的监听器表。
 ///
-/// 返回：两侧都可执行 listener 选择且身份不同时返回 true；未携带 SNI/Host 或未启用表时返回 false。
-fn gateway_tls_listener_mismatch(
+/// 返回：请求选中的监听器身份，以及该身份与握手所选监听器是否冲突。
+fn gateway_request_listener<'a>(
     parts: &http::request::Parts,
     tls_server_name: Option<&str>,
-    listeners: &[GatewayListenerRuntime],
-) -> bool {
+    listeners: &'a [GatewayListenerRuntime],
+) -> (Option<&'a str>, bool) {
+    // 直接配置的代理没有逻辑监听器，Host 无法改变其入口归属。
     if listeners.is_empty() {
-        return false;
+        return (None, false);
     }
-    let Some(sni) = tls_server_name.map(normalize_host) else {
-        return false;
-    };
     let Some(host) = gateway_request_hostname(parts) else {
-        return false;
+        return (None, false);
     };
-    select_gateway_listener(&sni, listeners) != select_gateway_listener(&host, listeners)
+    let selected = select_gateway_listener(&host, listeners);
+    // 名称不同时仍须按相同的通配符和兜底规则选择身份，防止跨监听器复用 TLS 连接。
+    let mismatch = tls_server_name.is_some_and(|sni| {
+        !sni.eq_ignore_ascii_case(&host)
+            && select_gateway_listener(&normalize_host(sni), listeners) != selected
+    });
+    (selected, mismatch)
 }
 
 /// 业务作用：把 HTTP/2/HTTP/3 `:authority` 规范成统一的内部 Host，保证路由选择与
