@@ -961,6 +961,8 @@ pub(super) fn spawn_stream_connection(
             } else {
                 None
             };
+            // 下游可能等齐多次短写才继续发送；透明转发以当前就绪字节推进会话。
+            super::listener::configure_downstream_tcp(&downstream, peer);
             let (stream, conn) = match strip_proxy_protocol(
                 downstream,
                 peer,
@@ -2173,6 +2175,10 @@ pub(super) async fn connect_stream_upstream(
     let tcp = TcpStream::connect(reservation.addr.as_str())
         .await
         .with_context(|| format!("connect stream upstream {}", reservation.addr))?;
+    // 上游可能等待完整请求才响应，后续短写需要及时送达，与是否启用 TLS 无关。
+    if let Err(error) = tcp.set_nodelay(true) {
+        tracing::debug!(%error, upstream = %reservation.addr, "could not enable TCP_NODELAY on stream upstream");
+    }
     let Some(profile) = &reservation.tls_profile else {
         return Ok(Box::new(tcp));
     };

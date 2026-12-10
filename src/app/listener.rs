@@ -1219,15 +1219,13 @@ pub(super) fn http3_retry_required(
     }
 }
 
-/// 业务作用：为 L7 下游 TCP socket 启用小帧低延迟模式。
+/// 业务作用：让下游 TCP 连接及时发送已经就绪的短帧或分段载荷。
 ///
-/// HTTP/2/gRPC 会把 HEADERS、5-byte gRPC envelope、短 DATA 和 WINDOW_UPDATE 复用在长寿命
-/// transport 上。保留系统默认 Nagle 时，这些 frame 可能与对端 delayed ACK 形成约 40ms 的
-/// 停顿；这不是合理的吞吐/资源折中，因为 h2 本身已经在 driver 层聚合一次就绪写。这里只切换
-/// socket 标志，不建立用户态 buffer、不复制 payload，也不改变慢下游写超时和背压。
+/// 参数说明：
+/// - `stream`：已接受的 TCP 连接，可能用于 HTTP、TLS 或透明字节转发。
+/// - `peer`：启用套接字选项失败时用于定位连接的直连地址。
 ///
-/// `setsockopt` 失败不会拒绝一个已经 accept 的合法连接；保留服务可用性并记录 peer，性能门会
-/// 暴露平台是否无法提供该选项。
+/// 返回：成功时禁用 Nagle 等待；平台拒绝该选项时记录原因并沿用原套接字行为。
 pub(super) fn configure_downstream_tcp(stream: &TcpStream, peer: SocketAddr) {
     if let Err(error) = stream.set_nodelay(true) {
         warn!(%peer, %error, "failed to enable TCP_NODELAY on downstream connection");
