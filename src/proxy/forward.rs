@@ -573,7 +573,12 @@ pub(crate) struct UpstreamH2cClient {
 }
 
 impl UpstreamH2cClient {
-    /// 业务作用：通过选定上游 HTTP 客户端发起请求，保留连接预算和统一响应流类型。
+    /// 业务作用：复用选定分片的明文 HTTP/2 连接，冷分片只由取得建连权的请求拨号。
+    ///
+    /// 参数说明：
+    /// - `request`：已确定上游身份的请求头与流式正文，只能交付一次。
+    ///
+    /// 返回：成功时响应正文接管本流的连接占位；建连、发送失败或取消时释放所持占位。
     async fn request(
         &self,
         request: Request<BoxBody>,
@@ -639,7 +644,9 @@ impl UpstreamH2cClient {
                             .expect("h2c request exists before send")
                             .uri()
                             .clone();
-                        let result = self.state.connect(uri).await;
+                        // 只有取得建连权的请求才保存握手状态；复用连接的并发请求无需为它预留空间。
+                        // 建连权仍由外层守卫持有，拨号取消时可以重新选出建连者。
+                        let result = Box::pin(self.state.connect(uri)).await;
                         leader.finish(result.is_ok());
                         result?;
                     }
