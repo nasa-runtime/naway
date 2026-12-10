@@ -1518,6 +1518,17 @@ impl StreamingPluginInstance {
         Duration::from_millis(self.store.data().tick_period_ms.unwrap_or(1).max(1))
     }
 
+    /// 业务作用：将流结束时的清理回调置于同一个有界执行窗口，保留上一帧的剩余 fuel。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：更新 Store 的 epoch 截止时间，供本次 done、log 和 delete 共用。
+    fn start_cleanup_window(&mut self) {
+        // 上游静默和下游背压可能超过一帧的期限；清理从此刻计时，不能补充已消耗的指令额度。
+        self.store
+            .set_epoch_deadline(self.plugin.limits.timeout_ms.div_ceil(EPOCH_TICK_MS).max(1));
+    }
+
     /// 业务作用：在 EOF 正常按 done→log→delete 清理持久 context，释放 Store 与共享引用。
     ///
     /// 参数说明: 无。
@@ -1529,6 +1540,7 @@ impl StreamingPluginInstance {
             return Ok(());
         }
         self.cleaned = true;
+        self.start_cleanup_window();
         let _ = call_optional_i32_bool(&mut self.store, &self.instance, "proxy_on_done", 2)?;
         call_optional_i32_void(&mut self.store, &self.instance, "proxy_on_log", 2)?;
         call_optional_i32_void(&mut self.store, &self.instance, "proxy_on_delete", 2)
@@ -1923,6 +1935,33 @@ struct StreamingChainSession {
     plugins: Vec<StreamingPluginInstance>,
 }
 
+impl Drop for StreamingChainSession {
+    /// 业务作用：流被取消或提前结束时在阻塞线程清理仍由会话持有的插件，释放其资源凭证。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：安排剩余实例按顺序析构，宿主执行席位决定哪些客体可以运行清理回调。
+    fn drop(&mut self) {
+        if self.plugins.is_empty() {
+            return;
+        }
+        let plugins = std::mem::take(&mut self.plugins);
+        let cleanup = move || {
+            for mut plugin in plugins {
+                // 只有已经交还会话的实例可以启动清理窗口；正在执行的帧仍受其原截止时间约束。
+                plugin.start_cleanup_window();
+                drop(plugin);
+            }
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            // 客体清理可能耗尽整段执行预算，网络线程只投递任务，资源凭证随实例保留。
+            runtime.spawn_blocking(cleanup);
+        } else {
+            cleanup();
+        }
+    }
+}
+
 struct CancelOnDropBody {
     inner: http_body_util::channel::Channel<Bytes, crate::BoxError>,
     cancellation: tokio_util::sync::CancellationToken,
@@ -1964,7 +2003,10 @@ impl StreamingChainSession {
     ///
     /// 返回：fail-closed lifecycle 失败则拒绝安装 body；否则返回持久实例链。
     async fn start(plugins: &[Arc<WasmPlugin>], input: PhaseInput) -> Result<Self> {
-        let mut instances = Vec::with_capacity(plugins.len());
+        // 已成功启动的实例立即交给会话，以便后续插件拒绝启动时仍能完成已建上下文的清理。
+        let mut session = Self {
+            plugins: Vec::with_capacity(plugins.len()),
+        };
         for plugin in plugins {
             // 流式实例包含暂停期间的持久状态，入队前预留并在整个实例寿命内持续计费。
             let lease = super::resources::Lease::acquire(plugin.limits.working_set())?;
@@ -1977,7 +2019,7 @@ impl StreamingChainSession {
                     .await
                     .context("join Proxy-Wasm streaming lifecycle worker")?;
             match started {
-                Ok(instance) => instances.push(instance),
+                Ok(instance) => session.plugins.push(instance),
                 Err(error) if fail_open && !super::resources::denied(&error) => {
                     tracing::warn!(plugin = %plugin_id, %error, "Proxy-Wasm streaming plugin failed open during lifecycle");
                 }
@@ -1988,9 +2030,7 @@ impl StreamingChainSession {
                 }
             }
         }
-        Ok(Self {
-            plugins: instances,
-        })
+        Ok(session)
     }
 
     /// 业务作用：按固定顺序让每个持久插件处理当前 frame，并隔离 fail-open 的半完成改写。
@@ -2003,7 +2043,8 @@ impl StreamingChainSession {
     async fn process_frame(&mut self, body: Bytes, end_of_stream: bool) -> Result<Bytes> {
         let mut current = body;
         let mut survivors = Vec::with_capacity(self.plugins.len());
-        for instance in std::mem::take(&mut self.plugins) {
+        let mut pending = std::mem::take(&mut self.plugins).into_iter();
+        while let Some(instance) = pending.next() {
             let plugin_id = instance.plugin.id.clone();
             let fail_open = instance.plugin.fail_open;
             let original = current.clone();
@@ -2017,6 +2058,8 @@ impl StreamingChainSession {
                     current = original;
                 }
                 Err(error) => {
+                    // 后继插件没有处理本帧，仍由会话在阻塞线程清理，避免占用网络线程或遗失回调。
+                    survivors.extend(pending);
                     self.plugins = survivors;
                     return Err(error).with_context(|| {
                         format!("Proxy-Wasm streaming plugin `{plugin_id}` failed")
@@ -2036,10 +2079,16 @@ impl StreamingChainSession {
     async fn finish(mut self) -> Result<()> {
         let instances = std::mem::take(&mut self.plugins);
         tokio::task::spawn_blocking(move || {
+            let mut result = Ok(());
             for mut instance in instances {
-                instance.finish()?;
+                if result.is_ok() {
+                    result = instance.finish();
+                } else {
+                    // 首个错误决定实体流结果；其余实例仍按各自的剩余 fuel 尽力执行完整清理。
+                    instance.start_cleanup_window();
+                }
             }
-            Ok(())
+            result
         })
         .await
         .context("join Proxy-Wasm streaming cleanup worker")?
