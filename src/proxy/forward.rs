@@ -4748,10 +4748,11 @@ fn join_rewrite_prefix(replacement: &str, rest: &str) -> String {
 /// 参数说明：
 /// - `base`: 上游实例或直连 upstream base URI。
 /// - `path`: 转发后的 path。
-/// - `query`: 原始 query,包含可选前导 `?`。
+/// - `query`：查询后缀，非空时包含前导 `?`。
+///
+/// 返回：完整地址通过 HTTP URI 校验时移交其字节；非法地址返回上游错误。
 fn upstream_uri(base: &str, path: &str, query: &str) -> Result<http::Uri, ForwardError> {
-    format!("{base}{path}{query}")
-        .parse()
+    http::Uri::try_from([base, path, query].concat())
         .map_err(|e| ForwardError::BadGateway(anyhow::anyhow!("bad upstream uri: {e}")))
 }
 
