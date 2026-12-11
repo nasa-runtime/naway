@@ -577,17 +577,46 @@ impl RevisionEdit {
         .await
         .context("Nacos revision candidate is not visible")??;
         let body = document::encode(&serde_json::to_value(&self.next)?, MAX_REVISION_BYTES)?;
-        if !publish_cas(client, &self.id, &self.group, &body, md5)
-            .await
-            .context("Nacos revision commit write unconfirmed")?
-        {
-            let (observed, _) = read_revision(client, &self.id, &self.group).await?;
-            ensure!(
-                observed == self.next,
-                "Nacos revision commit is unconfirmed"
-            );
+        let initial = publish_cas(client, &self.id, &self.group, &body, md5).await;
+        if matches!(initial, Ok(true)) {
+            return Ok(());
         }
-        Ok(())
+        // 只有最终标记可用同一次待办身份重试。领取待办和业务文档写入都可能被迟到请求覆盖，不能重发。
+        let recovery = tokio::time::timeout(READ_TIMEOUT, async {
+            let (observed, observed_md5) = read_revision(client, &self.id, &self.group).await?;
+            if observed == self.next {
+                return Ok(());
+            }
+            // 写入已被接手或权威发生变化时停止，不能用新摘要重新取得提交权。
+            ensure!(
+                observed == self.head && observed_md5 == md5,
+                "Nacos revision intent changed before commit confirmation"
+            );
+            let current = fetch_bundle(client, &self.refs).await?;
+            ensure!(
+                bundle_digests(&current) == self.next.documents,
+                "Nacos revision documents changed before commit confirmation"
+            );
+            // 待办的随机身份及原摘要只允许一次推进。原请求迟到成功时，本次 CAS 不会覆盖它。
+            let retried = publish_cas(client, &self.id, &self.group, &body, md5).await;
+            if matches!(retried, Ok(true)) {
+                return Ok(());
+            }
+            let (observed, _) = read_revision(client, &self.id, &self.group).await?;
+            if observed == self.next {
+                return Ok(());
+            }
+            retried.context("Nacos revision retry write unconfirmed")?;
+            anyhow::bail!("Nacos revision commit is unconfirmed");
+        })
+        .await;
+        match recovery {
+            Ok(Ok(())) => Ok(()),
+            failed => match initial {
+                Err(error) => Err(error).context("Nacos revision commit write unconfirmed"),
+                Ok(_) => failed.context("Nacos revision commit confirmation deadline exceeded")?,
+            },
+        }
     }
 }
 
