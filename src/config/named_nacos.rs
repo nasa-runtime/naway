@@ -517,34 +517,42 @@ impl RevisionEdit {
     /// 参数说明：
     /// - `client`：固定分组所在的命名空间客户端。
     ///
-    /// 返回：已取得的提交标记 MD5，或尚未产生写入时的并发冲突。
+    /// 返回：读回原意图后返回提交标记的 MD5；明确的 CAS 冲突返回空，无法确认写入权时返回错误。
     async fn claim(&self, client: &NacosConfigClient) -> Result<Option<String>> {
-        if !self.claimed {
+        let write_error = if self.claimed {
+            None
+        } else {
             let body = document::encode(&serde_json::to_value(&self.head)?, MAX_REVISION_BYTES)?;
-            if !publish_cas(client, &self.id, &self.group, &body, &self.expected_md5)
-                .await
-                .context("Nacos revision claim write unconfirmed")?
-            {
-                return Ok(None);
+            match publish_cas(client, &self.id, &self.group, &body, &self.expected_md5).await {
+                Ok(true) => None,
+                Ok(false) => return Ok(None),
+                Err(error) => Some(error),
             }
-        }
-        // Nacos 的写入回执可能早于读取侧可见。只重试读取旧摘要，不能重发写入或接受其他意图。
-        let md5 = tokio::time::timeout(REVISION_VISIBILITY_TIMEOUT, async {
+        };
+        // 确认超时时，服务端仍可能已保存本次随机意图。只通过读回复验，禁止重发领取或借用其它意图写入。
+        let observed = tokio::time::timeout(REVISION_VISIBILITY_TIMEOUT, async {
             loop {
-                let (head, md5) = read_revision(client, &self.id, &self.group).await?;
-                if head == self.head {
-                    return Ok(md5);
+                if let Ok((head, md5)) = read_revision(client, &self.id, &self.group).await {
+                    if head == self.head {
+                        return Ok(md5);
+                    }
+                    // 仍可见原摘要时允许等待传播；已观测到别的权威时立即放弃后续文档写入。
+                    ensure!(
+                        !self.claimed && md5 == self.expected_md5,
+                        "Nacos revision claim is no longer current"
+                    );
                 }
-                ensure!(
-                    !self.claimed && md5 == self.expected_md5,
-                    "Nacos revision claim is no longer current"
-                );
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
-        .await
-        .context("Nacos revision claim is not visible")??;
-        Ok(Some(md5))
+        .await;
+        match observed {
+            Ok(result) => result.map(Some),
+            Err(deadline) => match write_error {
+                Some(error) => Err(error).context("Nacos revision claim write unconfirmed"),
+                None => Err(deadline).context("Nacos revision claim is not visible"),
+            },
+        }
     }
 
     /// 业务作用：仅当所有业务原文与候选集合的摘要一致时发布提交标记。
