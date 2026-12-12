@@ -26,7 +26,8 @@ mod rollback;
 const READ_TIMEOUT: Duration = Duration::from_secs(12);
 const SIMULTANEOUS_READS: usize = 4;
 const RECHECK: Duration = Duration::from_secs(2);
-const MISSING_CAS: &str = "naway-create-only";
+/// 与现存配置的所有 MD5 都不匹配，用于将首次发布与覆盖已有配置分开。
+pub(crate) const MISSING_CAS: &str = "naway-create-only";
 const MAX_REVISION_BYTES: usize = 64 * 1024;
 const REVISION_VISIBILITY_TIMEOUT: Duration = Duration::from_secs(3);
 

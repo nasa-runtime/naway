@@ -1601,6 +1601,45 @@ async fn run_nacos_store_actor(
 }
 
 #[cfg(feature = "nacos-sdk")]
+/// 业务作用：在 Nacos 明确表示配置正在修改时有限重读，避免把没有取得的事实当成缺失。
+///
+/// 参数说明：
+/// - `data_id`：此次查询的配置标识，用于锁定 SDK 的错误来源。
+/// - `group`：此次查询的配置分组。
+/// - `query`：固定配置身份下的读取或只读订阅登记，不能发送业务写入。
+///
+/// 返回：可证实的读取或订阅结果；其它错误直接返回，短期冲突持续时返回首次冲突。
+async fn retry_nacos_query<T, F, Fut>(data_id: &str, group: &str, mut query: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let is_conflict = |error: &anyhow::Error| {
+        // 门面将 SDK 的 ConfigQueryConflict 格式化为文本，只识别确定的查询错误类别。
+        let expected = format!(
+            "nacos: get_config({data_id},{group}) failed: config query conflict: handle get_config failed: "
+        );
+        error.to_string().starts_with(&expected)
+    };
+    let conflict = match query().await {
+        Err(error) if is_conflict(&error) => error,
+        result => return result,
+    };
+    // 冲突后的重读共用三秒预算，避免在拥塞时反复扩大查询时限。
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            match query().await {
+                Err(error) if is_conflict(&error) => {}
+                result => return result,
+            }
+        }
+    })
+    .await
+    .unwrap_or(Err(conflict))
+}
+
+#[cfg(feature = "nacos-sdk")]
 /// 业务作用：从 Nacos 拉取并严格解析一个 collection 文档，缺失与坏文档保持不同语义。
 ///
 /// 参数说明：
@@ -1616,7 +1655,11 @@ async fn nacos_load_snapshot(
     group: &str,
     max_document_bytes: usize,
 ) -> Result<Option<(NacosDynamicSnapshot, String)>> {
-    let Some((content, md5)) = client.fetch_optional_with_md5(data_id, group).await? else {
+    let Some((content, md5)) = retry_nacos_query(data_id, group, || {
+        client.fetch_optional_with_md5(data_id, group)
+    })
+    .await?
+    else {
         return Ok(None);
     };
     let snapshot = parse_nacos_dynamic_document(content.as_bytes(), max_document_bytes)?;
@@ -1669,8 +1712,15 @@ async fn nacos_put_value(
                     .await?
             }
             None => {
+                // 缺失读取之后仍可能有其它节点先写入。首次发布以无法匹配现存文档的摘要作 CAS。
                 client
-                    .publish_initial(data_id, group, &content, "json")
+                    .publish_cas_typed(
+                        data_id,
+                        group,
+                        &content,
+                        "json",
+                        crate::config::named_nacos::MISSING_CAS,
+                    )
                     .await?
             }
         };
@@ -1750,20 +1800,24 @@ async fn nacos_start_watch(
     max_document_bytes: usize,
     collection: String,
 ) -> Result<NacosWatchRegistration> {
-    if client
-        .fetch_optional_with_md5(data_id, group)
-        .await?
-        .is_none()
+    if retry_nacos_query(data_id, group, || {
+        client.fetch_optional_with_md5(data_id, group)
+    })
+    .await?
+    .is_none()
     {
         let content =
             encode_nacos_dynamic_document(&NacosDynamicSnapshot::default(), max_document_bytes)?;
-        if !client
-            .publish_initial(data_id, group, &content, "json")
-            .await?
-        {
-            // 并发初始化由其它节点获胜时重新读取；缺失或坏文档会在 watch_channel 初值播种阶段显式失败。
-            tokio::task::yield_now().await;
-        }
+        // 订阅只能用创建条件补齐空文档，竞争失败后继续读现存事实并建立监听。
+        client
+            .publish_cas_typed(
+                data_id,
+                group,
+                &content,
+                "json",
+                crate::config::named_nacos::MISSING_CAS,
+            )
+            .await?;
     }
     let mut visible = false;
     for _ in 0..20 {
@@ -1780,7 +1834,8 @@ async fn nacos_start_watch(
         visible,
         "Nacos dynamic store initial document did not become visible before watch"
     );
-    let (guard, mut source) = client.watch_channel(data_id, group).await?;
+    let (guard, mut source) =
+        retry_nacos_query(data_id, group, || client.watch_channel(data_id, group)).await?;
     let mut previous =
         parse_nacos_dynamic_document(source.borrow().as_bytes(), max_document_bytes)?;
     let (events, rx) = mpsc::channel(128);
