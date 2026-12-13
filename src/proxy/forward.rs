@@ -8,7 +8,7 @@ use std::fmt;
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -484,6 +484,8 @@ struct DirectH2cState {
     current: ArcSwapOption<DirectH2cConnection>,
     connector: RawUpstreamH2cConnector,
     policy: HttpPoolPolicy,
+    /// 已进入分片且尚无响应头的尝试，用于区分待处理请求与已开始传送响应的长流。
+    pending_heads: AtomicUsize,
 }
 
 impl DirectH2cState {
@@ -583,6 +585,16 @@ impl UpstreamH2cClient {
         &self,
         request: Request<BoxBody>,
     ) -> Result<Response<UpstreamResponseBody>, BoxError> {
+        let policy = self.state.policy;
+        let track_heads =
+            policy.keepalive_requests == 0 && policy.h2_connection_shards_per_upstream > 1;
+        let _head = if track_heads {
+            let pending = &self.state.pending_heads;
+            pending.fetch_add(1, Ordering::Relaxed);
+            Some(H2cPendingHead(pending))
+        } else {
+            None
+        };
         let mut request = Some(request);
         loop {
             let changed = self.h2_gate.changed.notified();
@@ -655,6 +667,51 @@ impl UpstreamH2cClient {
                 _ => unreachable!("invalid h2c shard state"),
             }
         }
+    }
+}
+
+/// 响应头之前的分片负载占位，发送失败和取消同样需要归还。
+struct H2cPendingHead<'a>(&'a AtomicUsize);
+
+impl Drop for H2cPendingHead<'_> {
+    /// 业务作用：结束本次响应头等待的计数，让后续请求重新判断分片压力。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：归还唯一占位，适用于收到响应头、发送失败及取消。
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl super::CachedUpstreamH2cClient {
+    /// 业务作用：在同一代明文 H2 池内保留连接分布，并避开积压明显的已就绪分片。
+    ///
+    /// 参数说明：
+    /// - `shard_hint`：业务请求的稳定分片提示；预热和后台调用不提供提示。
+    /// - `now_ms`：本次选择开始时观察到的连接池单调时刻。
+    ///
+    /// 返回：已占用请求序号的分片；超过本代请求预算时返回空，由调用方轮换。
+    fn reserve_shard(&self, shard_hint: Option<u64>, now_ms: u64) -> Option<UpstreamH2cClient> {
+        let limit = self.key.keepalive_requests;
+        let request_no = reserve_client_request(&self.requests_served, limit, shard_hint)?;
+        record_pool_use(&self.last_used_ms, now_ms);
+        let preferred_index = client_shard_index(request_no, self.clients.len());
+        let preferred = &self.clients[preferred_index];
+        if limit == 0 && shard_hint.is_some() && self.clients.len() > 1 {
+            let waiting = preferred.state.pending_heads.load(Ordering::Relaxed);
+            if waiting > 1 && preferred.h2_gate.state.load(Ordering::Relaxed) == H2_SHARD_READY {
+                let alternate = &self.clients[(preferred_index + 1) % self.clients.len()];
+                // 只在同代已就绪的分片之间调整流量，保留冷分片建连机会和既有物理连接上限。
+                // 候选至少少两个等待中的请求时才改选，避免多个调度线程在接近均衡时反复改选。
+                if alternate.h2_gate.state.load(Ordering::Relaxed) == H2_SHARD_READY
+                    && alternate.state.pending_heads.load(Ordering::Relaxed) < waiting - 1
+                {
+                    return Some(alternate.clone());
+                }
+            }
+        }
+        Some(preferred.clone())
     }
 }
 
@@ -5763,7 +5820,7 @@ impl super::GatewayProxy {
     /// 参数说明：
     /// - `reservation`: 本次已选中的实例预留，携带 TLS profile 与当前 proxy 的池预算。
     /// - `h2_request`：本次上游请求是否使用 HTTP/2。
-    /// - `shard_hint`：稳定连接池分片提示，限制单池竞争。
+    /// - `shard_hint`：业务请求的稳定分片提示，允许同一代内避开积压的已就绪分片。
     ///
     /// 返回：可直接发送本次请求的 Hyper client handle。
     fn http_client_for(
@@ -5962,7 +6019,7 @@ impl super::GatewayProxy {
     /// - `reservation`: 本次实例预留；h2c 不使用 TLS profile，但复用其中的池预算与旧池保留期。
     /// - `shard_hint`：稳定连接池分片提示，限制单池竞争。
     ///
-    /// 返回：已强制 `http2_only` 的 Hyper client，保证不会静默退化成 HTTP/1.1。
+    /// 返回：本代请求预算允许的 H2c client，只使用 HTTP/2 prior knowledge。
     fn h2c_client_for(
         &self,
         reservation: &UpstreamReservation,
@@ -5991,14 +6048,8 @@ impl super::GatewayProxy {
         {
             let hot = self.h2c_client_hot.load();
             if let Some(entry) = hot.as_ref().filter(|entry| entry.key == cache_key) {
-                if let Some(request_no) = reserve_client_request(
-                    &entry.requests_served,
-                    reservation.pool_policy.keepalive_requests,
-                    shard_hint,
-                ) {
-                    record_pool_use(&entry.last_used_ms, now_ms);
-                    let shard = client_shard_index(request_no, entry.clients.len());
-                    return entry.clients[shard].clone();
+                if let Some(client) = entry.reserve_shard(shard_hint, now_ms) {
+                    return client;
                 }
             }
         }
@@ -6006,14 +6057,7 @@ impl super::GatewayProxy {
         {
             let clients = self.h2c_clients.read();
             if let Some(entry) = clients.get(&cache_key) {
-                if let Some(request_no) = reserve_client_request(
-                    &entry.requests_served,
-                    reservation.pool_policy.keepalive_requests,
-                    shard_hint,
-                ) {
-                    record_pool_use(&entry.last_used_ms, now_ms);
-                    let shard = client_shard_index(request_no, entry.clients.len());
-                    let client = entry.clients[shard].clone();
+                if let Some(client) = entry.reserve_shard(shard_hint, now_ms) {
                     self.h2c_client_hot.store(Some(entry.clone()));
                     return client;
                 }
@@ -6023,14 +6067,7 @@ impl super::GatewayProxy {
         let physical_budget = self.physical_connection_budget_for(reservation);
         let mut clients = self.h2c_clients.write();
         if let Some(entry) = clients.get(&cache_key) {
-            if let Some(request_no) = reserve_client_request(
-                &entry.requests_served,
-                reservation.pool_policy.keepalive_requests,
-                shard_hint,
-            ) {
-                record_pool_use(&entry.last_used_ms, now_ms);
-                let shard = client_shard_index(request_no, entry.clients.len());
-                let client = entry.clients[shard].clone();
+            if let Some(client) = entry.reserve_shard(shard_hint, now_ms) {
                 self.h2c_client_hot.store(Some(entry.clone()));
                 return client;
             }
@@ -6685,6 +6722,7 @@ fn build_h2c_client(
                 physical_budget,
             ),
             policy,
+            pending_heads: AtomicUsize::new(0),
         }),
         h2_gate: H2ColdStartGate::new(),
     }
