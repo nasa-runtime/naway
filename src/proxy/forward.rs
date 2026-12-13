@@ -8,7 +8,7 @@ use std::fmt;
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -71,6 +71,8 @@ const X_REAL_IP: HeaderName = HeaderName::from_static("x-real-ip");
 const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 /// direct h2c 连接进入关闭态后不再接纳新流。
 const H2C_ACTIVITY_CLOSING: u64 = u64::MAX;
+/// 等待至少两个池时钟刻度才避让，给短暂并发和新响应头留出正常交付窗口。
+const H2C_SHARD_HEAD_AGE_MS: u64 = 2;
 /// WS idle 计时精度。默认 idle 上限为分钟级；10ms 把提前/延后判定误差限制在一个 tick，
 /// 同时让所有隧道共享一次单调时钟读取，而不是在每次 socket read/write 时读取时钟。
 const WS_ACTIVITY_CLOCK_TICK: Duration = Duration::from_millis(10);
@@ -484,11 +486,45 @@ struct DirectH2cState {
     current: ArcSwapOption<DirectH2cConnection>,
     connector: RawUpstreamH2cConnector,
     policy: HttpPoolPolicy,
-    /// 已进入分片且尚无响应头的尝试，用于区分待处理请求与已开始传送响应的长流。
-    pending_heads: AtomicUsize,
+    /// 被采样请求的等待起点加一，零表示当前没有采样。
+    head_probe_started_ms: AtomicU64,
 }
 
 impl DirectH2cState {
+    /// 业务作用：在可避让的分片中采样一个等待响应头的请求，供后续请求判断是否继续分流。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：取得采样权时返回占位。已有采样或分片按固定请求预算轮换时返回空。
+    #[inline]
+    fn sample_head_wait(&self) -> Option<H2cHeadWaitProbe<'_>> {
+        if self.policy.keepalive_requests != 0
+            || self.policy.h2_connection_shards_per_upstream <= 1
+            || self.head_probe_started_ms.load(Ordering::Relaxed) != 0
+        {
+            return None;
+        }
+
+        // 同一分片只保留一个等待样本。并发请求读已有样本，避免每条流都改写共享计数。
+        let started = pool_clock_millis().saturating_add(1);
+        self.head_probe_started_ms
+            .compare_exchange(0, started, Ordering::Relaxed, Ordering::Relaxed)
+            .ok()?;
+        Some(H2cHeadWaitProbe(&self.head_probe_started_ms))
+    }
+
+    /// 业务作用：用尚未结束的采样判断分片是否出现持续等待。
+    ///
+    /// 参数说明：
+    /// - `now_ms`：本次分片选择开始时的连接池单调时刻。
+    ///
+    /// 返回：已观测到等待至少两个时钟刻度时为真。样本缺席或晚于本次选择时为假。
+    #[inline]
+    fn head_wait_is_delayed(&self, now_ms: u64) -> bool {
+        let started = self.head_probe_started_ms.load(Ordering::Relaxed);
+        started != 0 && now_ms.saturating_add(1).saturating_sub(started) >= H2C_SHARD_HEAD_AGE_MS
+    }
+
     /// 业务作用：向已选中的真实实例建立明文 HTTP/2 prior-knowledge transport，同时保留
     /// 请求 URI 中面向业务虚拟主机的 authority。
     ///
@@ -580,21 +616,11 @@ impl UpstreamH2cClient {
     /// 参数说明：
     /// - `request`：已确定上游身份的请求头与流式正文，只能交付一次。
     ///
-    /// 返回：收到响应头即释放分片等待计数，正文接管连接占位；建连、发送失败或取消时释放所持占位。
+    /// 返回：收到响应头即结束分片采样，正文接管连接占位。建连、发送失败或取消时释放所持占位。
     async fn request(
         &self,
         request: Request<BoxBody>,
     ) -> Result<Response<UpstreamResponseBody>, BoxError> {
-        let policy = self.state.policy;
-        let track_heads =
-            policy.keepalive_requests == 0 && policy.h2_connection_shards_per_upstream > 1;
-        let _head = if track_heads {
-            let pending = &self.state.pending_heads;
-            pending.fetch_add(1, Ordering::Relaxed);
-            Some(H2cPendingHead(pending))
-        } else {
-            None
-        };
         let mut request = Some(request);
         loop {
             let changed = self.h2_gate.changed.notified();
@@ -619,9 +645,11 @@ impl UpstreamH2cClient {
                     let active = H2cActiveStreamGuard {
                         connection: Some(connection),
                     };
+                    let head_probe = self.state.sample_head_wait();
                     let result = sender
                         .send_request(request.take().expect("h2c request consumed once"))
                         .await;
+                    drop(head_probe);
                     return match result {
                         Ok(response) => Ok(response.map(|inner| {
                             UpstreamResponseBody::DirectH2c(DirectH2cBody {
@@ -670,17 +698,17 @@ impl UpstreamH2cClient {
     }
 }
 
-/// 响应头之前的分片负载占位，发送失败和取消同样需要归还。
-struct H2cPendingHead<'a>(&'a AtomicUsize);
+/// 被采样请求在响应头到达、失败或取消前持有唯一的分片采样权。
+struct H2cHeadWaitProbe<'a>(&'a AtomicU64);
 
-impl Drop for H2cPendingHead<'_> {
-    /// 业务作用：结束本次响应头等待的计数，让后续请求重新判断分片压力。
+impl Drop for H2cHeadWaitProbe<'_> {
+    /// 业务作用：结束本次响应头采样，让后续请求判断当前压力。
     ///
     /// 参数说明: 无。
     ///
-    /// 返回：归还唯一占位，适用于收到响应头、发送失败及取消。
+    /// 返回：清空采样起点，允许下一个请求占用。响应正文继续通过原有流占位管理。
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.0.store(0, Ordering::Relaxed);
     }
 }
 
@@ -699,13 +727,14 @@ impl super::CachedUpstreamH2cClient {
         let preferred_index = client_shard_index(request_no, self.clients.len());
         let preferred = &self.clients[preferred_index];
         if limit == 0 && shard_hint.is_some() && self.clients.len() > 1 {
-            let waiting = preferred.state.pending_heads.load(Ordering::Relaxed);
-            if waiting > 1 && preferred.h2_gate.state.load(Ordering::Relaxed) == H2_SHARD_READY {
+            if preferred.state.head_wait_is_delayed(now_ms)
+                && preferred.h2_gate.state.load(Ordering::Relaxed) == H2_SHARD_READY
+            {
                 let alternate = &self.clients[(preferred_index + 1) % self.clients.len()];
                 // 只在同代已就绪的分片之间调整流量，保留冷分片建连机会和既有物理连接上限。
-                // 候选至少少两个等待中的请求时才改选，避免多个调度线程在接近均衡时反复改选。
+                // 仅在首选已有持续等待且候选没有持续等待时改选，维持正常时的连接分布。
                 if alternate.h2_gate.state.load(Ordering::Relaxed) == H2_SHARD_READY
-                    && alternate.state.pending_heads.load(Ordering::Relaxed) < waiting - 1
+                    && !alternate.state.head_wait_is_delayed(now_ms)
                 {
                     return Some(alternate.clone());
                 }
@@ -6722,7 +6751,7 @@ fn build_h2c_client(
                 physical_budget,
             ),
             policy,
-            pending_heads: AtomicUsize::new(0),
+            head_probe_started_ms: AtomicU64::new(0),
         }),
         h2_gate: H2ColdStartGate::new(),
     }
