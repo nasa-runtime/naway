@@ -895,6 +895,10 @@ Naway 已提供统一的 gRPC 边缘发布、订阅、群播与定向单播契�
 protobuf 内容，业务消息按不透明字节传递，只依据 gRPC metadata/header 与订阅兴趣执行规则散出。
 集群传输可在原生 gRPC Relay、Redis Pub/Sub 与 Redis Stream 之间显式选择；单个部署只启用
 一种集群通信方式，Redis Stream 的历史消息裁剪由业务生产侧负责。
+Redis Stream 配置 `ordering: group_owner` 时，发布回执以本节点按入流顺序实际执行散出为准。
+追加结果或本地散出结果未知时返回 `UNKNOWN`，等待期限耗尽时返回 `DEADLINE_EXCEEDED`。
+追加已经发起后的失败回执携带 `grpc-retry-pushback-ms: -1`。已经入流的消息会继续消费，
+业务方可按消息自身的事件 ID 核对结果后再补偿。
 
 支持流式 h1/h2c/TLS/gRPC/WS/WSS 反代、Nacos 发现与网关自注册、Redis/Nacos 共享运行态、Sentinel 防护、配置 build-then-swap、管理面/RBAC/审计、HTTP L1/L2 缓存、OTel、压缩、OpenAPI 请求/响应契约、声明式 JSON/XML/SOAP 转换、OpenAI/Anthropic/Google LLM 网关，以及 WASM/外部插件、OPA/Casbin、GraphQL、Dubbo/MQTT/Kafka、TCP/UDP/TLS stream、K8s/Consul/Eureka/DNS 发现和开发者门户。
 

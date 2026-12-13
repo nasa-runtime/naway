@@ -6467,8 +6467,8 @@ impl GatewayProxy {
     /// - `frame`：是完整 gRPC 帧
     /// - `reassembled`：是本入口跨 DATA 重组字节。
     ///
-    /// 返回：未配置 `group_owner` 时返回 `None` 让调用方走 local-first；启用时返回强路径结果，
-    /// 权威不可用或本地回执超时必须作为错误上送，不能静默降级。
+    /// 返回：未配置 `group_owner` 时返回 `None`，由调用方执行本地散出。启用时返回顺序权威的结果或 gRPC 失败回执。
+    /// Redis Stream 追加可能已生效时，失败回执禁止自动重放。
     #[cfg(feature = "grpc-edge")]
     async fn publish_edge_group_owned(
         &self,
@@ -6483,7 +6483,7 @@ impl GatewayProxy {
                 crate::edge::hub::LocalFanoutOutcome,
                 crate::edge::relay::PeerBroadcastSummary,
             ),
-            &'static str,
+            Box<Response<BoxBody>>,
         >,
     > {
         if let Some(relay) = self
@@ -6494,7 +6494,8 @@ impl GatewayProxy {
             return Some(
                 relay
                     .publish_group_owned(limits, tenant, group, frame, reassembled)
-                    .await,
+                    .await
+                    .map_err(|reason| Box::new(grpc_edge_status("14", reason))),
             );
         }
         #[cfg(feature = "redis-runtime")]
@@ -6505,7 +6506,8 @@ impl GatewayProxy {
         {
             return Some(
                 bus.publish_group_owned(limits, tenant, group, frame, reassembled)
-                    .await,
+                    .await
+                    .map_err(|reason| Box::new(grpc_edge_status("14", reason))),
             );
         }
         #[cfg(feature = "redis-runtime")]
@@ -6516,7 +6518,15 @@ impl GatewayProxy {
         {
             return Some(
                 bus.publish_group_owned(limits, tenant, group, frame, reassembled)
-                    .await,
+                    .await
+                    .map_err(|error| {
+                        let (status, reason, stop_retry) = error.grpc_status();
+                        let mut response = grpc_edge_status(status, reason);
+                        if stop_retry {
+                            grpc_edge_stop_retry(&mut response);
+                        }
+                        Box::new(response)
+                    }),
             );
         }
         None
@@ -7030,7 +7040,7 @@ impl GatewayProxy {
                     {
                         match result {
                             Ok(result) => result,
-                            Err(reason) => return grpc_edge_status("14", reason),
+                            Err(response) => return *response,
                         }
                     } else {
                         let peer_broadcast = self.broadcast_publish_across_cluster(
@@ -7312,7 +7322,13 @@ impl GatewayProxy {
                             peers_unknown += u64::from(peers.peers_unknown);
                             (outcome, None)
                         }
-                        Err(reason) => return grpc_edge_status("14", reason),
+                        Err(mut response) => {
+                            // 已完成的消息前缀仍有发布效果，重试整条流会再次发送这些消息。
+                            if messages != 0 {
+                                grpc_edge_stop_retry(&mut response);
+                            }
+                            return *response;
+                        }
                     }
                 } else {
                     let peer_broadcast = self.broadcast_publish_across_cluster(
@@ -9132,6 +9148,19 @@ fn grpc_edge_status(status: &'static str, message: &'static str) -> Response<Box
         .header("grpc-message", HeaderValue::from_static(message))
         .body(crate::full_body(bytes::Bytes::new()))
         .expect("build grpc trailers-only response")
+}
+
+/// 业务作用：阻止支持 gRPC 重试推回的客户端自动重放可能已有发布效果的 RPC。
+///
+/// 参数说明：
+/// - `response`：尚未发送的失败回执。
+///
+/// 返回：无。回执附带 `grpc-retry-pushback-ms`，供客户端终止该 RPC 的重试。
+#[cfg(feature = "grpc-edge")]
+fn grpc_edge_stop_retry(response: &mut Response<BoxBody>) {
+    response
+        .headers_mut()
+        .insert("grpc-retry-pushback-ms", HeaderValue::from_static("-1"));
 }
 
 /// 业务作用：edge unary 自响应回执（Publish→PublishSummary / Push→PushSummary）。

@@ -102,6 +102,53 @@ struct PendingFanoutEntry {
 
 type PendingFanout = DashMap<u64, PendingFanoutEntry>;
 
+/// Redis Stream 强顺序群播在不同阶段得到的失败结论。
+pub enum RedisStreamPublishFailure {
+    Unavailable,
+    InvalidEnvelope,
+    AppendDeadline,
+    AppendOutcomeUnknown,
+    LocalAckDeadline,
+    LocalOutcomeUnknown,
+    LocalRejected,
+}
+
+impl RedisStreamPublishFailure {
+    /// 业务作用：按已掌握的追加与本地处理证据生成 gRPC 回执，避免自动重放可能已入流的消息。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：gRPC 状态、静态原因及禁止自动重试标记。已发起的追加无法凭超时推断撤销。
+    pub(crate) fn grpc_status(self) -> (&'static str, &'static str, bool) {
+        match self {
+            Self::Unavailable => ("14", "edge-redis-group-order-unavailable", false),
+            Self::InvalidEnvelope => ("3", "edge-redis-group-envelope-invalid", false),
+            Self::AppendDeadline => ("4", "edge-redis-group-append-outcome-unknown", true),
+            Self::AppendOutcomeUnknown => ("2", "edge-redis-group-append-outcome-unknown", true),
+            Self::LocalAckDeadline => ("4", "edge-redis-group-local-ack-timeout", true),
+            Self::LocalOutcomeUnknown => ("2", "edge-redis-group-local-outcome-unknown", true),
+            Self::LocalRejected => ("9", "edge-redis-group-local-fanout-rejected", true),
+        }
+    }
+}
+
+/// 请求等待本地回环期间持有的登记，取消后由流消费者继续处理已存在的记录。
+struct PendingStreamFanout<'a> {
+    pending: &'a PendingFanout,
+    correlation_id: u64,
+}
+
+impl Drop for PendingStreamFanout<'_> {
+    /// 业务作用：请求退出时释放本地回执登记，防止取消的请求长期占用待处理表。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：无。已经被消费者取走的登记保持其散出责任，已经写入的 Redis 条目继续按顺序消费。
+    fn drop(&mut self) {
+        self.pending.remove(&self.correlation_id);
+    }
+}
+
 struct FenceAckWaiter {
     revision: u64,
     expected: HashSet<String>,
@@ -1424,7 +1471,7 @@ impl EdgeRedisStreamBus {
     /// - `frame`：是完整 gRPC 帧
     /// - `reassembled`：是入口跨 DATA 重组字节。
     ///
-    /// 返回：本地 cursor 消费在 ACK deadline 内完成时返回真实散出结果；写入、消费或超时失败则 fail closed。
+    /// 返回：本地消费在 ACK deadline 内完成时返回真实散出结果。失败回执区分未发起追加、追加结果未知及追加后的本地结果。
     pub async fn publish_group_owned(
         &self,
         limits: &crate::edge::config::GrpcEdgeLimitsPlan,
@@ -1432,9 +1479,9 @@ impl EdgeRedisStreamBus {
         group: Arc<str>,
         frame: Bytes,
         reassembled: u64,
-    ) -> Result<(LocalFanoutOutcome, PeerBroadcastSummary), &'static str> {
+    ) -> Result<(LocalFanoutOutcome, PeerBroadcastSummary), RedisStreamPublishFailure> {
         if !self.active.load(Ordering::Acquire) {
-            return Err("edge-redis-group-order-unavailable");
+            return Err(RedisStreamPublishFailure::Unavailable);
         }
         let correlation_id = next_correlation(&self.next_correlation);
         let payload = encode_from_grpc_frame_with_control(
@@ -1449,7 +1496,8 @@ impl EdgeRedisStreamBus {
                 revision: 0,
             },
         )
-        .map_err(|_| "edge-redis-group-envelope-invalid")?;
+        .map_err(|_| RedisStreamPublishFailure::InvalidEnvelope)?;
+        // 先登记本地回执再向 Redis 追加，确保快速回环可以找到等待方。
         let (tx, rx) = oneshot::channel();
         self.pending_fanout.insert(
             correlation_id,
@@ -1459,6 +1507,10 @@ impl EdgeRedisStreamBus {
                 reassembled,
             },
         );
+        let _pending = PendingStreamFanout {
+            pending: &self.pending_fanout,
+            correlation_id,
+        };
         let fields = [(REDIS_STREAM_FIELD, payload.as_ref())];
         let published = tokio::time::timeout(
             self.redis_plan.command_timeout,
@@ -1467,20 +1519,24 @@ impl EdgeRedisStreamBus {
         )
         .await;
         if !matches!(published, Ok(Ok(_))) {
-            self.pending_fanout.remove(&correlation_id);
+            // XADD 可能已经生效。连接错误和等待到期都不能授权调用方自动追加同一条消息。
             self.metrics
                 .publish_failed_total
                 .fetch_add(1, Ordering::Relaxed);
-            return Err("edge-redis-group-publish-failed");
+            return Err(if published.is_err() {
+                RedisStreamPublishFailure::AppendDeadline
+            } else {
+                RedisStreamPublishFailure::AppendOutcomeUnknown
+            });
         }
         self.metrics.published_total.fetch_add(1, Ordering::Relaxed);
         let outcome =
             tokio::time::timeout(Duration::from_millis(self.cluster.ack_deadline_ms), rx).await;
-        self.pending_fanout.remove(&correlation_id);
         match outcome {
             Ok(Ok(Ok(outcome))) => Ok((outcome, PeerBroadcastSummary::default())),
-            Ok(Ok(Err(()))) => Err("edge-redis-group-local-fanout-rejected"),
-            Ok(Err(_)) | Err(_) => Err("edge-redis-group-local-ack-timeout"),
+            Ok(Ok(Err(()))) => Err(RedisStreamPublishFailure::LocalRejected),
+            Ok(Err(_)) => Err(RedisStreamPublishFailure::LocalOutcomeUnknown),
+            Err(_) => Err(RedisStreamPublishFailure::LocalAckDeadline),
         }
     }
 
