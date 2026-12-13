@@ -103,7 +103,7 @@ struct PendingFanoutEntry {
 type PendingFanout = DashMap<u64, PendingFanoutEntry>;
 
 /// Redis Stream 强顺序群播在不同阶段得到的失败结论。
-pub enum RedisStreamPublishFailure {
+pub(crate) enum RedisStreamPublishFailure {
     Unavailable,
     InvalidEnvelope,
     AppendDeadline,
@@ -114,6 +114,19 @@ pub enum RedisStreamPublishFailure {
 }
 
 impl RedisStreamPublishFailure {
+    /// 业务作用：为直接使用 Redis Stream 总线的调用方保留原错误标识。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：原接口可识别的追加失败、本地回执失败或其它静态原因。
+    fn public_reason(self) -> &'static str {
+        match self {
+            Self::AppendDeadline | Self::AppendOutcomeUnknown => "edge-redis-group-publish-failed",
+            Self::LocalOutcomeUnknown => "edge-redis-group-local-ack-timeout",
+            other => other.grpc_status().1,
+        }
+    }
+
     /// 业务作用：按已掌握的追加与本地处理证据生成 gRPC 回执，避免自动重放可能已入流的消息。
     ///
     /// 参数说明: 无。
@@ -1471,8 +1484,31 @@ impl EdgeRedisStreamBus {
     /// - `frame`：是完整 gRPC 帧
     /// - `reassembled`：是入口跨 DATA 重组字节。
     ///
-    /// 返回：本地消费在 ACK deadline 内完成时返回真实散出结果。失败回执区分未发起追加、追加结果未知及追加后的本地结果。
+    /// 返回：本地消费在 ACK deadline 内完成时返回散出结果，否则返回总线的静态错误标识。
     pub async fn publish_group_owned(
+        &self,
+        limits: &crate::edge::config::GrpcEdgeLimitsPlan,
+        tenant: Arc<str>,
+        group: Arc<str>,
+        frame: Bytes,
+        reassembled: u64,
+    ) -> Result<(LocalFanoutOutcome, PeerBroadcastSummary), &'static str> {
+        self.publish_group_owned_with_receipt(limits, tenant, group, frame, reassembled)
+            .await
+            .map_err(RedisStreamPublishFailure::public_reason)
+    }
+
+    /// 业务作用：按 Redis Stream 顺序发布并等待本地消费，保留 gRPC 层判断重放风险所需的证据。
+    ///
+    /// 参数说明：
+    /// - `limits`：限制群播信封和帧的字节数。
+    /// - `tenant`：是当前消息的租户。
+    /// - `group`：是仅向其成员投递的群。
+    /// - `frame`：是完整 gRPC 帧。
+    /// - `reassembled`：是入口跨 DATA 重组字节。
+    ///
+    /// 返回：本地消费在 ACK deadline 内完成时返回散出结果。失败区分追加前拒绝、追加结果未知及本地回执结果。
+    pub(crate) async fn publish_group_owned_with_receipt(
         &self,
         limits: &crate::edge::config::GrpcEdgeLimitsPlan,
         tenant: Arc<str>,

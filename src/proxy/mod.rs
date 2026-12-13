@@ -6517,7 +6517,7 @@ impl GatewayProxy {
             .filter(|bus| bus.group_owner_enabled())
         {
             return Some(
-                bus.publish_group_owned(limits, tenant, group, frame, reassembled)
+                bus.publish_group_owned_with_receipt(limits, tenant, group, frame, reassembled)
                     .await
                     .map_err(|error| {
                         let (status, reason, stop_retry) = error.grpc_status();
