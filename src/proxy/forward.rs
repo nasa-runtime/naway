@@ -580,7 +580,7 @@ impl UpstreamH2cClient {
     /// 参数说明：
     /// - `request`：已确定上游身份的请求头与流式正文，只能交付一次。
     ///
-    /// 返回：成功时响应正文接管本流的连接占位；建连、发送失败或取消时释放所持占位。
+    /// 返回：收到响应头即释放分片等待计数，正文接管连接占位；建连、发送失败或取消时释放所持占位。
     async fn request(
         &self,
         request: Request<BoxBody>,
@@ -691,7 +691,7 @@ impl super::CachedUpstreamH2cClient {
     /// - `shard_hint`：业务请求的稳定分片提示；预热和后台调用不提供提示。
     /// - `now_ms`：本次选择开始时观察到的连接池单调时刻。
     ///
-    /// 返回：已占用请求序号的分片；超过本代请求预算时返回空，由调用方轮换。
+    /// 返回：本次请求使用的分片；超过本代请求预算时返回空，由调用方轮换。
     fn reserve_shard(&self, shard_hint: Option<u64>, now_ms: u64) -> Option<UpstreamH2cClient> {
         let limit = self.key.keepalive_requests;
         let request_no = reserve_client_request(&self.requests_served, limit, shard_hint)?;
@@ -5820,7 +5820,7 @@ impl super::GatewayProxy {
     /// 参数说明：
     /// - `reservation`: 本次已选中的实例预留，携带 TLS profile 与当前 proxy 的池预算。
     /// - `h2_request`：本次上游请求是否使用 HTTP/2。
-    /// - `shard_hint`：业务请求的稳定分片提示，允许同一代内避开积压的已就绪分片。
+    /// - `shard_hint`：稳定连接池分片提示，限制单池竞争。
     ///
     /// 返回：可直接发送本次请求的 Hyper client handle。
     fn http_client_for(
@@ -6017,7 +6017,7 @@ impl super::GatewayProxy {
     ///
     /// 参数说明：
     /// - `reservation`: 本次实例预留；h2c 不使用 TLS profile，但复用其中的池预算与旧池保留期。
-    /// - `shard_hint`：稳定连接池分片提示，限制单池竞争。
+    /// - `shard_hint`：业务请求的稳定分片提示，允许同一代内避开积压的已就绪分片。
     ///
     /// 返回：本代请求预算允许的 H2c client，只使用 HTTP/2 prior knowledge。
     fn h2c_client_for(
