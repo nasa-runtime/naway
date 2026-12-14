@@ -4,6 +4,32 @@ import { field, proposalForm } from "./operations/form.js";
 import { proposalDetail } from "./operations/detail.js";
 
 /**
+ * 业务作用：保留草稿字段中的宽整数，避免 JSON 控件把舍入值显示成当前声明。
+ * 参数说明：
+ * - `text`：经过容量检查的单对象草稿读取响应。
+ * 返回：普通 JSON 值及用于精确预览的 BigInt；浏览器无法保留整数时拒绝回填。
+ */
+function parseDraftInspection(text) {
+  return JSON.parse(text, (_key, value, context) => {
+    if (
+      typeof value !== "number" ||
+      !Number.isInteger(value) ||
+      Number.isSafeInteger(value)
+    ) {
+      return value;
+    }
+    // 以原始 token 区分整数和浮点声明，整数仍以标量传给子项控件。
+    if (!context?.source || typeof JSON.rawJSON !== "function") {
+      throw new Error("当前浏览器无法精确预览此数字，请使用原始 YAML 编辑。");
+    }
+    if (!/^-?\d+$/.test(context.source)) {
+      return value;
+    }
+    return BigInt(context.source);
+  });
+}
+
+/**
  * 业务作用：在同一集群范围内管理提案与原目标执行，未知提交始终保持原请求身份。
  * 参数说明：
  * - `root`：统一管理壳交付的视图容器。
@@ -89,6 +115,7 @@ export function mount(root, session, fixedDomain = "") {
   let alive = true;
   let generation = 0;
   let controller = null;
+  let requestKind = null;
   let busy = false;
   let pending = null;
   let permissions = {};
@@ -218,6 +245,9 @@ export function mount(root, session, fixedDomain = "") {
       busy || !!pending || !permissions.write || !accepting || document.hidden,
     );
     detailView?.lock(busy || document.hidden);
+    for (const button of list.querySelectorAll("button")) {
+      button.disabled = requestKind === "operation" || document.hidden;
+    }
     refresh.disabled = busy || document.hidden;
     previous.disabled = busy || page === 0 || document.hidden;
     next.disabled = busy || !nextAfter || page >= 127 || document.hidden;
@@ -274,24 +304,18 @@ export function mount(root, session, fixedDomain = "") {
       const originalScope = workspace ? `workspace.${workspace}` : "platform";
       const digest = await draftDigest(candidate);
       guard();
-      const data = checked(
-        (
-          await request(path("/draft"), {
-            method: "POST",
-
-            headers: { "content-type": "application/json" },
-
-            body: JSON.stringify({
-              candidate,
-
-              action,
-            }),
-
-            signal,
-          })
-        ).data,
-      );
+      const inspectFields = action.type === "inspect" && Boolean(action.object);
+      const result = await request(path("/draft"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ candidate, action }),
+        responseType: inspectFields ? "text" : "json",
+        signal,
+      });
       guard();
+      const data = checked(
+        inspectFields ? parseDraftInspection(result.data) : result.data,
+      );
       if (
         data.schema_version !== 1 ||
         data.validation !== "declaration_only" ||
@@ -339,18 +363,27 @@ export function mount(root, session, fixedDomain = "") {
   }
 
   /**
-   * 业务作用：集中限制页面为一个在途请求链，并在取消或范围换代后撤销旧响应显示权威。
+   * 业务作用：串行处理页面操作，允许显式提案选择接管只读请求，撤销被取代请求的显示权威。
    * 参数说明：
    * - `work`：只在当前信号及资格复验下运行的请求步骤。
+   * - `kind`：区分普通操作、显式提案读取和自动进度读取。
    * 返回：当前步骤的结果或空；失败只显示低敏信息，不自动重试写入。
    */
-  async function run(work) {
-    if (!alive || busy || document.hidden) {
+  async function run(work, kind = "operation") {
+    if (!alive || document.hidden) {
       return null;
+    }
+    if (busy) {
+      // 明确选择可以取代只读详情或轮询；保存、审阅和执行的在途结果仍由原请求处理。
+      if (kind !== "record" || requestKind === "operation") {
+        return null;
+      }
+      controller.abort();
     }
     const epoch = generation;
     const active = new AbortController();
     controller = active;
+    requestKind = kind;
     busy = true;
     showPending();
     controls();
@@ -363,6 +396,7 @@ export function mount(root, session, fixedDomain = "") {
       if (
         !alive ||
         epoch !== generation ||
+        controller !== active ||
         active.signal.aborted ||
         document.hidden
       ) {
@@ -377,6 +411,7 @@ export function mount(root, session, fixedDomain = "") {
       if (
         alive &&
         epoch === generation &&
+        controller === active &&
         !document.hidden &&
         error.name !== "AbortError"
       ) {
@@ -392,9 +427,10 @@ export function mount(root, session, fixedDomain = "") {
       }
       return null;
     } finally {
-      if (alive && epoch === generation) {
+      if (alive && epoch === generation && controller === active) {
         busy = false;
         controller = null;
+        requestKind = null;
         showPending();
         controls();
         scheduleProgress();
@@ -444,21 +480,28 @@ export function mount(root, session, fixedDomain = "") {
    * 业务作用：重新读取单个持久事实，审阅未知时由明确状态决定后续操作。
    * 参数说明：
    * - `id`：当前列表给出的提案身份。
-   * 返回：显示当前记录，失败后撤下旧详情。
+   * 返回：立即撤下旧详情。指定提案身份和授权范围均匹配后才显示新详情。
    */
   async function readRecord(id) {
     await run(async (signal, guard) => {
+      // 新请求尚未得到原提案证据时，旧状态、目标和候选原文不能代表本次选择。
+      clearDetail();
+      status.textContent = `正在读取提案 ${id}…`;
       const { data } = await request(path(`/${id}`), { signal });
       guard();
-      show(checked(data).proposal);
+      const { proposal } = checked(data);
+      if (proposal.id !== id) {
+        throw new Error("响应的提案身份与当前选择不一致。");
+      }
+      show(proposal);
       if (unresolvedReview === id) {
         unresolvedReview = null;
       }
-      if (unresolvedExecution?.id === id && recordStarted(data.proposal)) {
+      if (unresolvedExecution?.id === id && recordStarted(proposal)) {
         unresolvedExecution = null;
       }
       status.textContent = "已读取当前提案；审阅状态与目标执行状态分开。";
-    });
+    }, "record");
   }
 
   /**
@@ -710,7 +753,7 @@ export function mount(root, session, fixedDomain = "") {
    * 业务作用：先复验当前范围权限再读取一致进度，页面换代后旧数据不能更新原文或目标。
    * 参数说明：
    * - `record`：安排本次读取时仍在详情中的原提案。
-   * 返回：更新全部原目标事实与按钮资格；失败撤下旧详情，不发起自动写入。
+   * 返回：更新原目标与按钮资格。已启动提案的进度暂时不可用时撤下旧详情，下一轮复验同一提案。
    */
   async function readProgress(record) {
     await run(async (signal, guard) => {
@@ -724,7 +767,7 @@ export function mount(root, session, fixedDomain = "") {
       permissions = context.permissions;
       accepting = context.accept_proposals === true;
       executionCapability = capability(context);
-      detailView.authorize({
+      detailView?.authorize({
         ...permissions,
 
         ...executionCapability,
@@ -733,14 +776,35 @@ export function mount(root, session, fixedDomain = "") {
 
         execution_pending: !!unresolvedExecution,
       });
-      const value = checked(
-        (await request(path(`/${record.id}/execution`), { signal })).data,
-      );
+      let value;
+      try {
+        value = checked(
+          (await request(path(`/${record.id}/execution`), { signal })).data,
+        );
+      } catch (error) {
+        guard();
+        if (
+          !recordStarted(record) ||
+          error.status !== 503 ||
+          error.code !== "authority_unavailable"
+        ) {
+          throw error;
+        }
+        // 权限刚完成复验，仅保留原提案供下一轮读取，旧进度、候选原文和操作按钮立即撤下。
+        detailView?.clear();
+        detailView = null;
+        status.textContent = "执行进度暂不可用，正在重读原提案。";
+        return;
+      }
       guard();
       if (detailRecord === record) {
+        if (!detailView) {
+          show(record);
+          status.textContent = "已恢复原提案的执行进度。";
+        }
         detailView.execution(value);
       }
-    });
+    }, "progress");
   }
 
   /**
@@ -1027,6 +1091,8 @@ export function mount(root, session, fixedDomain = "") {
     }
     generation += 1;
     controller?.abort();
+    controller = null;
+    requestKind = null;
     busy = false;
     clearDetail();
     form.clear();
@@ -1055,6 +1121,8 @@ export function mount(root, session, fixedDomain = "") {
   function visibility() {
     generation += 1;
     controller?.abort();
+    controller = null;
+    requestKind = null;
     busy = false;
     clearDetail();
     form.clear();

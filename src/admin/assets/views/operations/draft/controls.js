@@ -34,10 +34,10 @@ function exactValue(value) {
  * - `name`：原始配置键。
  * - `title`：业务标签。
  * - `type`：常用控件类型、保留换行的 multiline 字符串或 JSON。
- * - `value`：原始声明值，缺失时为 undefined。
+ * - `value`：原始声明值，宽整数使用 BigInt，缺失时为 undefined。
  * - `capacity`：候选字节上限，用于输入控件容量。
  * - `removable`：该字段是否允许独立移除，必需的标量绑定须通过对象删除解除。
- * 返回：字段节点与显式修改读取器；保持状态不重新编码原始值。
+ * 返回：精确预览的字段节点与显式修改读取器；保持状态不重新编码原始值。
  */
 export function fieldRow(name, title, type, value, capacity, removable = true) {
   const row = element("div", "", "draft-field");
@@ -55,11 +55,12 @@ export function fieldRow(name, title, type, value, capacity, removable = true) {
     option.value = key;
     mode.append(option);
   }
+  const valueType = typeof value === "bigint" ? "number" : typeof value;
   const compatible =
     value === undefined ||
     (type === "lines"
       ? Array.isArray(value) && value.every((item) => typeof item === "string")
-      : typeof value === (type === "multiline" ? "string" : type));
+      : valueType === (type === "multiline" ? "string" : type));
   const actual = compatible ? type : "json";
   // PEM 等原文中的换行属于材料编码，必须用多行控件保持字节内容，不按名单拆分。
   const input = element(
@@ -95,7 +96,14 @@ export function fieldRow(name, title, type, value, capacity, removable = true) {
       : actual === "lines"
         ? value.join("\n")
         : actual === "json"
-          ? JSON.stringify(value, null, 2)
+          ? JSON.stringify(
+              value,
+              (_key, current) =>
+                typeof current === "bigint"
+                  ? JSON.rawJSON(String(current))
+                  : current,
+              2,
+            )
           : String(value);
   input.disabled = true;
   mode.addEventListener("change", () => {
