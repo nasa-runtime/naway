@@ -358,11 +358,11 @@ export function yamlCompletion(value, position) {
 }
 
 /**
- * 业务作用：以浏览器原生文本事务应用一次辅助编辑，保留撤销记录并只通知现有候选监听器一次。
+ * 业务作用：以浏览器原生文本事务应用一次辅助编辑，沿用撤销记录和原生 input 通知。
  * 参数说明：
  * - `editor`：当前获得焦点且允许编辑的textarea。
  * - `change`：已计算的局部替换与选择范围。
- * 返回：支持原生insertText时更新原文与光标；能力缺失或事务拒绝时不消费原生按键。
+ * 返回：支持原生 insertText 时更新原文与光标，未收到原生 input 时补发；事务拒绝时不消费原生按键。
  */
 function applyEdit(editor, change) {
   const document = editor.ownerDocument;
@@ -413,11 +413,11 @@ function applyEdit(editor, change) {
 }
 
 /**
- * 业务作用：在用户明确采用格式化预览后，以同一原生文本事务替换全文并保留撤销。
+ * 业务作用：在用户明确采用预览后，以一次原生文本事务应用完整格式化结果，保留撤销和重做。
  * 参数说明：
- * - `editor`：当前可写的YAML编辑区。
+ * - `editor`：当前可写的 YAML 编辑区。
  * - `value`：已校验容量的格式化原文。
- * 返回：事务成功时为true；只读、隐藏或浏览器不支持原生事务时不修改原文。
+ * 返回：已与预览相同或事务成功时为 true；只读、隐藏或事务不可用时保留原文。
  */
 export function replaceYamlText(editor, value) {
   if (
@@ -428,11 +428,18 @@ export function replaceYamlText(editor, value) {
   ) {
     return false;
   }
+  const original = editor.value;
   editor.focus({ preventScroll: true });
+  if (original === value) {
+    return true;
+  }
+  // 保留两份文档共有的末尾换行，避免 Chromium 重放选中末行边界的多行事务时丢失首行。
+  const sharedSuffixLength =
+    original.endsWith("\n") && value.endsWith("\n") ? 1 : 0;
   return applyEdit(editor, {
     from: 0,
-    to: editor.value.length,
-    text: value,
+    to: original.length - sharedSuffixLength,
+    text: value.slice(0, value.length - sharedSuffixLength),
     anchor: 0,
     focus: 0,
   });
