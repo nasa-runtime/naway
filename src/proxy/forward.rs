@@ -7142,8 +7142,12 @@ where
     type Data = Bytes;
     type Error = BoxError;
 
-    /// 业务作用：透明转发下一帧；正常数据只重置已有 timer，不复制 payload，也不改变上游背压与
-    /// trailer 顺序。结束/错误分支立即归还计数器，避免等待 Hyper 稍后 Drop body 才释放名额。
+    /// 业务作用：按上游帧顺序透明转发正文和 trailers，流终止时立即归还连接与请求名额。
+    ///
+    /// 参数说明：
+    /// - `cx`：登记上游帧、管理关流和空闲到期的任务唤醒。
+    ///
+    /// 返回：转发上游帧、关流 trailer 或终止错误。无帧可发送且仍可继续时等待唤醒。
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -7172,17 +7176,9 @@ where
                         feedback.trailers(trailers);
                     }
                 }
-                // 已经进入过 Pending 才有需要重置的 idle timer。短 gRPC/unary body 常在一次
-                // connection poll 中连续给出多帧；为这些同步 ready frame 逐帧读取时钟既没有
-                // 超时语义收益，也会把 vDSO/Instant 转换放大为消息数倍的热路径成本。
-                if self.idle_sleep.is_some() {
-                    let deadline = TokioInstant::now() + self.idle_timeout;
-                    self.idle_deadline = Some(deadline);
-                    self.idle_sleep
-                        .as_mut()
-                        .expect("checked idle timer")
-                        .as_mut()
-                        .reset(deadline);
+                // 首次等待后逐帧延后空闲期限，保留帧间时限并让已登记的定时器继续等待。
+                if self.idle_deadline.is_some() {
+                    self.idle_deadline = Some(TokioInstant::now() + self.idle_timeout);
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
@@ -7390,7 +7386,12 @@ where
     type Data = Bytes;
     type Error = BoxError;
 
-    /// 业务作用：按下游轮询推进正文流，把数据、trailers、失败和结束状态交给统一 HTTP 管线。
+    /// 业务作用：转发正文与 trailers，在已开始等待的流失去帧进展时结束传输。
+    ///
+    /// 参数说明：
+    /// - `cx`：登记上游帧与空闲到期的任务唤醒。
+    ///
+    /// 返回：转发上游帧或结束状态，空闲到期时只返回一次错误，持续等待时返回 Pending。
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -7400,14 +7401,9 @@ where
         }
         match Pin::new(&mut self.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
-                if self.sleep.is_some() {
-                    let deadline = TokioInstant::now() + self.timeout;
-                    self.deadline = Some(deadline);
-                    self.sleep
-                        .as_mut()
-                        .expect("checked idle timer")
-                        .as_mut()
-                        .reset(deadline);
+                // 记录实际帧进展，交由空闲到期检查在必要时重新登记唤醒。
+                if self.deadline.is_some() {
+                    self.deadline = Some(TokioInstant::now() + self.timeout);
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
@@ -7444,10 +7440,15 @@ where
     }
 }
 
-/// 业务作用：在 body 真正 Pending 时才创建/轮询 idle timer。
+/// 业务作用：在正文确实等待时检查帧间空闲期限，按最近进展登记唤醒。
 ///
-/// `timeout=0` 表示关闭超时。deadline 和 `Sleep` 都在首次 Pending 时创建；已创建的 `Sleep`
-/// 由后续成功 frame 原地 reset，不反复分配。返回 true 后调用方必须把 body 置为终止态。
+/// 参数说明：
+/// - `timeout`：帧间空闲预算，零表示停用。
+/// - `deadline`：有效空闲期限，首次等待时初始化，有帧进展时延后。
+/// - `sleep`：已登记的唤醒，首次等待时创建。
+/// - `cx`：接收超时唤醒的任务上下文。
+///
+/// 返回：有效期限已到时为 true，调用方结束传输。关闭空闲门或仍能等待时为 false。
 fn poll_lazy_idle_timer(
     timeout: Duration,
     deadline: &mut Option<TokioInstant>,
@@ -7459,6 +7460,14 @@ fn poll_lazy_idle_timer(
     }
     let deadline = *deadline.get_or_insert_with(|| TokioInstant::now() + timeout);
     let timer = sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline)));
+    if timer.as_mut().poll(cx).is_pending() {
+        return false;
+    }
+    if timer.deadline() == deadline {
+        return true;
+    }
+    // 旧期限提前唤醒时按最近一帧重登记，避免误断活跃流并确保新期限能唤醒当前任务。
+    timer.as_mut().reset(deadline);
     timer.as_mut().poll(cx).is_ready()
 }
 
