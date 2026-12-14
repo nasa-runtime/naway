@@ -7126,7 +7126,7 @@ struct CountedBody<B> {
     idle_deadline: Option<TokioInstant>,
     /// 惰性 timer；只有上游 body 真正返回 Pending 才创建，短响应不进入 Tokio timer wheel。
     idle_sleep: Option<Pin<Box<Sleep>>>,
-    /// 原生 gRPC 才存在；关闭时生成一次 status 14 trailer。
+    /// 原生 gRPC 才存在；策略结束时生成一次 grpc-status 14 trailer。
     grpc: Option<GrpcBodyState>,
     /// 仅真实上游 trailers 能更新实例反馈；本地合成关闭不会产生负载证据。
     feedback: Option<crate::upstream::load::observation::Observation>,
@@ -7211,11 +7211,15 @@ where
                     &mut this.idle_sleep,
                     cx,
                 ) {
-                    // 超时是终止状态：先丢弃 Incoming 以向 h2 上游传播 CANCEL，再注销 gRPC
-                    // 长流并释放 least_conn/pending。若只返回 Err 而保留状态，恶意调用方可
-                    // 继续 poll 出重复错误，且名额要拖到整个 Response 被 Drop 才能归还。
+                    // 已建立的 gRPC 流需要协议状态；直接返回正文错误会让传输层复位流，
+                    // 调用方收不到结束原因。关流路径在发出 trailer 前先取消上游并归还名额。
+                    if self.grpc.is_some() {
+                        let message = HeaderValue::from_static("gateway%20idle%20timeout");
+                        return Poll::Ready(Some(Ok(self.finish_grpc_close(message))));
+                    }
+
+                    // 普通 HTTP 正文到期后取消上游并立即归还名额，随后只发出一次超时错误。
                     self.inner.take();
-                    self.grpc.take();
                     self.release_counters();
                     self.done = true;
                     let error =
@@ -7248,6 +7252,11 @@ where
 
 impl<B> CountedBody<B> {
     /// 业务作用：终止上游流并生成唯一的标准关闭 trailer；所有关闭入口共用同一释放顺序。
+    ///
+    /// 参数说明：
+    /// - `message`：已按 gRPC 头字段语义编码的关闭原因。
+    ///
+    /// 返回：取消上游、注销连接和归还请求名额后返回 `grpc-status: 14` trailer。
     fn finish_grpc_close(&mut self, message: HeaderValue) -> Frame<Bytes> {
         // 先 Drop 上游 body 传播 h2 CANCEL，再注销 registry 并归还 least_conn/pending。
         self.inner.take();
