@@ -7397,7 +7397,12 @@ impl GatewayProxy {
             } else {
                 "gateway-draining"
             };
-            return grpc_edge_status("14", message);
+            let mut response = grpc_edge_status("14", message);
+            // 管理关流不撤回已发布的消息；整流重试会再次投递此前已完成的前缀。
+            if messages != 0 {
+                grpc_edge_stop_retry(&mut response);
+            }
+            return response;
         }
         edge_unary_summary(&[
             (field::ACCEPTED, accepted),
