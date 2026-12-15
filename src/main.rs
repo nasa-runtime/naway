@@ -15,7 +15,9 @@ static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// 返回：正常停机返回成功；启动或运行失败返回非零退出状态。
 fn main() -> anyhow::Result<()> {
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
-    runtime.enable_all();
+    // 多路复用的长连接会持续唤醒就绪任务。缩短两次 I/O 检查之间的调度间隔，
+    // 让回源套接字和下游写窗口及时获得进展，同时保留一批任务分摊系统调用成本。
+    runtime.enable_all().event_interval(11);
     #[cfg(debug_assertions)]
     {
         // 调试构建保留未内联的模型转发与协议栈帧。为工作线程预留栈，避免协议叠加时终止整个网关。

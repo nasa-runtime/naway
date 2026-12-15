@@ -1,5 +1,7 @@
 //! 监听器、连接预算和候选资源的两阶段交接。
 
+mod grpc;
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::IoSlice;
@@ -609,15 +611,15 @@ pub(super) fn downstream_connection_config(
 /// 可信客户端地址缓存和 Upgrade 生命周期绑定到同一个可取消 task。
 ///
 /// 参数说明：
-/// - `stream`：是已完成监听层握手的 IO
-/// - `conn`：标识 本连接的可信入口上下文
-/// - `proxy_id`：标识 本连接的可信入口上下文
-/// - `downstream_proto`：标识 本连接的可信入口上下文
-/// - `state`：提供数据面、同版 server 与 listener 排空快照
-/// - `dispatch`：提供数据面、同版 server 与 listener 排空快照
-/// - `slot`：持有连接预算。
+/// - `stream`：已完成监听层握手的下游字节流。
+/// - `conn`：当前连接的实际对端及经过信任校验的客户端地址。
+/// - `proxy_id`：决定请求使用哪个监听器的路由和日志范围。
+/// - `downstream_proto`：入口的 HTTP 或 HTTPS 方案，HTTP 协议版本由每次请求给出。
+/// - `state`：共享的代理、活跃连接计数器及指标。
+/// - `dispatch`：同一配置快照对应的协议服务、超时预算和监听器配置。
+/// - `slot`：已取得的连接名额，协议升级后由隧道继续持有。
 ///
-/// 返回：无返回值；函数成功 spawn 连接驱动，连接结束、超时或 task 取消时通过 Drop 归还预算。
+/// 返回：启动连接驱动后立即返回，连接或升级隧道结束、超时或任务取消时归还预算。
 pub(super) fn spawn_downstream_connection<I>(
     stream: I,
     conn: ConnInfo,
@@ -673,15 +675,29 @@ pub(super) fn spawn_downstream_connection<I>(
                         .insert(request_connection_lifetime.clone());
                 }
                 // Hyper 将 service future 嵌入每个 HTTP/2 流的任务。固定转发入口后，建流时只需移动指针。
-                // 正文继续按 Bytes 转交，取消该流时同步释放它持有的转发状态。
-                Box::pin(proxy.clone().handle_with_connection_ip_header(
-                    req,
-                    request_conn.clone(),
-                    downstream_proto,
-                    proxy_id.clone(),
-                    request_client_ip_header.clone(),
-                    request_listener_snapshot.clone(),
-                ))
+                // 正文仍持有原始 Bytes。拼接相邻帧前需核对下游协议，避免对 HTTP/1 客户端提前取帧。
+                let downstream_h2 = req.version() == http::Version::HTTP_2;
+                let proxy = proxy.clone();
+                let conn = request_conn.clone();
+                let proxy_id = proxy_id.clone();
+                let client_ip_header = request_client_ip_header.clone();
+                let snapshot = request_listener_snapshot.clone();
+                Box::pin(async move {
+                    let response = proxy
+                        .handle_with_connection_ip_header(
+                            req,
+                            conn,
+                            downstream_proto,
+                            proxy_id,
+                            client_ip_header,
+                            snapshot,
+                        )
+                        .await?;
+                    Ok::<_, std::convert::Infallible>(grpc::DownstreamBody::wrap(
+                        response,
+                        downstream_h2,
+                    ))
+                })
             });
             // Builder 按 listener/Snapshot 共享且在 serve 阶段只读。连接 future 借用 `server`，本 task
             // 持有 Arc 直到正常结束或 Upgrade 完成，避免任何自引用或悬空借用。
