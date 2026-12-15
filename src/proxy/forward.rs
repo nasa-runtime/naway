@@ -484,6 +484,8 @@ struct DirectH2cConnection {
 
 struct DirectH2cState {
     current: ArcSwapOption<DirectH2cConnection>,
+    // 只串行拨号和握手；当前连接可用时，流之间不争用建连权。
+    connecting: tokio::sync::Mutex<()>,
     connector: RawUpstreamH2cConnector,
     policy: HttpPoolPolicy,
     /// 被采样请求的等待起点加一，零表示当前没有采样。
@@ -525,14 +527,32 @@ impl DirectH2cState {
         started != 0 && now_ms.saturating_add(1).saturating_sub(started) >= H2C_SHARD_HEAD_AGE_MS
     }
 
-    /// 业务作用：向已选中的真实实例建立明文 HTTP/2 prior-knowledge transport，同时保留
-    /// 请求 URI 中面向业务虚拟主机的 authority。
+    /// 业务作用：判断分片是否已有可接收新流的连接，供积压避让和拨号前复验使用。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：发送端尚未关闭且活动计数允许新流时为真。观察不占位，发送前仍须取得活动名额。
+    fn is_ready(&self) -> bool {
+        self.current.load().as_ref().is_some_and(|current| {
+            !current.sender.is_closed()
+                && current.activity.usage.lock().active_streams < H2C_ACTIVITY_CLOSING - 1
+        })
+    }
+
+    /// 业务作用：在分片没有可用连接时独占拨号和握手，保留请求 URI 中的业务虚拟主机身份。
     ///
     /// 参数说明：
     /// - `uri`：是待发送请求的完整 URI；connector 已固定实际 Service Endpoint。
     ///
-    /// 返回：握手成功后原子发布可复用 sender；拨号、预算或 HTTP/2 握手失败时不发布半成品连接。
+    /// 返回：已有可用连接或握手成功发布后返回成功；预算不足、拨号或握手失败不发布连接。
     async fn connect(&self, uri: http::Uri) -> Result<(), BoxError> {
+        // 等待者必须复验前一位是否已完成握手。取消会释放锁，后继请求仍能接管建连。
+        let _connecting = self.connecting.lock().await;
+        if self.is_ready() {
+            return Ok(());
+        }
+        // 只有建连者可以撤下不可用的发送端。旧流独立持有活动占位，物理连接预算仍由传输层归还。
+        self.current.store(None);
         let mut connector = self.connector.clone();
         std::future::poll_fn(|cx| connector.poll_ready(cx)).await?;
         let io = connector.call(uri).await?;
@@ -545,6 +565,7 @@ impl DirectH2cState {
             .await
             .map_err(|error| Box::new(error) as BoxError)?;
         let activity = H2cConnectionActivity::new();
+        // 仅在握手成功后整体发布发送端和同一条连接的空闲状态。
         self.current.store(Some(Arc::new(DirectH2cConnection {
             sender,
             activity: activity.clone(),
@@ -607,7 +628,6 @@ async fn wait_for_h2c_idle(activity: Arc<H2cConnectionActivity>, idle_timeout_ms
 #[derive(Clone)]
 pub(crate) struct UpstreamH2cClient {
     state: Arc<DirectH2cState>,
-    h2_gate: Arc<H2ColdStartGate>,
 }
 
 impl UpstreamH2cClient {
@@ -621,80 +641,33 @@ impl UpstreamH2cClient {
         &self,
         request: Request<BoxBody>,
     ) -> Result<Response<UpstreamResponseBody>, BoxError> {
-        let mut request = Some(request);
-        loop {
-            let changed = self.h2_gate.changed.notified();
-            match self.h2_gate.state.load(Ordering::Acquire) {
-                H2_SHARD_READY => {
-                    let Some(connection) = self.state.current.load_full() else {
-                        self.h2_gate.mark_cold_after_error();
-                        continue;
-                    };
-                    if connection.sender.is_closed() {
-                        self.h2_gate.mark_cold_after_error();
-                        continue;
-                    }
-                    if !connection.activity.try_begin() {
-                        // idle worker 已原子决定关闭本 transport；不能向它再投递 stream。
-                        self.h2_gate.mark_cold_after_error();
-                        continue;
-                    }
-                    let mut sender = connection.sender.clone();
-                    // 移动而非 clone `connection`：guard/body 接管 ArcSwap load_full 已支付的引用，
-                    // 错误/取消则由本作用域 Drop，成功则随 DirectH2cBody 一直活到 EOF。
-                    let active = H2cActiveStreamGuard {
-                        connection: Some(connection),
-                    };
-                    let head_probe = self.state.sample_head_wait();
-                    let result = sender
-                        .send_request(request.take().expect("h2c request consumed once"))
-                        .await;
-                    drop(head_probe);
-                    return match result {
-                        Ok(response) => Ok(response.map(|inner| {
-                            UpstreamResponseBody::DirectH2c(DirectH2cBody {
-                                inner,
-                                active,
-                            })
-                        })),
-                        Err(error) => {
-                            self.h2_gate.mark_cold_after_error();
-                            Err(Box::new(error) as BoxError)
-                        }
-                    };
+        let connection = loop {
+            if let Some(current) = self.state.current.load_full() {
+                // GOAWAY、断连和空闲回收都可能与选片并发。只有原子取得活动占位才能复用。
+                if !current.sender.is_closed() && current.activity.try_begin() {
+                    break current;
                 }
-                H2_SHARD_COLD => {
-                    if self
-                        .h2_gate
-                        .state
-                        .compare_exchange(
-                            H2_SHARD_COLD,
-                            H2_SHARD_CONNECTING,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        )
-                        .is_ok()
-                    {
-                        let leader = H2ColdStartLeader {
-                            gate: &self.h2_gate,
-                            completed: false,
-                        };
-                        let uri = request
-                            .as_ref()
-                            .expect("h2c request exists before send")
-                            .uri()
-                            .clone();
-                        // 只有取得建连权的请求才保存握手状态；复用连接的并发请求无需为它预留空间。
-                        // 建连权仍由外层守卫持有，拨号取消时可以重新选出建连者。
-                        let result = Box::pin(self.state.connect(uri)).await;
-                        leader.finish(result.is_ok());
-                        result?;
-                    }
-                }
-                H2_SHARD_CONNECTING => changed.await,
-                _ => unreachable!("invalid h2c shard state"),
             }
-        }
+            // 仅冷路径持有拨号状态。等待期间请求尚未交给上游，超时可直接取消。
+            Box::pin(self.state.connect(request.uri().clone())).await?;
+        };
+        let mut sender = connection.sender.clone();
+        let active = H2cActiveStreamGuard {
+            connection: Some(connection),
+        };
+        let head_probe = self.state.sample_head_wait();
+        let result = sender.send_request(request).await;
+        drop(head_probe);
+
+        // RST_STREAM 只终止当前流。这里既不重放已提交的请求，也不撤销共享连接：
+        // 后续请求各自复验当前 sender，旧连接的迟到错误不能使新连接失效。
+        let response = result.map_err(|error| Box::new(error) as BoxError)?;
+        Ok(response.map(|inner| {
+            UpstreamResponseBody::DirectH2c(DirectH2cBody {
+                inner,
+                active,
+            })
+        }))
     }
 }
 
@@ -726,18 +699,16 @@ impl super::CachedUpstreamH2cClient {
         record_pool_use(&self.last_used_ms, now_ms);
         let preferred_index = client_shard_index(request_no, self.clients.len());
         let preferred = &self.clients[preferred_index];
-        if limit == 0 && shard_hint.is_some() && self.clients.len() > 1 {
-            if preferred.state.head_wait_is_delayed(now_ms)
-                && preferred.h2_gate.state.load(Ordering::Relaxed) == H2_SHARD_READY
-            {
-                let alternate = &self.clients[(preferred_index + 1) % self.clients.len()];
-                // 只在同代已就绪的分片之间调整流量，保留冷分片建连机会和既有物理连接上限。
-                // 仅在首选已有持续等待且候选没有持续等待时改选，维持正常时的连接分布。
-                if alternate.h2_gate.state.load(Ordering::Relaxed) == H2_SHARD_READY
-                    && !alternate.state.head_wait_is_delayed(now_ms)
-                {
-                    return Some(alternate.clone());
-                }
+        if limit == 0
+            && shard_hint.is_some()
+            && self.clients.len() > 1
+            && preferred.state.head_wait_is_delayed(now_ms)
+            && preferred.state.is_ready()
+        {
+            let alternate = &self.clients[(preferred_index + 1) % self.clients.len()];
+            // 只向同代已就绪且没有持续积压的连接避让，不为分流新增物理连接。
+            if !alternate.state.head_wait_is_delayed(now_ms) && alternate.state.is_ready() {
+                return Some(alternate.clone());
             }
         }
         Some(preferred.clone())
@@ -6748,6 +6719,7 @@ fn build_h2c_client(
     UpstreamH2cClient {
         state: Arc::new(DirectH2cState {
             current: ArcSwapOption::empty(),
+            connecting: tokio::sync::Mutex::new(()),
             connector: BudgetedConnector::new(
                 FixedDestinationConnector::new(connector, destination),
                 physical_budget,
@@ -6755,7 +6727,6 @@ fn build_h2c_client(
             policy,
             head_probe_started_ms: AtomicU64::new(0),
         }),
-        h2_gate: H2ColdStartGate::new(),
     }
 }
 
