@@ -217,3 +217,7 @@ nasa = { version = "2.0.7", features = ["log", "base", "nacos", "crypto", "cache
 
 [build-dependencies]
 nagrpc-build = { version = "2.0.1", optional = true }
+
+# 共享容量锁覆盖证书密钥派生与提交，开发构建也需缩短 Argon2 计算时间以减少跨节点写入等待。
+[profile.dev.package.argon2]
+opt-level = 3
