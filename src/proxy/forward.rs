@@ -1661,13 +1661,12 @@ impl super::GatewayProxy {
         })
     }
 
-    /// 业务作用：执行不含 route 总 deadline wrapper 的原始上游转发流程，供外层统一
-    /// 约束 response head 与流式 body 的同一个绝对截止时刻。
+    /// 业务作用：在路由总期限内选择上游并完成单次发送、重试或双实例竞速，由外层统一约束响应头和正文。
     ///
     /// 参数说明：
     /// - `ctx`：已经完成路由和安全门判断的单次转发上下文。
     ///
-    /// 返回：上游成功时返回流式响应；连接、协议、预算或阶段超时映射为稳定转发错误。
+    /// 返回：选定响应后交付流式正文并释放落选尝试，连接、协议、预算及超时失败映射为转发错误。
     async fn forward_inner(
         &self,
         mut ctx: ForwardRequest<'_>,
@@ -1905,84 +1904,62 @@ impl super::GatewayProxy {
                 ctx.inference_endpoints,
             );
             if let Ok(secondary) = secondary {
-                let primary_uri = upstream_uri(&primary.base, &rewritten, &query)?;
-                let secondary_uri = upstream_uri(&secondary.base, &rewritten, &query)?;
-                let primary_upstream = primary.base.clone();
-                let secondary_upstream = secondary.base.clone();
-                let secondary_health_key = secondary.health_key.clone();
-                let primary_parts = prepare_attempt_parts(
-                    &ctx.parts,
-                    primary_uri,
-                    ctx.route,
-                    primary.protocol,
-                    ctx.client_ip,
-                    ctx.client_ip_header.as_ref(),
-                    ctx.trusted_inbound,
-                    ctx.client_cert_verified,
-                    ctx.downstream_proto,
-                    ctx.request_id,
-                    false,
-                )?;
-                let secondary_parts = prepare_attempt_parts(
-                    &ctx.parts,
-                    secondary_uri,
-                    ctx.route,
-                    secondary.protocol,
-                    ctx.client_ip,
-                    ctx.client_ip_header.as_ref(),
-                    ctx.trusted_inbound,
-                    ctx.client_cert_verified,
-                    ctx.downstream_proto,
-                    ctx.request_id,
-                    false,
-                )?;
-                let primary_future = self.send_upstream_request(
-                    primary_parts,
-                    empty_body(),
-                    primary,
-                    UpstreamSendContext {
-                        backend_request_timeout_ms: ctx.route.backend_request_timeout_ms,
-                        ttfb_timeout_ms: ctx.proxy.timeouts.upstream_ttfb_timeout_ms,
-                        stream_idle_timeout_ms: response_stream_idle_timeout_ms,
-                        downstream_version,
-                        trace: ctx.trace,
-                        upstream: primary_upstream.as_ref(),
-                        attempt: 1,
-                        request_id: ctx.request_id,
-                        grpc_drain: grpc_drain.as_ref(),
-                        browser_grpc: browser_grpc.clone(),
-                        browser_grpc_unary_limit: ctx.proxy.limits.max_body_bytes,
-                    },
-                );
-                tokio::pin!(primary_future);
-                let delay = tokio::time::sleep(hedge.delay);
-                tokio::pin!(delay);
-
-                // 主请求在延迟窗内成功时绝不启动副本；失败则无需继续等待剩余延迟。
-                let primary_early = tokio::select! {
-                    result = &mut primary_future => Some(result),
-                    _ = &mut delay => None,
-                };
-                if let Some(result) = primary_early {
-                    if hedge_attempt_succeeded(&result) {
-                        return self.finish_hedge_attempt(
-                            result,
-                            &primary_health_key,
-                            passive_policy,
-                            primary_upstream.clone(),
-                            1,
-                        );
-                    }
-                    self.metrics.inc_upstream_hedge_started();
-                    let primary_result = self.finish_hedge_attempt(
-                        result,
-                        &primary_health_key,
-                        passive_policy,
-                        primary_upstream.clone(),
-                        2,
+                // 只有两个不同实例都取得预留时，才为并行尝试分配状态，避免普通请求也常驻两套发送状态。
+                // 两次尝试仍由当前请求轮询，总期限到达或下游取消时会一起释放预留。
+                return Box::pin(async {
+                    let primary_uri = upstream_uri(&primary.base, &rewritten, &query)?;
+                    let secondary_uri = upstream_uri(&secondary.base, &rewritten, &query)?;
+                    let primary_upstream = primary.base.clone();
+                    let secondary_upstream = secondary.base.clone();
+                    let secondary_health_key = secondary.health_key.clone();
+                    let primary_parts = prepare_attempt_parts(
+                        &ctx.parts,
+                        primary_uri,
+                        ctx.route,
+                        primary.protocol,
+                        ctx.client_ip,
+                        ctx.client_ip_header.as_ref(),
+                        ctx.trusted_inbound,
+                        ctx.client_cert_verified,
+                        ctx.downstream_proto,
+                        ctx.request_id,
+                        false,
+                    )?;
+                    let secondary_parts = prepare_attempt_parts(
+                        &ctx.parts,
+                        secondary_uri,
+                        ctx.route,
+                        secondary.protocol,
+                        ctx.client_ip,
+                        ctx.client_ip_header.as_ref(),
+                        ctx.trusted_inbound,
+                        ctx.client_cert_verified,
+                        ctx.downstream_proto,
+                        ctx.request_id,
+                        false,
+                    )?;
+                    let primary_future = self.send_upstream_request(
+                        primary_parts,
+                        empty_body(),
+                        primary,
+                        UpstreamSendContext {
+                            backend_request_timeout_ms: ctx.route.backend_request_timeout_ms,
+                            ttfb_timeout_ms: ctx.proxy.timeouts.upstream_ttfb_timeout_ms,
+                            stream_idle_timeout_ms: response_stream_idle_timeout_ms,
+                            downstream_version,
+                            trace: ctx.trace,
+                            upstream: primary_upstream.as_ref(),
+                            attempt: 1,
+                            request_id: ctx.request_id,
+                            grpc_drain: grpc_drain.as_ref(),
+                            browser_grpc: browser_grpc.clone(),
+                            browser_grpc_unary_limit: ctx.proxy.limits.max_body_bytes,
+                        },
                     );
-                    let secondary_result = self
-                        .send_upstream_request(
+                    tokio::pin!(primary_future);
+                    // 主请求提前失败和等待窗口到期共用同一份备用预留，只有需要接管时才构造第二次发送。
+                    let start_secondary = || {
+                        self.send_upstream_request(
                             secondary_parts,
                             empty_body(),
                             secondary,
@@ -2000,52 +1977,26 @@ impl super::GatewayProxy {
                                 browser_grpc_unary_limit: ctx.proxy.limits.max_body_bytes,
                             },
                         )
-                        .await;
-                    let secondary_result = self.finish_hedge_attempt(
-                        secondary_result,
-                        &secondary_health_key,
-                        passive_policy,
-                        secondary_upstream,
-                        2,
-                    );
-                    if hedge_attempt_succeeded(&secondary_result) {
-                        self.metrics.inc_upstream_hedge_winner(true);
-                    } else {
-                        self.metrics.inc_upstream_hedge_failed();
-                    }
-                    return choose_hedge_result(primary_result, secondary_result);
-                }
+                    };
+                    let delay = tokio::time::sleep(hedge.delay);
+                    tokio::pin!(delay);
 
-                self.metrics.inc_upstream_hedge_started();
-                let secondary_future = self.send_upstream_request(
-                    secondary_parts,
-                    empty_body(),
-                    secondary,
-                    UpstreamSendContext {
-                        backend_request_timeout_ms: ctx.route.backend_request_timeout_ms,
-                        ttfb_timeout_ms: ctx.proxy.timeouts.upstream_ttfb_timeout_ms,
-                        stream_idle_timeout_ms: response_stream_idle_timeout_ms,
-                        downstream_version,
-                        trace: ctx.trace,
-                        upstream: secondary_upstream.as_ref(),
-                        attempt: 2,
-                        request_id: ctx.request_id,
-                        grpc_drain: grpc_drain.as_ref(),
-                        browser_grpc: browser_grpc.clone(),
-                        browser_grpc_unary_limit: ctx.proxy.limits.max_body_bytes,
-                    },
-                );
-                tokio::pin!(secondary_future);
-                enum HedgeWinner<T> {
-                    Primary(T),
-                    Secondary(T),
-                }
-                let first = tokio::select! {
-                    result = &mut primary_future => HedgeWinner::Primary(result),
-                    result = &mut secondary_future => HedgeWinner::Secondary(result),
-                };
-                match first {
-                    HedgeWinner::Primary(result) => {
+                    // 主请求在延迟窗内成功时绝不启动副本；失败则无需继续等待剩余延迟。
+                    let primary_early = tokio::select! {
+                        result = &mut primary_future => Some(result),
+                        _ = &mut delay => None,
+                    };
+                    if let Some(result) = primary_early {
+                        if hedge_attempt_succeeded(&result) {
+                            return self.finish_hedge_attempt(
+                                result,
+                                &primary_health_key,
+                                passive_policy,
+                                primary_upstream.clone(),
+                                1,
+                            );
+                        }
+                        self.metrics.inc_upstream_hedge_started();
                         let primary_result = self.finish_hedge_attempt(
                             result,
                             &primary_health_key,
@@ -2053,16 +2004,12 @@ impl super::GatewayProxy {
                             primary_upstream.clone(),
                             2,
                         );
-                        if hedge_attempt_succeeded(&primary_result) {
-                            self.metrics.inc_upstream_hedge_winner(false);
-                            // 丢弃未完成 future 会取消败方 response wait/QUIC stream，并由预留 RAII 归还预算。
-                            return primary_result;
-                        }
+                        let secondary_result = start_secondary().await;
                         let secondary_result = self.finish_hedge_attempt(
-                            secondary_future.await,
+                            secondary_result,
                             &secondary_health_key,
                             passive_policy,
-                            secondary_upstream.clone(),
+                            secondary_upstream,
                             2,
                         );
                         if hedge_attempt_succeeded(&secondary_result) {
@@ -2072,34 +2019,76 @@ impl super::GatewayProxy {
                         }
                         return choose_hedge_result(primary_result, secondary_result);
                     }
-                    HedgeWinner::Secondary(result) => {
-                        let secondary_result = self.finish_hedge_attempt(
-                            result,
-                            &secondary_health_key,
-                            passive_policy,
-                            secondary_upstream.clone(),
-                            2,
-                        );
-                        if hedge_attempt_succeeded(&secondary_result) {
-                            self.metrics.inc_upstream_hedge_winner(true);
-                            // 同上，取消仍在途的主请求；不等待失败副本拖长下游 TTFB。
-                            return secondary_result;
-                        }
-                        let primary_result = self.finish_hedge_attempt(
-                            primary_future.await,
-                            &primary_health_key,
-                            passive_policy,
-                            primary_upstream.clone(),
-                            2,
-                        );
-                        if hedge_attempt_succeeded(&primary_result) {
-                            self.metrics.inc_upstream_hedge_winner(false);
-                        } else {
-                            self.metrics.inc_upstream_hedge_failed();
-                        }
-                        return choose_hedge_result(secondary_result, primary_result);
+
+                    self.metrics.inc_upstream_hedge_started();
+                    let secondary_future = start_secondary();
+                    tokio::pin!(secondary_future);
+                    enum HedgeWinner<T> {
+                        Primary(T),
+                        Secondary(T),
                     }
-                }
+                    let first = tokio::select! {
+                        result = &mut primary_future => HedgeWinner::Primary(result),
+                        result = &mut secondary_future => HedgeWinner::Secondary(result),
+                    };
+                    match first {
+                        HedgeWinner::Primary(result) => {
+                            let primary_result = self.finish_hedge_attempt(
+                                result,
+                                &primary_health_key,
+                                passive_policy,
+                                primary_upstream.clone(),
+                                2,
+                            );
+                            if hedge_attempt_succeeded(&primary_result) {
+                                self.metrics.inc_upstream_hedge_winner(false);
+                                // 丢弃未完成 future 会取消败方 response wait/QUIC stream，并由预留 RAII 归还预算。
+                                return primary_result;
+                            }
+                            let secondary_result = self.finish_hedge_attempt(
+                                secondary_future.await,
+                                &secondary_health_key,
+                                passive_policy,
+                                secondary_upstream.clone(),
+                                2,
+                            );
+                            if hedge_attempt_succeeded(&secondary_result) {
+                                self.metrics.inc_upstream_hedge_winner(true);
+                            } else {
+                                self.metrics.inc_upstream_hedge_failed();
+                            }
+                            choose_hedge_result(primary_result, secondary_result)
+                        }
+                        HedgeWinner::Secondary(result) => {
+                            let secondary_result = self.finish_hedge_attempt(
+                                result,
+                                &secondary_health_key,
+                                passive_policy,
+                                secondary_upstream.clone(),
+                                2,
+                            );
+                            if hedge_attempt_succeeded(&secondary_result) {
+                                self.metrics.inc_upstream_hedge_winner(true);
+                                // 副本成功后立即取消仍在途的主请求，及时归还它的并发名额。
+                                return secondary_result;
+                            }
+                            let primary_result = self.finish_hedge_attempt(
+                                primary_future.await,
+                                &primary_health_key,
+                                passive_policy,
+                                primary_upstream.clone(),
+                                2,
+                            );
+                            if hedge_attempt_succeeded(&primary_result) {
+                                self.metrics.inc_upstream_hedge_winner(false);
+                            } else {
+                                self.metrics.inc_upstream_hedge_failed();
+                            }
+                            choose_hedge_result(secondary_result, primary_result)
+                        }
+                    }
+                })
+                .await;
             }
         }
         if retry_policy

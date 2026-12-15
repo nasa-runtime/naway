@@ -672,9 +672,8 @@ pub(super) fn spawn_downstream_connection<I>(
                     req.extensions_mut()
                         .insert(request_connection_lifetime.clone());
                 }
-                // Hyper 会把 service future 直接嵌进每个 H2Stream task；该请求状态机约 14KiB，若
-                // 保持内联，建流时会在栈与 task storage 间重复整块复制。这里只装箱 future 本身，
-                // 请求/响应 body 仍按 Bytes 零拷贝流转，取消时 Drop 该 Box 仍同步取消原状态机。
+                // Hyper 将 service future 嵌入每个 HTTP/2 流的任务。固定转发入口后，建流时只需移动指针。
+                // 正文继续按 Bytes 转交，取消该流时同步释放它持有的转发状态。
                 Box::pin(proxy.clone().handle_with_connection_ip_header(
                     req,
                     request_conn.clone(),
