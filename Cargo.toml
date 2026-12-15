@@ -221,3 +221,8 @@ nagrpc-build = { version = "2.0.1", optional = true }
 # 共享容量锁覆盖证书密钥派生与提交，开发构建也需缩短 Argon2 计算时间以减少跨节点写入等待。
 [profile.dev.package.argon2]
 opt-level = 3
+
+# 管理端与数据面共享大量异步处理逻辑。减少同一处理流程在不同代码生成单元中的重复展开，
+# 控制单文件部署体积，同时保留并行编译能力。依赖库沿用各自的编译设置。
+[profile.release.package.naway]
+codegen-units = 4
