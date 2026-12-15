@@ -43,18 +43,9 @@ pub(super) fn observe_request<F, B>(
 where
     F: Future<Output = Result<Response<B>, ForwardError>>,
 {
-    let timeout_pacing = pacing.clone();
     let authority_pacing = pacing.clone();
     let probe_pacing = pacing.clone();
-    let operation = async move {
-        if timeout_ms == 0 {
-            operation.await
-        } else {
-            tokio::time::timeout(Duration::from_millis(timeout_ms), operation)
-                .await
-                .map_err(|_| ForwardError::timeout_for(timeout_pacing.as_ref()))?
-        }
-    };
+    let operation = with_response_head_timeout(operation, timeout_ms, pacing.clone());
     let observed = Attempt::observe_classified(
         attempt,
         operation,
@@ -80,4 +71,28 @@ where
             .await
             .unwrap_or_else(|_| Err(ForwardError::timeout_for(authority_pacing.as_ref())))
     }
+}
+
+/// 业务作用：统一限制等待上游响应头的时间，避免本地整形延迟被归因于后端。
+///
+/// 参数说明：
+/// - `operation`：等待响应头的真实上游操作，保留调用方已有的时间预算和取消语义。
+/// - `timeout_ms`：等待响应头的毫秒上限，零表示不叠加此项期限。
+/// - `pacing`：本地请求整形的等待记录，用于区分超时来源。
+///
+/// 返回：期限内保留原始结果。到期后丢弃未完成的操作，按等待来源返回超时或本地限流。
+pub(super) async fn with_response_head_timeout<F, B>(
+    operation: F,
+    timeout_ms: u64,
+    pacing: Option<crate::runtime::traffic_limit::pacing::RequestPacing>,
+) -> Result<Response<B>, ForwardError>
+where
+    F: Future<Output = Result<Response<B>, ForwardError>>,
+{
+    if timeout_ms == 0 {
+        return operation.await;
+    }
+    tokio::time::timeout(Duration::from_millis(timeout_ms), operation)
+        .await
+        .map_err(|_| ForwardError::timeout_for(pacing.as_ref()))?
 }

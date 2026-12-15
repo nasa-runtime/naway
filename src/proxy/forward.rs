@@ -2532,17 +2532,29 @@ impl super::GatewayProxy {
                 client.expect("non-h2c client prepared").request(ureq).await
             }
         });
-        let result = super::health::observe_request(
-            outlier,
-            // 单次预算到期必须进入健康观察的错误分类，不能只取消外层等待而丢失真实上游超时。
-            with_absolute_deadline(backend_deadline, request_pacing.as_ref(), async {
-                fut.await
-                    .map_err(|error| map_client_error("client request", error))
-            }),
-            ctx.ttfb_timeout_ms,
-            request_pacing.clone(),
-        )
-        .await;
+        let operation = with_absolute_deadline(backend_deadline, request_pacing.as_ref(), async {
+            fut.await
+                .map_err(|error| map_client_error("client request", error))
+        });
+        let result = if let Some(attempt) = outlier {
+            // 单次预算到期也属于健康观察的输入。独占探测超时时，观察者先取消 I/O 再归还探测权。
+            super::health::observe_request(
+                Some(attempt),
+                operation,
+                ctx.ttfb_timeout_ms,
+                request_pacing.clone(),
+            )
+            .await
+        } else {
+            // I/O 已经固定。没有观察或探测权时，直接在当前请求内等待相同的响应头期限，
+            // 无需给每次发送再分配一份持有观察操作的堆空间。
+            super::health::with_response_head_timeout(
+                operation,
+                ctx.ttfb_timeout_ms,
+                request_pacing.clone(),
+            )
+            .await
+        };
         let resp = match result {
             Ok(resp) => {
                 if let Some(trace) = client_trace {
@@ -2594,11 +2606,12 @@ impl super::GatewayProxy {
         let mut response = if let Some(protocol) = ctx.browser_grpc.as_ref() {
             // Connect unary 只有消费最终 grpc-status 后才能确定 HTTP 状态；转换必须留在
             // upstream attempt 内完成，不能先把 200 response head 发布给浏览器再尝试改写。
+            // 转换可能持续到正文结束，仅让需要转换的请求持有相应状态。
+            // 操作仍由本次尝试独占，取消或达到原截止点时会立即释放上游正文。
+            let translation =
+                Box::pin(protocol.translate_response(response, ctx.browser_grpc_unary_limit));
             with_absolute_deadline(backend_deadline, request_pacing.as_ref(), async {
-                protocol
-                    .translate_response(response, ctx.browser_grpc_unary_limit)
-                    .await
-                    .map_err(ForwardError::BrowserGrpc)
+                translation.await.map_err(ForwardError::BrowserGrpc)
             })
             .await?
         } else {
