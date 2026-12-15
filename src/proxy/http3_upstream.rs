@@ -19,12 +19,13 @@ use hyper::body::{Body, Frame, SizeHint};
 
 use super::forward::{PhysicalConnectionBudget, PhysicalConnectionSlot};
 use crate::observability::metrics::Metrics;
+use crate::protocols::h3_quinn_tracked as transport;
 use crate::tls::UpstreamTlsProfile;
 use crate::{BoxBody, BoxError};
 
-type H3Sender = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
-type H3RecvStream = h3::client::RequestStream<h3_quinn::RecvStream, Bytes>;
-type H3SendStream = h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
+type H3Sender = h3::client::SendRequest<transport::OpenStreams, Bytes>;
+type H3RecvStream = h3::client::RequestStream<transport::RecvStream, Bytes>;
+type H3SendStream = h3::client::RequestStream<transport::SendStream<Bytes>, Bytes>;
 
 /// 一个结构化上游身份的 H3 multiplex client。
 ///
@@ -293,8 +294,10 @@ impl UpstreamH3Client {
             )
             .enable_extended_connect(false)
             .enable_datagram(false);
+        // 响应正文也受下游消费速度约束。与入站共用有界接收逻辑，早期数据标识仅用于入站请求。
+        let (connection, _) = transport::Connection::new(quic);
         let (mut driver, sender) = builder
-            .build(h3_quinn::Connection::new(quic))
+            .build(connection)
             .await
             .map_err(|error| Box::new(error) as BoxError)?;
         let usable = Arc::new(AtomicBool::new(true));
@@ -442,13 +445,12 @@ impl Body for UpstreamH3Body {
     type Data = Bytes;
     type Error = BoxError;
 
-    /// 业务作用：按 DATA→trailers 顺序暴露上游 H3 response，并把并发 request upload 错误映射到
-    /// 同一 body；任何失败都终止另一方向，避免半完成 stream。
+    /// 业务作用：优先解码已接收的 H3 响应，上传与响应任一方向失败时终止另一方向。
     ///
     /// 参数说明：
     /// - `cx`：是当前下游消费者的唤醒上下文。
     ///
-    /// 返回：下一帧、流结束或 transport/upload 错误；Pending 时不预读 QUIC payload。
+    /// 返回：依次交付 DATA 与尾部字段，流结束时返回空，传输或上传错误会结束响应。
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -477,7 +479,7 @@ impl Body for UpstreamH3Body {
             }
         }
         if !self.data_done {
-            match self.recv.poll_recv_data(cx) {
+            match transport::poll_body_data(|| self.recv.poll_recv_data(cx)) {
                 Poll::Ready(Ok(Some(mut data))) => {
                     let remaining = data.remaining();
                     return Poll::Ready(Some(Ok(Frame::data(data.copy_to_bytes(remaining)))));

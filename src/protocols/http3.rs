@@ -1874,7 +1874,7 @@ fn strip_forbidden_headers(headers: &mut HeaderMap) {
     }
 }
 
-/// 把 H3 receive half 暴露为 `http_body::Body`，不预读也不聚合请求 payload。
+/// 把 H3 receive half 暴露为 `http_body::Body`，按需交付分片，不聚合请求正文。
 struct H3RequestBody {
     stream: h3::server::RequestStream<crate::protocols::h3_quinn_tracked::RecvStream, Bytes>,
     data_done: bool,
@@ -1906,20 +1906,22 @@ impl Body for H3RequestBody {
     type Data = Bytes;
     type Error = BoxError;
 
-    /// 业务作用：按 H3 DATA→trailers 顺序逐帧推进请求体，并把协议错误交给统一代理管线。
+    /// 业务作用：优先消费已收取的 H3 请求正文，按 DATA 与尾部字段的先后顺序交付统一代理管线。
     ///
     /// 参数说明：
     /// - `cx`：是当前请求 task 的唤醒上下文。
     ///
-    /// 返回：下一帧、流结束或协议错误；Pending 时不预读后续 QUIC 数据。
+    /// 返回：交付下一帧、流结束或协议错误，已有字节不足时才向解码器交付新分片。
     fn poll_frame(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         if !self.data_done {
-            match self.stream.poll_recv_data(cx) {
+            match crate::protocols::h3_quinn_tracked::poll_body_data(|| {
+                self.stream.poll_recv_data(cx)
+            }) {
                 Poll::Ready(Ok(Some(mut data))) => {
-                    // h3 API 隐藏具体 Buf 类型；h3-quinn 实际返回 Bytes，copy_to_bytes 因而只做
+                    // h3 API 隐藏具体 Buf 类型，接收适配器提供 Bytes，copy_to_bytes 因而只做
                     // 引用计数切片，不复制 payload，同时把适配层输出稳定为统一 Bytes 类型。
                     let remaining = data.remaining();
                     return Poll::Ready(Some(Ok(Frame::data(data.copy_to_bytes(remaining)))));

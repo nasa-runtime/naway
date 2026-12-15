@@ -1,8 +1,7 @@
-//! HTTP/3 服务端入站 Quinn 适配。
+//! HTTP/3 双向流的 Quinn 适配。
 //!
-//! 上游 `h3-quinn` 保持底层 `quinn::RecvStream` 私有，无法把其真实 0-RTT 属性
-//! 传给路由管线。本模块只适配服务端接收流并记录该属性；H3/QPACK 状态机仍
-//! 由 `h3`执行，服务端主动开流仍复用 `h3-quinn`。
+//! 入站以 Quinn 流的真实 0-RTT 属性判断是否属于早期数据。两个方向的正文
+//! 均优先解码已有字节，限制预取。H3 帧格式和 QPACK 仍交由 h3 处理。
 
 use std::collections::HashSet;
 use std::convert::TryInto;
@@ -17,9 +16,28 @@ use h3::quic::{self, ConnectionErrorIncoming, StreamErrorIncoming, StreamId, Wri
 use h3_datagram::quic_traits::DatagramConnectionExt;
 use parking_lot::Mutex;
 use quinn::{AcceptBi, AcceptUni, OpenBi, OpenUni, ReadError, VarInt};
-use tokio_util::sync::ReusableBoxFuture;
 
 type BoxStreamSync<'a, T> = Pin<Box<dyn Stream<Item = T> + Sync + Send + 'a>>;
+
+tokio::task_local! {
+    static DECODE_BUFFERED: ();
+}
+
+/// 业务作用：让 H3 正文解码优先消费已读字节，防止慢速消费小帧时持续提前释放 QUIC 接收窗口。
+///
+/// 参数说明：
+/// - `decode`：在同一请求流和唤醒上下文中轮询下一段 H3 DATA 的同步操作。
+///
+/// 返回：已有字节足够时直接交付结果。缺少输入时允许交付暂存的分片，等待网络数据时由 Quinn 登记唤醒。
+pub(crate) fn poll_body_data<T>(mut decode: impl FnMut() -> Poll<T>) -> Poll<T> {
+    // h3 解析帧头与交付 DATA 前都会尝试读流。若先取新分片，前一包中的多个小帧
+    // 会各自再引入一包，既削弱背压，又让解析器反复遍历越来越长的分片队列。
+    match DECODE_BUFFERED.sync_scope((), &mut decode) {
+        Poll::Ready(result) => Poll::Ready(result),
+        // 同步作用域已经退出。必须重新轮询真实传输，不能将未登记唤醒的等待状态交给执行器。
+        Poll::Pending => decode(),
+    }
+}
 
 /// 真实 0-RTT request stream 登记表。
 ///
@@ -54,7 +72,7 @@ impl EarlyStreamTracker {
     }
 }
 
-/// 带 0-RTT 证据追踪的 Quinn H3 服务端连接。
+/// 上游和下游共用的 Quinn H3 连接，入站流保留底层 0-RTT 标识。
 pub(crate) struct Connection {
     conn: quinn::Connection,
     incoming_bi: BoxStreamSync<'static, <AcceptBi<'static> as Future>::Output>,
@@ -65,12 +83,12 @@ pub(crate) struct Connection {
 }
 
 impl Connection {
-    /// 业务作用：为一条 Quinn 连接创建 H3 入站适配和同源 early-stream 证据句柄。
+    /// 业务作用：为 Quinn 连接创建 H3 流适配，同时向入站处理方提供同源的早期数据标识。
     ///
     /// 参数说明：
-    /// - `conn`：是 listener 已接受的 QUIC 连接。
+    /// - `conn`：已建立的上游或下游 QUIC 连接。
     ///
-    /// 返回：返回供 `h3` 消费的适配器与供路由管线消费的追踪器。
+    /// 返回：返回协议适配器和供入站请求使用的早期数据追踪器。
     pub(crate) fn new(conn: quinn::Connection) -> (Self, EarlyStreamTracker) {
         let early = EarlyStreamTracker::default();
         let connection = Self {
@@ -96,7 +114,7 @@ where
     type RecvStream = RecvStream;
     type OpenStreams = OpenStreams;
 
-    /// 业务作用：接收一条客户端双向流，并在失去底层类型前记录真实 0-RTT 位。
+    /// 业务作用：接收对端发起的双向流，并在交给 H3 前记录 Quinn 提供的 0-RTT 标识。
     ///
     /// 参数说明：
     /// - `cx`：是异步调度上下文。
@@ -132,11 +150,11 @@ where
         Poll::Ready(Ok(RecvStream::new(recv)))
     }
 
-    /// 业务作用：复用官方 `h3-quinn` 主动开流实现，避免入站追踪改变出站协议行为。
+    /// 业务作用：为同一连接创建独立的开流游标，允许请求并行申请流。
     ///
     /// 参数说明: 无。
     ///
-    /// 返回：返回绑定同一 Quinn 连接的官方开流句柄。
+    /// 返回：返回不持有待决开流操作的句柄。
     fn opener(&self) -> Self::OpenStreams {
         OpenStreams {
             conn: self.conn.clone(),
@@ -224,6 +242,21 @@ pub(crate) struct OpenStreams {
     conn: quinn::Connection,
     opening_bi: Option<BoxStreamSync<'static, <OpenBi<'static> as Future>::Output>>,
     opening_uni: Option<BoxStreamSync<'static, <OpenUni<'static> as Future>::Output>>,
+}
+
+impl Clone for OpenStreams {
+    /// 业务作用：克隆上游发送句柄时只共享连接，避免新请求接管另一请求尚未完成的开流操作。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：绑定同一连接、可独立等待新流可用的开流句柄。
+    fn clone(&self) -> Self {
+        Self {
+            conn: self.conn.clone(),
+            opening_bi: None,
+            opening_uni: None,
+        }
+    }
 }
 
 impl<B> quic::OpenStreams<B> for OpenStreams
@@ -434,7 +467,7 @@ impl<B: Buf> quic::SendStream<B> for BidiStream<B> {
         self.send.poll_ready(cx)
     }
 
-    /// 业务作用：完成响应发送方向，保留对端继续发送请求尾部的能力。
+    /// 业务作用：结束当前发送方向，保留接收对端剩余数据及尾部字段的能力。
     ///
     /// 参数说明：
     /// - `cx`：是异步调度上下文。
@@ -444,7 +477,7 @@ impl<B: Buf> quic::SendStream<B> for BidiStream<B> {
         self.send.poll_finish(cx)
     }
 
-    /// 业务作用：以显式 H3 码重置响应发送方向。
+    /// 业务作用：以显式 H3 码重置当前流的发送方向。
     ///
     /// 参数说明：
     /// - `reset_code`：是 H3 应用错误码。
@@ -464,7 +497,7 @@ impl<B: Buf> quic::SendStream<B> for BidiStream<B> {
         self.send.send_data(data)
     }
 
-    /// 业务作用：返回响应发送方向的 QUIC 流标识。
+    /// 业务作用：返回当前发送方向的 QUIC 流标识。
     ///
     /// 参数说明: 无。
     ///
@@ -493,31 +526,21 @@ impl<B: Buf> quic::SendStreamUnframed<B> for BidiStream<B> {
 
 /// Quinn 接收半边适配。
 pub(crate) struct RecvStream {
-    stream: Option<quinn::RecvStream>,
-    read_chunk: ReadChunkFuture,
+    stream: quinn::RecvStream,
+    deferred: Option<Bytes>,
 }
 
-type ReadChunkFuture = ReusableBoxFuture<
-    'static,
-    (
-        quinn::RecvStream,
-        Result<Option<quinn::Chunk>, quinn::ReadError>,
-    ),
->;
-
 impl RecvStream {
-    /// 业务作用：创建保持 Quinn 流所有权的可取消有序读适配。
+    /// 业务作用：让接收流在等待读取期间仍可查询标识和发送取消码。
     ///
     /// 参数说明：
-    /// - `stream`：是底层接收半边。
+    /// - `stream`：由当前 H3 流独占的 Quinn 接收半流。
     ///
-    /// 返回：返回首次 poll 时才安装真实读 future 的适配器。
+    /// 返回：尚未读取任何字节的有序接收适配器。
     fn new(stream: quinn::RecvStream) -> Self {
         Self {
-            stream: Some(stream),
-            read_chunk: ReusableBoxFuture::new(async {
-                unreachable!()
-            }),
+            stream,
+            deferred: None,
         }
     }
 }
@@ -525,53 +548,53 @@ impl RecvStream {
 impl quic::RecvStream for RecvStream {
     type Buf = Bytes;
 
-    /// 业务作用：按 QUIC offset 有序读取下一段字节，保持 H3 frame 解码顺序。
+    /// 业务作用：按 QUIC 偏移量交付有序字节，优先解码期间最多暂存一个分片。
     ///
     /// 参数说明：
     /// - `cx`：是异步调度上下文。
     ///
-    /// 返回：返回下一段字节、流结束或映射后的 H3 transport 错误。
+    /// 返回：优先解码时暂缓交付新字节，流结束和传输错误立即上报。正常读取先交付暂存的分片。
     fn poll_data(
         &mut self,
         cx: &mut task::Context<'_>,
     ) -> Poll<Result<Option<Self::Buf>, StreamErrorIncoming>> {
-        if let Some(mut stream) = self.stream.take() {
-            self.read_chunk.set(async move {
-                let chunk = stream.read_chunk(usize::MAX, true).await;
-                (stream, chunk)
-            });
+        let buffered_only = DECODE_BUFFERED.try_with(|_| ()).is_ok();
+        if self.deferred.is_none() {
+            // Quinn 的有序读可取消。仅借用半流完成一次轮询，等待时仍可用原流号发出取消。
+            let read = std::pin::pin!(self.stream.read_chunk(usize::MAX, true));
+            let Some(chunk) = ready!(read.poll(cx)).map_err(convert_read_error)? else {
+                // 不能把 FIN 当成暂时无数据，解码器需要它来判断最后一帧是否完整。
+                return Poll::Ready(Ok(None));
+            };
+            self.deferred = Some(chunk.bytes);
         }
-        let (stream, chunk) = ready!(self.read_chunk.poll(cx));
-        self.stream = Some(stream);
-        Poll::Ready(Ok(chunk
-            .map_err(convert_read_error)?
-            .map(|chunk| chunk.bytes)))
+        if buffered_only {
+            // 在暂存分片送入解码器前不再取新分片，避免下游慢读时继续扩大接收窗口。
+            return Poll::Pending;
+        }
+        Poll::Ready(Ok(self.deferred.take()))
     }
 
-    /// 业务作用：停止接收对端在当前流上的后续字节。
+    /// 业务作用：取消当前接收方向并释放尚未交付的分片，等待网络数据时也向对端传递取消码。
     ///
     /// 参数说明：
     /// - `error_code`：是 H3 拒绝或取消码。
     ///
     /// 返回：无；流已终止时不再改变结果。
     fn stop_sending(&mut self, error_code: u64) {
-        if let Some(stream) = self.stream.as_mut() {
-            let _ = stream.stop(VarInt::from_u64(error_code).unwrap_or(VarInt::MAX));
-        }
+        self.deferred = None;
+        let _ = self
+            .stream
+            .stop(VarInt::from_u64(error_code).unwrap_or(VarInt::MAX));
     }
 
-    /// 业务作用：暴露 H3 状态机与 early 证据共用的稳定流标识。
+    /// 业务作用：提供 H3 状态机与早期数据记录共用的流标识，等待读取期间也能查询。
     ///
     /// 参数说明: 无。
     ///
     /// 返回：返回当前 Quinn 流的 H3 id。
     fn recv_id(&self) -> StreamId {
-        let raw: u64 = self
-            .stream
-            .as_ref()
-            .expect("receive stream is retained between polls")
-            .id()
-            .into();
+        let raw: u64 = self.stream.id().into();
         raw.try_into().expect("Quinn stream id is a valid H3 id")
     }
 }
@@ -639,7 +662,7 @@ impl<B: Buf> quic::SendStream<B> for SendStream<B> {
         Poll::Ready(Ok(()))
     }
 
-    /// 业务作用：提交 QUIC FIN，明确当前响应不再发送后续字节。
+    /// 业务作用：提交 QUIC FIN，明确当前流在该方向上不再发送后续字节。
     ///
     /// 参数说明：
     /// - `_cx`：是 trait 要求的调度上下文，Quinn 的 FIN 提交为同步操作。
@@ -656,7 +679,7 @@ impl<B: Buf> quic::SendStream<B> for SendStream<B> {
         )
     }
 
-    /// 业务作用：立即重置响应发送方向，不继续占用排队字节。
+    /// 业务作用：立即重置当前流的发送方向，不继续占用排队字节。
     ///
     /// 参数说明：
     /// - `reset_code`：是 H3 应用错误码。
@@ -686,7 +709,7 @@ impl<B: Buf> quic::SendStream<B> for SendStream<B> {
         Ok(())
     }
 
-    /// 业务作用：返回当前响应发送半边的 H3 流标识。
+    /// 业务作用：返回当前发送半流的 H3 流标识。
     ///
     /// 参数说明: 无。
     ///
