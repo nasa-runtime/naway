@@ -1124,12 +1124,12 @@ fn build_client(cfg: &KubernetesDiscoveryCfg) -> anyhow::Result<reqwest::Client>
 /// 形成尚未发布的完整候选 generation。
 ///
 /// 参数说明：
-/// - `client`：是受 CA/redirect 门保护的 API client
-/// - `cfg`：固定接管范围与 对象预算
+/// - `client`：使用指定 CA 且禁用重定向的 API 客户端。
+/// - `cfg`：固定接管范围、对象预算与状态回写策略。
 /// - `discovery`：提供 API endpoint 和认证材料。
 ///
-/// 返回：所有对象、引用、状态意图和文件材料均可安全表达时返回候选；任一全局门禁
-/// 失败则返回错误，由上层保留 last-known-good。
+/// 返回：所有对象、引用、状态意图和文件材料均可安全表达时返回候选及其监听起点；
+/// 任一全局门禁失败则返回错误，由上层保留 last-known-good。
 async fn fetch_and_compile(
     client: &reqwest::Client,
     cfg: &KubernetesRouteSourceCfg,
@@ -1413,17 +1413,17 @@ async fn fetch_and_compile(
                 &backend_traffic_policies,
             ),
         ] {
+            // Route 只在父级条件或观测代次变化时回写。继续从 LIST 的 resourceVersion
+            // 监听，才能在依赖资源不变时及时撤销已删除的路由，或切换到新的后端权重。
+            // 其余会逐轮回写状态的资源仍在重新 LIST 时同步，避免自身写入反复唤醒控制器。
             if cfg.status_updates_enabled
                 && (path.contains("gatewayclasses")
                     || path.ends_with("/gateways")
                     || path.ends_with("/listenersets")
                     || path.ends_with("/backendtlspolicies")
                     || path.ends_with("/xbackendtrafficpolicies")
-                    || path.ends_with("/inferencepools")
-                    || path.ends_with("routes"))
+                    || path.ends_with("/inferencepools"))
             {
-                // status subresource 更新也会推进 resourceVersion；避免 controller 被自己的写入
-                // 持续唤醒。Route/Gateway spec 仍由有界 poll relist 收敛，依赖资源继续实时 watch。
                 continue;
             }
             push_watch_resource(&mut watch_resources, path, value)?;
