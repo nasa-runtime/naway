@@ -337,7 +337,7 @@ fn unmask(payload: &mut [u8], mask: Option<[u8; 4]>) {
 /// - `context`：方向、帧大小与取消边界。
 /// - `budget`：整条消息剩余交付期限。
 ///
-/// 返回：所有帧完整交付才清除写入标志；中断保留半帧事实，不追加协议控制帧。
+/// 返回：每个完整帧写完后才清除写入标志；中断保留半帧事实，不追加协议控制帧。
 async fn send<W: AsyncWrite + Unpin>(
     writer: &mut W,
     body: &[u8],
@@ -345,10 +345,16 @@ async fn send<W: AsyncWrite + Unpin>(
     context: &Context<'_>,
     budget: &nabudget::RequestBudget,
 ) -> Result<(), End> {
+    const WRITE_CHUNK_BYTES: usize = 16 * 1024;
+    let frame_limit = context.policy.max_frame_bytes as usize;
+    // 内联数组会让透明隧道也为两个方向预留掩码空间。只在客户端消息通过治理后，
+    // 在消息已预留的字节预算内按最大写块分配一次，各帧复用，取消时随消息释放。
+    let mut scratch = context
+        .from_client
+        .then(|| vec![0_u8; body.len().min(frame_limit).min(WRITE_CHUNK_BYTES)]);
     let mut offset = 0;
-    let mut scratch = [0_u8; 16 * 1024];
     loop {
-        let count = (body.len() - offset).min(context.policy.max_frame_bytes as usize);
+        let count = (body.len() - offset).min(frame_limit);
         let last = offset + count == body.len();
         let mut header = [0_u8; super::MAX_HEADER_BYTES];
         header[0] = if last {
@@ -386,14 +392,15 @@ async fn send<W: AsyncWrite + Unpin>(
             header[length..length + 4].copy_from_slice(&mask);
             length += 4;
         }
+        // 在交付帧头前标记写入中，超时或撤权不能在不完整的帧内插入 Close。
         context.writing.store(true, Ordering::Release);
         let write = async {
             writer.write_all(&header[..length]).await?;
             let mut sent = 0;
             while sent < count {
-                let take = (count - sent).min(scratch.len());
+                let take = (count - sent).min(WRITE_CHUNK_BYTES);
                 let chunk = &body[offset + sent..offset + sent + take];
-                if context.from_client {
+                if let Some(scratch) = scratch.as_deref_mut() {
                     for (index, byte) in chunk.iter().enumerate() {
                         scratch[index] = byte ^ mask[(sent + index) % 4];
                     }
