@@ -253,14 +253,15 @@ impl UpstreamHttpClient {
     }
 }
 
-/// 单条 H2c 连接的活跃流和最近排空时刻。二者必须一起发布，回收方才能区分相邻的空闲期。
+/// 单条 H2c 连接的活动方向与最近排空时刻。两者必须一起发布，回收方才能区分相邻的空闲期。
 struct H2cConnectionActivity {
     usage: parking_lot::Mutex<H2cConnectionUsage>,
     changed: Notify,
 }
 
 struct H2cConnectionUsage {
-    active_streams: u64,
+    // 每条流保留一个响应占位。有独立上传任务时另计一个方向，避免响应先结束造成假空闲。
+    active_parts: u64,
     idle_since: std::time::Instant,
 }
 
@@ -273,39 +274,40 @@ impl H2cConnectionActivity {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             usage: parking_lot::Mutex::new(H2cConnectionUsage {
-                active_streams: 0,
+                active_parts: 0,
                 idle_since: std::time::Instant::now(),
             }),
             changed: Notify::new(),
         })
     }
 
-    /// 业务作用：在回收决定之前为即将发送的 H2c 流取得名额。
+    /// 业务作用：在回收决定之前一次取得 H2c 请求所需的全部方向占位。
     ///
-    /// 参数说明: 无。
+    /// 参数说明：
+    /// - `uploading`：是否需要为可能晚于响应结束的上传任务保留连接。
     ///
-    /// 返回：成功时增加活跃流数；连接已进入关闭态或计数已满时拒绝新流。
+    /// 返回：成功时登记响应和可选的上传。关闭中或没有足够计数空间时拒绝新流。
     #[inline]
-    fn try_begin(&self) -> bool {
+    fn try_begin(&self, uploading: bool) -> bool {
         let mut usage = self.usage.lock();
-        // 回收决定与新流准入互斥，已经排空并关闭的连接不能被重新使用。
-        if usage.active_streams >= H2C_ACTIVITY_CLOSING - 1 {
+        // 与分片就绪检查一致，最多增加两个占位。计数不能进入关闭标记，也不能重新打开已关闭连接。
+        if usage.active_parts >= H2C_ACTIVITY_CLOSING - 2 {
             return false;
         }
-        usage.active_streams += 1;
+        usage.active_parts += 1 + u64::from(uploading);
         true
     }
 
-    /// 业务作用：释放已登记的流，最后一个流退出时重新记录未取整的空闲起点。
+    /// 业务作用：释放一个方向的占位，所有请求和响应都结束时记录本轮空闲起点。
     ///
     /// 参数说明: 无。
     ///
-    /// 返回：活跃数减一；连接刚排空时通知等待中的回收任务。
-    fn finish_stream(&self) {
+    /// 返回：占位数减一。只有最后一个占位退出才通知空闲回收任务。
+    fn finish_part(&self) {
         let mut usage = self.usage.lock();
-        debug_assert!(usage.active_streams > 0 && usage.active_streams != H2C_ACTIVITY_CLOSING);
-        usage.active_streams -= 1;
-        if usage.active_streams == 0 {
+        debug_assert!(usage.active_parts > 0 && usage.active_parts != H2C_ACTIVITY_CLOSING);
+        usage.active_parts -= 1;
+        if usage.active_parts == 0 {
             // 排空与本次排空时刻一起发布，回收方不能把上一段空闲时间算入新一段。
             usage.idle_since = std::time::Instant::now();
             drop(usage);
@@ -314,7 +316,7 @@ impl H2cConnectionActivity {
     }
 }
 
-/// direct h2c stream 的 RAII 活跃计数；TTFB future 取消、body 错误和正常 EOF 共用此释放路径。
+/// direct h2c 的响应方向占位。TTFB 取消、响应错误和正常 EOF 共用此释放路径。
 ///
 /// guard 直接接管本次 ArcSwap `load_full` 得到的 connection Arc，而不是另 clone 一次内部
 /// activity Arc。响应 body 本来就必须让该 generation 存活到 EOF；移动现有 Arc 可让每个 RPC
@@ -324,13 +326,17 @@ struct H2cActiveStreamGuard {
 }
 
 impl H2cActiveStreamGuard {
-    /// 业务作用：幂等结束当前活动流占位，在最后一条流退出时通知空闲管理器。
+    /// 业务作用：幂等释放响应方向的活动占位，保留仍在发送正文的上传方向。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：首次调用归还响应占位，重复调用不改变连接状态。
     #[inline]
     fn finish(&mut self) {
         let Some(connection) = self.connection.take() else {
             return;
         };
-        connection.activity.finish_stream();
+        connection.activity.finish_part();
     }
 }
 
@@ -451,7 +457,63 @@ impl Body for UpstreamResponseBody {
     }
 }
 
-type DirectH2cSender = hyper::client::conn::http2::SendRequest<BoxBody>;
+/// 上传由 Hyper 独立驱动，可能在响应 EOF 后继续等待数据或流控窗口。
+/// 只持有空闲状态，避免发送队列中的请求反向持有自身的发送端。
+struct DirectH2cRequestBody {
+    inner: BoxBody,
+    upload: Option<Arc<H2cConnectionActivity>>,
+}
+
+impl Drop for DirectH2cRequestBody {
+    /// 业务作用：在传输层结束或取消上传时归还请求方向占位。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：有上传占位时恰好归还一次，未携带正文的请求不影响计数。
+    fn drop(&mut self) {
+        if let Some(activity) = &self.upload {
+            activity.finish_part();
+        }
+    }
+}
+
+impl Body for DirectH2cRequestBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    /// 业务作用：按上游流控窗口推进原始请求体，保留数据帧与尾帧的交付顺序。
+    ///
+    /// 参数说明：
+    /// - `cx`：上传任务的唤醒上下文。
+    ///
+    /// 返回：原样传递下一帧、等待、错误或结束状态，由上传任务统一释放占位。
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    /// 业务作用：让 HTTP/2 按原正文状态确定是否可直接结束请求。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：原正文确认没有后续数据与尾帧时为真。
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    /// 业务作用：保留原请求体的长度约束，供上游选择报文编码。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：原正文声明的剩余长度范围。
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+type DirectH2cSender = hyper::client::conn::http2::SendRequest<DirectH2cRequestBody>;
 
 /// direct h2c 每请求上传 task 的轻量 executor。
 ///
@@ -535,7 +597,7 @@ impl DirectH2cState {
     fn is_ready(&self) -> bool {
         self.current.load().as_ref().is_some_and(|current| {
             !current.sender.is_closed()
-                && current.activity.usage.lock().active_streams < H2C_ACTIVITY_CLOSING - 1
+                && current.activity.usage.lock().active_parts < H2C_ACTIVITY_CLOSING - 2
         })
     }
 
@@ -561,7 +623,7 @@ impl DirectH2cState {
             .initial_stream_window_size(Some(self.policy.h2_initial_stream_window_bytes))
             .initial_connection_window_size(Some(self.policy.h2_initial_connection_window_bytes));
         let (sender, connection) = builder
-            .handshake::<_, BoxBody>(io)
+            .handshake::<_, DirectH2cRequestBody>(io)
             .await
             .map_err(|error| Box::new(error) as BoxError)?;
         let activity = H2cConnectionActivity::new();
@@ -599,14 +661,14 @@ async fn wait_for_h2c_idle(activity: Arc<H2cConnectionActivity>, idle_timeout_ms
         let changed = activity.changed.notified();
         let remaining = {
             let mut usage = activity.usage.lock();
-            match usage.active_streams {
+            match usage.active_parts {
                 H2C_ACTIVITY_CLOSING => return,
                 0 => {
                     // 只比较连续空闲的完整时长。分别将排空和复验时刻截为毫秒会提前回收。
                     let elapsed = usage.idle_since.elapsed();
                     // 新流准入与关闭决定共用临界区，旧定时器不能撤销已重新活跃的连接。
                     if elapsed >= timeout {
-                        usage.active_streams = H2C_ACTIVITY_CLOSING;
+                        usage.active_parts = H2C_ACTIVITY_CLOSING;
                         return;
                     }
                     Some(timeout - elapsed)
@@ -638,15 +700,17 @@ impl UpstreamH2cClient {
     /// 参数说明：
     /// - `request`：已确定上游身份的请求头与流式正文，只能交付一次。
     ///
-    /// 返回：收到响应头即结束分片采样，正文接管连接占位。建连、发送失败或取消时释放所持占位。
+    /// 返回：收到响应头即结束分片采样，上传和响应分别持有占位至完成或取消。建连或发送失败不重放请求。
     async fn request(
         &self,
         request: Request<BoxBody>,
     ) -> Result<Response<UpstreamResponseBody>, BoxError> {
+        // 在发送前登记上传。收到完整响应并不代表上游已经读完请求，两个方向可以独立结束。
+        let uploading = self.state.policy.idle_timeout_ms != 0 && !request.body().is_end_stream();
         let connection = loop {
             if let Some(current) = self.state.current.load_full() {
                 // GOAWAY、断连和空闲回收都可能与选片并发。只有原子取得活动占位才能复用。
-                if !current.sender.is_closed() && current.activity.try_begin() {
+                if !current.sender.is_closed() && current.activity.try_begin(uploading) {
                     break current;
                 }
             }
@@ -654,6 +718,11 @@ impl UpstreamH2cClient {
             Box::pin(self.state.connect(request.uri().clone())).await?;
         };
         let mut sender = connection.sender.clone();
+        // 从准入到交付两个占位之间不挂起。发送失败或取消时，两个方向各自通过析构归还。
+        let request = request.map(|inner| DirectH2cRequestBody {
+            inner,
+            upload: uploading.then(|| connection.activity.clone()),
+        });
         let active = H2cActiveStreamGuard {
             connection: Some(connection),
         };
