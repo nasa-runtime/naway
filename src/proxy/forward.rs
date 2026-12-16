@@ -261,11 +261,11 @@ struct H2cConnectionActivity {
 
 struct H2cConnectionUsage {
     active_streams: u64,
-    idle_since_ms: u64,
+    idle_since: std::time::Instant,
 }
 
 impl H2cConnectionActivity {
-    /// 业务作用：从握手完成时开始观察这条连接的首次空闲期。
+    /// 业务作用：用单调时钟从握手完成时开始观察本连接的首次空闲期。
     ///
     /// 参数说明: 无。
     ///
@@ -274,7 +274,7 @@ impl H2cConnectionActivity {
         Arc::new(Self {
             usage: parking_lot::Mutex::new(H2cConnectionUsage {
                 active_streams: 0,
-                idle_since_ms: pool_clock_millis(),
+                idle_since: std::time::Instant::now(),
             }),
             changed: Notify::new(),
         })
@@ -296,7 +296,7 @@ impl H2cConnectionActivity {
         true
     }
 
-    /// 业务作用：释放已登记的流，最后一个流退出时为下一次空闲回收确定起点。
+    /// 业务作用：释放已登记的流，最后一个流退出时重新记录未取整的空闲起点。
     ///
     /// 参数说明: 无。
     ///
@@ -307,7 +307,7 @@ impl H2cConnectionActivity {
         usage.active_streams -= 1;
         if usage.active_streams == 0 {
             // 排空与本次排空时刻一起发布，回收方不能把上一段空闲时间算入新一段。
-            usage.idle_since_ms = pool_clock_millis();
+            usage.idle_since = std::time::Instant::now();
             drop(usage);
             self.changed.notify_one();
         }
@@ -594,6 +594,7 @@ impl DirectH2cState {
 ///
 /// 返回：确认当前空闲期已到期并停止接纳新流，或观察到该连接已经关闭。
 async fn wait_for_h2c_idle(activity: Arc<H2cConnectionActivity>, idle_timeout_ms: u64) {
+    let timeout = Duration::from_millis(idle_timeout_ms);
     loop {
         let changed = activity.changed.notified();
         let remaining = {
@@ -601,13 +602,14 @@ async fn wait_for_h2c_idle(activity: Arc<H2cConnectionActivity>, idle_timeout_ms
             match usage.active_streams {
                 H2C_ACTIVITY_CLOSING => return,
                 0 => {
-                    let elapsed = pool_clock_millis().saturating_sub(usage.idle_since_ms);
-                    if elapsed >= idle_timeout_ms {
-                        // 复验空闲时刻和撤销准入在同一临界区，期间无法插入一次完整的新流。
+                    // 只比较连续空闲的完整时长。分别将排空和复验时刻截为毫秒会提前回收。
+                    let elapsed = usage.idle_since.elapsed();
+                    // 新流准入与关闭决定共用临界区，旧定时器不能撤销已重新活跃的连接。
+                    if elapsed >= timeout {
                         usage.active_streams = H2C_ACTIVITY_CLOSING;
                         return;
                     }
-                    Some(Duration::from_millis(idle_timeout_ms - elapsed))
+                    Some(timeout - elapsed)
                 }
                 _ => None,
             }
