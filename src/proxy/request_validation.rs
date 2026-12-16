@@ -1175,19 +1175,50 @@ pub(crate) fn buffered_body(collected: CollectedBody) -> BoxBody {
     .boxed()
 }
 
-/// 业务作用：有界聚合 body，并对常见单 frame body 保持零拷贝。
+/// 业务作用：为必须检查完整实体的过滤器有界聚合正文，并保留尾帧和单帧字节的共享存储。
+///
+/// 参数说明：
+/// - `body`：等待校验或转换的实体流。
+/// - `max_body_bytes`：允许校验的完整 DATA 字节上限。
+///
+/// 返回：成功时返回完整实体和尾帧，任何超限或读取失败都不能把部分内容送入校验。
 pub(crate) async fn collect_bounded(
-    body: ForwardBody,
+    mut body: ForwardBody,
     max_body_bytes: u64,
 ) -> std::result::Result<CollectedBody, CollectError> {
-    let mut body = body;
+    let (collected, overflow) = collect_prefix(&mut body, max_body_bytes)
+        .await
+        .map_err(|_| CollectError::Read)?;
+    // 校验依赖完整输入，不能像镜像一样跳过超出预算的部分。
+    if overflow.is_some() {
+        return Err(CollectError::TooLarge);
+    }
+    Ok(collected)
+}
+
+/// 业务作用：按整帧读取有界正文，允许镜像在预算不足时把已读前缀和越界帧交还主流。
+///
+/// 参数说明：
+/// - `body`：借用的实体流，达到上限后不预读越界帧之后的内容。
+/// - `max_body_bytes`：最多允许聚合的 DATA 字节数，同时受本机可寻址长度限制。
+///
+/// 返回：完整读完时第二项为空。超限时第二项为未并入前缀的整帧，源错误保留原始类型。
+pub(super) async fn collect_prefix<B>(
+    body: &mut B,
+    max_body_bytes: u64,
+) -> std::result::Result<(CollectedBody, Option<Bytes>), BoxError>
+where
+    B: hyper::body::Body<Data = Bytes, Error = BoxError> + Unpin,
+{
+    // 单个连续缓冲区仍受本机分配大小约束，流式上传的计费宽度不随之缩窄。
+    let limit = max_body_bytes.min(isize::MAX as u64) as usize;
+    let mut overflow = None;
     let mut first: Option<Bytes> = None;
     let mut merged: Option<BytesMut> = None;
     let mut trailers: Option<HeaderMap> = None;
-    let mut length = 0_u64;
+    let mut length = 0_usize;
     while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|_| CollectError::Read)?;
-        let frame = match frame.into_data() {
+        let data = match frame?.into_data() {
             Ok(data) => data,
             Err(frame) => {
                 if let Ok(next) = frame.into_trailers() {
@@ -1202,14 +1233,12 @@ pub(crate) async fn collect_bounded(
                 continue;
             }
         };
-        let data = frame;
-        let frame_len = u64::try_from(data.len()).map_err(|_| CollectError::TooLarge)?;
-        length = length
-            .checked_add(frame_len)
-            .ok_or(CollectError::TooLarge)?;
-        if length > max_body_bytes {
-            return Err(CollectError::TooLarge);
+        // 先比较剩余额度，避免累计加法溢出或把超过镜像预算的大帧复制进缓冲区。
+        if data.len() > limit - length {
+            overflow = Some(data);
+            break;
         }
+        length += data.len();
         if data.is_empty() {
             continue;
         }
@@ -1217,8 +1246,7 @@ pub(crate) async fn collect_bounded(
             (slot @ None, None) => *slot = Some(data),
             (first, slot @ None) => {
                 let prior = first.take().expect("first body frame exists");
-                let capacity = usize::try_from(length).map_err(|_| CollectError::TooLarge)?;
-                let mut buffer = BytesMut::with_capacity(capacity);
+                let mut buffer = BytesMut::with_capacity(length);
                 buffer.extend_from_slice(prior.as_ref());
                 buffer.extend_from_slice(data.as_ref());
                 *slot = Some(buffer);
@@ -1230,8 +1258,11 @@ pub(crate) async fn collect_bounded(
         Some(buffer) => buffer.freeze(),
         None => first.unwrap_or_default(),
     };
-    Ok(CollectedBody {
-        bytes,
-        trailers,
-    })
+    Ok((
+        CollectedBody {
+            bytes,
+            trailers,
+        },
+        overflow,
+    ))
 }

@@ -484,6 +484,7 @@ fn build_catalog(
                     format!("Method={}", method.to_ascii_uppercase()),
                 ],
                 filters: cfg.filters.clone(),
+                kubernetes_generated: false,
                 resolved_snippets: Vec::new(),
                 #[cfg(feature = "config-providers")]
                 provider_deadline: None,

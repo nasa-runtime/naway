@@ -318,8 +318,10 @@ pub struct Route {
     pub gateway_redirect: Option<GatewayRedirectPolicy>,
     /// 本地静态文件/SPA 后端。存在时不走上游代理。
     pub static_serve: Option<StaticServe>,
-    /// `mirror` 流量镜像规则。当前基础版只镜像 head/空 body,不阻塞主链路。
+    /// 每个目标独立采样并核对正文上限，默认仅镜像请求头。
     pub mirrors: Vec<MirrorPolicy>,
+    /// Kubernetes RequestMirror 在没有长度声明时也允许有界收集，普通镜像保留流式透传。
+    pub(crate) mirror_without_length: bool,
     /// 当前快照的变量计划,供 route 级模板渲染。
     pub variables: Arc<VariablePlan>,
     /// SSE/gRPC 响应 idle 覆盖；None 继承 proxy 全局值。
@@ -2236,6 +2238,7 @@ impl Router {
                     gateway_redirect,
                     static_serve,
                     mirrors,
+                    mirror_without_length: c.kubernetes_generated,
                     variables: variables.clone(),
                     long_stream_idle_timeout_ms: c.long_stream_idle_timeout_ms,
                     request_timeout_ms: c.request_timeout_ms,

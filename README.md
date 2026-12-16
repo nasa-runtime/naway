@@ -2312,6 +2312,21 @@ Prometheus、OTLP 和管理读面使用同一份样本。
 旧路由的过期额度和带宽状态可被同工作区其它状态使用者回收；在途请求借用的账本、
 仍有窗口效力的消费和未到期带宽债务不会因为热更或容量压力被清空。
 
+### 请求镜像与上传限额
+
+普通路由可用 `mirror uri=lb://shadow sample=0.1 body=on max_body_bytes=64k` 向已声明的
+`shadow` 服务发送采样副本。默认只镜像请求头。开启正文镜像后，普通路由只收集已声明
+`Content-Length` 且不超过镜像预算的正文，遇到分块或无长度上传直接跳过正文镜像。
+Kubernetes Gateway API 的 `RequestMirror` 也支持未声明长度的请求，单个镜像最多接收
+1 MiB。各目标独立采样，网关不等待镜像响应。
+
+超过镜像预算时，主请求继续转发，已经读到的内容按原顺序回到主流，尾帧仍交给主后端。
+入口的 `limits.max_body_bytes` 单独约束实际上传，零表示不限。流式转发时，上游可能已收到
+额度以内的前缀。网关截断超出额度的整帧，响应头尚未提交时返回 413，已提交后只能中止上传。
+仅当没有需要重放的实体时才可进入空体重试，声明 `Idempotency-Key` 不会丢弃正在上传的内容。
+可通过 `gw_mirror_requests_total`、`gw_mirror_skipped_total`、`gw_mirror_errors_total`
+观察发送、跳过与失败次数。
+
 ### HTTP 请求解压
 
 普通公开 HTTP 转发路由可显式解码客户端的单层 gzip（包括 `x-gzip`）或 Brotli 实体：

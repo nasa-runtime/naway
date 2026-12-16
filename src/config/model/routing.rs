@@ -126,6 +126,9 @@ pub struct RouteCfg {
     /// route filter DSL 列表。
     #[serde(default)]
     pub filters: Vec<String>,
+    /// 仅从控制器物化文档加载时设置，普通路由不得靠同名配置启用无长度 RequestMirror。
+    #[serde(skip)]
+    pub(crate) kubernetes_generated: bool,
     /// 展开前的直接策略引用供权限图复验；不能由远端或手写文档伪造。
     #[serde(skip)]
     pub(crate) resolved_snippets: Vec<String>,

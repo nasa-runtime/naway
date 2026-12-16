@@ -306,6 +306,8 @@ fn validate_route(route: &RouteCfg) -> Result<()> {
         serve,
         predicates: _,
         filters,
+        // 来源只影响 RequestMirror 的正文采集。下方的过滤器门禁已排除所有镜像。
+        kubernetes_generated: _,
         resolved_snippets,
         #[cfg(feature = "config-providers")]
         provider_deadline,

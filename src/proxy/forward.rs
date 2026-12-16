@@ -1995,7 +1995,8 @@ impl super::GatewayProxy {
         }
 
         let mirror_body = if !ctx.route.mirrors.is_empty() && ctx.downstream_upgrade.is_none() {
-            self.prepare_mirror_body(&mut ctx).await?
+            // 按需保留聚合与重放状态，普通转发的挂起请求不承担镜像缓冲和计时器的空间。
+            Box::pin(self.prepare_mirror_body(&mut ctx)).await?
         } else {
             None
         };
@@ -4183,12 +4184,13 @@ impl super::GatewayProxy {
         Ok(())
     }
 
-    /// 业务作用：为显式开启 body 的 mirror 准备可复用请求体，同时保持主请求获得相同字节。
+    /// 业务作用：按路由来源与采样策略准备小正文镜像，主请求始终保留可消费的实体流。
     ///
     /// 参数说明：
-    /// - `ctx`：是当前主请求转发上下文，函数会把原始 body 替换成可复用 `Bytes` body。
+    /// - `ctx`：当前请求、路由、入口预算与已执行过滤器后的实体流。
     ///
-    /// 返回：没有镜像策略命中时返回 `None`；命中时返回受上限约束的完整 body，超限或读取失败则拒绝主请求。
+    /// 返回：未命中、普通路由未声明长度或仅超出镜像预算时跳过正文镜像。
+    /// 入口限额和读取错误仍作用于主请求，成功时各目标按自身预算共享完整正文。
     async fn prepare_mirror_body(
         &self,
         ctx: &mut ForwardRequest<'_>,
@@ -4203,24 +4205,24 @@ impl super::GatewayProxy {
         else {
             return Ok(None);
         };
-        if let Some(content_length) = request_content_length(&ctx.parts) {
-            if content_length > max_body_bytes {
+        match request_content_length(&ctx.parts) {
+            // 已知没有镜像可以接受时不读取正文，主请求仍由转发路径独立限长。
+            Some(length) if length > max_body_bytes => {
                 return Ok(None);
             }
+            // 普通镜像不能为 chunked 或无长度上传阻塞主流。RequestMirror 允许有界收集。
+            None if !ctx.route.mirror_without_length => {
+                return Ok(None);
+            }
+            _ => {}
         }
-        // 缺少 Content-Length 既可能是空 GET，也可能是 chunked/HTTP2 流；都必须实际读取，
-        // 否则标准 RequestMirror 会静默漏掉无长度请求，破坏镜像比例与审计完整性。
-        // 镜像先于主请求发送。未声明长度的正文必须在分发前同时满足入口和镜像预算。
-        let ingress_limit = ctx.proxy.limits.max_body_bytes;
-        let limit = if ingress_limit == 0 {
-            max_body_bytes
-        } else {
-            max_body_bytes.min(ingress_limit)
-        };
-        let body = std::mem::replace(&mut ctx.body, empty_body());
-        let bytes = collect_forward_body(body, limit).await?;
-        ctx.body = full_body(bytes.clone());
-        Ok(Some(bytes))
+        collect_forward_body(
+            &mut ctx.body,
+            max_body_bytes,
+            ctx.proxy.limits.max_body_bytes,
+            ctx.proxy.timeouts.stream_idle_timeout_ms,
+        )
+        .await
     }
 
     /// 业务作用：基于可信 route 和当前请求构造单个镜像上游请求，并复用正常代理的安全头处理。
@@ -5514,27 +5516,54 @@ fn limited_forward_body(
     }
 }
 
-/// 业务作用：在显式开启镜像正文时按字节预算收集可复用的小请求体。
+/// 业务作用：为采样命中的镜像有界读取正文，超出镜像预算时按原顺序恢复主请求。
 ///
 /// 参数说明：
-/// - `body`：待收集的当前请求体。
-/// - `max_body_bytes`：镜像允许收集的字节上限。
+/// - `body`：当前主请求的实体流，成功后替换为可从头读取的正文和尾帧。
+/// - `mirror_limit`：命中采样的目标中最大的镜像预算。
+/// - `ingress_limit`：入口允许的最大上传字节数，零表示不限。
+/// - `idle_timeout_ms`：采集期间的帧间空闲时限，零表示关闭。
 ///
-/// 返回：收集成功时交付完整正文，超出上限或读取失败时交付转发错误。
+/// 返回：完整收集则共享正文，仅超镜像预算时返回空。入口超限或读流失败时停止分发。
 async fn collect_forward_body(
-    body: ForwardBody,
-    max_body_bytes: u64,
-) -> Result<Bytes, ForwardError> {
-    let (limited, exceeded) = LimitedBoxBody::new(body, max_body_bytes);
-    let collected = limited.collect().await.map_err(|error| {
-        // 收集发生在回源之前，限额拒绝不能给调用方伪造后端故障。
-        if exceeded.load(Ordering::Acquire) {
-            ForwardError::RequestBodyTooLarge
-        } else {
-            map_client_error("mirror body collect", error)
+    body: &mut ForwardBody,
+    mirror_limit: u64,
+    ingress_limit: u64,
+    idle_timeout_ms: u64,
+) -> Result<Option<Bytes>, ForwardError> {
+    use super::request_validation::{buffered_body, collect_prefix};
+    use futures::StreamExt;
+    use http_body_util::{BodyStream, StreamBody};
+
+    let limit = if ingress_limit == 0 {
+        mirror_limit
+    } else {
+        mirror_limit.min(ingress_limit)
+    };
+    let (collected, overflow) = {
+        // 只在读取前缀时借用原流，交还转发层后由主上传继续管理空闲时限。
+        let mut source = IdleTimeoutBody::new(&mut *body, idle_timeout_ms);
+        collect_prefix(&mut source, limit)
+            .await
+            .map_err(|error| map_client_error("mirror body collect", error))?
+    };
+    if let Some(data) = overflow {
+        // 一帧可能同时越过两种预算。入口拒绝必须先于镜像发送和主请求回源。
+        if ingress_limit != 0 && data.len() as u64 > ingress_limit - collected.bytes.len() as u64 {
+            return Err(ForwardError::RequestBodyTooLarge);
         }
-    })?;
-    Ok(collected.to_bytes())
+        // 只有镜像无法容纳时停止收集，拼回前缀、触线整帧与未读流。主上传从头按实际字节计费。
+        let rest = std::mem::replace(body, empty_body());
+        let prefix = BodyStream::new(buffered_body(collected));
+        let boundary = futures::stream::iter([Ok(Frame::data(data))]);
+        *body = BodyExt::boxed(StreamBody::new(
+            prefix.chain(boundary).chain(BodyStream::new(rest)),
+        ));
+        return Ok(None);
+    }
+    let bytes = collected.bytes.clone();
+    *body = buffered_body(collected);
+    Ok(Some(bytes))
 }
 
 /// 已擦除请求体的零拷贝字节限界层。
@@ -5642,11 +5671,13 @@ impl Body for LimitedBoxBody {
     }
 }
 
-/// 业务作用：为任意流式 body 包上帧间空闲超时。
+/// 业务作用：为流式正文绑定可选的帧间空闲时限并交给协议发送层。
 ///
 /// 参数说明：
 /// - `body`: 待包装 body。
 /// - `timeout_ms`: 空闲超时毫秒,0 表示关闭。
+///
+/// 返回：零时限时只统一错误类型，启用时仅在实际等待帧的期间计时。
 fn idle_timeout_body<B>(body: B, timeout_ms: u64) -> BoxBody
 where
     B: Body<Data = Bytes> + Send + Sync + Unpin + 'static,
@@ -5655,18 +5686,7 @@ where
     if timeout_ms == 0 {
         return body.map_err(Into::into).boxed();
     }
-    let timeout = Duration::from_millis(timeout_ms);
-    IdleTimeoutBody {
-        // BoxBody 已经固定住其动态 body，外层无需再 `Pin<Box<BoxBody>>`。
-        inner: body,
-        timeout,
-        deadline: None,
-        // 短 body 可能在已有 socket buffer 中连续返回 data+EOF；首次 Pending 才读单调
-        // 时钟并进入 Tokio timer wheel，避免每个 unary 请求创建/清理 Sleep 或逐帧查时钟。
-        sleep: None,
-        done: false,
-    }
-    .boxed()
+    IdleTimeoutBody::new(body, timeout_ms).boxed()
 }
 
 /// 业务作用：把最终上游和尝试次数写入响应扩展,供 access log/指标读取。
@@ -7831,6 +7851,25 @@ struct IdleTimeoutBody<B> {
     sleep: Option<Pin<Box<Sleep>>>,
     /// 已转发 EOF/错误或已合成超时错误；Body 终止后不得再次产生帧。
     done: bool,
+}
+
+impl<B> IdleTimeoutBody<B> {
+    /// 业务作用：让前缀采集和完整转发共享相同的帧间空闲计时规则。
+    ///
+    /// 参数说明：
+    /// - `inner`：当前阶段借用或持有的正文。
+    /// - `timeout_ms`：连续等待帧的最长毫秒数，零表示关闭。
+    ///
+    /// 返回：未开始计时的正文，仅在实际等待数据时分配定时器。
+    fn new(inner: B, timeout_ms: u64) -> Self {
+        Self {
+            inner,
+            timeout: Duration::from_millis(timeout_ms),
+            deadline: None,
+            sleep: None,
+            done: false,
+        }
+    }
 }
 
 impl<B> Body for IdleTimeoutBody<B>

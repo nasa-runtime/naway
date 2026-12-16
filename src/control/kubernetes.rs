@@ -400,10 +400,7 @@ pub(crate) fn apply_generated_routes(
 
     let mut routes = Vec::with_capacity(document.routes.len());
     for value in document.routes {
-        routes.push(
-            serde_json::from_value::<RouteCfg>(value)
-                .context("decode generated Kubernetes route")?,
-        );
+        routes.push(decode_generated_route(value).context("decode generated Kubernetes route")?);
     }
     for (name, value) in document.services {
         let service = serde_json::from_value::<StaticServiceCfg>(value)
@@ -445,7 +442,7 @@ pub(crate) fn apply_generated_routes(
                 .routes
                 .into_iter()
                 .map(|value| {
-                    serde_json::from_value::<RouteCfg>(value)
+                    decode_generated_route(value)
                         .context("decode generated Kubernetes listener route")
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
@@ -555,6 +552,19 @@ pub(crate) fn apply_generated_routes(
         source_fingerprint: document.source_fingerprint,
         generation: document.generation,
     }))
+}
+
+/// 业务作用：在合并物化路由时保留其来源，使同一监听器上的普通镜像与 RequestMirror 各用自身规则。
+///
+/// 参数说明：
+/// - `value`：已核对来源配置和代次摘要的物化文档中的单条 HTTP 路由。
+///
+/// 返回：解码成功时标明 Kubernetes 来源。声明不合法时拒绝整份候选。
+fn decode_generated_route(value: Value) -> serde_json::Result<RouteCfg> {
+    let mut route = serde_json::from_value::<RouteCfg>(value)?;
+    // 来源取决于文档加载路径，不能通过路由名称、请求头或外部字段推测。
+    route.kubernetes_generated = true;
+    Ok(route)
 }
 
 /// 业务作用：复验物化的独立 HTTP/HTTPS proxy 没有越过 controller 地址、路由预算
