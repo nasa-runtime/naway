@@ -1617,7 +1617,10 @@ consumer Route 引用其精确 parent 后端
 `gateway.networking.x-k8s.io/v1alpha1` 的 `XBackendTrafficPolicy` 支持 Service/ServiceImport
 `targetRefs`、确定性冲突裁决、逐目标 status、RetryConstraint 和 SessionPersistence。重试百分比、
 窗口及 `minRetryRate` 编译到原生共享 retry budget；Cookie/Header 会话支持 absolute/idle timeout，
-Permanent cookie 的 `Max-Age` 随剩余绝对期限递减。HTTPRoute/GRPCRoute rule 级
+Permanent cookie 的 `Max-Age` 按剩余绝对期限向上取整到秒。网关按实际时间差校验令牌，
+任一期限一到即回落常规选址。限时令牌保留亚秒时间，兼容读取整秒令牌。仅能读取整秒令牌的
+节点收到带小数部分的令牌时会重新选址，要求持续亲和的服务应统一各节点的时间精度能力并同步时钟。
+无期限令牌仍只包含实例哈希。HTTPRoute/GRPCRoute rule 级
 `sessionPersistence` 覆盖后端策略并生成隔离逻辑服务；为避免把多后端粘滞近似成普通权重散列，
 带多个 backendRefs 的 inline session policy 会在构建期明确拒绝。
 

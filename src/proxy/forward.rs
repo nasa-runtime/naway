@@ -1295,8 +1295,8 @@ pub(super) struct UpstreamTrace {
     /// 命中实例所属的逻辑服务名;直连 `http(s)://` 上游为 None(无 LB 也就无会话保持)。
     /// 响应期据此定位服务级会话保持策略,避免为找策略再解析一次上游目标。
     pub service: Option<Arc<str>>,
-    /// 请求带入且已通过当前服务期限门禁的会话令牌；响应期据此保留首次建立时间。
-    pub affinity: Option<crate::upstream::SessionAffinityToken>,
+    /// 通过期限门禁的实例及精确建立时刻，避免响应续期使用已取整的选址提示。
+    pub affinity: Option<crate::upstream::AffinityStart>,
 }
 
 /// ext_authz 外部鉴权决策。
@@ -1725,7 +1725,7 @@ impl super::GatewayProxy {
         }
         // 一致性哈希键与会话亲和令牌在重试链开始前算一次:多次 attempt 必须共用同一键,
         // 否则换实例重试会把一致性哈希退化成随机选择,也会让会话在重试后漂移。
-        let lb_hints = self.lb_select_hints(
+        let (lb_hints, affinity) = self.lb_select_hints(
             ctx.snap,
             upstream_target.as_ref(),
             &ctx.parts,
@@ -2234,7 +2234,7 @@ impl super::GatewayProxy {
                             attempt_upstream.clone(),
                             attempt_count,
                             lb_service.map(Arc::from),
-                            lb_hints.affinity,
+                            affinity,
                         );
                         if should_retry && attempt_count < max_attempts {
                             self.metrics.inc_upstream_retry_status();
@@ -2379,7 +2379,7 @@ impl super::GatewayProxy {
                     attempt_upstream,
                     1,
                     lb_service.map(Arc::from),
-                    lb_hints.affinity,
+                    affinity,
                 ))
             }
             Err(e) => {
@@ -5341,13 +5341,15 @@ where
 /// - `final_upstream`: 最终命中的上游实例 URI。
 /// - `attempts`: 本次请求的上游尝试次数。
 /// - `service`：最终选址对应的可选逻辑服务名。
-/// - `affinity`：当前请求确认的可选会话亲和结果。
+/// - `affinity`：本次请求通过校验的原实例和首次绑定时间。
+///
+/// 返回：带有最终选址和续期依据的响应，正文保持不变。
 fn annotate_upstream_trace(
     mut resp: Response<BoxBody>,
     final_upstream: Arc<str>,
     attempts: usize,
     service: Option<Arc<str>>,
-    affinity: Option<crate::upstream::SessionAffinityToken>,
+    affinity: Option<crate::upstream::AffinityStart>,
 ) -> Response<BoxBody> {
     resp.extensions_mut().insert(UpstreamTrace {
         final_upstream,
@@ -5360,7 +5362,7 @@ fn annotate_upstream_trace(
 
 /// 业务作用：在响应上下发会话亲和载体,使同一会话的后续请求稳定回到同一实例。
 ///
-/// 令牌由实例 URI 派生(见 [`SessionAffinityPolicy::token_for`]),**不携带任何地址信息**,
+/// 令牌由实例 URI 派生，**不携带任何地址信息**，
 /// 因此下发给客户端不泄漏内网拓扑。仅当服务确实配置了会话保持时才写,避免给所有响应
 /// 附加无意义的 `Set-Cookie`。
 ///
@@ -5382,12 +5384,11 @@ pub(super) fn apply_session_affinity(
     let Some(policy) = snap.upstreams.session_affinity(service) else {
         return;
     };
-    let now_seconds = SystemTime::now()
+    // 令牌和持久 Cookie 必须共用同一时刻，不能在序列化前分别截断到整秒。
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let (token, token_state) =
-        policy.token_for(trace.final_upstream.as_ref(), trace.affinity, now_seconds);
+        .unwrap_or_default();
+    let (token, start) = policy.token_for_at(trace.final_upstream.as_ref(), trace.affinity, now);
     match &policy.mode {
         SessionAffinityMode::Cookie {
             name,
@@ -5410,7 +5411,7 @@ pub(super) fn apply_session_affinity(
             }
             // Gateway API 持久 cookie 的剩余期限必须随绝对期限递减；原生 ttl 配置保留
             // 既有滚动 Max-Age 语义，两者不能相互覆盖。
-            if let Some(max_age) = policy.permanent_cookie_max_age(token_state, now_seconds) {
+            if let Some(max_age) = policy.permanent_cookie_max_age_at(start, now) {
                 value.push_str("; Max-Age=");
                 value.push_str(&max_age.to_string());
             } else if *ttl_seconds > 0 {
@@ -6220,7 +6221,7 @@ impl super::GatewayProxy {
     /// - `request_id`：变量求值使用的本次请求标识。
     /// - `downstream_proto`：变量求值使用的可信入口协议。
     ///
-    /// 返回：本次请求的哈希键与亲和令牌;来源缺失时对应字段为 `None`。
+    /// 返回：重试链共享的选址提示及响应续期依据，缺失或过期时不保留原绑定。
     #[allow(clippy::too_many_arguments)]
     fn lb_select_hints(
         &self,
@@ -6232,11 +6233,14 @@ impl super::GatewayProxy {
         route_id: &str,
         request_id: &str,
         downstream_proto: &'static str,
-    ) -> crate::upstream::LbSelectHints {
+    ) -> (
+        crate::upstream::LbSelectHints,
+        Option<crate::upstream::AffinityStart>,
+    ) {
         use crate::upstream::{LbHashSource, SessionAffinityMode};
         let mut hints = crate::upstream::LbSelectHints::default();
         let Some(service) = upstream_target.strip_prefix("lb://") else {
-            return hints;
+            return (hints, None);
         };
         if let Some(source) = snap.upstreams.hash_source(service) {
             let owned;
@@ -6287,13 +6291,16 @@ impl super::GatewayProxy {
                     .get(name.as_ref())
                     .and_then(|value| value.to_str().ok()),
             };
-            let now_seconds = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            hints.affinity = raw.and_then(|raw| policy.parse_token(raw, now_seconds));
+            // 只为实际携带令牌的请求读时钟。无效或过期的绑定不得影响选址及后续续期。
+            if let Some((token, start)) = raw.and_then(|raw| {
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+                policy.parse_token_at(raw, now)
+            }) {
+                hints.affinity = Some(token);
+                return (hints, Some(start));
+            }
         }
-        hints
+        (hints, None)
     }
 
     /// 业务作用：解析直连或 `lb://service` 上游、执行健康/LB 选择，并同时占用 least_conn 与过载预算。

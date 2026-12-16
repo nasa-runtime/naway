@@ -925,7 +925,10 @@ WebSocket 期限分别配置。旧代连接池缓存淘汰不终止已持有该�
 以及持久 Cookie、Path、Domain、SameSite、Secure 和 HttpOnly。整段缺省关闭，声明
 `session_affinity` 即启用，关闭须移除整段。亲和令牌只在当前服务的可用候选中选择实例，
 不作为认证凭据，也不能绕过健康、下线、备用或地域边界；无效、过期或不再可选时回落常规选择。
-`ttl_seconds` 与绝对／空闲期限互斥；持久 Cookie 必须有绝对期限，后续响应不会延长原期限。
+`ttl_seconds` 与绝对／空闲期限互斥。持久 Cookie 必须有绝对期限，同一实例续期保留首次建立时刻。
+网关按实际间隔判断到期，Cookie 的 `Max-Age` 以剩余时间向上取整到秒，响应时已到期则为零。
+限时令牌可携带亚秒时间，整秒令牌按其记录的整秒起点校验。跨节点保持需同步时钟，
+只能识别整秒的节点收到含亚秒时间的令牌时会回落常规选择。
 Header 模式不能配置 Cookie 有效期。Cookie 的 Secure、HttpOnly 缺省为 true，
 SameSite=None 必须同时 Secure=true；省略 Path 与声明 path 互斥。亲和 Cookie 追加到响应，
 不替换已有 Set-Cookie 头。编辑字段不求值令牌，合法组合仍由原目标预检确认。

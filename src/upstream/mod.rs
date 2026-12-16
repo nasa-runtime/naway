@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
@@ -1775,112 +1775,203 @@ pub struct SessionAffinityToken {
     pub touched_at_seconds: u64,
 }
 
-impl SessionAffinityPolicy {
-    /// 业务作用：由实例身份派生**不可反推后端地址**的稳定亲和令牌。
-    ///
-    /// 采用无状态令牌而非服务端会话表：跨节点无需共享存储。启用绝对或空闲期限时，
-    /// 令牌同时携带首次建立和最近使用时间；令牌不作为认证凭据，实际目标仍必须命中
-    /// 当前服务的健康授权实例，因此客户端改写令牌不能构造任意上游地址。
+// 两个时间字段的最高位共同标记 Unix 纳秒。仅识别整秒的节点会按未来时间拒绝，
+// 不会把精确时刻误作尚有很长有效期的绑定。实例哈希始终保留全部位。
+const AFFINITY_NANOS: u64 = 1 << 63;
+
+/// 网关回写令牌时只需保留实例和首次建立时刻，最近使用时刻取自本次响应。
+#[derive(Clone, Copy)]
+pub(crate) struct AffinityStart {
+    endpoint_hash: u64,
+    issued_at: Duration,
+}
+
+impl AffinityStart {
+    /// 业务作用：把已校验的绑定投影到选址接口，秒级字段不参与网关的下一次续期。
     ///
     /// 参数说明：
-    /// - `uri`：是实例的规范化 URI
-    /// - `previous`：是本请求通过期限校验的旧令牌
-    /// - `now_seconds`：是当前 Unix 秒。
+    /// - `touched_at`：最近一次下发令牌的 Unix 时间，无期限时为零。
     ///
-    /// 返回：返回可下发文本及其结构化时间事实；无期限时文本保持十六位兼容格式。
+    /// 返回：保留实例哈希及两个整秒时间戳，供负载均衡和公开接口使用。
+    fn token(self, touched_at: Duration) -> SessionAffinityToken {
+        SessionAffinityToken {
+            endpoint_hash: self.endpoint_hash,
+            issued_at_seconds: self.issued_at.as_secs(),
+            touched_at_seconds: touched_at.as_secs(),
+        }
+    }
+}
+
+impl SessionAffinityPolicy {
+    /// 业务作用：为使用 Unix 整秒的调用方生成实例亲和令牌。
+    ///
+    /// 参数说明：
+    /// - `uri`：最终实例的规范化 URI。
+    /// - `previous`：已在本请求通过期限校验的旧令牌。
+    /// - `now_seconds`：当前 Unix 秒。
+    ///
+    /// 返回：兼容的十六进制文本和整秒时间事实，无期限时只写实例哈希。
     pub fn token_for(
         &self,
         uri: &str,
         previous: Option<SessionAffinityToken>,
         now_seconds: u64,
     ) -> (String, SessionAffinityToken) {
+        let previous = previous.map(|token| AffinityStart {
+            endpoint_hash: token.endpoint_hash,
+            issued_at: Duration::from_secs(token.issued_at_seconds),
+        });
+        let now = Duration::from_secs(now_seconds);
+        let (text, start) = self.token_for_at(uri, previous, now);
+        let touched_at = if self.absolute_timeout_seconds == 0 && self.idle_timeout_seconds == 0 {
+            Duration::ZERO
+        } else {
+            now
+        };
+        (text, start.token(touched_at))
+    }
+
+    /// 业务作用：按最终命中的实例下发跨节点可用的无状态令牌，保留首次建立的精确时刻。
+    ///
+    /// 参数说明：
+    /// - `uri`：最终实例的规范化 URI。
+    /// - `previous`：本次选址前通过校验的绑定。
+    /// - `now`：本次响应距 Unix 纪元的时间。
+    ///
+    /// 返回：可下发文本和计算持久 Cookie 剩余期限所需的绑定。令牌只提示选址，不授予访问权。
+    pub(crate) fn token_for_at(
+        &self,
+        uri: &str,
+        previous: Option<AffinityStart>,
+        now: Duration,
+    ) -> (String, AffinityStart) {
         let endpoint_hash = crate::upstream::hash::stable_hash(uri.as_bytes());
         if self.absolute_timeout_seconds == 0 && self.idle_timeout_seconds == 0 {
-            let token = SessionAffinityToken {
+            let start = AffinityStart {
                 endpoint_hash,
-                issued_at_seconds: 0,
-                touched_at_seconds: 0,
+                issued_at: Duration::ZERO,
             };
-            return (format!("{endpoint_hash:016x}"), token);
+            return (format!("{endpoint_hash:016x}"), start);
         }
-        let issued_at_seconds = previous
-            .filter(|token| token.endpoint_hash == endpoint_hash)
-            .map(|token| token.issued_at_seconds)
-            .filter(|issued| *issued <= now_seconds)
-            .unwrap_or(now_seconds);
-        let token = SessionAffinityToken {
+        // 重试或健康状态变化导致实例切换时建立新绑定，同一实例的刷新不能重置绝对期限。
+        let issued_at = previous
+            .filter(|start| start.endpoint_hash == endpoint_hash && start.issued_at <= now)
+            .map(|start| start.issued_at)
+            .unwrap_or(now);
+        let start = AffinityStart {
             endpoint_hash,
-            issued_at_seconds,
-            touched_at_seconds: now_seconds,
+            issued_at,
         };
-        (
-            format!("{endpoint_hash:016x}.{issued_at_seconds:016x}.{now_seconds:016x}"),
-            token,
-        )
+        // 两端分别截到整秒会让跨秒的短间隔提前到期。先确认两个时刻均能用低 63 位表示，
+        // 超出精确编码范围时沿用整秒格式，避免截断高位后伪造更早的时刻。
+        let (issued, touched) = if (issued_at.subsec_nanos() != 0 || now.subsec_nanos() != 0)
+            && now.as_nanos() < u128::from(AFFINITY_NANOS)
+        {
+            (
+                AFFINITY_NANOS | issued_at.as_nanos() as u64,
+                AFFINITY_NANOS | now.as_nanos() as u64,
+            )
+        } else {
+            (issued_at.as_secs(), now.as_secs())
+        };
+        let text = format!("{endpoint_hash:016x}.{issued:016x}.{touched:016x}");
+        (text, start)
     }
 
-    /// 业务作用：解析客户端带回的会话令牌并执行绝对、空闲期限门禁，过期令牌不得
-    /// 继续绕过常规负载均衡。
+    /// 业务作用：按调用方给出的整秒时刻校验亲和令牌，保留公开选址接口的秒级语义。
     ///
     /// 参数说明：
-    /// - `raw`：是 cookie 或请求头中的原始值
-    /// - `now_seconds`：是当前 Unix 秒。
+    /// - `raw`：Cookie 或请求头中的原始值。
+    /// - `now_seconds`：当前 Unix 秒。
     ///
-    /// 返回：结构和期限均有效时返回实例及时间事实；其它情况返回 `None` 并回落常规 LB。
+    /// 返回：通过结构和期限校验时返回整秒时间事实，其他情况返回 `None`。
     pub fn parse_token(&self, raw: &str, now_seconds: u64) -> Option<SessionAffinityToken> {
-        let raw = raw.trim();
-        if self.absolute_timeout_seconds == 0 && self.idle_timeout_seconds == 0 {
-            if raw.len() != 16 || !raw.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                return None;
-            }
-            return u64::from_str_radix(raw, 16)
-                .ok()
-                .map(|endpoint_hash| SessionAffinityToken {
-                    endpoint_hash,
-                    issued_at_seconds: 0,
-                    touched_at_seconds: 0,
-                });
-        }
-        let mut fields = raw.split('.');
-        let endpoint_hash = parse_affinity_token_field(fields.next()?)?;
-        let issued_at_seconds = parse_affinity_token_field(fields.next()?)?;
-        let touched_at_seconds = parse_affinity_token_field(fields.next()?)?;
-        if fields.next().is_some()
-            || issued_at_seconds > now_seconds
-            || touched_at_seconds < issued_at_seconds
-            || touched_at_seconds > now_seconds
-        {
-            return None;
-        }
-        if self.absolute_timeout_seconds > 0
-            && now_seconds.saturating_sub(issued_at_seconds) >= self.absolute_timeout_seconds
-        {
-            return None;
-        }
-        if self.idle_timeout_seconds > 0
-            && now_seconds.saturating_sub(touched_at_seconds) >= self.idle_timeout_seconds
-        {
-            return None;
-        }
-        Some(SessionAffinityToken {
-            endpoint_hash,
-            issued_at_seconds,
-            touched_at_seconds,
-        })
+        self.parse_token_at(raw, Duration::from_secs(now_seconds))
+            .map(|(token, _)| token)
     }
 
-    /// 业务作用：计算持久 cookie 在当前响应时仍可暴露的剩余绝对有效期，防止重复
-    /// `Set-Cookie` 把 `absoluteTimeout` 误变成滚动期限。
+    /// 业务作用：在选址前按同一时钟校验绝对和空闲期限，给响应保留未截断的首次建立时刻。
     ///
     /// 参数说明：
-    /// - `token`：是即将下发的新令牌
-    /// - `now_seconds`：是同一响应固定读取的 Unix 秒。
+    /// - `raw`：Cookie 或请求头中的原始值。
+    /// - `now`：收到请求时距 Unix 纪元的时间。
     ///
-    /// 返回：持久 cookie 返回至少一秒且不超过绝对期限的 `Max-Age`；其它模式返回 `None`。
+    /// 返回：有效时返回选址提示与续期绑定，结构不符、时间倒置或到期时回落常规负载均衡。
+    pub(crate) fn parse_token_at(
+        &self,
+        raw: &str,
+        now: Duration,
+    ) -> Option<(SessionAffinityToken, AffinityStart)> {
+        let mut fields = raw.trim().split('.');
+        let endpoint_hash = parse_affinity_token_field(fields.next()?)?;
+        let (issued_at, touched_at) =
+            if self.absolute_timeout_seconds == 0 && self.idle_timeout_seconds == 0 {
+                (Duration::ZERO, Duration::ZERO)
+            } else {
+                let issued = parse_affinity_token_field(fields.next()?)?;
+                let touched = parse_affinity_token_field(fields.next()?)?;
+                // 只接受同一单位的时间对。旧令牌只能证明整秒起点，不能假定额外的有效时间。
+                if (issued ^ touched) & AFFINITY_NANOS != 0 {
+                    return None;
+                }
+                if issued & AFFINITY_NANOS != 0 {
+                    (
+                        Duration::from_nanos(issued & !AFFINITY_NANOS),
+                        Duration::from_nanos(touched & !AFFINITY_NANOS),
+                    )
+                } else {
+                    (Duration::from_secs(issued), Duration::from_secs(touched))
+                }
+            };
+        // 拒绝额外字段和未来时间，避免时钟倒置绕开任一独立期限。
+        if fields.next().is_some() || touched_at < issued_at || touched_at > now {
+            return None;
+        }
+        // 先计算完整间隔再与配置比较，恰好到达任一期限即失去亲和优先权。
+        if (self.absolute_timeout_seconds > 0
+            && (now - issued_at).as_secs() >= self.absolute_timeout_seconds)
+            || (self.idle_timeout_seconds > 0
+                && (now - touched_at).as_secs() >= self.idle_timeout_seconds)
+        {
+            return None;
+        }
+        let start = AffinityStart {
+            endpoint_hash,
+            issued_at,
+        };
+        Some((start.token(touched_at), start))
+    }
+
+    /// 业务作用：为整秒选址接口计算持久 Cookie 剩余期限。
+    ///
+    /// 参数说明：
+    /// - `token`：本次响应即将下发的令牌。
+    /// - `now_seconds`：本次响应的 Unix 秒。
+    ///
+    /// 返回：持久 Cookie 返回剩余秒数，到期返回零，其他载体或非持久模式返回 `None`。
     pub fn permanent_cookie_max_age(
         &self,
         token: SessionAffinityToken,
         now_seconds: u64,
+    ) -> Option<u64> {
+        let start = AffinityStart {
+            endpoint_hash: token.endpoint_hash,
+            issued_at: Duration::from_secs(token.issued_at_seconds),
+        };
+        self.permanent_cookie_max_age_at(start, Duration::from_secs(now_seconds))
+    }
+
+    /// 业务作用：把剩余绝对期限转换为 Cookie 的整秒 Max-Age，避免响应刷新延长服务端会话。
+    ///
+    /// 参数说明：
+    /// - `start`：最终命中实例的首次绑定时刻。
+    /// - `now`：签发响应令牌时使用的同一 Unix 时刻。
+    ///
+    /// 返回：剩余不足一秒的部分向上取整，响应期间已到期则返回零，非持久模式返回 `None`。
+    pub(crate) fn permanent_cookie_max_age_at(
+        &self,
+        start: AffinityStart,
+        now: Duration,
     ) -> Option<u64> {
         let SessionAffinityMode::Cookie {
             permanent: true,
@@ -1889,8 +1980,9 @@ impl SessionAffinityPolicy {
         else {
             return None;
         };
-        let elapsed = now_seconds.saturating_sub(token.issued_at_seconds);
-        Some(self.absolute_timeout_seconds.saturating_sub(elapsed).max(1))
+        // 浏览器只能接收整秒，精确的绝对期限仍由下一次请求的令牌校验强制执行。
+        let elapsed = now.saturating_sub(start.issued_at).as_secs();
+        Some(self.absolute_timeout_seconds.saturating_sub(elapsed))
     }
 }
 
