@@ -545,27 +545,43 @@ impl Body for DirectH2RequestBody {
 
 type DirectH2Sender = hyper::client::conn::http2::SendRequest<DirectH2RequestBody>;
 
-/// 直连 HTTP/2 每请求上传 task 的轻量 executor。
-///
-/// Hyper 会把 `H2ClientFuture` 按值交给 executor；默认 `TokioExecutor` 随后又把这个较大的
-/// future 搬进 Tokio task storage。先装箱可让 task 构造只移动一个指针，request body 的取消、
-/// DATA/trailer 与 flow-control 仍由同一个 future 驱动。
-#[derive(Clone, Copy, Debug, Default)]
-struct BoxedH2ClientExecutor;
+/// 直连 HTTP/2 握手产生连接驱动，握手后的发送和上传任务各自独立。
+#[derive(Clone, Debug, Default)]
+struct BoxedH2ClientExecutor {
+    /// 弱引用只在握手期间可升级，后续请求不会把分派结束当成上传取消。
+    handshake: std::sync::Weak<tokio::sync::watch::Receiver<()>>,
+}
 
 impl<Fut> hyper::rt::Executor<Fut> for BoxedH2ClientExecutor
 where
     Fut: Future + Send + 'static,
     Fut::Output: Send + 'static,
 {
-    /// 业务作用：把 Hyper 的上游 H2 上传 future 交给 Tokio，并避免 task 建立时复制整块状态机。
+    /// 业务作用：分派结束后让连接驱动重新检查在途流，同时保持上传和响应任务独立运行。
     ///
     /// 参数说明：
-    /// - `future`：是 Hyper 为单个 H2 request body 创建的可取消上传任务。
+    /// - `future`：Hyper 在握手或请求期间交付的 HTTP/2 任务。
     ///
-    /// 返回：无返回值；任务在当前 Tokio runtime 异步执行，完成或取消时释放 Box 与 task storage。
+    /// 返回：任务在 Tokio 上执行，分派结束只唤醒连接驱动，不丢弃仍需传输的数据。
     fn execute(&self, future: Fut) {
-        tokio::spawn(Box::pin(future));
+        let mut task = Box::pin(future);
+        let Some(handshake) = self.handshake.upgrade() else {
+            // 上传任务只移动装箱后的指针，由原任务处理取消、DATA、trailers 和流控。
+            tokio::spawn(task);
+            return;
+        };
+        let mut closed = handshake.as_ref().clone();
+        tokio::spawn(async move {
+            // Hyper 可能先通知驱动再释放最后一个发送引用。分派完全退出后必须再轮询一次，
+            // 否则对端静默时，已排空的旧连接可能一直占用物理连接预算。
+            tokio::select! {
+                biased;
+                _ = closed.changed() => {
+                    let _ = task.await;
+                }
+                _ = &mut task => {}
+            }
+        });
     }
 }
 
@@ -669,7 +685,11 @@ impl DirectH2State {
                 io
             }
         };
-        let mut builder = hyper::client::conn::http2::Builder::new(BoxedH2ClientExecutor);
+        let (dispatch, closed) = tokio::sync::watch::channel(());
+        let handshake = Arc::new(closed);
+        let mut builder = hyper::client::conn::http2::Builder::new(BoxedH2ClientExecutor {
+            handshake: Arc::downgrade(&handshake),
+        });
         builder
             .initial_stream_window_size(Some(self.policy.h2_initial_stream_window_bytes))
             .initial_connection_window_size(Some(self.policy.h2_initial_connection_window_bytes));
@@ -677,6 +697,8 @@ impl DirectH2State {
             .handshake::<_, DirectH2RequestBody>(io)
             .await
             .map_err(|error| Box::new(error) as BoxError)?;
+        // 在发布 sender 前结束握手范围，后续每条流无需监听分派任务。
+        drop(handshake);
         let activity = H2ConnectionActivity::new(self.idle_slots.clone());
         // 仅在握手成功后整体发布发送端和同一条连接的空闲状态。
         self.current.store(Some(Arc::new(DirectH2Connection {
@@ -686,15 +708,16 @@ impl DirectH2State {
         let idle_timeout_ms = self.policy.idle_timeout_ms;
         let bounded = self.idle_slots.is_some();
         tokio::spawn(async move {
-            tokio::pin!(connection);
             if idle_timeout_ms == 0 && !bounded {
                 let _ = connection.await;
-                return;
+            } else {
+                tokio::select! {
+                    _ = connection => {}
+                    _ = wait_for_direct_h2_idle(activity.clone(), idle_timeout_ms) => {}
+                }
             }
-            tokio::select! {
-                _ = &mut connection => {}
-                _ = wait_for_direct_h2_idle(activity.clone(), idle_timeout_ms) => {}
-            }
+            // 两条路径都先释放分派任务及其发送引用，再唤醒驱动检查是否可关闭物理连接。
+            drop(dispatch);
             if bounded {
                 // 对端断开后 sender 仍可能留在分片中。立即归还空闲名额，迟到的流析构也不能再申请。
                 let mut usage = activity.usage.lock();
@@ -853,11 +876,17 @@ impl super::CachedUpstreamH2cClient {
     /// 参数说明：
     /// - `shard_hint`：业务请求的稳定分片提示；预热和后台调用不提供提示。
     /// - `now_ms`：本次选择开始时观察到的连接池单调时刻。
+    /// - `access`：共享查找只分配可继续复用的序号，写入方可以分配最后一次并撤下缓存。
     ///
-    /// 返回：本次请求使用的分片；超过本代请求预算时返回空，由调用方轮换。
-    fn reserve_shard(&self, shard_hint: Option<u64>, now_ms: u64) -> Option<DirectH2Client> {
+    /// 返回：选中的分片。需要转入写路径或本代已分配完毕时返回空。
+    fn reserve_shard(
+        &self,
+        shard_hint: Option<u64>,
+        now_ms: u64,
+        access: PoolAccess,
+    ) -> Option<DirectH2Client> {
         let limit = self.key.keepalive_requests;
-        let request_no = reserve_client_request(&self.requests_served, limit, shard_hint)?;
+        let request_no = reserve_client_request(&self.requests_served, limit, shard_hint, access)?;
         record_pool_use(&self.last_used_ms, now_ms);
         let preferred_index = client_shard_index(request_no, self.clients.len());
         let preferred = &self.clients[preferred_index];
@@ -6002,17 +6031,17 @@ impl super::GatewayProxy {
 }
 
 impl super::GatewayProxy {
-    /// 业务作用：获取匹配当前 TLS profile 与池参数的普通 HTTP(S) client。
+    /// 业务作用：按上游身份、TLS 配置和池参数分配 HTTP(S) 连接池的请求额度。
     ///
-    /// cache key 包含 profile 指纹与池参数：reload 改证书或预算会建立新池；旧请求持有的 client clone
-    /// 继续 drain，cache 仅在超过 `old_pool_retain_ms` 后移除旧 handle，不会中断在途 body。
+    /// 证书或预算变化时新建连接池，按 `old_pool_retain_ms` 清理旧配置对应的缓存。
+    /// 分配完本代最后一次请求时立即撤下该代，已取得句柄的请求仍可完成传输。
     ///
     /// 参数说明：
-    /// - `reservation`: 本次已选中的实例预留，携带 TLS profile 与当前 proxy 的池预算。
+    /// - `reservation`：本次已选中的实例预留，携带 TLS 配置与当前代理的池预算。
     /// - `h2_request`：本次上游请求是否使用 HTTP/2。
     /// - `shard_hint`：稳定连接池分片提示，限制单池竞争。
     ///
-    /// 返回：可直接发送本次请求的 Hyper client handle。
+    /// 返回：可发送本次请求的客户端句柄。物理连接仍需在拨号时取得名额。
     fn http_client_for(
         &self,
         reservation: &UpstreamReservation,
@@ -6055,6 +6084,7 @@ impl super::GatewayProxy {
                     &entry.requests_served,
                     reservation.pool_policy.keepalive_requests,
                     shard_hint,
+                    PoolAccess::Shared,
                 ) {
                     record_pool_use(&entry.last_used_ms, now_ms);
                     let shard = client_shard_index(request_no, entry.clients.len());
@@ -6073,10 +6103,19 @@ impl super::GatewayProxy {
                 &entry.requests_served,
                 reservation.pool_policy.keepalive_requests,
                 shard_hint,
+                PoolAccess::Exclusive,
             ) {
                 record_pool_use(&entry.last_used_ms, now_ms);
                 let shard = client_shard_index(request_no, entry.clients.len());
-                return entry.clients[shard].clone();
+                let client = entry.clients[shard].clone();
+                if cache_key.keepalive_requests != 0
+                    && request_no + 1 == cache_key.keepalive_requests
+                {
+                    // 最后一次分配后立即放开缓存持有的连接。已分配请求仍持有自己的句柄，
+                    // 等下一代拨号时才撤下会让已经排空的旧池占住最后一个物理名额。
+                    clients.remove(&cache_key);
+                }
+                return client;
             }
         }
         retain_recent_http_clients(
@@ -6085,7 +6124,12 @@ impl super::GatewayProxy {
             now_ms,
             reservation.pool_policy.old_pool_retain_ms,
         );
-        // 达到 keepalive_requests 后替换 cache handle；旧 clone 只完成已分配请求，不能再接新请求。
+        // 单次使用的池没有后继请求。只创建一个分片，交给本次调用持有直到发送结束。
+        let shard_count = if cache_key.keepalive_requests == 1 {
+            1
+        } else {
+            shard_count
+        };
         let idle_slots = if h2_request {
             reservation.pool_policy.h2_idle_slots(shard_count)
         } else {
@@ -6107,6 +6151,9 @@ impl super::GatewayProxy {
             })
             .collect::<Vec<_>>();
         let client = client_shards[0].clone();
+        if cache_key.keepalive_requests == 1 {
+            return client;
+        }
         clients.insert(
             cache_key,
             super::CachedUpstreamHttpClient {
@@ -6210,13 +6257,13 @@ impl super::GatewayProxy {
         Ok(client)
     }
 
-    /// 业务作用：获取匹配当前池参数的 h2c prior-knowledge client。
+    /// 业务作用：在同代明文 HTTP/2 分片中分配请求，用尽额度时一并撤下主表和热缓存。
     ///
     /// 参数说明：
-    /// - `reservation`: 本次实例预留；h2c 不使用 TLS profile，但复用其中的池预算与旧池保留期。
+    /// - `reservation`：本次实例预留，携带明文连接池预算与旧池保留期。
     /// - `shard_hint`：业务请求的稳定分片提示，允许同一代内避开积压的已就绪分片。
     ///
-    /// 返回：本代请求预算允许的 H2c client，只使用 HTTP/2 prior knowledge。
+    /// 返回：已计入本代请求预算的客户端句柄，仅通过 HTTP/2 prior knowledge 发送。
     fn h2c_client_for(
         &self,
         reservation: &UpstreamReservation,
@@ -6245,7 +6292,7 @@ impl super::GatewayProxy {
         {
             let hot = self.h2c_client_hot.load();
             if let Some(entry) = hot.as_ref().filter(|entry| entry.key == cache_key) {
-                if let Some(client) = entry.reserve_shard(shard_hint, now_ms) {
+                if let Some(client) = entry.reserve_shard(shard_hint, now_ms, PoolAccess::Shared) {
                     return client;
                 }
             }
@@ -6254,7 +6301,7 @@ impl super::GatewayProxy {
         {
             let clients = self.h2c_clients.read();
             if let Some(entry) = clients.get(&cache_key) {
-                if let Some(client) = entry.reserve_shard(shard_hint, now_ms) {
+                if let Some(client) = entry.reserve_shard(shard_hint, now_ms, PoolAccess::Shared) {
                     self.h2c_client_hot.store(Some(entry.clone()));
                     return client;
                 }
@@ -6264,8 +6311,23 @@ impl super::GatewayProxy {
         let physical_budget = self.physical_connection_budget_for(reservation);
         let mut clients = self.h2c_clients.write();
         if let Some(entry) = clients.get(&cache_key) {
-            if let Some(client) = entry.reserve_shard(shard_hint, now_ms) {
-                self.h2c_client_hot.store(Some(entry.clone()));
+            if let Some(client) = entry.reserve_shard(shard_hint, now_ms, PoolAccess::Exclusive) {
+                if cache_key.keepalive_requests != 0
+                    && entry.requests_served.load(Ordering::Relaxed) == cache_key.keepalive_requests
+                {
+                    // 两处缓存都可能保留已用尽的发送端。仅撤下本代，避免清空其他实例的热分片。
+                    if self
+                        .h2c_client_hot
+                        .load()
+                        .as_ref()
+                        .is_some_and(|hot| Arc::ptr_eq(hot, entry))
+                    {
+                        self.h2c_client_hot.store(None);
+                    }
+                    clients.remove(&cache_key);
+                } else {
+                    self.h2c_client_hot.store(Some(entry.clone()));
+                }
                 return client;
             }
         }
@@ -6276,6 +6338,16 @@ impl super::GatewayProxy {
             reservation.pool_policy.old_pool_retain_ms,
         );
         let shards = reservation.pool_policy.h2_connection_shards_per_upstream;
+        if cache_key.keepalive_requests == 1 {
+            // 唯一的请求已经用尽本代名额，不向主表或热缓存发布它的发送端。
+            return build_h2c_client(
+                reservation.pool_policy,
+                physical_budget,
+                reservation.pool_policy.h2_idle_slots(1),
+                reservation.connect_timeout_ms,
+                reservation.base.as_ref(),
+            );
+        }
         let idle_slots = reservation.pool_policy.h2_idle_slots(shards);
         let client_shards = (0..shards)
             .map(|_| {
@@ -7102,22 +7174,36 @@ fn record_pool_use(last_used_ms: &AtomicU64, now_ms: u64) {
     }
 }
 
-/// 业务作用：为一个不可变 client generation 严格占用请求序号。
+/// 只有能同时撤下缓存的调用方才可以领取最后一次请求额度。
+#[derive(Clone, Copy)]
+enum PoolAccess {
+    Shared,
+    Exclusive,
+}
+
+/// 业务作用：为同一代连接池分配严格递增的有限请求序号，无上限时优先使用稳定分片提示。
 ///
-/// `limit=0` 且调用方有 request-id hash 时完全不写共享 cache line；后台/内部请求没有 hint
-/// 才退回 relaxed 轮转。有限预算必须用 CAS，保证并发 worker 合计不会超过 generation 边界。
-/// 返回值只用于 shard 取模；None 表示调用方必须进入写锁轮换 generation。
+/// 参数说明：
+/// - `requests_served`：本代已分配的请求数，无上限且无提示时用作轮转序号。
+/// - `limit`：每代最多接纳的请求数，零表示不轮换。
+/// - `shard_hint`：无上限时可直接用于分片的稳定提示。
+/// - `access`：当前查找能否在最后一次分配时一并撤下缓存。
+///
+/// 返回：可用于选择分片的序号。共享路径只剩最后一次或本代已经耗尽时返回空。
 fn reserve_client_request(
     requests_served: &AtomicU64,
     limit: u64,
     shard_hint: Option<u64>,
+    access: PoolAccess,
 ) -> Option<u64> {
     if limit == 0 {
         return Some(shard_hint.unwrap_or_else(|| requests_served.fetch_add(1, Ordering::Relaxed)));
     }
+    // 共享查找与写方可能同时持有同一个分片表。把最后一次留给写方，避免已耗尽的池继续被缓存。
+    let available = limit - u64::from(matches!(access, PoolAccess::Shared));
     requests_served
         .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |served| {
-            (served < limit).then_some(served + 1)
+            (served < available).then(|| served + 1)
         })
         .ok()
 }
