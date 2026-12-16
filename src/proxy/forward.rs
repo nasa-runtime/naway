@@ -1501,6 +1501,8 @@ struct MirrorSendContext {
 pub(super) enum ForwardError {
     /// 下游取消正在上传的请求，转发端随之终止上游流，不代表后端失效。
     UploadCanceled,
+    /// 上传的实际 DATA 总量超过本地预算，不能归咎于处理该请求的后端。
+    RequestBodyTooLarge,
     /// 显式请求解码的本地输入失败，不参与上游重试或健康判定。
     RequestDecompression(crate::io::request_decompression::Rejected),
     /// 请求无法无歧义映射为固定脚本协议；不计为上游故障。
@@ -1643,6 +1645,7 @@ impl ForwardError {
             Self::UploadCanceled => {
                 StatusCode::from_u16(499).expect("valid client cancellation status")
             }
+            Self::RequestBodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::RequestDecompression(error) => error.status(),
             #[cfg(any(feature = "fastcgi", feature = "uwsgi", feature = "scgi"))]
             Self::CgiInput(status, _) => *status,
@@ -1663,6 +1666,7 @@ impl ForwardError {
     pub(super) fn message(&self) -> &'static str {
         match self {
             Self::UploadCanceled => "request upload canceled",
+            Self::RequestBodyTooLarge => "request body too large",
             Self::RequestDecompression(error) => error.message(),
             #[cfg(any(feature = "fastcgi", feature = "uwsgi", feature = "scgi"))]
             Self::CgiInput(_, message) => message,
@@ -1682,7 +1686,9 @@ impl ForwardError {
     /// 返回：只有后端错误才归入上游故障。
     pub(super) fn is_upstream_error(&self) -> bool {
         match self {
-            Self::UploadCanceled | Self::RequestDecompression(_) => false,
+            Self::UploadCanceled | Self::RequestBodyTooLarge | Self::RequestDecompression(_) => {
+                false
+            }
             #[cfg(any(feature = "fastcgi", feature = "uwsgi", feature = "scgi"))]
             Self::CgiInput(_, _) => false,
             Self::BrowserGrpc(error) => error.is_upstream_error(),
@@ -1699,7 +1705,7 @@ impl ForwardError {
     pub(super) fn fallback_reason(&self) -> &'static str {
         match self {
             Self::UploadCanceled => "client_canceled",
-            Self::RequestDecompression(_) => "client_content_error",
+            Self::RequestBodyTooLarge | Self::RequestDecompression(_) => "client_content_error",
             #[cfg(any(feature = "fastcgi", feature = "uwsgi", feature = "scgi"))]
             Self::CgiInput(_, _) => "client_protocol_error",
             Self::BrowserGrpc(error) if error.is_upstream_error() => "upstream_protocol_error",
@@ -1724,7 +1730,7 @@ impl fmt::Display for ForwardError {
         match self {
             #[cfg(any(feature = "fastcgi", feature = "uwsgi", feature = "scgi"))]
             Self::CgiInput(_, message) => f.write_str(message),
-            Self::UploadCanceled => f.write_str(self.message()),
+            Self::UploadCanceled | Self::RequestBodyTooLarge => f.write_str(self.message()),
             Self::RequestDecompression(error) => write!(f, "{error}"),
             Self::BrowserGrpc(error) => write!(f, "browser gRPC protocol error: {error}"),
             Self::LocalTraffic => f.write_str("traffic stream resource limit reached"),
@@ -2168,7 +2174,7 @@ impl super::GatewayProxy {
                     )?;
                     let primary_future = self.send_upstream_request(
                         primary_parts,
-                        empty_body(),
+                        RequestUpload::empty(),
                         primary,
                         UpstreamSendContext {
                             backend_request_timeout_ms: ctx.route.backend_request_timeout_ms,
@@ -2189,7 +2195,7 @@ impl super::GatewayProxy {
                     let start_secondary = || {
                         self.send_upstream_request(
                             secondary_parts,
-                            empty_body(),
+                            RequestUpload::empty(),
                             secondary,
                             UpstreamSendContext {
                                 backend_request_timeout_ms: ctx.route.backend_request_timeout_ms,
@@ -2321,7 +2327,9 @@ impl super::GatewayProxy {
         }
         if retry_policy
             .as_ref()
-            .map(|policy| can_retry_request(&ctx.parts, policy, ctx.route.pass_request_body))
+            .map(|policy| {
+                can_retry_request(&ctx.parts, &ctx.body, policy, ctx.route.pass_request_body)
+            })
             .unwrap_or(false)
         {
             let mut attempted = Vec::new();
@@ -2427,7 +2435,7 @@ impl super::GatewayProxy {
                 let result = self
                     .send_upstream_request(
                         parts,
-                        empty_body(),
+                        RequestUpload::empty(),
                         reservation,
                         UpstreamSendContext {
                             backend_request_timeout_ms: ctx.route.backend_request_timeout_ms,
@@ -2644,15 +2652,15 @@ impl super::GatewayProxy {
     ///
     /// 参数说明：
     /// - `parts`：安全处理后的请求 head。
-    /// - `body`：保持背压的请求实体流。
+    /// - `upload`：保持背压的请求实体流及其独立的超限标记。
     /// - `reservation`：实例权威与已取得的预算。
     /// - `ctx`：固定追踪和超时上下文。
     ///
-    /// 返回：响应头成功后把预留移交实体流；失败或取消立即归还未转移资源。
+    /// 返回：响应头交付时移交预留。此前发现的上传超限返回 413，失败或取消归还未转移资源。
     async fn send_upstream_request(
         &self,
         mut parts: Parts,
-        body: BoxBody,
+        upload: RequestUpload,
         mut reservation: UpstreamReservation,
         ctx: UpstreamSendContext<'_>,
     ) -> Result<Response<BoxBody>, ForwardError> {
@@ -2692,6 +2700,10 @@ impl super::GatewayProxy {
         }
         #[cfg(any(feature = "fastcgi", feature = "uwsgi", feature = "scgi"))]
         let cgi = parts.extensions.remove::<crate::protocols::cgi::Input>();
+        let RequestUpload {
+            body,
+            exceeded,
+        } = upload;
         let ureq = Request::from_parts(parts, body);
         let use_h2c = reservation.protocol == UpstreamProtocol::H2c;
         #[cfg(feature = "http3")]
@@ -2761,8 +2773,16 @@ impl super::GatewayProxy {
             }
         });
         let operation = with_absolute_deadline(backend_deadline, request_pacing.as_ref(), async {
-            fut.await
-                .map_err(|error| map_client_error("client request", error))
+            let result = fut.await;
+            // 上传可能由独立任务推进，协议层只把连接关闭或流重置交给响应等待方。
+            // 健康观察前先核对本次上传，避免客户端超限触发后端摘除、降并发或重试。
+            if exceeded
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
+                return Err(ForwardError::RequestBodyTooLarge);
+            }
+            result.map_err(|error| map_client_error("client request", error))
         });
         let result = if let Some(attempt) = outlier {
             // 单次预算到期也属于健康观察的输入。独占探测超时时，观察者先取消 I/O 再归还探测权。
@@ -4190,8 +4210,15 @@ impl super::GatewayProxy {
         }
         // 缺少 Content-Length 既可能是空 GET，也可能是 chunked/HTTP2 流；都必须实际读取，
         // 否则标准 RequestMirror 会静默漏掉无长度请求，破坏镜像比例与审计完整性。
+        // 镜像先于主请求发送。未声明长度的正文必须在分发前同时满足入口和镜像预算。
+        let ingress_limit = ctx.proxy.limits.max_body_bytes;
+        let limit = if ingress_limit == 0 {
+            max_body_bytes
+        } else {
+            max_body_bytes.min(ingress_limit)
+        };
         let body = std::mem::replace(&mut ctx.body, empty_body());
-        let bytes = collect_forward_body(body, max_body_bytes).await?;
+        let bytes = collect_forward_body(body, limit).await?;
         ctx.body = full_body(bytes.clone());
         Ok(Some(bytes))
     }
@@ -5405,60 +5432,108 @@ fn strip_request_body_headers(parts: &mut Parts) {
     parts.headers.remove(EXPECT);
 }
 
-/// 业务作用：按 route 配置构造发往上游的请求体。
+/// 上传正文与响应头等待方共享单次请求的超限事实，不跨连接或流复用。
+struct RequestUpload {
+    body: BoxBody,
+    exceeded: Option<Arc<AtomicBool>>,
+}
+
+impl RequestUpload {
+    /// 业务作用：为已确认无须转发实体的请求生成空上传，避免重试时重复消费下游流。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：不含 DATA 和尾帧的空体，不持有上传限额状态。
+    fn empty() -> Self {
+        Self {
+            body: empty_body(),
+            exceeded: None,
+        }
+    }
+}
+
+/// 业务作用：根据路由是否透传请求体，确定上游能否消费下游上传的正文。
 ///
 /// 参数说明：
-/// - `body`: 下游请求体。
-/// - `pass_request_body`: 是否透传下游请求体。
-/// - `max_body_bytes`: 流式请求体上限,0 表示不限制。
-/// - `stream_idle_timeout_ms`: 请求体帧间空闲超时,0 表示关闭。
+/// - `body`：下游请求正文，保留原始帧顺序和背压。
+/// - `pass_request_body`：路由是否允许上游读取请求体。
+/// - `max_body_bytes`：允许流式发送的正文总字节数，零表示不限。
+/// - `stream_idle_timeout_ms`：请求体帧间空闲时限，零表示关闭。
+///
+/// 返回：禁止透传时丢弃下游正文并生成空体。允许透传时按实际消费逐帧执行配置的限制。
 fn upstream_request_body(
     body: ForwardBody,
     pass_request_body: bool,
     max_body_bytes: u64,
     stream_idle_timeout_ms: u64,
-) -> BoxBody {
+) -> RequestUpload {
     if !pass_request_body {
-        // WHY:proxy_pass_request_body=off 的目标是“不读、不缓冲、不转发”请求体；丢弃下游流即可让上游看到空 body。
-        return empty_body();
+        // 路由禁止透传时不得轮询下游正文，避免把本应舍弃的上传内容交给上游。
+        return RequestUpload::empty();
     }
-    // 流式转发：下游统一 body 直接作上游请求 body，不全量 buffer（背压天然）。
-    // body 上限对流式及 chunked 请求也生效：有 Content-Length 的已在入口以 413 拦截；
-    //   无 Content-Length 的 chunked/H3 上传靠 LimitedBoxBody 在超过 max_body_bytes 时中止，防无界上传打爆带宽/上游。
-    idle_timeout_body(
-        limited_forward_body(body, max_body_bytes),
-        stream_idle_timeout_ms,
-    )
+    limited_forward_body(body, max_body_bytes, stream_idle_timeout_ms)
 }
 
-/// 业务作用：为透传请求体包上可选大小限制。
+/// 业务作用：为透传请求体组合可选的大小限制与空闲时限，两个限制共享同一次装箱。
 ///
 /// 参数说明：
-/// - `body`: 下游或显式慢路径复用的统一流式 body。
-/// - `max_body_bytes`: 最大允许字节数,0 表示不限制。
-fn limited_forward_body(body: ForwardBody, max_body_bytes: u64) -> BoxBody {
-    // Schema/GraphQL/degraphql 以及 H3 adapter 都会产生同一 BoxBody。它们仍必须服从 proxy
-    // 总 body 上限；尤其无 Content-Length 的流不能因类型擦除绕过全局限制。
+/// - `body`：下游或内容转换后交给转发管线的统一正文。
+/// - `max_body_bytes`：累计 DATA 上限，零表示不限。
+/// - `stream_idle_timeout_ms`：等待下一帧的空闲时限，零表示关闭。
+///
+/// 返回：两项均关闭时原样交付正文。任一限制触发后只交付一次错误，不再读取后续帧。
+fn limited_forward_body(
+    body: ForwardBody,
+    max_body_bytes: u64,
+    stream_idle_timeout_ms: u64,
+) -> RequestUpload {
+    // 长度为零的 HTTP/2 请求仍可携带尾帧。只有传输层也确认终态时才无需上传保护。
+    if body.size_hint().exact() == Some(0) && body.is_end_stream() {
+        return RequestUpload {
+            body,
+            exceeded: None,
+        };
+    }
     if max_body_bytes > 0 {
-        LimitedBoxBody::new(body, max_body_bytes as usize).boxed()
+        // chunked、HTTP/3 和内容转换后的实体可能没有长度声明，必须按实际 DATA 计费。
+        // 保留限长层的具体类型，空闲计时仍在它的外层，越界帧不能被当作传输进展。
+        let (limited, exceeded) = LimitedBoxBody::new(body, max_body_bytes);
+        return RequestUpload {
+            body: idle_timeout_body(limited, stream_idle_timeout_ms),
+            exceeded: Some(exceeded),
+        };
+    }
+    let body = if stream_idle_timeout_ms > 0 {
+        idle_timeout_body(body, stream_idle_timeout_ms)
     } else {
         body
+    };
+    RequestUpload {
+        body,
+        exceeded: None,
     }
 }
 
-/// 业务作用：收集显式 body mirror 的小请求体。
+/// 业务作用：在显式开启镜像正文时按字节预算收集可复用的小请求体。
 ///
 /// 参数说明：
-/// - `body`: 待收集的当前请求体。
-/// - `max_body_bytes`: mirror body 上限,超过会返回错误并中止本次请求。
+/// - `body`：待收集的当前请求体。
+/// - `max_body_bytes`：镜像允许收集的字节上限。
+///
+/// 返回：收集成功时交付完整正文，超出上限或读取失败时交付转发错误。
 async fn collect_forward_body(
     body: ForwardBody,
     max_body_bytes: u64,
 ) -> Result<Bytes, ForwardError> {
-    let collected = LimitedBoxBody::new(body, max_body_bytes as usize)
-        .collect()
-        .await
-        .map_err(|error| map_client_error("mirror body collect", error))?;
+    let (limited, exceeded) = LimitedBoxBody::new(body, max_body_bytes);
+    let collected = limited.collect().await.map_err(|error| {
+        // 收集发生在回源之前，限额拒绝不能给调用方伪造后端故障。
+        if exceeded.load(Ordering::Acquire) {
+            ForwardError::RequestBodyTooLarge
+        } else {
+            map_client_error("mirror body collect", error)
+        }
+    })?;
     Ok(collected.to_bytes())
 }
 
@@ -5470,18 +5545,28 @@ async fn collect_forward_body(
 /// 拥有型错误并终止，避免错误后的内层 body 继续被意外轮询。
 struct LimitedBoxBody {
     inner: BoxBody,
-    remaining: usize,
+    remaining: u64,
+    exceeded: Arc<AtomicBool>,
     done: bool,
 }
 
 impl LimitedBoxBody {
     /// 业务作用：为请求正文绑定字节硬上限，声明长度未知的流也必须在发送中计费。
-    fn new(inner: BoxBody, limit: usize) -> Self {
-        Self {
+    ///
+    /// 参数说明：
+    /// - `inner`：待转发或收集的正文。
+    /// - `limit`：本次最多可消费的 DATA 总字节数，按配置宽度累计，独立于单帧的寻址宽度。
+    ///
+    /// 返回：尚未消费任何帧的限长正文及其超限标记，零额度也不能放行非空 DATA。
+    fn new(inner: BoxBody, limit: u64) -> (Self, Arc<AtomicBool>) {
+        let exceeded = Arc::new(AtomicBool::new(false));
+        let body = Self {
             inner,
             remaining: limit,
+            exceeded: exceeded.clone(),
             done: false,
-        }
+        };
+        (body, exceeded)
     }
 }
 
@@ -5489,7 +5574,12 @@ impl Body for LimitedBoxBody {
     type Data = Bytes;
     type Error = BoxError;
 
-    /// 业务作用：按下游轮询推进正文流，把数据、trailers、失败和结束状态交给统一 HTTP 管线。
+    /// 业务作用：按实际 DATA 长度扣减上传额度，在越界帧交给上游前终止传输。
+    ///
+    /// 参数说明：
+    /// - `cx`：等待下游数据或尾帧时的唤醒上下文。
+    ///
+    /// 返回：额度内原样交付帧或等待。越界或读取失败后只产生一次错误。
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -5500,13 +5590,16 @@ impl Body for LimitedBoxBody {
         match Pin::new(&mut self.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
-                    if data.len() > self.remaining {
+                    // 单帧可以用本机长度表示，完整上传的累计字节数可能超过单次寻址范围。
+                    let Some(remaining) = self.remaining.checked_sub(data.len() as u64) else {
+                        // 先发布拒绝事实，再由传输层处理错误。H2 重置即使丢失错误链也能保留 413。
+                        self.exceeded.store(true, Ordering::Release);
                         self.done = true;
                         return Poll::Ready(Some(Err(Box::new(std::io::Error::other(
                             "request body length limit exceeded",
                         )))));
-                    }
-                    self.remaining -= data.len();
+                    };
+                    self.remaining = remaining;
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
@@ -5527,13 +5620,17 @@ impl Body for LimitedBoxBody {
         self.done || self.inner.is_end_stream()
     }
 
-    /// 业务作用：向 HTTP 编码层提供剩余实体长度约束，供帧传输选择定长或流式编码。
+    /// 业务作用：将编码层可见的剩余长度限制在当前上传预算内，不提前消费正文。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：终止时为零，其余情况保留底层提示与剩余额度相交的范围。
     fn size_hint(&self) -> SizeHint {
         if self.done {
             return SizeHint::with_exact(0);
         }
         let mut hint = self.inner.size_hint();
-        let remaining = self.remaining as u64;
+        let remaining = self.remaining;
         if hint.lower() >= remaining {
             hint.set_exact(remaining);
         } else if let Some(upper) = hint.upper() {
@@ -5765,10 +5862,18 @@ fn choose_hedge_result(
 /// 业务作用：判断当前请求是否允许尝试下一个上游实例。
 ///
 /// 参数说明：
-/// - `parts`: 原始下游请求 head。
-/// - `policy`: 当前服务的 `next_upstream` 策略。
-/// - `pass_request_body`: route 是否会把请求体发送给上游。
-fn can_retry_request(parts: &Parts, policy: &NextUpstreamPolicy, pass_request_body: bool) -> bool {
+/// - `parts`：实际下游请求头，包含请求方法和幂等声明。
+/// - `body`：本次要向上游交付的请求体。
+/// - `policy`：当前服务的 `next_upstream` 策略。
+/// - `pass_request_body`：路由是否允许向上游发送请求体。
+///
+/// 返回：仅策略允许且无需重放正文时进入空体重试路径，其余请求沿原流发送一次。
+fn can_retry_request(
+    parts: &Parts,
+    body: &ForwardBody,
+    policy: &NextUpstreamPolicy,
+    pass_request_body: bool,
+) -> bool {
     policy.has_trigger()
         && (parts.method == http::Method::GET
             || parts.method == http::Method::HEAD
@@ -5776,23 +5881,27 @@ fn can_retry_request(parts: &Parts, policy: &NextUpstreamPolicy, pass_request_bo
             || parts
                 .headers
                 .contains_key(HeaderName::from_static("idempotency-key")))
-        && (!pass_request_body || request_body_is_empty(parts))
+        && (!pass_request_body || request_body_is_empty(parts, body))
 }
 
-/// 业务作用：通过请求头判断下游请求体是否为空。
+/// 业务作用：核对实体声明和实际结束状态，防止无长度上传或尾帧被空体重试丢弃。
 ///
 /// 参数说明：
-/// - `parts`: 原始下游请求 head。
-fn request_body_is_empty(parts: &Parts) -> bool {
+/// - `parts`：当前转发请求的实体长度和传输编码声明。
+/// - `body`：将交给上游的实际实体流。
+///
+/// 返回：只有请求头允许空实体并且正文确认不再产生任何帧时才返回 true。
+fn request_body_is_empty(parts: &Parts, body: &ForwardBody) -> bool {
+    // 空体重试不会读取原始流。缺少 Content-Length 或声明零字节都不能排除后续帧。
     if parts.headers.contains_key(TRANSFER_ENCODING) {
         return false;
     }
     parts
         .headers
-        .get(CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.trim() == "0")
-        .unwrap_or(true)
+        .get_all(CONTENT_LENGTH)
+        .iter()
+        .all(|value| value.to_str().is_ok_and(|text| text.trim() == "0"))
+        && body.is_end_stream()
 }
 
 /// 业务作用：从请求头读取可信的 `Content-Length`。
@@ -5829,7 +5938,9 @@ fn should_retry_status(policy: &NextUpstreamPolicy, status: StatusCode) -> bool 
 /// 返回：仅已获策略授权的上游连接错误或超时允许重试，本地取消和拒绝立即结束。
 fn should_retry_error(policy: &NextUpstreamPolicy, err: &ForwardError) -> bool {
     match err {
-        ForwardError::UploadCanceled | ForwardError::RequestDecompression(_) => false,
+        ForwardError::UploadCanceled
+        | ForwardError::RequestBodyTooLarge
+        | ForwardError::RequestDecompression(_) => false,
         ForwardError::BadGateway(_) => policy.error,
         #[cfg(any(feature = "fastcgi", feature = "uwsgi", feature = "scgi"))]
         ForwardError::CgiInput(_, _) => false,
