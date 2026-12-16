@@ -280,6 +280,8 @@ pub struct AdaptiveConcurrencyState {
     in_flight: AtomicU64,
     /// 当前排队等待数。
     queued: AtomicU64,
+    /// 只唤醒已经取得排队位的请求，实际准入仍以在途计数和绝对期限为准。
+    available: tokio::sync::Notify,
     /// 观测到的最小 RTT(微秒);0 表示尚未标定。
     min_rtt_micros: AtomicU64,
     /// 当前采样窗口的延迟总和与样本数。
@@ -305,6 +307,7 @@ impl AdaptiveConcurrencyState {
             limit: AtomicU64::new(policy.min_concurrency.max(1)),
             in_flight: AtomicU64::new(0),
             queued: AtomicU64::new(0),
+            available: tokio::sync::Notify::new(),
             min_rtt_micros: AtomicU64::new(0),
             window_sum_micros: AtomicU64::new(0),
             window_samples: AtomicU64::new(0),
@@ -319,15 +322,19 @@ impl AdaptiveConcurrencyState {
     /// 参数说明：
     /// - `policy`：是当前快照已经校验的并发上下界。
     ///
-    /// 返回：无返回值；只钳制当前上限，不清空 minRTT、采样窗口或在途计数。
+    /// 返回：保留采样和在途计数，新下界提高可用容量时通知等待中的请求。
     pub fn reconcile_policy(&self, policy: &AdaptiveConcurrencyPolicy) {
         let lower = policy.min_concurrency.max(1);
         let upper = policy.max_concurrency.max(lower);
-        let _ = self
+        let prior = self
             .limit
             .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |current| {
                 Some(current.clamp(lower, upper))
             });
+        if prior.is_ok_and(|previous| previous < lower) {
+            // 扩容可能一次产生多个名额，不能要求已在队列中的请求等到下个响应结束。
+            self.available.notify_waiters();
+        }
     }
 
     /// 业务作用：读取当前自适应在途上限，供指标与管理面展示。
@@ -361,14 +368,33 @@ impl AdaptiveConcurrencyState {
     ///
     /// 参数说明: 无。
     ///
-    /// 返回：成功返回 RAII 名额;在途已达上限返回 `None`,由调用方决定排队还是拒绝。
+    /// 返回：成功签发在途名额，满载时由调用方决定是否尝试有界排队。
     pub fn try_acquire(self: &Arc<Self>) -> Option<ConcurrencyPermit> {
-        let limit = self.limit.load(Ordering::Relaxed);
+        self.try_acquire_before(None)
+    }
+
+    /// 业务作用：在竞争在途名额时复验等待期限，不让调度延迟转化为迟到的上游调用。
+    ///
+    /// 参数说明：
+    /// - `deadline`：已入队请求的绝对截止时刻，首次立即准入没有排队期限。
+    ///
+    /// 返回：只签发在期限内取得的名额。容量不足或已到期时返回空，不残留在途计数。
+    fn try_acquire_before(
+        self: &Arc<Self>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Option<ConcurrencyPermit> {
         let mut in_flight = self.in_flight.load(Ordering::Relaxed);
         loop {
+            // 只有入队前的首次竞争计作繁忙，被唤醒后再次竞争沿用原来的排队期限。
+            if deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
+                return None;
+            }
+            let limit = self.limit.load(Ordering::Acquire);
             if in_flight >= limit {
                 #[cfg(feature = "telemetry-otlp")]
-                admission(Admission::ConcurrencyBusy);
+                if deadline.is_none() {
+                    admission(Admission::ConcurrencyBusy);
+                }
                 return None;
             }
             match self.in_flight.compare_exchange_weak(
@@ -378,11 +404,17 @@ impl AdaptiveConcurrencyState {
                 Ordering::Relaxed,
             ) {
                 Ok(_) => {
+                    let permit = ConcurrencyPermit {
+                        state: self.clone(),
+                    };
+                    // 线程可能在检查与占位间被挂起。迟到的名额由令牌析构归还并唤醒下一位，
+                    // 不向上游发布，也不记录为准入成功。
+                    if deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
+                        return None;
+                    }
                     #[cfg(feature = "telemetry-otlp")]
                     admission(Admission::ConcurrencyGranted);
-                    return Some(ConcurrencyPermit {
-                        state: self.clone(),
-                    });
+                    return Some(permit);
                 }
                 Err(observed) => in_flight = observed,
             }
@@ -472,12 +504,14 @@ impl AdaptiveConcurrencyState {
             let previous = self
                 .limit
                 .swap(policy.min_concurrency.max(1), Ordering::AcqRel);
+            // 重新标定与配置扩容可能相遇，新下界高于旧上限时也要通知排队请求。
+            if previous < policy.min_concurrency.max(1) {
+                self.available.notify_waiters();
+            }
             #[cfg(feature = "telemetry-otlp")]
             if previous > policy.min_concurrency.max(1) {
                 admission(Admission::LimitDecreased);
             }
-            #[cfg(not(feature = "telemetry-otlp"))]
-            let _ = previous;
         }
 
         // 并发响应只能把 minRTT 向更小值推进；普通 load/store 会让较慢线程
@@ -548,10 +582,14 @@ impl AdaptiveConcurrencyState {
             policy.min_concurrency.max(1),
             policy.max_concurrency.max(policy.min_concurrency.max(1)),
         );
-        self.limit.store(next, Ordering::Relaxed);
+        let previous = self.limit.swap(next, Ordering::AcqRel);
+        if next > previous {
+            // 发布新的容量后再唤醒等待者，所有请求都要重新竞争实际名额。
+            self.available.notify_waiters();
+        }
         #[cfg(feature = "telemetry-otlp")]
-        if next != current {
-            admission(if next > current {
+        if next != previous {
+            admission(if next > previous {
                 Admission::LimitIncreased
             } else {
                 Admission::LimitDecreased
@@ -591,9 +629,11 @@ impl Drop for ConcurrencyPermit {
     ///
     /// 参数说明: 无。
     ///
-    /// 返回：无。
+    /// 返回：归还在途名额并通知一个排队请求复验容量和期限。
     fn drop(&mut self) {
         self.state.in_flight.fetch_sub(1, Ordering::AcqRel);
+        // 先归还再通知。没有等待者时至多保留一次通知，后到请求仍须按计数竞争。
+        self.state.available.notify_one();
     }
 }
 
@@ -602,14 +642,54 @@ pub struct QueueSlot {
     state: Arc<AdaptiveConcurrencyState>,
 }
 
+impl QueueSlot {
+    /// 业务作用：在已占用的有界排队位内等待并发名额，受同一绝对期限约束。
+    ///
+    /// 参数说明：
+    /// - `deadline`：开始入队时确定的截止时刻，后续唤醒不延长等待。
+    ///
+    /// 返回：到期前成功时转为在途名额，超时返回空。完成或被取消时均归还排队位。
+    pub(crate) async fn wait_until(
+        self,
+        deadline: tokio::time::Instant,
+    ) -> Option<ConcurrencyPermit> {
+        let timeout = tokio::time::sleep_until(deadline);
+        tokio::pin!(timeout);
+        loop {
+            // 先登记再复验，避免在判满和挂起之间漏掉归还或扩容通知。
+            let ready = self.state.available.notified();
+            tokio::pin!(ready);
+            ready.as_mut().enable();
+            if let Some(permit) = self.state.try_acquire_before(Some(deadline)) {
+                return Some(permit);
+            }
+            // Tokio 定时器可能按毫秒向上取整，刚好到期时也不能再等待新通知。
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                _ = &mut timeout => {
+                    return None;
+                }
+                _ = ready => {}
+            }
+        }
+    }
+}
+
 impl Drop for QueueSlot {
     /// 业务作用：在请求离队、超时或取消时归还有界队列位置。
     ///
     /// 参数说明: 无。
     ///
-    /// 返回：无。
+    /// 返回：释放本次排队位，仍有可用名额时通知下一位等待者。
     fn drop(&mut self) {
-        self.state.queued.fetch_sub(1, Ordering::AcqRel);
+        let previous = self.state.queued.fetch_sub(1, Ordering::AcqRel);
+        // 已被唤醒的请求可能取消或到期，不能让它消耗唯一的归还通知后使其他请求一直等到超时。
+        if previous > 1 && self.state.in_flight() < self.state.limit() {
+            self.state.available.notify_one();
+        }
     }
 }
 

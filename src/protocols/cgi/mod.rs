@@ -148,12 +148,13 @@ pub(crate) async fn send(
     budget: Arc<PhysicalConnectionBudget>,
     connect_ms: u64,
 ) -> Result<Response<CgiBody>, BoxError> {
+    // 脚本并发额度在查找空闲连接前取得，拒绝时尚未申请物理连接名额。
     let permit = input
         .plan
         .inflight
         .clone()
         .try_acquire_owned()
-        .map_err(|_| crate::proxy::forward::ConnectionLimitReached)?;
+        .map_err(|_| crate::proxy::forward::UpstreamOverload::CgiInFlight)?;
     let (parts, body) = request.into_parts();
     let (variables, length) = params::build(&parts, &body, &input).map_err(|_| InputRejected)?;
     let plan = input.plan.clone();

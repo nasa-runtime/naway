@@ -938,37 +938,83 @@ impl PhysicalConnectionBudget {
             .store(limit.min(u64::MAX as usize) as u64, Ordering::Release);
     }
 
-    /// 业务作用：非阻塞占用一个 dial 名额。满载必须快速失败，不能在 connector 内形成隐藏等待队列。
+    /// 业务作用：在实际拨号前非阻塞占用物理连接名额，让跨代连接共同遵守当前上限。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：成功时名额随传输对象释放，拒绝时保留本次判定的占用数和上限，不排队。
     pub(crate) fn try_acquire(
         self: &Arc<Self>,
-    ) -> Result<PhysicalConnectionSlot, ConnectionLimitReached> {
-        let acquired = self
-            .active
+    ) -> Result<PhysicalConnectionSlot, UpstreamOverload> {
+        let mut limit = 0;
+        self.active
             .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |active| {
-                let limit = self.limit.load(Ordering::Acquire);
-                (limit == 0 || active < limit).then_some(active.saturating_add(1))
+                // 并发归还或热更新都可能发生在重试期间，只记录作出拒绝决定时的那对数值。
+                limit = self.limit.load(Ordering::Acquire);
+                if limit != 0 && active >= limit {
+                    return None;
+                }
+                // 不限额时仍需精确记账，计数耗尽后不能再签发没有对应增量的名额。
+                active.checked_add(1)
             })
-            .is_ok();
-        acquired
-            .then(|| PhysicalConnectionSlot {
-                budget: self.clone(),
-            })
-            .ok_or(ConnectionLimitReached)
+            .map_err(|active| UpstreamOverload::Physical {
+                active,
+                limit,
+            })?;
+        Ok(PhysicalConnectionSlot {
+            budget: self.clone(),
+        })
     }
 }
 
-/// 物理 socket 已到上限。该错误保留在 Hyper error source chain 中，调用方映射为快速 503。
-#[derive(Debug)]
-pub(crate) struct ConnectionLimitReached;
+/// 仅在内部诊断中区分拒绝来源。对外沿用统一过载响应，任何一种都不能据此摘除后端。
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum UpstreamOverload {
+    Physical {
+        active: u64,
+        limit: u64,
+    },
+    Pending,
+    Admission,
+    QueueDeadline,
+    Retry,
+    OutlierState,
+    OutlierPermit,
+    #[cfg(any(feature = "fastcgi", feature = "uwsgi", feature = "scgi"))]
+    CgiInFlight,
+}
 
-impl fmt::Display for ConnectionLimitReached {
-    /// 业务作用：向连接层提供固定的物理连接容量拒绝信息。
+impl fmt::Display for UpstreamOverload {
+    /// 业务作用：为内部日志标明拒绝发生的环节，不记录请求内容和目标地址。
+    ///
+    /// 参数说明：
+    /// - `f`：内部诊断的格式输出目标。
+    ///
+    /// 返回：写入拒绝来源，物理连接拒绝另附判定时的占用与限额。输出失败时传播格式错误。
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("upstream physical connection limit reached")
+        match self {
+            Self::Physical {
+                active,
+                limit,
+            } => {
+                write!(
+                    f,
+                    "upstream physical connection unavailable (active={active}, limit={limit})"
+                )
+            }
+            Self::Pending => f.write_str("upstream pending limit reached"),
+            Self::Admission => f.write_str("upstream admission capacity exhausted"),
+            Self::QueueDeadline => f.write_str("upstream admission queue deadline reached"),
+            Self::Retry => f.write_str("upstream retry budget exhausted"),
+            Self::OutlierState => f.write_str("upstream outlier state unavailable"),
+            Self::OutlierPermit => f.write_str("upstream outlier admission denied"),
+            #[cfg(any(feature = "fastcgi", feature = "uwsgi", feature = "scgi"))]
+            Self::CgiInFlight => f.write_str("CGI in-flight capacity exhausted"),
+        }
     }
 }
 
-impl std::error::Error for ConnectionLimitReached {}
+impl std::error::Error for UpstreamOverload {}
 
 /// 一个已占用的物理 transport 名额。
 pub(crate) struct PhysicalConnectionSlot {
@@ -1468,8 +1514,8 @@ pub(super) enum ForwardError {
     BadGateway(anyhow::Error),
     /// `lb://service` 没有可选择实例，对下游映射 503。
     NoHealthyUpstream(String),
-    /// 每实例在途预算已满，对下游快速映射 503，不进入等待队列。
-    Overloaded,
+    /// 本地上游准入或资源预算拒绝，保留内部原因，对下游统一映射为 503。
+    Overloaded(UpstreamOverload),
     /// connect/TTFB 等上游超时，对下游映射 504。
     Timeout,
 }
@@ -1604,7 +1650,7 @@ impl ForwardError {
             Self::LocalTraffic => StatusCode::SERVICE_UNAVAILABLE,
             Self::BadGateway(_) => StatusCode::BAD_GATEWAY,
             Self::NoHealthyUpstream(_) => StatusCode::SERVICE_UNAVAILABLE,
-            Self::Overloaded => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Overloaded(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Timeout => StatusCode::GATEWAY_TIMEOUT,
         }
     }
@@ -1624,7 +1670,7 @@ impl ForwardError {
             Self::LocalTraffic => "traffic stream resource limit reached",
             Self::BadGateway(_) => "bad gateway",
             Self::NoHealthyUpstream(_) => "no healthy upstream",
-            Self::Overloaded => "upstream overloaded",
+            Self::Overloaded(_) => "upstream overloaded",
             Self::Timeout => "upstream timeout",
         }
     }
@@ -1640,7 +1686,7 @@ impl ForwardError {
             #[cfg(any(feature = "fastcgi", feature = "uwsgi", feature = "scgi"))]
             Self::CgiInput(_, _) => false,
             Self::BrowserGrpc(error) => error.is_upstream_error(),
-            Self::LocalTraffic | Self::Overloaded => false,
+            Self::LocalTraffic | Self::Overloaded(_) => false,
             _ => true,
         }
     }
@@ -1661,7 +1707,7 @@ impl ForwardError {
             Self::LocalTraffic => "traffic_limited",
             Self::BadGateway(_) => "upstream_error",
             Self::NoHealthyUpstream(_) => "no_healthy_upstream",
-            Self::Overloaded => "upstream_overloaded",
+            Self::Overloaded(_) => "upstream_overloaded",
             Self::Timeout => "timeout",
         }
     }
@@ -1684,7 +1730,7 @@ impl fmt::Display for ForwardError {
             Self::LocalTraffic => f.write_str("traffic stream resource limit reached"),
             Self::BadGateway(e) => write!(f, "bad gateway: {e:#}"),
             Self::NoHealthyUpstream(svc) => write!(f, "no healthy upstream for `{svc}`"),
-            Self::Overloaded => f.write_str("upstream pending limit reached"),
+            Self::Overloaded(reason) => fmt::Display::fmt(reason, f),
             Self::Timeout => f.write_str("upstream timeout"),
         }
     }
@@ -1696,9 +1742,9 @@ impl std::error::Error for ForwardError {}
 ///
 /// 参数说明：
 /// - `context`: 低基数调用场景，例如 `client request`/`ext_authz request`。
-/// - `error`: Hyper 返回的错误；source chain 中若含物理连接预算错误则映射 503。
+/// - `error`：传输层返回的错误，可能由连接器或脚本会话包装本地准入拒绝。
 ///
-/// 返回：本地取消上传记为 499，物理容量及流量保护拒绝为 503，CGI 参数拒绝为 400，
+/// 返回：本地取消上传记为 499，容量及流量保护拒绝为 503，CGI 参数拒绝为 400，
 /// 其它错误保留诊断链并映射 502。
 fn map_client_error(context: &'static str, error: BoxError) -> ForwardError {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error.as_ref());
@@ -1733,8 +1779,9 @@ fn map_client_error(context: &'static str, error: BoxError) -> ForwardError {
                 "CGI request parameters rejected",
             );
         }
-        if current.downcast_ref::<ConnectionLimitReached>().is_some() {
-            return ForwardError::Overloaded;
+        // 只认错误链内的本地准入类型，不能用对端错误文本推断容量耗尽或豁免健康判定。
+        if let Some(reason) = current.downcast_ref::<UpstreamOverload>() {
+            return ForwardError::Overloaded(*reason);
         }
         // io::Error的source会跳过其直接持有的错误；先检查get_ref，避免本地实体拒绝丢失类型归因。
         source = current
@@ -2353,7 +2400,7 @@ impl super::GatewayProxy {
                                 if let Some(err) = last_error {
                                     return Err(err);
                                 }
-                                return Err(ForwardError::Overloaded);
+                                return Err(ForwardError::Overloaded(UpstreamOverload::Retry));
                             }
                         },
                         None => None,
@@ -2744,7 +2791,7 @@ impl super::GatewayProxy {
                 resp
             }
             Err(mapped) => {
-                if matches!(mapped, ForwardError::Overloaded) {
+                if matches!(mapped, ForwardError::Overloaded(_)) {
                     self.metrics.inc_upstream_overloaded();
                 }
                 if let Some(trace) = client_trace {
@@ -3347,7 +3394,7 @@ impl super::GatewayProxy {
                 resp
             }
             Err(mapped) => {
-                if matches!(mapped, ForwardError::Overloaded) {
+                if matches!(mapped, ForwardError::Overloaded(_)) {
                     self.metrics.inc_upstream_overloaded();
                 }
                 client_trace.finish_error(mapped.message());
@@ -3482,7 +3529,7 @@ impl super::GatewayProxy {
                 response
             }
             Err(mapped) => {
-                if matches!(mapped, ForwardError::Overloaded) {
+                if matches!(mapped, ForwardError::Overloaded(_)) {
                     self.metrics.inc_upstream_overloaded();
                 }
                 client_trace.finish_error(mapped.message());
@@ -3617,7 +3664,7 @@ impl super::GatewayProxy {
                 response
             }
             Err(mapped) => {
-                if matches!(mapped, ForwardError::Overloaded) {
+                if matches!(mapped, ForwardError::Overloaded(_)) {
                     self.metrics.inc_upstream_overloaded();
                 }
                 client_trace.finish_error(mapped.message());
@@ -4319,7 +4366,7 @@ impl super::GatewayProxy {
                 resp
             }
             Err(mapped) => {
-                if matches!(mapped, ForwardError::Overloaded) {
+                if matches!(mapped, ForwardError::Overloaded(_)) {
                     self.metrics.inc_upstream_overloaded();
                 }
                 if let Some(trace) = client_trace {
@@ -5790,7 +5837,7 @@ fn should_retry_error(policy: &NextUpstreamPolicy, err: &ForwardError) -> bool {
         ForwardError::BrowserGrpc(_)
         | ForwardError::LocalTraffic
         | ForwardError::NoHealthyUpstream(_)
-        | ForwardError::Overloaded => false,
+        | ForwardError::Overloaded(_) => false,
     }
 }
 
@@ -6372,17 +6419,16 @@ impl super::GatewayProxy {
         client
     }
 
-    /// 业务作用：为一次上游请求取得自适应并发名额,必要时在有界队列中短暂等待。
+    /// 业务作用：为一次上游尝试取得自适应并发名额，满载时只允许在有界队列中等待到期。
     ///
-    /// 名额覆盖「发出请求 → 拿到响应头」这一段,与 minRTT 的度量口径一致;响应 body
-    /// 的流式传输不占名额,否则慢客户端会把上限吃光。**队列必须有界且有 deadline**:
-    /// 无界等待只是把过载从 503 变成超时,对下游更糟。
+    /// 从发出请求到获得响应头期间占用名额，与 minRTT 的度量口径一致。
+    /// 排队和响应正文传输都不计入上游响应时间，避免慢客户端持续占用准入容量。
     ///
     /// 参数说明：
     /// - `snap`: 当前请求快照。
-    /// - `service`: `lb://` 逻辑服务名;直连上游不参与自适应并发。
+    /// - `service`：`lb://` 逻辑服务名，直连上游不参与自适应并发。
     ///
-    /// 返回：取得名额返回 RAII 令牌;并发与队列都满时返回 `Overloaded`(503)。
+    /// 返回：无需准入时为空，取得名额时返回 RAII 令牌。并发满且无法入队、排队到期分别记录并返回 503。
     async fn acquire_admission(
         &self,
         snap: &GatewaySnapshot,
@@ -6398,29 +6444,21 @@ impl super::GatewayProxy {
         if let Some(permit) = state.try_acquire() {
             return Ok(Some(permit));
         }
-        // 并发已满:只有显式配置了队列才等待,且必须先占到有界队列位,
-        // 否则等待本身就是一条无界资源。
-        let Some(_slot) = state.try_enqueue(&policy) else {
+        // 在占用排队位之前固定期限，排队竞争和调度延迟都不能延长它。没有队列位置时立即拒绝。
+        let deadline = TokioInstant::now() + Duration::from_millis(policy.queue_deadline_ms);
+        let Some(slot) = state.try_enqueue(&policy) else {
             self.metrics.inc_upstream_overloaded();
-            return Err(ForwardError::Overloaded);
+            return Err(ForwardError::Overloaded(UpstreamOverload::Admission));
         };
-        let deadline =
-            tokio::time::Instant::now() + Duration::from_millis(policy.queue_deadline_ms);
-        loop {
-            if let Some(permit) = state.try_acquire() {
-                return Ok(Some(permit));
-            }
-            if tokio::time::Instant::now() >= deadline {
+        // 只为实际入队的请求保存定时器和唤醒状态，直接准入的请求无需携带整个等待任务。
+        Box::pin(slot.wait_until(deadline))
+            .await
+            .map(Some)
+            .ok_or_else(|| {
+                // 到期时排队位已释放，尚未向后端发送请求，不计入上游超时和被动健康。
                 self.metrics.inc_upstream_overloaded();
-                return Err(ForwardError::Overloaded);
-            }
-            // 轮询间隔取队列 deadline 的一小段:既不空转烧 CPU,也保证在 deadline 内
-            // 有足够次数的重试机会。名额释放是 Drop 触发的,没有可等待的唤醒点。
-            tokio::time::sleep(Duration::from_millis(
-                (policy.queue_deadline_ms / 10).max(1),
-            ))
-            .await;
-        }
+                ForwardError::Overloaded(UpstreamOverload::QueueDeadline)
+            })
     }
 
     /// 业务作用：把一次上游结果并入自适应并发的采样,并推进上限调节。
@@ -6572,10 +6610,11 @@ impl super::GatewayProxy {
                 .upstreams
                 .passive_health_policy(service)
                 .unwrap_or_else(PassiveHealthPolicy::disabled);
+            // 被动健康状态无法建立时不能绕开摘除规则发流量，也不能误报为实例在途数满。
             let outlier_group = snap
                 .upstreams
                 .outlier_group(&self.upstream_health, service, snap.version)
-                .map_err(|_| ForwardError::Overloaded)?;
+                .map_err(|_| ForwardError::Overloaded(UpstreamOverload::OutlierState))?;
             let window_excluded = outlier_group
                 .as_ref()
                 .map(|group| group.blocked())
@@ -6665,7 +6704,11 @@ impl super::GatewayProxy {
             // 选择与发送之间可能已有并发请求取得恢复权；独占门再次拒绝，不能放大探测流量。
             let outlier = outlier_group
                 .as_ref()
-                .map(|group| group.acquire(&health_key).ok_or(ForwardError::Overloaded))
+                .map(|group| {
+                    group
+                        .acquire(&health_key)
+                        .ok_or(ForwardError::Overloaded(UpstreamOverload::OutlierPermit))
+                })
                 .transpose()?;
             let protocol = inst.protocol;
             let connect_timeout_ms = inst.connect_timeout_ms;
@@ -6803,6 +6846,7 @@ impl super::GatewayProxy {
             }
         };
         let limit = limit.min(u64::MAX as usize) as u64;
+        // 在途名额和物理连接名额独立。这里拒绝时尚未取得本次请求的发送权。
         if counter
             .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |active| {
                 (active < limit).then_some(active.saturating_add(1))
@@ -6810,7 +6854,7 @@ impl super::GatewayProxy {
             .is_err()
         {
             self.metrics.inc_upstream_overloaded();
-            return Err(ForwardError::Overloaded);
+            return Err(ForwardError::Overloaded(UpstreamOverload::Pending));
         }
         reservation.pending_counter = Some(counter);
         reservation.release_on_drop = true;

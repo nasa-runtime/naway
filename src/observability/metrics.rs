@@ -259,7 +259,7 @@ pub struct Metrics {
     upstream_hedge_primary_won_total: AtomicU64,
     upstream_hedge_secondary_won_total: AtomicU64,
     upstream_hedge_failed_total: AtomicU64,
-    /// `limits.upstream_pending_limit` 已满而快速拒绝的请求总数。
+    /// 由上游准入、在途请求或连接等本地容量限制触发的过载计数。
     upstream_overloaded_total: AtomicU64,
     interface_blocked_total: AtomicU64,
     no_route_total: AtomicU64,
@@ -908,7 +908,11 @@ impl Metrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// 业务作用：记录一次每实例上游在途预算拒绝；只累加低基数总量，不把 URI 放进 label。
+    /// 业务作用：累计一次上游准入或容量拒绝，不向指标添加目标地址和请求内容。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：过载总数增加一次，具体拒绝环节由内部诊断保留。
     pub fn inc_upstream_overloaded(&self) {
         self.upstream_overloaded_total
             .fetch_add(1, Ordering::Relaxed);
