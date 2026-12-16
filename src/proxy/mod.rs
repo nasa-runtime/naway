@@ -273,10 +273,10 @@ fn request_id_logical_millis() -> u64 {
         .saturating_sub(REQUEST_ID_BASE_TIME_MS)
 }
 
-/// 普通 HTTP/HTTPS 上游 client；H2 模式额外携带每 shard 的冷启动单飞门。
+/// HTTP 和 HTTPS 上游客户端。显式 HTTP/2 分片按实际流占用维护连接生命周期。
 pub(super) type UpstreamHttpClient = forward::UpstreamHttpClient;
 /// 明文 HTTP/2 prior-knowledge client；与普通 client 隔离并使用相同冷启动单飞语义。
-pub(super) type UpstreamH2cClient = forward::UpstreamH2cClient;
+pub(super) type UpstreamH2cClient = forward::DirectH2Client;
 
 /// 普通 HTTP/HTTPS client cache 项。
 pub(super) struct CachedUpstreamHttpClient {
@@ -349,6 +349,8 @@ pub(super) struct UpstreamHttpClientCacheKey {
     pub health_key: Arc<str>,
     /// h1/auto/h2 连接池必须分开，避免协议策略串池。
     pub protocol: UpstreamProtocol,
+    /// 单分片下 auto 仍可能分别发起 HTTP/1 和 HTTP/2 请求，不能只用分片数区分。
+    pub h2_request: bool,
     /// TCP connect timeout；CDS 热更后必须换代 connector，不能复用旧拨号策略。
     pub connect_timeout_ms: u64,
     /// 自定义 TLS profile 的非敏感指纹；None 表示系统根证书默认 profile。
