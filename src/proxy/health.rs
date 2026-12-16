@@ -80,7 +80,7 @@ where
 /// - `timeout_ms`：等待响应头的毫秒上限，零表示不叠加此项期限。
 /// - `pacing`：本地请求整形的等待记录，用于区分超时来源。
 ///
-/// 返回：期限内保留原始结果。到期后丢弃未完成的操作，按等待来源返回超时或本地限流。
+/// 返回：期限内保留原始结果。到期后停止轮询并丢弃迟到的结果，按等待来源返回超时或本地限流。
 pub(super) async fn with_response_head_timeout<F, B>(
     operation: F,
     timeout_ms: u64,
@@ -92,7 +92,18 @@ where
     if timeout_ms == 0 {
         return operation.await;
     }
-    tokio::time::timeout(Duration::from_millis(timeout_ms), operation)
-        .await
-        .map_err(|_| ForwardError::timeout_for(pacing.as_ref()))?
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let mut operation = std::pin::pin!(operation);
+    let guarded = std::future::poll_fn(|cx| {
+        // 调度恢复时 I/O 和定时器可能同时就绪。先复验期限，避免超时后继续发送请求。
+        if tokio::time::Instant::now() >= deadline {
+            return std::task::Poll::Ready(None);
+        }
+        operation.as_mut().poll(cx).map(Some)
+    });
+    match tokio::time::timeout_at(deadline, guarded).await {
+        // 一次轮询也可能跨越截止点，迟到的响应头不能作为成功或恢复探测的依据。
+        Ok(Some(result)) if tokio::time::Instant::now() < deadline => result,
+        _ => Err(ForwardError::timeout_for(pacing.as_ref())),
+    }
 }
