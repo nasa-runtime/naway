@@ -263,19 +263,25 @@ struct H2cConnectionUsage {
     // 每条流保留一个响应占位。有独立上传任务时另计一个方向，避免响应先结束造成假空闲。
     active_parts: u64,
     idle_since: std::time::Instant,
+    // 仅当空闲上限小于分片数时，共享本代连接的空闲名额。忙碌连接不占该额度。
+    idle_slots: Option<Arc<tokio::sync::Semaphore>>,
+    idle_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl H2cConnectionActivity {
-    /// 业务作用：用单调时钟从握手完成时开始观察本连接的首次空闲期。
+    /// 业务作用：登记由首个请求发起的连接，排空时再申请跨分片的空闲名额。
     ///
-    /// 参数说明: 无。
+    /// 参数说明：
+    /// - `idle_slots`：本代分片共享的空闲额度，空表示各分片均可保留连接。
     ///
     /// 返回：签发请求和空闲回收共用的连接状态。
-    fn new() -> Arc<Self> {
+    fn new(idle_slots: Option<Arc<tokio::sync::Semaphore>>) -> Arc<Self> {
         Arc::new(Self {
             usage: parking_lot::Mutex::new(H2cConnectionUsage {
                 active_parts: 0,
                 idle_since: std::time::Instant::now(),
+                idle_slots,
+                idle_permit: None,
             }),
             changed: Notify::new(),
         })
@@ -286,7 +292,7 @@ impl H2cConnectionActivity {
     /// 参数说明：
     /// - `uploading`：是否需要为可能晚于响应结束的上传任务保留连接。
     ///
-    /// 返回：成功时登记响应和可选的上传。关闭中或没有足够计数空间时拒绝新流。
+    /// 返回：成功时释放占用的空闲名额并登记响应和可选的上传。关闭中或没有足够计数空间时拒绝新流。
     #[inline]
     fn try_begin(&self, uploading: bool) -> bool {
         let mut usage = self.usage.lock();
@@ -294,15 +300,19 @@ impl H2cConnectionActivity {
         if usage.active_parts >= H2C_ACTIVITY_CLOSING - 2 {
             return false;
         }
+        if usage.active_parts == 0 {
+            // 在同一临界区内退出空闲态，其他分片可以接手刚归还的名额。
+            usage.idle_permit = None;
+        }
         usage.active_parts += 1 + u64::from(uploading);
         true
     }
 
-    /// 业务作用：释放一个方向的占位，所有请求和响应都结束时记录本轮空闲起点。
+    /// 业务作用：释放一个方向的占位，只有上传和响应全部结束才执行空闲容量判定。
     ///
     /// 参数说明: 无。
     ///
-    /// 返回：占位数减一。只有最后一个占位退出才通知空闲回收任务。
+    /// 返回：最后一个占位退出时开始新的空闲期。无空闲名额时拒绝复用并通知回收任务关流。
     fn finish_part(&self) {
         let mut usage = self.usage.lock();
         debug_assert!(usage.active_parts > 0 && usage.active_parts != H2C_ACTIVITY_CLOSING);
@@ -310,6 +320,13 @@ impl H2cConnectionActivity {
         if usage.active_parts == 0 {
             // 排空与本次排空时刻一起发布，回收方不能把上一段空闲时间算入新一段。
             usage.idle_since = std::time::Instant::now();
+            if let Some(slots) = &usage.idle_slots {
+                // 额度为零或已用尽时立即停止接纳新流。等待其他分片释放会越过空闲上限。
+                match slots.clone().try_acquire_owned() {
+                    Ok(permit) => usage.idle_permit = Some(permit),
+                    Err(_) => usage.active_parts = H2C_ACTIVITY_CLOSING,
+                }
+            }
             drop(usage);
             self.changed.notify_one();
         }
@@ -550,6 +567,7 @@ struct DirectH2cState {
     connecting: tokio::sync::Mutex<()>,
     connector: RawUpstreamH2cConnector,
     policy: HttpPoolPolicy,
+    idle_slots: Option<Arc<tokio::sync::Semaphore>>,
     /// 被采样请求的等待起点加一，零表示当前没有采样。
     head_probe_started_ms: AtomicU64,
 }
@@ -626,44 +644,51 @@ impl DirectH2cState {
             .handshake::<_, DirectH2cRequestBody>(io)
             .await
             .map_err(|error| Box::new(error) as BoxError)?;
-        let activity = H2cConnectionActivity::new();
+        let activity = H2cConnectionActivity::new(self.idle_slots.clone());
         // 仅在握手成功后整体发布发送端和同一条连接的空闲状态。
         self.current.store(Some(Arc::new(DirectH2cConnection {
             sender,
             activity: activity.clone(),
         })));
         let idle_timeout_ms = self.policy.idle_timeout_ms;
+        let bounded = self.idle_slots.is_some();
         tokio::spawn(async move {
             tokio::pin!(connection);
-            if idle_timeout_ms == 0 {
+            if idle_timeout_ms == 0 && !bounded {
                 let _ = connection.await;
                 return;
             }
             tokio::select! {
                 _ = &mut connection => {}
-                _ = wait_for_h2c_idle(activity, idle_timeout_ms) => {}
+                _ = wait_for_h2c_idle(activity.clone(), idle_timeout_ms) => {}
+            }
+            if bounded {
+                // 对端断开后 sender 仍可能留在分片中。立即归还空闲名额，迟到的流析构也不能再申请。
+                let mut usage = activity.usage.lock();
+                usage.idle_slots = None;
+                usage.idle_permit = None;
             }
         });
         Ok(())
     }
 }
 
-/// 业务作用：仅在同一条 H2c 连接连续空闲达到期限后关闭它。
+/// 业务作用：在同一条 H2c 连接连续空闲到期或排空时未取得保留名额后关闭它。
 ///
 /// 参数说明：
 /// - `activity`：本连接所有请求和响应共同持有的流状态。
-/// - `idle_timeout_ms`：最后一个流结束后允许连续空闲的毫秒数。
+/// - `idle_timeout_ms`：最后一个流结束后允许连续空闲的毫秒数，零只关闭计时。
 ///
-/// 返回：确认当前空闲期已到期并停止接纳新流，或观察到该连接已经关闭。
+/// 返回：确认当前空闲期已到期并停止接纳新流，或观察到该连接已停止复用。
 async fn wait_for_h2c_idle(activity: Arc<H2cConnectionActivity>, idle_timeout_ms: u64) {
     let timeout = Duration::from_millis(idle_timeout_ms);
     loop {
         let changed = activity.changed.notified();
-        let remaining = {
+        let (remaining, bounded) = {
             let mut usage = activity.usage.lock();
-            match usage.active_parts {
+            let remaining = match usage.active_parts {
                 H2C_ACTIVITY_CLOSING => return,
-                0 => {
+                0 if idle_timeout_ms != 0 => {
                     // 只比较连续空闲的完整时长。分别将排空和复验时刻截为毫秒会提前回收。
                     let elapsed = usage.idle_since.elapsed();
                     // 新流准入与关闭决定共用临界区，旧定时器不能撤销已重新活跃的连接。
@@ -674,11 +699,20 @@ async fn wait_for_h2c_idle(activity: Arc<H2cConnectionActivity>, idle_timeout_ms
                     Some(timeout - elapsed)
                 }
                 _ => None,
-            }
+            };
+            (remaining, usage.idle_slots.is_some())
         };
         if let Some(remaining) = remaining {
-            // 新流只可能延后回收，原定时刻醒来复验即可，无需在每次排空时重建定时器。
-            tokio::time::sleep(remaining).await;
+            if bounded {
+                // 空闲名额可能在复用期间被其他分片取得，再次排空时须立即响应关闭决定。
+                tokio::select! {
+                    _ = tokio::time::sleep(remaining) => {}
+                    _ = changed => {}
+                }
+            } else {
+                // 所有分片均能保留连接时，新流只会延后回收，原定时刻醒来复验即可。
+                tokio::time::sleep(remaining).await;
+            }
         } else {
             changed.await;
         }
@@ -706,7 +740,8 @@ impl UpstreamH2cClient {
         request: Request<BoxBody>,
     ) -> Result<Response<UpstreamResponseBody>, BoxError> {
         // 在发送前登记上传。收到完整响应并不代表上游已经读完请求，两个方向可以独立结束。
-        let uploading = self.state.policy.idle_timeout_ms != 0 && !request.body().is_end_stream();
+        let uploading = (self.state.policy.idle_timeout_ms != 0 || self.state.idle_slots.is_some())
+            && !request.body().is_end_stream();
         let connection = loop {
             if let Some(current) = self.state.current.load_full() {
                 // GOAWAY、断连和空闲回收都可能与选片并发。只有原子取得活动占位才能复用。
@@ -6177,11 +6212,17 @@ impl super::GatewayProxy {
             now_ms,
             reservation.pool_policy.old_pool_retain_ms,
         );
-        let client_shards = (0..reservation.pool_policy.h2_connection_shards_per_upstream)
+        // 每个直连分片只持有一条连接。仅空闲名额不足以覆盖所有分片时才共享计数，不限制忙时并发。
+        let shards = reservation.pool_policy.h2_connection_shards_per_upstream;
+        let idle_limit = reservation.pool_policy.max_idle_per_upstream;
+        let idle_slots =
+            (idle_limit < shards).then(|| Arc::new(tokio::sync::Semaphore::new(idle_limit)));
+        let client_shards = (0..shards)
             .map(|_| {
                 build_h2c_client(
                     reservation.pool_policy,
                     physical_budget.clone(),
+                    idle_slots.clone(),
                     reservation.connect_timeout_ms,
                     reservation.base.as_ref(),
                 )
@@ -6801,6 +6842,7 @@ fn default_upstream_https_connector_with(
 /// 参数说明：
 /// - `policy`：是当前快照固化的窗口和连接分片预算
 /// - `physical_budget`：跨 generation 约束同一实例的物理 socket
+/// - `idle_slots`：同一代分片共用的空闲保留额度，空表示无需另行占位。
 /// - `connect_timeout_ms`：是 TCP connect deadline
 /// - `destination`：是已选实例的 base URI。
 ///
@@ -6809,6 +6851,7 @@ fn default_upstream_https_connector_with(
 fn build_h2c_client(
     policy: HttpPoolPolicy,
     physical_budget: Arc<PhysicalConnectionBudget>,
+    idle_slots: Option<Arc<tokio::sync::Semaphore>>,
     connect_timeout_ms: u64,
     destination: &str,
 ) -> super::UpstreamH2cClient {
@@ -6828,6 +6871,7 @@ fn build_h2c_client(
                 physical_budget,
             ),
             policy,
+            idle_slots,
             head_probe_started_ms: AtomicU64::new(0),
         }),
     }
