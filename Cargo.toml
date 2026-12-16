@@ -133,6 +133,7 @@ ed25519-dalek = "2.2"                 # OPA bundle detached Ed25519 签名；激
 flate2 = { version = "1", features = ["zlib"] } # 有界归档与WebSocket解压；字典接口保留同消息DEFLATE段的连续历史
 globset = "0.4"                       # 接口守卫 path glob
 getrandom = "0.2"                     # WS client→upstream Close 帧按 RFC 6455 生成不可预测 mask
+h2 = "0.4.15"                        # 按流重置的发起方区分上传取消和上游故障
 http = "1"
 http-body-util = { version = "0.1", features = ["channel"] }
 httpdate = "1"                           # cache 条件请求解析 RFC HTTP-date，不自造不完整日期语法

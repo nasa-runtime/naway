@@ -1262,6 +1262,8 @@ struct MirrorSendContext {
 
 #[derive(Debug)]
 pub(super) enum ForwardError {
+    /// 下游取消正在上传的请求，转发端随之终止上游流，不代表后端失效。
+    UploadCanceled,
     /// 显式请求解码的本地输入失败，不参与上游重试或健康判定。
     RequestDecompression(crate::io::request_decompression::Rejected),
     /// 请求无法无歧义映射为固定脚本协议；不计为上游故障。
@@ -1401,6 +1403,9 @@ impl ForwardError {
     /// 返回：对应错误类型的 HTTP 状态。
     pub(super) fn status(&self) -> StatusCode {
         match self {
+            Self::UploadCanceled => {
+                StatusCode::from_u16(499).expect("valid client cancellation status")
+            }
             Self::RequestDecompression(error) => error.status(),
             #[cfg(any(feature = "fastcgi", feature = "uwsgi", feature = "scgi"))]
             Self::CgiInput(status, _) => *status,
@@ -1420,6 +1425,7 @@ impl ForwardError {
     /// 返回：固定低敏错误说明。
     pub(super) fn message(&self) -> &'static str {
         match self {
+            Self::UploadCanceled => "request upload canceled",
             Self::RequestDecompression(error) => error.message(),
             #[cfg(any(feature = "fastcgi", feature = "uwsgi", feature = "scgi"))]
             Self::CgiInput(_, message) => message,
@@ -1439,7 +1445,7 @@ impl ForwardError {
     /// 返回：只有后端错误才归入上游故障。
     pub(super) fn is_upstream_error(&self) -> bool {
         match self {
-            Self::RequestDecompression(_) => false,
+            Self::UploadCanceled | Self::RequestDecompression(_) => false,
             #[cfg(any(feature = "fastcgi", feature = "uwsgi", feature = "scgi"))]
             Self::CgiInput(_, _) => false,
             Self::BrowserGrpc(error) => error.is_upstream_error(),
@@ -1455,6 +1461,7 @@ impl ForwardError {
     /// 返回：错误类型对应的稳定原因。
     pub(super) fn fallback_reason(&self) -> &'static str {
         match self {
+            Self::UploadCanceled => "client_canceled",
             Self::RequestDecompression(_) => "client_content_error",
             #[cfg(any(feature = "fastcgi", feature = "uwsgi", feature = "scgi"))]
             Self::CgiInput(_, _) => "client_protocol_error",
@@ -1480,6 +1487,7 @@ impl fmt::Display for ForwardError {
         match self {
             #[cfg(any(feature = "fastcgi", feature = "uwsgi", feature = "scgi"))]
             Self::CgiInput(_, message) => f.write_str(message),
+            Self::UploadCanceled => f.write_str(self.message()),
             Self::RequestDecompression(error) => write!(f, "{error}"),
             Self::BrowserGrpc(error) => write!(f, "browser gRPC protocol error: {error}"),
             Self::LocalTraffic => f.write_str("traffic stream resource limit reached"),
@@ -1499,10 +1507,21 @@ impl std::error::Error for ForwardError {}
 /// - `context`: 低基数调用场景，例如 `client request`/`ext_authz request`。
 /// - `error`: Hyper 返回的错误；source chain 中若含物理连接预算错误则映射 503。
 ///
-/// 返回：物理容量及流量保护拒绝为503，CGI参数拒绝为400，其它错误保留诊断链并映射502。
+/// 返回：本地取消上传记为 499，物理容量及流量保护拒绝为 503，CGI 参数拒绝为 400，
+/// 其它错误保留诊断链并映射 502。
 fn map_client_error(context: &'static str, error: BoxError) -> ForwardError {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error.as_ref());
     while let Some(current) = source {
+        // 下游在响应头前取消上传时，Hyper 会向上游发送 CANCEL，响应等待方也会收到这次重置。
+        // 仅排除本端主动取消，远端同码重置和协议栈报告的异常仍须进入上游健康判定。
+        if current.downcast_ref::<h2::Error>().is_some_and(|reset| {
+            reset.is_reset()
+                && reset.reason() == Some(h2::Reason::CANCEL)
+                && !reset.is_remote()
+                && !reset.is_library()
+        }) {
+            return ForwardError::UploadCanceled;
+        }
         if let Some(error) = current.downcast_ref::<crate::io::request_decompression::Rejected>() {
             return ForwardError::RequestDecompression(*error);
         }
@@ -5563,9 +5582,15 @@ fn should_retry_status(policy: &NextUpstreamPolicy, status: StatusCode) -> bool 
 }
 
 /// 业务作用：按路由声明判断连接或传输错误的重试资格，保留不可重放请求的边界。
+///
+/// 参数说明：
+/// - `policy`：路由允许重试的上游故障类型。
+/// - `err`：已按错误来源分类的本次尝试结果。
+///
+/// 返回：仅已获策略授权的上游连接错误或超时允许重试，本地取消和拒绝立即结束。
 fn should_retry_error(policy: &NextUpstreamPolicy, err: &ForwardError) -> bool {
     match err {
-        ForwardError::RequestDecompression(_) => false,
+        ForwardError::UploadCanceled | ForwardError::RequestDecompression(_) => false,
         ForwardError::BadGateway(_) => policy.error,
         #[cfg(any(feature = "fastcgi", feature = "uwsgi", feature = "scgi"))]
         ForwardError::CgiInput(_, _) => false,

@@ -2441,7 +2441,12 @@ impl GatewayProxy {
                             .is_upstream_error()
                             .then(|| CircuitOutcome::capture(e.status(), circuit_started))
                             .flatten();
-                        tracing::warn!(route = %route.id, error = %e, "upstream error");
+                        // 正常的客户端取消可能与上游响应同时到达，不能向运维报告为后端故障。
+                        if matches!(e, forward::ForwardError::UploadCanceled) {
+                            tracing::debug!(route = %route.id, "request upload canceled");
+                        } else {
+                            tracing::warn!(route = %route.id, error = %e, "upstream error");
+                        }
                         let mut resp = text_status(e.status().as_u16(), e.message());
                         if route.fallback_headers {
                             apply_fallback_headers(&mut resp, e.fallback_reason());
