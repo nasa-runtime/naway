@@ -1374,49 +1374,68 @@ impl GatewayProxy {
         } else {
             None
         };
-        // 接口守卫命中时直接返回配置的 response，不产生上游业务请求。
-        let mut resp = if let Some(challenge) = acme_challenge {
-            *challenge
-        } else if let Some(redirect) = https_redirect {
-            *redirect
-        } else if !client_ip_valid {
-            text_status(400, "invalid client source")
-        } else if !authority_host_valid {
-            text_status(400, "invalid authority")
-        } else if gateway_misdirected {
-            self.metrics.inc_no_route();
-            text_status(421, "misdirected request")
-        } else if !path_valid {
-            text_status(400, "invalid path")
-        } else if let Some((resp, rule_id)) = self.interface_disable.check(&parts) {
-            snap.scoped_log.record_module(crate::observability::logging::scoped::Module::InterfaceGuard, || {
-                tracing::debug!(rule = %rule_id, path = parts.uri.path(), "interface dynamically disabled");
-            });
-            self.metrics.inc_interface_blocked();
-            proxy_runtime
-                .ingress_protection
-                .reject(crate::observability::ingress_protection::Rejection::Dynamic);
-            resp
-        } else if let Some((resp, rule_id)) = snap.interface_guard.check(&parts) {
-            snap.scoped_log.record_module(
-                crate::observability::logging::scoped::Module::InterfaceGuard,
-                || {
-                    tracing::debug!(rule = rule_id, path = parts.uri.path(), "interface blocked");
-                },
-            );
-            self.metrics.inc_interface_blocked();
-            proxy_runtime
-                .ingress_protection
-                .reject(crate::observability::ingress_protection::Rejection::Static);
-            resp
-        } else if !snap.ip_policy.is_allowed(client_ip) {
-            // 静态全局访问规则先于任何路由、缓存或鉴权旁路，子路由不能降低此门。
-            self.metrics.inc_acl_denied();
-            text_status(403, "forbidden")
-        } else if !host_allowed(&parts, proxy_runtime.server_names.as_slice()) {
-            self.metrics.inc_no_route();
-            text_status(404, "no matching host")
-        } else {
+        // 每项准入检查独立结束临时值的生命周期，避免等待上游时仍为已通过的检查保留响应空间。
+        // 命中时只结束分派，继续执行统一的响应处理、计量与审计，不能在这里提前返回。
+        let mut resp = 'dispatch: {
+            if let Some(challenge) = acme_challenge {
+                break 'dispatch *challenge;
+            }
+            if let Some(redirect) = https_redirect {
+                break 'dispatch *redirect;
+            }
+            // 来源、主机与路径必须在路由前确定，非法请求不能进入规则匹配或占用上游名额。
+            if !client_ip_valid {
+                break 'dispatch text_status(400, "invalid client source");
+            }
+            if !authority_host_valid {
+                break 'dispatch text_status(400, "invalid authority");
+            }
+            if gateway_misdirected {
+                self.metrics.inc_no_route();
+                break 'dispatch text_status(421, "misdirected request");
+            }
+            if !path_valid {
+                break 'dispatch text_status(400, "invalid path");
+            }
+            // 动态禁用优先于静态守卫，只有先命中的规则可以记账，二者都禁止回源。
+            if let Some((resp, rule_id)) = self.interface_disable.check(&parts) {
+                snap.scoped_log.record_module(crate::observability::logging::scoped::Module::InterfaceGuard, || {
+                    tracing::debug!(rule = %rule_id, path = parts.uri.path(), "interface dynamically disabled");
+                });
+                self.metrics.inc_interface_blocked();
+                proxy_runtime
+                    .ingress_protection
+                    .reject(crate::observability::ingress_protection::Rejection::Dynamic);
+                break 'dispatch resp;
+            }
+            if let Some((resp, rule_id)) = snap.interface_guard.check(&parts) {
+                snap.scoped_log.record_module(
+                    crate::observability::logging::scoped::Module::InterfaceGuard,
+                    || {
+                        tracing::debug!(
+                            rule = rule_id,
+                            path = parts.uri.path(),
+                            "interface blocked"
+                        );
+                    },
+                );
+                self.metrics.inc_interface_blocked();
+                proxy_runtime
+                    .ingress_protection
+                    .reject(crate::observability::ingress_protection::Rejection::Static);
+                break 'dispatch resp;
+            }
+            if !snap.ip_policy.is_allowed(client_ip) {
+                // 静态全局访问规则先于任何路由、缓存或鉴权旁路，子路由不能降低此门。
+                self.metrics.inc_acl_denied();
+                break 'dispatch text_status(403, "forbidden");
+            }
+            // 监听器只接受已声明的主机，不能让后续通配路由接管其它主机的请求。
+            if !host_allowed(&parts, proxy_runtime.server_names.as_slice()) {
+                self.metrics.inc_no_route();
+                break 'dispatch text_status(404, "no matching host");
+            }
+
             // 2. 路由匹配。
             let mut route = match proxy_runtime
                 .router
@@ -1633,13 +1652,19 @@ impl GatewayProxy {
                 .is_some_and(|deadline| std::time::Instant::now() >= deadline);
             #[cfg(not(feature = "config-providers"))]
             let provider_expired = false;
+            // 上层拒绝、来源失效和工作区容量不足时必须停止当前路由，不能继续执行子层动作。
             if let Some(response) = layered_rejected {
-                response
-            } else if provider_expired {
-                text_status(503, "configuration source unavailable")
-            } else if workspace_rejected {
-                text_status(503, "workspace capacity unavailable")
-            } else if let Some(response) = self
+                break 'dispatch response;
+            }
+            if provider_expired {
+                break 'dispatch text_status(503, "configuration source unavailable");
+            }
+            if workspace_rejected {
+                break 'dispatch text_status(503, "workspace capacity unavailable");
+            }
+
+            // 先判定早期数据是否允许重放，再执行可能改变外部状态的策略。
+            if let Some(response) = self
                 .enforce_early_data(
                     &route,
                     &mut parts,
@@ -1649,37 +1674,47 @@ impl GatewayProxy {
                 )
                 .await
             {
-                response
-            } else if !route.permits_ip(client_ip) || !route.permits_referer(&parts) {
+                break 'dispatch response;
+            }
+
+            // 入口访问范围先于正文处理，拒绝后不得消费业务配额或触发上游调用。
+            if !route.permits_ip(client_ip) || !route.permits_referer(&parts) {
                 self.metrics.inc_acl_denied();
-                text_status(403, "forbidden")
-            } else if !route.permits_method(&parts) {
-                text_status(405, "method not allowed")
-            } else if let Some(resp) = enforce_waf_head(&route, &parts, self.metrics.as_ref()) {
+                break 'dispatch text_status(403, "forbidden");
+            }
+            if !route.permits_method(&parts) {
+                break 'dispatch text_status(405, "method not allowed");
+            }
+            if let Some(resp) = enforce_waf_head(&route, &parts, self.metrics.as_ref()) {
                 // 原生WAF拒绝分支才有计数资格，普通上游403不提供自动封禁证据。
                 self.maybe_auto_ban(&parts, snap.version, client_ip, auto_ban::Signal::Waf)
                     .await;
-                resp
-            } else if let Some(resp) = enforce_geoip(&route, client_ip, self.metrics.as_ref()) {
-                resp
-            } else if let Some(resp) = self.enforce_bot(&parts, &route, client_ip).await {
+                break 'dispatch resp;
+            }
+            if let Some(resp) = enforce_geoip(&route, client_ip, self.metrics.as_ref()) {
+                break 'dispatch resp;
+            }
+            if let Some(resp) = self.enforce_bot(&parts, &route, client_ip).await {
                 // monitor不产生挑战响应，只有强制拒绝才参与显式异常信号策略。
                 self.maybe_auto_ban(&parts, snap.version, client_ip, auto_ban::Signal::Abnormal)
                     .await;
-                resp
-            } else if let Some(resp) =
+                break 'dispatch resp;
+            }
+            if let Some(resp) =
                 enforce_csrf(&route, &parts, downstream_proto, self.metrics.as_ref())
             {
-                resp
-            } else if let Some(resp) = enforce_dlp_request_head(
+                break 'dispatch resp;
+            }
+            if let Some(resp) = enforce_dlp_request_head(
                 &route,
                 &mut parts,
                 &mut internal_reroute_parts,
                 &mut response_filter_parts,
                 self.metrics.as_ref(),
             ) {
-                resp
-            } else if let Some(resp) = {
+                break 'dispatch resp;
+            }
+            if let Some(resp) = {
                 // 子层没有重新认证权威；父身份由执行器验证、冻结并逐工作区复验引用权限。
                 let response =
                     if layer_execution.chain.is_some() && authorization_identity.authenticated {
@@ -1733,8 +1768,9 @@ impl GatewayProxy {
                 }
                 response
             } {
-                resp
-            } else if let Some(resp) = route.request_decompression.as_ref().and_then(|policy| {
+                break 'dispatch resp;
+            }
+            if let Some(resp) = route.request_decompression.as_ref().and_then(|policy| {
                 // 原始签名字节已经认证；从此处开始正文检查和转发只能消费解码实体。
                 crate::io::request_decompression::install(
                     policy,
@@ -1743,8 +1779,11 @@ impl GatewayProxy {
                     &mut request_decompression,
                 )
             }) {
-                resp
-            } else if let Some(resp) = self
+                break 'dispatch resp;
+            }
+
+            // 认证后的计量与策略使用同一消费者身份，任一拒绝都不能落入后续业务分派。
+            if let Some(resp) = self
                 .admit_usage_meter(
                     &snap,
                     proxy_runtime.id.as_str(),
@@ -1757,8 +1796,9 @@ impl GatewayProxy {
                 )
                 .await
             {
-                resp
-            } else if let Some(resp) = self
+                break 'dispatch resp;
+            }
+            if let Some(resp) = self
                 .enforce_scoped_policies(
                     &snap,
                     proxy_runtime.id.as_str(),
@@ -1769,8 +1809,9 @@ impl GatewayProxy {
                 )
                 .await
             {
-                resp
-            } else if let Some(resp) = self
+                break 'dispatch resp;
+            }
+            if let Some(resp) = self
                 .enforce_opa_authorization(
                     &snap,
                     proxy_runtime,
@@ -1788,8 +1829,9 @@ impl GatewayProxy {
                 )
                 .await
             {
-                resp
-            } else if let Some(resp) = enforce_casbin_authorization(
+                break 'dispatch resp;
+            }
+            if let Some(resp) = enforce_casbin_authorization(
                 &route,
                 &parts,
                 authorization_identity.authenticated,
@@ -1798,8 +1840,9 @@ impl GatewayProxy {
                 downstream_proto,
                 self.metrics.as_ref(),
             ) {
-                resp
-            } else if let Some(resp) =
+                break 'dispatch resp;
+            }
+            if let Some(resp) =
                 enforce_waf_body(&route, &parts, &mut forward_body, self.metrics.as_ref()).await
             {
                 // 正文超限或读取失败不证明命中WAF规则，不能借它们扩大自动封禁范围。
@@ -1807,8 +1850,9 @@ impl GatewayProxy {
                     self.maybe_auto_ban(&parts, snap.version, client_ip, auto_ban::Signal::Waf)
                         .await;
                 }
-                resp
-            } else if let Some(resp) = enforce_dlp_request_body(
+                break 'dispatch resp;
+            }
+            if let Some(resp) = enforce_dlp_request_body(
                 &route,
                 &mut parts,
                 &mut forward_body,
@@ -1816,8 +1860,9 @@ impl GatewayProxy {
             )
             .await
             {
-                resp
-            } else if let Some(resp) = {
+                break 'dispatch resp;
+            }
+            if let Some(resp) = {
                 #[cfg(feature = "proxy-wasm")]
                 {
                     if let Some(response) = enforce_wasm_request_headers(
@@ -1848,8 +1893,9 @@ impl GatewayProxy {
                     None::<Response<BoxBody>>
                 }
             } {
-                resp
-            } else if let Some(resp) = {
+                break 'dispatch resp;
+            }
+            if let Some(resp) = {
                 #[cfg(feature = "lua-scripts")]
                 {
                     scripts::request(
@@ -1867,8 +1913,11 @@ impl GatewayProxy {
                     None::<Response<BoxBody>>
                 }
             } {
-                resp
-            } else if let Some(resp) = self
+                break 'dispatch resp;
+            }
+
+            // 外部处理器可能改写请求或直接结束请求，必须沿用各阶段的先后次序。
+            if let Some(resp) = self
                 .enforce_external_request_headers(
                     &snap,
                     proxy_runtime,
@@ -1881,8 +1930,9 @@ impl GatewayProxy {
                 )
                 .await
             {
-                resp
-            } else if let Some(resp) = self
+                break 'dispatch resp;
+            }
+            if let Some(resp) = self
                 .enforce_ext_proc_request(
                     &snap,
                     proxy_runtime,
@@ -1897,8 +1947,9 @@ impl GatewayProxy {
                 )
                 .await
             {
-                resp
-            } else if let Some(resp) = self
+                break 'dispatch resp;
+            }
+            if let Some(resp) = self
                 .enforce_inference_pool_request(
                     &route,
                     &mut parts,
@@ -1907,26 +1958,30 @@ impl GatewayProxy {
                 )
                 .await
             {
-                resp
-            } else if let Some(resp) = transform_degraphql(
+                break 'dispatch resp;
+            }
+            if let Some(resp) = transform_degraphql(
                 &route,
                 &mut parts,
                 &mut forward_body,
                 request_end_of_stream,
                 self.metrics.as_ref(),
             ) {
-                resp
-            } else if let Some(resp) =
+                break 'dispatch resp;
+            }
+            if let Some(resp) =
                 enforce_graphql_guard(&route, &mut parts, &mut forward_body, self.metrics.as_ref())
                     .await
             {
-                resp
-            } else if let Some(resp) =
+                break 'dispatch resp;
+            }
+            if let Some(resp) =
                 validate_route_request(&route, &parts, &mut forward_body, self.metrics.as_ref())
                     .await
             {
-                resp
-            } else if let Some(resp) = transform_route_request(
+                break 'dispatch resp;
+            }
+            if let Some(resp) = transform_route_request(
                 &route,
                 &mut parts,
                 &mut forward_body,
@@ -1934,12 +1989,16 @@ impl GatewayProxy {
             )
             .await
             {
-                resp
-            } else if let Some(direct) =
+                break 'dispatch resp;
+            }
+            if let Some(direct) =
                 route.conditional_return(&parts, client_ip, downstream_proto, &request_id)
             {
-                direct_response(&direct)
-            } else if let Some(resp) = self
+                break 'dispatch direct_response(&direct);
+            }
+
+            // 本地条件响应无需回源，继续分派的请求必须完成额度、排队和连接准入。
+            if let Some(resp) = self
                 .enforce_usage_plan(
                     &parts,
                     &snap,
@@ -1949,8 +2008,9 @@ impl GatewayProxy {
                 )
                 .await
             {
-                resp
-            } else if let Some(resp) = self
+                break 'dispatch resp;
+            }
+            if let Some(resp) = self
                 .enforce_limit_req(
                     &mut parts,
                     &route,
@@ -1967,8 +2027,9 @@ impl GatewayProxy {
                 )
                 .await
             {
-                resp
-            } else if let Some(resp) = self
+                break 'dispatch resp;
+            }
+            if let Some(resp) = self
                 .enforce_limit_conn(
                     &parts,
                     &route,
@@ -1978,8 +2039,9 @@ impl GatewayProxy {
                 )
                 .await
             {
-                resp
-            } else if let Some(resp) = self
+                break 'dispatch resp;
+            }
+            if let Some(resp) = self
                 .enforce_traffic_limit(
                     &mut parts,
                     &route,
@@ -1994,8 +2056,9 @@ impl GatewayProxy {
                 )
                 .await
             {
-                resp
-            } else if (route.limit_req.iter().any(|policy| policy.queue.is_some())
+                break 'dispatch resp;
+            }
+            if (route.limit_req.iter().any(|policy| policy.queue.is_some())
                 || matched_sentinel
                     .rate
                     .iter()
@@ -2003,8 +2066,9 @@ impl GatewayProxy {
                 && self.snap.load().version != snap.version
             {
                 // 队列之后仍可能有其它异步准入；终端分派前再次阻断已撤销配置的业务副作用。
-                text_status(409, "queue authority changed")
-            } else if layer_execution.chain.as_ref().is_some_and(|chain| {
+                break 'dispatch text_status(409, "queue authority changed");
+            }
+            if layer_execution.chain.as_ref().is_some_and(|chain| {
                 self.snap.load().version != snap.version
                     || proxy_runtime
                         .router
@@ -2013,8 +2077,9 @@ impl GatewayProxy {
                         .is_none_or(|plan| !plan.fresh(chain))
             }) {
                 // 正文检查和异步额度可能跨过父层撤权或来源到期；开始终端分派前必须再次关闭失效路径。
-                text_status(409, "layer authority changed")
-            } else if webtransport_request {
+                break 'dispatch text_status(409, "layer authority changed");
+            }
+            if webtransport_request {
                 // session 只有在普通 route 的认证、授权、WAF 与配额全部通过后才取得执行计划；
                 // HTTP/3 adapter 还必须先连通固定上游，才能向客户端发送成功响应。
                 #[cfg(feature = "http3")]
