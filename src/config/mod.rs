@@ -5291,9 +5291,9 @@ struct SnippetDefinition {
 /// 业务作用：加载并展开主配置的可复用 filter snippet，使后续 Router 只接收普通确定性 DSL。
 ///
 /// 参数说明：
-/// - `cfg`：是已完成 profile/env 合并的候选
-/// - `base_path`：固定相对路径根
-/// - `source_path`：用于根定义溯源。
+/// - `cfg`：已完成 profile 和环境变量合并的候选配置。
+/// - `base_path`：声明的主配置路径，仅给文件名时以工作目录为导入根。
+/// - `source_path`：用于根定义溯源的实际配置来源。
 ///
 /// 返回：全部 import、依赖与 route 引用合法时原地替换 filters；循环、重复展开、越界路径或资源超限返回错误。
 fn expand_config_snippets(
@@ -5301,8 +5301,11 @@ fn expand_config_snippets(
     base_path: &Path,
     source_path: &Path,
 ) -> Result<()> {
+    // 单独文件名的父路径是空串，无法直接规范化。只在此时使用当前目录，
+    // 仍须解析真实目录并约束全部导入，显式目录解析失败时不得换根重试。
     let root = base_path
         .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
         .canonicalize()
         .with_context(|| format!("resolve snippet root for {}", base_path.display()))?;
