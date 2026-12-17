@@ -85,6 +85,41 @@ impl DataPlaneState {
     }
 }
 
+/// HTTP 监听器完成接入校验后接管的明文或 TLS 传输。
+pub(super) trait DownstreamTransport: AsyncRead + AsyncWrite + Unpin {
+    /// 业务作用：让读取路径向实际接收上传数据的内核连接申请快速确认。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：借用底层 TCP 连接，不复制描述符，也不改变传输所有权。
+    #[cfg(target_os = "linux")]
+    fn tcp_socket(&self) -> &TcpStream;
+}
+
+impl DownstreamTransport for TcpStream {
+    /// 业务作用：为明文 HTTP 入口提供快速确认所需的 TCP 连接。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：接收当前请求的原始连接。
+    #[cfg(target_os = "linux")]
+    fn tcp_socket(&self) -> &TcpStream {
+        self
+    }
+}
+
+impl DownstreamTransport for tokio_rustls::server::TlsStream<TcpStream> {
+    /// 业务作用：定位 TLS 记录对应的 TCP 连接，保持加密层的收发路径不变。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：只借用当前 TLS 会话持有的 TCP 连接。
+    #[cfg(target_os = "linux")]
+    fn tcp_socket(&self) -> &TcpStream {
+        self.get_ref().0
+    }
+}
+
 /// 为下游传输增加“连续写 Pending”超时，不缓存也不复制 HTTP body。
 ///
 /// Hyper 只有在 socket 可写时才继续 poll response body；若客户端停止读取，仅给上游 body 包 idle
@@ -179,14 +214,26 @@ impl<I> DownstreamWriteTimeoutIo<I> {
     }
 }
 
-impl<I: AsyncRead + Unpin> AsyncRead for DownstreamWriteTimeoutIo<I> {
-    /// 业务作用：在底层连接与调用方缓冲之间推进异步读取，保留 Pending 和连接错误的传播语义。
+impl<I: DownstreamTransport> AsyncRead for DownstreamWriteTimeoutIo<I> {
+    /// 业务作用：推进下游请求读取，在等待后续分段时及时确认已收数据，不延长写入期限。
+    ///
+    /// 参数说明：
+    /// - `cx`：登记下游可读通知的任务上下文。
+    /// - `buf`：协议层接收本次请求字节的缓冲区。
+    ///
+    /// 返回：沿用底层读取进度、等待或错误。快速确认不可用时继续使用内核默认策略。
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<Result<(), io::Error>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+        let result = Pin::new(&mut self.inner).poll_read(cx, buf);
+        // 小段上传可能因客户端 Nagle 等待前段确认。TLS 消耗控制记录时也可能尚无可交付明文。
+        #[cfg(target_os = "linux")]
+        if result.is_pending() {
+            let _ = self.inner.tcp_socket().set_quickack(true);
+        }
+        result
     }
 }
 
@@ -629,7 +676,7 @@ pub(super) fn spawn_downstream_connection<I>(
     dispatch: DownstreamConnectionDispatch,
     slot: ConnectionSlot,
 ) where
-    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    I: DownstreamTransport + Send + 'static,
 {
     let DownstreamConnectionDispatch {
         config: DownstreamConnectionConfig {
