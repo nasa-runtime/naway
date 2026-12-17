@@ -696,6 +696,13 @@ impl DirectH2State {
                 io
             }
         };
+        // 若使用 TLS，此时已完成身份和协议校验。只为直连 HTTP/2 启用等待时的快速确认，
+        // 同时移交原物理连接占位，避免对仍在排空的连接提前归还容量。
+        #[cfg(target_os = "linux")]
+        let io = DirectH2Io {
+            inner: io.inner,
+            _slot: io._slot,
+        };
         let (dispatch, closed) = tokio::sync::watch::channel(());
         let handshake = Arc::new(closed);
         let mut builder = hyper::client::conn::http2::Builder::new(BoxedH2ClientExecutor {
@@ -1189,10 +1196,18 @@ where
     }
 }
 
-pub(crate) struct BudgetedIo<I> {
+/// 通用连接保留底层的确认策略。直连 HTTP/2 只改变读取等待时的行为，共用写入和容量管理。
+pub(crate) type BudgetedIo<I> = UpstreamIo<I, false>;
+
+#[cfg(target_os = "linux")]
+type DirectH2Io = UpstreamIo<hyper_rustls::MaybeHttpsStream<TokioIo<tokio::net::TcpStream>>, true>;
+
+/// 物理占位与传输层同寿命。读取策略由连接类型确定，写入路径不按策略分支。
+pub(crate) struct UpstreamIo<I, const ACK_ON_WAIT: bool> {
     inner: I,
     _slot: PhysicalConnectionSlot,
 }
+
 impl<I: HyperRead + Unpin> HyperRead for BudgetedIo<I> {
     /// 业务作用：在底层连接与调用方缓冲之间推进异步读取，保留 Pending 和连接错误的传播语义。
     fn poll_read(
@@ -1203,7 +1218,40 @@ impl<I: HyperRead + Unpin> HyperRead for BudgetedIo<I> {
         Pin::new(&mut self.inner).poll_read(cx, buf)
     }
 }
-impl<I: HyperWrite + Unpin> HyperWrite for BudgetedIo<I> {
+
+#[cfg(target_os = "linux")]
+impl HyperRead for DirectH2Io {
+    /// 业务作用：在直连 HTTP/2 需要更多数据时提示内核尽快确认已收字节，缩短上游小帧间的等待。
+    ///
+    /// 参数说明：
+    /// - `cx`：底层连接登记可读通知的任务上下文。
+    /// - `buf`：HTTP/2 连接驱动提供的接收缓冲区。
+    ///
+    /// 返回：原样传递底层读取进度、等待或错误。确认提示失败时沿用内核的 TCP 策略。
+    #[inline]
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: ReadBufCursor<'_>,
+    ) -> Poll<Result<(), std::io::Error>> {
+        let result = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if result.is_pending() {
+            // TLS 可以消耗控制记录而没有可交给 HTTP/2 的明文。即使此前未交付 DATA，
+            // 对端也可能因 Nagle 等待确认，阻塞首个响应头或后续短帧。
+            let socket = match &self.inner {
+                hyper_rustls::MaybeHttpsStream::Http(stream) => stream.inner(),
+                hyper_rustls::MaybeHttpsStream::Https(stream) => {
+                    stream.inner().get_ref().0.inner().inner()
+                }
+            };
+            // TCP_QUICKACK 是临时提示。只在读到等待点时申请，失败不能把在途请求判为传输失败。
+            let _ = socket.set_quickack(true);
+        }
+        result
+    }
+}
+
+impl<I: HyperWrite + Unpin, const ACK_ON_WAIT: bool> HyperWrite for UpstreamIo<I, ACK_ON_WAIT> {
     /// 业务作用：向底层连接推进异步写入，通过 Pending 将背压传回调用方。
     fn poll_write(
         mut self: Pin<&mut Self>,
@@ -1252,7 +1300,7 @@ impl<I: HyperWrite + Unpin> HyperWrite for BudgetedIo<I> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
-impl<I: Connection> Connection for BudgetedIo<I> {
+impl<I: Connection, const ACK_ON_WAIT: bool> Connection for UpstreamIo<I, ACK_ON_WAIT> {
     /// 业务作用：向 HTTP 客户端暴露底层连接的协议属性，保持连接池复用判定一致。
     fn connected(&self) -> Connected {
         // 保留 HttpsConnector 的 negotiated_h2/proxy 元数据；重建 `Connected::new` 会破坏 ALPN h2 选择。
