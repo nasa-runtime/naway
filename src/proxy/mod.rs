@@ -833,8 +833,28 @@ enum LlmBodyError {
 enum LlmForwardOutcome {
     /// 至少尝试过一个 provider；状态可参与熔断统计。
     Upstream(Response<BoxBody>),
-    /// 在任何上游 I/O 前由 gateway 拒绝。
+    /// 未尝试本次计费模型，直接命中缓存或由网关拒绝。
     Local(Response<BoxBody>),
+    /// 已尝试前序模型，但最终状态来自备用模型的本地转换或签名，不能用来评价上游健康。
+    FallbackRejected(Response<BoxBody>),
+}
+
+impl LlmForwardOutcome {
+    /// 业务作用：区分首个模型发送前的本地拒绝与尝试其他模型后的本地拒绝。
+    ///
+    /// 参数说明：
+    /// - `attempt`：本次按实际候选顺序从零开始的尝试序号。
+    /// - `response`：准备当前模型请求时产生的本地响应。
+    ///
+    /// 返回：两类拒绝均不参与熔断统计，只有未尝试过计费模型时可按零用量结算。
+    fn preparation_failed(attempt: usize, response: Response<BoxBody>) -> Self {
+        // 本地准备失败立即结束请求，只有前一个模型已进入转发才可能继续到下一个候选。
+        if attempt == 0 {
+            Self::Local(response)
+        } else {
+            Self::FallbackRejected(response)
+        }
+    }
 }
 
 impl GatewayProxy {
@@ -2448,9 +2468,17 @@ impl GatewayProxy {
                         upstream_write_status = Some(response.status());
                         response
                     }
-                    LlmForwardOutcome::Local(response) => response,
+                    LlmForwardOutcome::Local(response) => {
+                        // 本地输入拒绝和缓存命中都没有产生本次模型调用，缓存内的旧用量也不能再扣。
+                        traffic_response.no_upstream();
+                        response
+                    }
+                    // 本地错误无法证明前序调用的消耗为零，保留未知用量的预留。
+                    LlmForwardOutcome::FallbackRejected(response) => response,
                 }
             } else if too_large(&parts, proxy_runtime.limits.max_body_bytes) {
+                // 声明长度已在转发前超限。流式发送后才发现的超限不能据此退回上游用量。
+                traffic_response.no_upstream();
                 text_status(413, "request body too large")
             } else {
                 if response_cache_key.is_some() {
@@ -3602,10 +3630,7 @@ impl GatewayProxy {
                 if let Some(entry) = cache.lookup_exact(&exact_digest).await {
                     self.metrics.inc_llm_cache_hit(false, false);
                     return LlmForwardOutcome::Local(llm_cached_response(
-                        policy,
-                        entry,
-                        "exact-l1",
-                        ctx.parts.extensions.get(),
+                        policy, entry, "exact-l1",
                     ));
                 }
                 let exact_hex = crate::ai::llm::digest_hex(&exact_digest);
@@ -3637,10 +3662,7 @@ impl GatewayProxy {
                                         .await;
                                     self.metrics.inc_llm_cache_hit(false, true);
                                     return LlmForwardOutcome::Local(llm_cached_response(
-                                        policy,
-                                        entry,
-                                        "exact-l2",
-                                        ctx.parts.extensions.get(),
+                                        policy, entry, "exact-l2",
                                     ));
                                 }
                                 Err(error) => {
@@ -3680,7 +3702,6 @@ impl GatewayProxy {
                             policy,
                             entry,
                             "semantic-l1",
-                            ctx.parts.extensions.get(),
                         ));
                     }
                     if cache.l2_enabled {
@@ -3735,7 +3756,6 @@ impl GatewayProxy {
                                                             policy,
                                                             entry,
                                                             "semantic-l2",
-                                                            ctx.parts.extensions.get(),
                                                         ),
                                                     );
                                                 }
@@ -3880,10 +3900,10 @@ impl GatewayProxy {
                 Err(error) => {
                     tracing::debug!(route = %ctx.route.id, model = %model.id, %error, "LLM provider request conversion failed");
                     refund_llm_reservation(&mut quota_reservation).await;
-                    return LlmForwardOutcome::Local(text_status(
-                        400,
-                        "LLM request is unsupported by selected provider",
-                    ));
+                    return LlmForwardOutcome::preparation_failed(
+                        attempt,
+                        text_status(400, "LLM request is unsupported by selected provider"),
+                    );
                 }
             };
             let mut parts = ctx.parts.clone();
@@ -3896,10 +3916,10 @@ impl GatewayProxy {
             ) {
                 tracing::warn!(route = %ctx.route.id, model = %model.id, %error, "LLM provider signing failed");
                 refund_llm_reservation(&mut quota_reservation).await;
-                return LlmForwardOutcome::Local(text_status(
-                    500,
-                    "LLM provider authentication failed",
-                ));
+                return LlmForwardOutcome::preparation_failed(
+                    attempt,
+                    text_status(500, "LLM provider authentication failed"),
+                );
             }
             attempted_upstream = true;
             let model_started = Instant::now();
@@ -4563,17 +4583,17 @@ impl GatewayProxy {
                 Some(document) => match model.native_json_body(document, &raw) {
                     Ok(body) if body.len() <= policy.max_body_bytes => body,
                     Ok(_) => {
-                        return LlmForwardOutcome::Local(text_status(
-                            413,
-                            "provider AI request body too large",
-                        ));
+                        return LlmForwardOutcome::preparation_failed(
+                            attempt,
+                            text_status(413, "provider AI request body too large"),
+                        );
                     }
                     Err(error) => {
                         tracing::debug!(route = %ctx.route.id, model = %model.id, %error, "native AI request cannot be represented");
-                        return LlmForwardOutcome::Local(text_status(
-                            400,
-                            "AI request is unsupported by selected provider",
-                        ));
+                        return LlmForwardOutcome::preparation_failed(
+                            attempt,
+                            text_status(400, "AI request is unsupported by selected provider"),
+                        );
                     }
                 },
                 None => raw.clone(),
@@ -4587,10 +4607,10 @@ impl GatewayProxy {
                 chrono::Utc::now(),
             ) {
                 tracing::warn!(route = %ctx.route.id, model = %model.id, %error, "AI provider signing failed");
-                return LlmForwardOutcome::Local(text_status(
-                    500,
-                    "AI provider authentication failed",
-                ));
+                return LlmForwardOutcome::preparation_failed(
+                    attempt,
+                    text_status(500, "AI provider authentication failed"),
+                );
             }
             let started = Instant::now();
             // 每个模型只获得一次 I/O 额度，响应头、完整正文及后续流不能分别重新开始计时。
@@ -11167,19 +11187,13 @@ fn llm_consumer_metric_label(route: &Route, parts: &Parts) -> String {
 /// - `policy`：缓存命中仍需遵守的内容策略。
 /// - `entry`：已验证缓存实体与模型身份。
 /// - `cache_status`：本次缓存来源的诊断标识。
-/// - `usage`：本次请求的模型成本事实槽，缓存不会产生新的模型消耗。
 ///
-/// 返回：通过内容策略的共享缓存响应，或者明确的内容拒绝。
+/// 返回：通过内容策略的共享缓存响应，或者明确的内容拒绝。两者均交由本地分派统一结算。
 fn llm_cached_response(
     policy: &crate::ai::llm::LlmRoutePolicy,
     entry: Arc<crate::ai::llm::LlmCacheEntry>,
     cache_status: &'static str,
-    usage: Option<&crate::runtime::traffic_limit::usage::Facts>,
 ) -> Response<BoxBody> {
-    // 缓存结果没有本次模型调用，不能把旧响应 JSON 中的 usage 再次计入当前请求。
-    if let Some(usage) = usage {
-        usage.no_upstream();
-    }
     match policy.blocked_response(entry.body.as_ref()) {
         Ok(true) => return text_status(403, "LLM response blocked by guardrail"),
         Err(_) => return text_status(502, "invalid LLM cached response"),
