@@ -494,6 +494,19 @@ struct DirectH2RequestBody {
     upload: Option<Arc<H2ConnectionActivity>>,
 }
 
+impl DirectH2RequestBody {
+    /// 业务作用：解除正文与当前连接的关联，使未发出的正文可以安全移交给另一条连接。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：只归还当前连接的上传占位，保留原始正文和尾帧，重复调用不再扣减。
+    fn release_upload(&mut self) {
+        if let Some(activity) = self.upload.take() {
+            activity.finish_part();
+        }
+    }
+}
+
 impl Drop for DirectH2RequestBody {
     /// 业务作用：在传输层结束或取消上传时归还请求方向占位。
     ///
@@ -501,9 +514,7 @@ impl Drop for DirectH2RequestBody {
     ///
     /// 返回：有上传占位时恰好归还一次，未携带正文的请求不影响计数。
     fn drop(&mut self) {
-        if let Some(activity) = &self.upload {
-            activity.finish_part();
-        }
+        self.release_upload();
     }
 }
 
@@ -813,7 +824,8 @@ impl DirectH2Client {
     /// 参数说明：
     /// - `request`：已确定上游身份的请求头与流式正文，只能交付一次。
     ///
-    /// 返回：收到响应头即结束分片采样，上传和响应分别持有占位至完成或取消。建连或发送失败不重放请求。
+    /// 返回：成功时上传和响应分别持有占位至结束。旧连接只可交回一次尚未发送的完整请求，
+    /// 建连失败、已尝试发送或再次交接失败时向调用方报告错误。
     async fn request(
         &self,
         request: Request<BoxBody>,
@@ -821,38 +833,58 @@ impl DirectH2Client {
         // 在发送前登记上传。收到完整响应并不代表上游已经读完请求，两个方向可以独立结束。
         let uploading = (self.state.policy.idle_timeout_ms != 0 || self.state.idle_slots.is_some())
             && !request.body().is_end_stream();
-        let connection = loop {
-            if let Some(current) = self.state.current.load_full() {
-                // GOAWAY、断连和空闲回收都可能与选片并发。只有原子取得活动占位才能复用。
-                if !current.sender.is_closed() && current.activity.try_begin(uploading) {
-                    break current;
+        let mut request = request.map(|inner| DirectH2RequestBody {
+            inner,
+            upload: None,
+        });
+        let mut transferred = false;
+        loop {
+            let connection = loop {
+                if let Some(current) = self.state.current.load_full() {
+                    // GOAWAY、断连和空闲回收都可能与选片并发。只有原子取得活动占位才能复用。
+                    if !current.sender.is_closed() && current.activity.try_begin(uploading) {
+                        break current;
+                    }
+                }
+                // 所有等待者共用分片建连锁，锁内复验新连接。交接仍受原响应头期限和物理上限约束。
+                Box::pin(self.state.connect(request.uri().clone())).await?;
+            };
+            let mut sender = connection.sender.clone();
+            // 两个方向在下一次挂起前取得各自的归还责任，响应先结束也不能提前回收上传中的连接。
+            request.body_mut().upload = uploading.then(|| connection.activity.clone());
+            let active = H2ActiveStreamGuard {
+                connection: Some(connection),
+            };
+            let head_probe = self.state.sample_head_wait();
+            let result = sender.try_send_request(request).await;
+            drop(head_probe);
+
+            let mut error = match result {
+                Ok(response) => {
+                    return Ok(response.map(|inner| {
+                        UpstreamResponseBody::DirectH2(DirectH2Body {
+                            inner,
+                            active,
+                        })
+                    }));
+                }
+                Err(error) => error,
+            };
+            // 旧连接收到 GOAWAY 后仍可服务已有流。仅当分派队列关闭且 Hyper 交还未序列化的
+            // 完整请求时才允许换连接，绝不能仅凭错误码重发可能已产生副作用的请求。
+            if !transferred && sender.is_closed() && error.error().is_canceled() {
+                if let Some(mut unsent) = error.take_message() {
+                    // 先归还旧连接的两个方向，再重新竞争分片。保留旧流和并发发布的新连接。
+                    unsent.body_mut().release_upload();
+                    drop(active);
+                    request = unsent;
+                    transferred = true;
+                    continue;
                 }
             }
-            // 仅冷路径持有拨号状态。等待期间请求尚未交给上游，超时可直接取消。
-            Box::pin(self.state.connect(request.uri().clone())).await?;
-        };
-        let mut sender = connection.sender.clone();
-        // 从准入到交付两个占位之间不挂起。发送失败或取消时，两个方向各自通过析构归还。
-        let request = request.map(|inner| DirectH2RequestBody {
-            inner,
-            upload: uploading.then(|| connection.activity.clone()),
-        });
-        let active = H2ActiveStreamGuard {
-            connection: Some(connection),
-        };
-        let head_probe = self.state.sample_head_wait();
-        let result = sender.send_request(request).await;
-        drop(head_probe);
-
-        // RST_STREAM 只终止当前流。这里既不重放已提交的请求，也不撤销共享连接：
-        // 后续请求各自复验当前 sender，旧连接的迟到错误不能使新连接失效。
-        let response = result.map_err(|error| Box::new(error) as BoxError)?;
-        Ok(response.map(|inner| {
-            UpstreamResponseBody::DirectH2(DirectH2Body {
-                inner,
-                active,
-            })
-        }))
+            // 单流重置或接手的连接再次关闭时沿原错误路径结束，避免在同一请求内无限拨号。
+            return Err(Box::new(error.into_error()));
+        }
     }
 }
 
