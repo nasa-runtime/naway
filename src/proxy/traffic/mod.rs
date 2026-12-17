@@ -36,6 +36,17 @@ pub(super) struct ResponseState {
 }
 
 impl ResponseState {
+    /// 业务作用：在分派已确定不会调用计费上游时，为受信用量结算记录零成本。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：仅更新本次受信用量事实，预留仍由原账本结算。按次、按字节等策略不受影响。
+    pub(super) fn no_upstream(&self) {
+        if let Some(facts) = &self.usage {
+            facts.no_upstream();
+        }
+    }
+
     /// 业务作用：在最终响应变换完成后应用共享整形、事实结算与本次准入余额。
     ///
     /// 参数说明：

@@ -2068,6 +2068,7 @@ impl GatewayProxy {
                 && self.snap.load().version != snap.version
             {
                 // 队列之后仍可能有其它异步准入；终端分派前再次阻断已撤销配置的业务副作用。
+                traffic_response.no_upstream();
                 break 'dispatch text_status(409, "queue authority changed");
             }
             if layer_execution.chain.as_ref().is_some_and(|chain| {
@@ -2079,6 +2080,7 @@ impl GatewayProxy {
                         .is_none_or(|plan| !plan.fresh(chain))
             }) {
                 // 正文检查和异步额度可能跨过父层撤权或来源到期；开始终端分派前必须再次关闭失效路径。
+                traffic_response.no_upstream();
                 break 'dispatch text_status(409, "layer authority changed");
             }
             if webtransport_request {
@@ -2150,9 +2152,8 @@ impl GatewayProxy {
                         request_origin.clone(),
                     );
                 }
-                if let Some(facts) = &traffic_response.usage {
-                    facts.no_upstream();
-                }
+                // 缓存响应及其后台刷新都不属于当前请求的新计费调用。
+                traffic_response.no_upstream();
                 resp
             } else if let Some(resp) = self.enforce_circuit_breakers(
                 &parts,
@@ -2160,12 +2161,18 @@ impl GatewayProxy {
                 &matched_sentinel,
                 &mut circuit_permits,
             ) {
+                // 熔断兜底是本地响应，不能因缺少上游计费头就保留整笔预留。
+                traffic_response.no_upstream();
                 resp
             } else if is_cors_preflight(&parts, &route) {
+                // 预检不执行业务调用，实际请求仍需独立准入。
+                traffic_response.no_upstream();
                 cors_preflight_response(route.cors.as_ref().expect("checked cors"), &parts)
             } else if let Some(response) =
                 enforce_fault_injection(&route, &request_id, self.metrics.as_ref()).await
             {
+                // 仅本地中止能证明上游用量为零。单纯延迟后仍须等真实上游报告。
+                traffic_response.no_upstream();
                 response
             } else if let Some(direct) = &route.direct_response {
                 direct_response(direct)

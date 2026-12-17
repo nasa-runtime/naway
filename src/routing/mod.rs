@@ -1423,8 +1423,13 @@ impl Router {
                         );
                     }
                     crate::runtime::traffic_limit::usage::Source::ResponseHeader(_) => {
-                        anyhow::ensure!(llm.is_none(),
-                            "route `{}` response_header requires an HTTP upstream; LLM uses provider_tokens", c.id);
+                        // 重定向和隧道没有可供本次结算采信的 HTTP 回源响应头。
+                        // 构建时拒绝无来源的声明，避免每次准入都只能保留未知用量。
+                        anyhow::ensure!(
+                            llm.is_none() && !c.uri.trim().is_empty(),
+                            "route `{}` response_header requires an HTTP upstream URI, LLM uses provider_tokens",
+                            c.id
+                        );
                     }
                 }
             }
