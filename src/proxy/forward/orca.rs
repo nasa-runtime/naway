@@ -230,6 +230,7 @@ async fn open(
         .expect("validated ORCA subscription");
     let reservation = UpstreamReservation {
         base: instance.uri.clone(),
+        http_origin: None,
         health_key: instance.health_key.clone(),
         protocol: instance.protocol,
         connect_timeout_ms: instance.connect_timeout_ms,

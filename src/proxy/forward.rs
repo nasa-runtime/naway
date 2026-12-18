@@ -49,7 +49,7 @@ use crate::routing::{strip_n_segments, ExtAuthzPolicy, MirrorPolicy, RequestHead
 use crate::runtime::connections::{CloseNotified, ConnGuard, ConnectionRegistry, LongProto};
 use crate::security::opa::{OpaInputPayload, OpaPolicy};
 use crate::tls::UpstreamTlsProfile;
-use crate::upstream::{NextUpstreamPolicy, PassiveHealthPolicy, UpstreamProtocol};
+use crate::upstream::{HttpOrigin, NextUpstreamPolicy, PassiveHealthPolicy, UpstreamProtocol};
 use crate::{full_body, BoxBody, BoxError};
 
 type RawUpstreamHttpClient =
@@ -2459,8 +2459,13 @@ impl super::GatewayProxy {
                         return Err(e);
                     }
                 };
-                let path = rewritten.as_deref().unwrap_or_else(|| original.uri.path());
-                let uri = upstream_uri(&reservation.base, path, &query)?;
+                let target = attempt_target(
+                    &reservation.base,
+                    reservation.http_origin.as_deref(),
+                    &original.uri,
+                    rewritten.as_deref(),
+                    &query,
+                )?;
                 let attempt_upstream = reservation.base.clone();
                 let attempt_health_key = reservation.health_key.clone();
                 // 只有进入下一次选择时才需记录排除身份，首发成功无需为重试向量分配内存。
@@ -2499,7 +2504,7 @@ impl super::GatewayProxy {
                     split_attempt_head(original, !single_static && attempt_count < max_attempts);
                 let parts = prepare_attempt_parts_owned(
                     head,
-                    uri,
+                    target,
                     ctx.route,
                     reservation.protocol,
                     ctx.client_ip,
@@ -2628,7 +2633,13 @@ impl super::GatewayProxy {
             lb_hints,
             ctx.inference_endpoints,
         )?;
-        let uri = upstream_uri(&reservation.base, path, &query)?;
+        let target = attempt_target(
+            &reservation.base,
+            reservation.http_origin.as_deref(),
+            &ctx.parts.uri,
+            rewritten.as_deref(),
+            &query,
+        )?;
         let attempt_upstream = reservation.base.clone();
         let attempt_health_key = reservation.health_key.clone();
         // 非重试主路径只发送一次，原始 downstream Parts 在此后不再读取；直接转移所有权并
@@ -2641,7 +2652,7 @@ impl super::GatewayProxy {
             .cloned();
         let parts = prepare_attempt_parts_owned(
             ctx.parts,
-            uri,
+            target,
             ctx.route,
             reservation.protocol,
             ctx.client_ip,
@@ -5238,6 +5249,53 @@ fn upstream_uri(base: &str, path: &str, query: &str) -> Result<http::Uri, Forwar
         .map_err(|e| ForwardError::BadGateway(anyhow::anyhow!("bad upstream uri: {e}")))
 }
 
+/// 只在本次选定的 URI 与预编码 Host 来自同一实例时携带 Host。
+struct AttemptTarget<'a> {
+    uri: http::Uri,
+    host: Option<&'a HeaderValue>,
+}
+
+/// 业务作用：未改写路径时直接使用已校验的路径和查询串，避免反复拼接和解析完整地址。
+///
+/// 参数说明：
+/// - `base`：本次选择的规范化上游地址。
+/// - `origin`：与该地址绑定且不含路径前缀的 HTTP 组件。
+/// - `downstream`：本次尝试使用的原始下游 URI。
+/// - `rewritten`：显式覆盖、去前缀或路由改写得到的路径。
+/// - `query`：完整拼接时使用的查询后缀，显式覆盖路径时为空。
+///
+/// 返回：发送地址及可复用的 Host，拼接后不符合 HTTP URI 约束时拒绝发送。
+fn attempt_target<'a>(
+    base: &str,
+    origin: Option<&'a HttpOrigin>,
+    downstream: &http::Uri,
+    rewritten: Option<&str>,
+    query: &str,
+) -> Result<AttemptTarget<'a>, ForwardError> {
+    if let (Some(origin), None, Some(path)) = (origin, rewritten, downstream.path_and_query()) {
+        // from_parts 不检查整串长度。超出 http::Uri 的解析上限或遇到特殊请求目标时，
+        // 保留完整解析，不能因复用组件而放行原来会被拒绝的地址。
+        let raw = path.as_str();
+        if raw.starts_with('/') && base.len() + raw.len() < usize::from(u16::MAX) {
+            // 下游可以传入绝对 URI。只取路径部分，scheme 和 authority 必须来自本次选中的实例。
+            let mut parts = http::uri::Parts::default();
+            parts.scheme = Some(origin.scheme.clone());
+            parts.authority = Some(origin.authority.clone());
+            parts.path_and_query = Some(path.clone());
+            let uri = http::Uri::from_parts(parts)
+                .map_err(|e| ForwardError::BadGateway(anyhow::anyhow!("bad upstream uri: {e}")))?;
+            return Ok(AttemptTarget {
+                uri,
+                host: Some(&origin.host),
+            });
+        }
+    }
+    Ok(AttemptTarget {
+        uri: upstream_uri(base, rewritten.unwrap_or_else(|| downstream.path()), query)?,
+        host: None,
+    })
+}
+
 /// 业务作用：为单次上游尝试构造请求 head。
 ///
 /// 参数说明：
@@ -5252,6 +5310,8 @@ fn upstream_uri(base: &str, path: &str, query: &str) -> Result<http::Uri, Forwar
 /// - `downstream_proto`: 下游协议 scheme。
 /// - `request_id`: 网关生成的 request id。
 /// - `is_ws`: 是否 WebSocket upgrade 请求。
+///
+/// 返回：保留原始请求供其它尝试使用，变量求值或请求头构造失败时停止发送。
 #[allow(clippy::too_many_arguments)]
 fn prepare_attempt_parts(
     base_parts: &Parts,
@@ -5278,7 +5338,10 @@ fn prepare_attempt_parts(
         render_request_headers(&route.request_headers, route.variables.as_ref(), &eval_ctx)?;
     prepare_attempt_parts_rendered(
         base_parts.clone(),
-        uri,
+        AttemptTarget {
+            uri,
+            host: None,
+        },
         route,
         protocol,
         client_ip,
@@ -5312,7 +5375,7 @@ fn split_attempt_head(original: Parts, may_replay: bool) -> (Parts, Option<Parts
 ///
 /// 参数说明：
 /// - `parts`：允许本次独占修改的下游请求头。
-/// - `uri`：本次选定的完整上游地址。
+/// - `target`：本次选定的上游地址及同源 Host。
 /// - `route`：当前命中的路由与请求头规则。
 /// - `protocol`：所选目标的上游协议。
 /// - `client_ip`：经入口信任边界确认的客户端地址。
@@ -5327,7 +5390,7 @@ fn split_attempt_head(original: Parts, may_replay: bool) -> (Parts, Option<Parts
 #[allow(clippy::too_many_arguments)]
 fn prepare_attempt_parts_owned(
     parts: Parts,
-    uri: http::Uri,
+    target: AttemptTarget<'_>,
     route: &Route,
     protocol: UpstreamProtocol,
     client_ip: IpAddr,
@@ -5351,7 +5414,7 @@ fn prepare_attempt_parts_owned(
     };
     prepare_attempt_parts_rendered(
         parts,
-        uri,
+        target,
         route,
         protocol,
         client_ip,
@@ -5370,7 +5433,7 @@ fn prepare_attempt_parts_owned(
 ///
 /// 参数说明：
 /// - `parts`：下游请求 head，包含原始规范化 URI。
-/// - `uri`：当次尝试已选择的上游 URI。
+/// - `target`：当次尝试已选择的上游 URI 及同源 Host。
 /// - `route`：当前快照编译后的路由契约。
 /// - `protocol`：所选实例的协议身份。
 /// - `client_ip`：入口信任链确定的客户端地址。
@@ -5387,7 +5450,7 @@ fn prepare_attempt_parts_owned(
 #[allow(clippy::too_many_arguments)]
 fn prepare_attempt_parts_rendered(
     mut parts: Parts,
-    uri: http::Uri,
+    target: AttemptTarget<'_>,
     route: &Route,
     protocol: UpstreamProtocol,
     client_ip: IpAddr,
@@ -5399,6 +5462,10 @@ fn prepare_attempt_parts_rendered(
     is_ws: bool,
     request_headers: Vec<RenderedRequestHeaderOp>,
 ) -> Result<Parts, ForwardError> {
+    let AttemptTarget {
+        uri,
+        host,
+    } = target;
     #[cfg(any(feature = "fastcgi", feature = "uwsgi", feature = "scgi"))]
     if let Some(plan) = &route.cgi {
         let expected = match plan.config.protocol {
@@ -5426,7 +5493,9 @@ fn prepare_attempt_parts_rendered(
     }
     if !route.preserve_host {
         // 非保留模式必须按每次尝试重写 authority，否则重试换实例后会带旧 Host。
-        if let Some(auth) = uri.authority() {
+        if let Some(host) = host {
+            parts.headers.insert(HOST, host.clone());
+        } else if let Some(auth) = uri.authority() {
             parts
                 .headers
                 .insert(HOST, header_value(auth.as_str(), "host")?);
@@ -6228,6 +6297,7 @@ impl super::GatewayProxy {
         }
         let reservation = UpstreamReservation {
             base: target.base.clone(),
+            http_origin: None,
             health_key: target.health_key.clone(),
             protocol: target.protocol,
             connect_timeout_ms: target.connect_timeout_ms,
@@ -6975,6 +7045,7 @@ impl super::GatewayProxy {
             return self.reserve_upstream_pending(
                 UpstreamReservation {
                     base,
+                    http_origin: inst.http_origin(),
                     health_key,
                     protocol,
                     connect_timeout_ms,
@@ -6993,6 +7064,7 @@ impl super::GatewayProxy {
         self.reserve_upstream_pending(
             UpstreamReservation {
                 health_key: base.clone(),
+                http_origin: None,
                 base,
                 protocol: UpstreamProtocol::Auto,
                 connect_timeout_ms: 0,
@@ -7542,6 +7614,8 @@ fn client_shard_index(requests_served: u64, shard_count: usize) -> usize {
 struct UpstreamReservation {
     /// 实际 dial 与 URI 拼接使用的上游 base URI。
     base: Arc<str>,
+    /// 与本次所选地址绑定的 HTTP 组件。直连、探活和有路径前缀的目标使用完整地址。
+    http_origin: Option<Arc<HttpOrigin>>,
     /// 被动健康、重试排除与 least_conn 共用的实例身份键。TLS profile 纳入身份,避免同 URI 串状态。
     health_key: Arc<str>,
     /// 选中实例的上游协议,供转发层设上游请求版本。

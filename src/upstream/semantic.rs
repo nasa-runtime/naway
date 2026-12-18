@@ -126,6 +126,8 @@ fn same_service(current: &ServiceSnapshot, candidate: &ServiceSnapshot) -> bool 
 fn same_instance(current: &UpstreamInstance, candidate: &UpstreamInstance) -> bool {
     let UpstreamInstance {
         uri,
+        // 请求组件完全由地址派生，重建它们不改变服务成员身份。
+        http_origin: _,
         health_key,
         healthy,
         weight,

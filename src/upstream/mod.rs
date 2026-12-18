@@ -2195,6 +2195,41 @@ impl UpstreamProtocol {
     }
 }
 
+/// 实例地址不带路径前缀时，拨号地址与 Host 可在构建目录时一起确定。
+/// 三者绑定同一份规范化地址，不能跨实例或跨地址变更复用。
+pub(crate) struct HttpOrigin {
+    base: Arc<str>,
+    pub(crate) scheme: http::uri::Scheme,
+    pub(crate) authority: http::uri::Authority,
+    pub(crate) host: http::HeaderValue,
+}
+
+impl HttpOrigin {
+    /// 业务作用：为仅含 scheme 和 authority 的上游准备可共享的请求组件。
+    ///
+    /// 参数说明：
+    /// - `base`：已去掉末尾斜杠的实际转发地址。
+    /// - `parsed`：从原始实例配置解析出的完整 URI。
+    ///
+    /// 返回：地址可以无损拆分且 Host 合法时保留组件，否则由转发层按完整地址解析。
+    fn compile(base: &Arc<str>, parsed: http::Uri) -> Option<Arc<Self>> {
+        let parts = parsed.into_parts();
+        let scheme = parts.scheme?;
+        let authority = parts.authority?;
+        // 直接比较规范化后的原文，不能丢弃前缀、查询串或解析器已剥离的片段。
+        if base.strip_prefix(scheme.as_str())?.strip_prefix("://")? != authority.as_str() {
+            return None;
+        }
+        let host = http::HeaderValue::from_str(authority.as_str()).ok()?;
+        Some(Arc::new(Self {
+            base: base.clone(),
+            scheme,
+            authority,
+            host,
+        }))
+    }
+}
+
 /// 发现侧发布的单个逻辑上游实例。
 ///
 /// URI、身份键与 TLS profile 在配置/发现版本内不可变并通过 `Arc` 共享；请求选择只 clone 外层
@@ -2203,6 +2238,8 @@ impl UpstreamProtocol {
 pub struct UpstreamInstance {
     /// 实际 dial 的规范化 URI；存入快照后只通过 `Arc` 在请求间共享。
     pub uri: Arc<str>,
+    /// 仅由已校验的实例地址派生，不参与服务身份比较。
+    http_origin: Option<Arc<HttpOrigin>>,
     /// 主动健康检查状态 key。默认等于 uri;有 TLS profile 时纳入 profile key,避免不同上游 TLS 策略串状态。
     pub health_key: Arc<str>,
     /// 发现/静态配置声明的基础健康标记；主动与被动健康状态在常驻运行表中叠加。
@@ -2238,6 +2275,19 @@ pub struct UpstreamInstance {
 }
 
 impl UpstreamInstance {
+    /// 业务作用：把当前地址对应的 HTTP 组件交给这一次实例预留。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：地址仍是构建时的同一份数据时共享组件，地址已替换或需要拼接前缀时返回空。
+    pub(crate) fn http_origin(&self) -> Option<Arc<HttpOrigin>> {
+        // 嵌入方可以在发布前替换公开的 uri，旧地址绝不能决定新实例的请求目标。
+        self.http_origin
+            .as_ref()
+            .filter(|origin| Arc::ptr_eq(&origin.base, &self.uri))
+            .cloned()
+    }
+
     /// 业务作用：在目录发布前绑定服务内反馈身份，保留原健康和连接池身份不变。
     ///
     /// 参数说明：
@@ -2403,7 +2453,13 @@ impl UpstreamInstance {
             connect_timeout_ms == 0 || (1..=60_000).contains(&connect_timeout_ms),
             "upstream connect timeout must be 0 or within 1ms..=60s"
         );
-        let uri = Arc::<str>::from(raw_uri.trim_end_matches('/'));
+        let base = Arc::<str>::from(raw_uri.trim_end_matches('/'));
+        let http_origin = if protocol.is_cgi() {
+            None
+        } else {
+            HttpOrigin::compile(&base, uri)
+        };
+        let uri = base;
         let health_key = match &tls_profile {
             Some(profile) => Arc::<str>::from(format!("{uri}#{}", profile.key)),
             None if protocol.is_cgi() => Arc::<str>::from(format!("{uri}#cgi:{protocol:?}")),
@@ -2418,6 +2474,7 @@ impl UpstreamInstance {
             .context("upstream instance locality subzone")?;
         Ok(Self {
             uri,
+            http_origin,
             feedback_key: health_key.clone(),
             health_key,
             healthy,
