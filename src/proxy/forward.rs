@@ -1600,16 +1600,15 @@ pub(super) enum ForwardError {
 
 /// 附着在响应 extension 上的轻量上游追踪信息。
 ///
-/// 它只持有共享 URI 和计数，不触碰 body 帧；错误页内部重路由与最终 access log 可沿用同一份信息。
+/// 错误页内部重路由与访问日志沿用原实例和尝试次数。只有会话保持需要额外保存服务身份。
 #[derive(Clone)]
 pub(super) struct UpstreamTrace {
     /// 最终实例 URI；与配置快照/预留共享，直到写 access log 才转为其所有权字符串。
     pub final_upstream: Arc<str>,
     /// 本请求实际发送的上游尝试次数。
     pub attempts: usize,
-    /// 命中实例所属的逻辑服务名;直连 `http(s)://` 上游为 None(无 LB 也就无会话保持)。
-    /// 响应期据此定位服务级会话保持策略,避免为找策略再解析一次上游目标。
-    pub service: Option<Arc<str>>,
+    /// 需要写入亲和载体的逻辑服务名。首次绑定没有令牌，也必须保留服务名。
+    pub affinity_service: Option<Arc<str>>,
     /// 通过期限门禁的实例及精确建立时刻，避免响应续期使用已取整的选址提示。
     pub affinity: Option<crate::upstream::AffinityStart>,
 }
@@ -2174,7 +2173,10 @@ impl super::GatewayProxy {
                 .await;
         }
 
-        let lb_service = service.map(|svc| svc.name);
+        // 选址与响应共用同一个配置快照。未配置会话保持的服务无需分配名称或在响应阶段再次查表。
+        let affinity_service = service
+            .filter(|svc| svc.config.session_affinity.is_some())
+            .map(|svc| svc.name);
         let retry_policy = service.map(|svc| svc.config.next_upstream.clone());
         // Agent 已在动作授权后预留一次副作用预算，通用实例重试不能隐式增加实际工具调用次数。
         #[cfg(feature = "ai-governance")]
@@ -2498,8 +2500,8 @@ impl super::GatewayProxy {
                     None
                 };
                 let admission_permit = self.acquire_admission(service).await?;
-                // 每次 attempt 单独计时:重试后的耗时不能算到上一个实例头上。
-                let attempt_started = std::time::Instant::now();
+                // 每次取得自适应并发名额后单独计时，队列等待与前次尝试都不计入当前实例。
+                let attempt_started = admission_permit.as_ref().map(|_| std::time::Instant::now());
                 let (head, replay) =
                     split_attempt_head(original, !single_static && attempt_count < max_attempts);
                 let parts = prepare_attempt_parts_owned(
@@ -2535,7 +2537,7 @@ impl super::GatewayProxy {
                         },
                     )
                     .await;
-                let elapsed = attempt_started.elapsed();
+                let elapsed = attempt_started.map(|started| started.elapsed());
                 // 两类准入名额都只覆盖真实上游 attempt。响应头或连接错误已经给出结果后
                 // 必须立即归还；把名额带进 retry backoff 会把等待时间误算成后端并发，
                 // 在故障期反而挤掉仍可正常服务的首请求。
@@ -2561,7 +2563,7 @@ impl super::GatewayProxy {
                             resp,
                             attempt_upstream,
                             attempt_count,
-                            lb_service.map(Arc::from),
+                            affinity_service.map(Arc::from),
                             affinity,
                         );
                         if should_retry && attempt_count < max_attempts {
@@ -2673,7 +2675,7 @@ impl super::GatewayProxy {
         let admission_permit = self.acquire_admission(service).await?;
         // 反馈用「发出请求 → 拿到响应头」的耗时,而不是整请求耗时:后者被 body 大小
         // 与下游读取速度支配,反映的是流量特征而非后端负载。
-        let attempt_started = std::time::Instant::now();
+        let attempt_started = admission_permit.as_ref().map(|_| std::time::Instant::now());
         let result = self
             .send_upstream_request(
                 parts,
@@ -2701,7 +2703,7 @@ impl super::GatewayProxy {
                 } else {
                     self.record_upstream_success(&attempt_health_key);
                 }
-                let elapsed = attempt_started.elapsed();
+                let elapsed = attempt_started.map(|started| started.elapsed());
                 if !request_pacing
                     .as_ref()
                     .is_some_and(|pacing| pacing.was_delayed())
@@ -2720,7 +2722,7 @@ impl super::GatewayProxy {
                     resp,
                     attempt_upstream,
                     1,
-                    lb_service.map(Arc::from),
+                    affinity_service.map(Arc::from),
                     affinity,
                 ))
             }
@@ -2735,7 +2737,7 @@ impl super::GatewayProxy {
                 self.record_admission(
                     service,
                     crate::runtime::admission::AdmissionOutcome::UpstreamRejected,
-                    attempt_started.elapsed(),
+                    attempt_started.map(|started| started.elapsed()),
                 );
                 drop(admission_permit);
                 Err(e)
@@ -5874,7 +5876,7 @@ where
 /// - `resp`: 上游响应。
 /// - `final_upstream`: 最终命中的上游实例 URI。
 /// - `attempts`: 本次请求的上游尝试次数。
-/// - `service`：最终选址对应的可选逻辑服务名。
+/// - `affinity_service`：需要写入会话保持载体的逻辑服务名。
 /// - `affinity`：本次请求通过校验的原实例和首次绑定时间。
 ///
 /// 返回：带有最终选址和续期依据的响应，正文保持不变。
@@ -5882,13 +5884,13 @@ fn annotate_upstream_trace(
     mut resp: Response<BoxBody>,
     final_upstream: Arc<str>,
     attempts: usize,
-    service: Option<Arc<str>>,
+    affinity_service: Option<Arc<str>>,
     affinity: Option<crate::upstream::AffinityStart>,
 ) -> Response<BoxBody> {
     resp.extensions_mut().insert(UpstreamTrace {
         final_upstream,
         attempts,
-        service,
+        affinity_service,
         affinity,
     });
     resp
@@ -5912,7 +5914,7 @@ pub(super) fn apply_session_affinity(
     trace: &UpstreamTrace,
 ) {
     use crate::upstream::SessionAffinityMode;
-    let Some(service) = trace.service.as_deref() else {
+    let Some(service) = trace.affinity_service.as_deref() else {
         return;
     };
     let Some(policy) = snap.upstreams.session_affinity(service) else {
@@ -6775,16 +6777,16 @@ impl super::GatewayProxy {
     /// 参数说明：
     /// - `service`：本次尝试获取准入名额时使用的同一服务声明。
     /// - `outcome`：后端已响应或请求失败的分类。
-    /// - `rtt`：等待响应头的耗时，不含准入排队。
+    /// - `rtt`：取得名额后等待响应头的耗时。未启用自适应并发时不采样。
     ///
     /// 返回：无；未配置自适应并发的服务不产生运行态写入。
     fn record_admission(
         &self,
         service: Option<ValidatedService<'_>>,
         outcome: crate::runtime::admission::AdmissionOutcome,
-        rtt: Duration,
+        rtt: Option<Duration>,
     ) {
-        let Some(service) = service else {
+        let (Some(service), Some(rtt)) = (service, rtt) else {
             return;
         };
         let Some(policy) = service.config.adaptive_concurrency.as_ref() else {

@@ -2567,8 +2567,9 @@ impl GatewayProxy {
                 resp = text_status(error.status().as_u16(), error.message());
             }
         }
-        let mut response_route = matched_route.clone();
-        if let Some(route) = response_route.clone() {
+        // 保留入口路由作为写失效和策略归属。只有内部跳转成功才持有另一份响应路由。
+        let mut redirected_route = None;
+        if let Some(route) = matched_route.as_ref() {
             if route.x_accel_redirect {
                 if let Some(target) = x_accel_redirect_target(&resp) {
                     let upstream_trace = resp.extensions().get::<forward::UpstreamTrace>().cloned();
@@ -2589,7 +2590,7 @@ impl GatewayProxy {
                                 Ok((rerouted, reroute_route)) => {
                                     resp = rerouted;
                                     route_id = Some(reroute_route.id_shared.clone());
-                                    response_route = Some(reroute_route);
+                                    redirected_route = Some(reroute_route);
                                 }
                                 Err(fallback) => {
                                     resp = fallback;
@@ -2602,10 +2603,10 @@ impl GatewayProxy {
             }
         }
         for _ in 0..MAX_INTERNAL_REROUTES {
-            let Some(route) = response_route.clone() else {
+            let Some(route) = redirected_route.as_ref().or(matched_route.as_ref()) else {
                 break;
             };
-            let Some(policy) = select_error_page_policy(&resp, &route) else {
+            let Some(policy) = select_error_page_policy(&resp, route) else {
                 break;
             };
             match &policy.action {
@@ -2634,7 +2635,7 @@ impl GatewayProxy {
                         Ok((rerouted, reroute_route)) => {
                             resp = rerouted;
                             route_id = Some(reroute_route.id_shared.clone());
-                            response_route = Some(reroute_route);
+                            redirected_route = Some(reroute_route);
                         }
                         Err(fallback) => {
                             resp = fallback;
@@ -2655,7 +2656,8 @@ impl GatewayProxy {
                     .await;
             }
         }
-        if let Some(route) = &response_route {
+        let response_route = redirected_route.as_ref().or(matched_route.as_ref());
+        if let Some(route) = response_route {
             let cache_hit = resp.extensions().get::<HttpCacheHit>().is_some();
             if !cache_hit {
                 apply_response_filters(
@@ -2938,7 +2940,7 @@ impl GatewayProxy {
                 .is_none()
             && is_native_grpc_response(&resp)
         {
-            if let Some(route) = &response_route {
+            if let Some(route) = response_route {
                 resp = wrap_grpc_drain_response(
                     resp,
                     &self.conn_registry,
@@ -2950,7 +2952,7 @@ impl GatewayProxy {
                 );
             }
         } else if is_sse_response(&resp) {
-            if let Some(route) = &response_route {
+            if let Some(route) = response_route {
                 resp = wrap_sse_drain_response(
                     resp,
                     &self.conn_registry,
@@ -3010,11 +3012,14 @@ impl GatewayProxy {
             downstream_proto,
             downstream_version,
         );
-        let upstream_trace = resp.extensions().get::<forward::UpstreamTrace>().cloned();
-        // 会话保持载体在全部 post filter 之后、写下游之前下发:此时最终实例已确定,
-        // 且不会被后续 header 规则覆盖。未配置会话保持的服务不产生任何额外 header。
-        if let Some(trace) = upstream_trace.as_ref() {
-            forward::apply_session_affinity(&mut resp, &snap, trace);
+        // 后置过滤完成后才写入最终实例的亲和载体。仅在确实需要修改响应头时复制选址依据。
+        if let Some(trace) = resp
+            .extensions()
+            .get::<forward::UpstreamTrace>()
+            .filter(|trace| trace.affinity_service.is_some())
+            .cloned()
+        {
+            forward::apply_session_affinity(&mut resp, &snap, &trace);
         }
         let status = resp.status();
         #[cfg(feature = "telemetry-otlp")]
@@ -3033,16 +3038,12 @@ impl GatewayProxy {
         if let Some(capture) = tap_capture {
             resp = capture.response(resp, started.elapsed());
         }
-        let upstream_attempts = upstream_trace
-            .as_ref()
-            .map(|trace| trace.attempts)
-            .unwrap_or(0);
+        let upstream_trace = resp.extensions().get::<forward::UpstreamTrace>();
+        let upstream_attempts = upstream_trace.map(|trace| trace.attempts).unwrap_or(0);
         server_trace.finish(
             status.as_u16(),
             route_id.as_deref(),
-            upstream_trace
-                .as_ref()
-                .map(|trace| trace.final_upstream.as_ref()),
+            upstream_trace.map(|trace| trace.final_upstream.as_ref()),
             upstream_attempts,
         );
         self.metrics.inc_response(status.as_u16());
@@ -3057,9 +3058,7 @@ impl GatewayProxy {
                 trace_id: Some(server_trace.trace_id()),
                 route_id,
                 route_chain: layer_execution.chain,
-                upstream: upstream_trace
-                    .as_ref()
-                    .map(|trace| trace.final_upstream.clone()),
+                upstream: upstream_trace.map(|trace| trace.final_upstream.clone()),
                 upstream_attempts,
                 status: status.as_u16(),
                 elapsed: started.elapsed(),
