@@ -1,15 +1,74 @@
 //! 统一HTTP入口的正文观察边界，认证、解码、重试与镜像共享同一次下游消费事实。
 
 use super::*;
-use crate::observability::http_stream::{Observed, Tracker};
+use crate::observability::http_stream::{InboundBody, Tracker};
 
-/// 统一入口已验证的连接元数据与唯一观察权；整组移动到业务管线，不创建额外请求分配。
+/// 普通 HTTP 连接的接入事实。只有连接期不变的字段可以在并发流之间共享。
+pub struct HttpConnection {
+    proxy: Arc<GatewayProxy>,
+    conn: ConnInfo,
+    downstream_proto: &'static str,
+    proxy_id: Arc<str>,
+    client_ip_header: ConnectionClientIpHeader,
+    listener_snapshot: Arc<GatewaySnapshot>,
+}
+
+impl HttpConnection {
+    /// 业务作用：绑定已校验的物理连接与接入监听器，保证预编码地址只来自这条连接。
+    ///
+    /// 参数说明：
+    /// - `proxy`：处理本连接所有请求的数据面。
+    /// - `conn`：接入层确认的对端地址、证书及 SNI。
+    /// - `downstream_proto`：监听器认定的下游协议。
+    /// - `proxy_id`：接入时的逻辑监听器标识。
+    /// - `listener_snapshot`：接入时的快照，监听器移除后仅用于判定和执行允许的排空。
+    ///
+    /// 返回：可以跨流借用的接入上下文，不缓存请求头、用户身份或路由结果。
+    pub fn new(
+        proxy: Arc<GatewayProxy>,
+        conn: ConnInfo,
+        downstream_proto: &'static str,
+        proxy_id: Arc<str>,
+        listener_snapshot: Arc<GatewaySnapshot>,
+    ) -> Self {
+        let client_ip_header = ConnectionClientIpHeader::new(&conn);
+        Self {
+            proxy,
+            conn,
+            downstream_proto,
+            proxy_id,
+            client_ip_header,
+            listener_snapshot,
+        }
+    }
+
+    /// 业务作用：只复用接入事实，每条流重新选择有效快照并校验 XFF，隔离同连接上的租户。
+    ///
+    /// 参数说明：
+    /// - `req`：本次收到的 HTTP 请求及原始正文。
+    ///
+    /// 返回：下游响应及流式正文，业务拒绝和转发错误仍由统一入口转换为 HTTP 响应。
+    pub async fn handle(&self, req: Request<Incoming>) -> Result<Response<BoxBody>, Infallible> {
+        self.proxy
+            .handle_observed(
+                req,
+                &self.conn,
+                self.downstream_proto,
+                &self.proxy_id,
+                Some(&self.client_ip_header),
+                Some(&self.listener_snapshot),
+            )
+            .await
+    }
+}
+
+/// 在一次请求内借用连接身份与选定的快照，响应观察权只交付给这次请求。
 pub(super) struct Ingress<'a> {
-    pub(super) conn: ConnInfo,
+    pub(super) conn: &'a ConnInfo,
     pub(super) downstream_proto: &'static str,
-    pub(super) proxy_id: Arc<str>,
-    pub(super) connection_client_ip_header: Option<ConnectionClientIpHeader>,
-    pub(super) snapshot: Arc<GatewaySnapshot>,
+    pub(super) proxy_id: &'a Arc<str>,
+    pub(super) connection_client_ip_header: Option<&'a ConnectionClientIpHeader>,
+    pub(super) snapshot: &'a Arc<GatewaySnapshot>,
     pub(super) observation: &'a mut Tracker,
 }
 
@@ -26,49 +85,49 @@ impl GatewayProxy {
     ///
     /// 返回：按下游协商限定响应尾部声明，正文仍逐帧交付。等待取消、正文错误或丢弃均释放观察占用。
     pub(super) async fn handle_observed<B>(
-        self: Arc<Self>,
+        self: &Arc<Self>,
         req: Request<B>,
-        conn: ConnInfo,
+        conn: &ConnInfo,
         downstream_proto: &'static str,
-        proxy_id: Arc<str>,
-        connection_client_ip_header: Option<ConnectionClientIpHeader>,
-        listener_snapshot: Option<Arc<GatewaySnapshot>>,
+        proxy_id: &Arc<str>,
+        connection_client_ip_header: Option<&ConnectionClientIpHeader>,
+        listener_snapshot: Option<&Arc<GatewaySnapshot>>,
     ) -> Result<Response<BoxBody>, Infallible>
     where
-        B: Body<Data = Bytes> + Unpin + Send + Sync + 'static,
-        B::Error: Into<crate::BoxError>,
+        B: InboundBody,
     {
         let mut tracker = Tracker::response(self.metrics.clone());
         let method = req.method().clone();
         // 上游可以有独立的逐跳协商。路由改写不能替客户端同意接收响应尾部。
         let allow_trailers = forward::downstream_allows_trailers(req.version(), req.headers());
         // 先观察原始编码实体，再进入认证和解码；重试或镜像重放不能再次计为下游输入。
-        let req = req.map(|body| {
-            Observed::request(body, self.metrics.clone())
-                .map_err(Into::into)
-                .boxed()
-        });
+        let req = req.map(|body| body.observe_request(&self.metrics));
+        // 同版连接直接借用已有所有权。换版时由当前请求持有新快照，不能跨 await 长期占用 ArcSwap 读槽。
+        let request_snapshot;
         let snapshot = {
             let current = self.snap.load();
             match listener_snapshot {
                 // 同一快照已由接入连接交付，沿用这份引用即可确定本次路由身份。
-                Some(accepted) if Arc::ptr_eq(&current, &accepted) => accepted,
+                Some(accepted) if Arc::ptr_eq(&current, accepted) => accepted,
                 // 换版后优先采用当前配置。只有已移除且允许排空的旧监听器可以承接原连接。
                 Some(accepted)
-                    if current.proxy(&proxy_id).is_none()
+                    if current.proxy(proxy_id).is_none()
                         && accepted
-                            .proxy(&proxy_id)
+                            .proxy(proxy_id)
                             .is_some_and(|proxy| proxy.allows_removed_listener_drain()) =>
                 {
                     accepted
                 }
-                _ => arc_swap::Guard::into_inner(current),
+                _ => {
+                    request_snapshot = arc_swap::Guard::into_inner(current);
+                    &request_snapshot
+                }
             }
         };
         // 输出与请求采用同一快照。HTTP/2 的独立流任务不继承接入执行器的线程上下文。
         let output = snapshot.scoped_log.output(
             crate::observability::logging::scoped::Module::Http,
-            Some(&proxy_id),
+            Some(proxy_id),
         );
         let mut response = crate::observability::logging::scoped::route(
             output.clone(),

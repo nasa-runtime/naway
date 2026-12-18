@@ -17,6 +17,7 @@ use circuit::{CircuitStates, Outcome as CircuitOutcome};
 mod layers;
 mod llm_stream;
 mod observation;
+pub use observation::HttpConnection;
 pub(crate) mod request_validation;
 pub(crate) mod response_contract;
 #[cfg(feature = "lua-scripts")]
@@ -133,6 +134,11 @@ pub struct ConnectionClientIpHeader {
 
 impl ConnectionClientIpHeader {
     /// 业务作用：从已完成 PROXY protocol 校验的连接信息构造缓存。
+    ///
+    /// 参数说明：
+    /// - `conn`：可信接入层确认的连接来源。
+    ///
+    /// 返回：只包含该连接实际对端地址及其预编码头值的缓存。
     pub fn new(conn: &ConnInfo) -> Self {
         let ip = conn.real_peer.ip();
         // 本构造器每条 downstream connection 只执行一次；IpAddr Display 只可能产生合法的
@@ -147,9 +153,14 @@ impl ConnectionClientIpHeader {
     }
 
     /// 业务作用：只在连接身份仍一致时复用预编码客户端地址头，避免跨连接错误归因。
+    ///
+    /// 参数说明：
+    /// - `client_ip`：当前请求经信任链校验后的权威地址。
+    ///
+    /// 返回：地址一致时共享不可变头值，不一致时交由当前请求独立编码。
     #[inline]
-    fn into_value_for(self, client_ip: IpAddr) -> Option<HeaderValue> {
-        (self.ip == client_ip).then_some(self.value)
+    fn value_for(&self, client_ip: IpAddr) -> Option<HeaderValue> {
+        (self.ip == client_ip).then(|| self.value.clone())
     }
 }
 
@@ -1059,7 +1070,15 @@ impl GatewayProxy {
             .set_upstream_identity_entries(inflight_len, pending_len, rr_len, budget_len);
     }
 
-    /// 业务作用：hyper service 入口。返回 `Infallible`:网关自身永远给出一个响应(错误也转成 5xx),不把错误抛回连接层。
+    /// 业务作用：在没有连接缓存时按当前快照处理独立的 Hyper 请求。
+    ///
+    /// 参数说明：
+    /// - `req`：尚未消费正文的原始请求。
+    /// - `conn`：接入层确认的对端与 TLS 身份。
+    /// - `downstream_proto`：实际接入协议。
+    /// - `proxy_id`：逻辑监听器标识。
+    ///
+    /// 返回：始终给出 HTTP 响应，转发错误不会中断同连接上的其他请求。
     pub async fn handle(
         self: Arc<Self>,
         req: Request<Incoming>,
@@ -1067,7 +1086,7 @@ impl GatewayProxy {
         downstream_proto: &'static str,
         proxy_id: Arc<str>,
     ) -> Result<Response<BoxBody>, Infallible> {
-        self.handle_observed(req, conn, downstream_proto, proxy_id, None, None)
+        self.handle_observed(req, &conn, downstream_proto, &proxy_id, None, None)
             .await
     }
 
@@ -1086,12 +1105,8 @@ impl GatewayProxy {
     ///
     /// 返回：始终返回一个下游响应；业务失败转换为对应 4xx/5xx，不向 Hyper 连接层传播错误。
     ///
-    /// 该入口供 accept loop 使用；保留 [`Self::handle`] 让已有嵌入方无需构造缓存。缓存只能由
-    /// [`ConnectionClientIpHeader::new`] 从同一 `ConnInfo` 创建，入口仍在可信 XFF 解析之后核对
-    /// 最终 IP，不能让连接级优化越过每请求信任边界。强制跨 crate 内联只用于让 main 在 Box
-    /// 分配目标中直接构造约 10KiB 的状态机，避免先按值返回到栈上再整块搬运；不改变 poll 边界。
-    #[inline(always)]
-    pub fn handle_with_connection_ip_header(
+    /// 嵌入方可传入同一连接的缓存和监听快照。跨流复用时可用 [`HttpConnection`] 统一持有接入事实。
+    pub async fn handle_with_connection_ip_header(
         self: Arc<Self>,
         req: Request<Incoming>,
         conn: ConnInfo,
@@ -1099,15 +1114,16 @@ impl GatewayProxy {
         proxy_id: Arc<str>,
         client_ip_header: ConnectionClientIpHeader,
         listener_snapshot: Arc<GatewaySnapshot>,
-    ) -> impl Future<Output = Result<Response<BoxBody>, Infallible>> + Send {
+    ) -> Result<Response<BoxBody>, Infallible> {
         self.handle_observed(
             req,
-            conn,
+            &conn,
             downstream_proto,
-            proxy_id,
-            Some(client_ip_header),
-            Some(listener_snapshot),
+            &proxy_id,
+            Some(&client_ip_header),
+            Some(&listener_snapshot),
         )
+        .await
     }
 
     /// 业务作用：接收 H3 adapter 产生的 `BoxBody` 并执行与 h1/h2 完全相同的信任、路由、治理和
@@ -1120,14 +1136,15 @@ impl GatewayProxy {
     /// - `proxy_id`：标识逻辑 listener。
     ///
     /// 返回：始终生成一个下游响应；所有错误保持既有 4xx/5xx 映射，不泄漏为 H3 task panic。
-    pub fn handle_boxed(
+    pub async fn handle_boxed(
         self: Arc<Self>,
         req: Request<BoxBody>,
         conn: ConnInfo,
         downstream_proto: &'static str,
         proxy_id: Arc<str>,
-    ) -> impl Future<Output = Result<Response<BoxBody>, Infallible>> + Send {
-        self.handle_observed(req, conn, downstream_proto, proxy_id, None, None)
+    ) -> Result<Response<BoxBody>, Infallible> {
+        self.handle_observed(req, &conn, downstream_proto, &proxy_id, None, None)
+            .await
     }
 
     /// 业务作用：在单一不可变 Snapshot 上执行请求信任边界、治理、路由、流式上游转发与
@@ -1139,7 +1156,7 @@ impl GatewayProxy {
     ///
     /// 返回：所有分支都生成一个响应；拒绝、超时和上游失败被稳定映射为响应并完成指标/审计。
     async fn handle_inner(
-        self: Arc<Self>,
+        self: &Arc<Self>,
         mut req: Request<BoxBody>,
         ingress: observation::Ingress<'_>,
     ) -> Result<Response<BoxBody>, Infallible> {
@@ -1198,7 +1215,7 @@ impl GatewayProxy {
                 AccessPath::Http(req.uri().clone()),
             )
         });
-        let proxy_runtime = match snap.proxy(&proxy_id) {
+        let proxy_runtime = match snap.proxy(proxy_id) {
             Some(proxy) => proxy,
             None => {
                 let resp = text_status(503, "proxy listener unavailable");
@@ -1210,7 +1227,7 @@ impl GatewayProxy {
         let (mut parts, body) = req.into_parts();
         #[cfg(feature = "telemetry-otlp")]
         let tap_method =
-            crate::observability::telemetry::tap::enabled(&snap).then(|| parts.method.clone());
+            crate::observability::telemetry::tap::enabled(snap).then(|| parts.method.clone());
         #[cfg(feature = "telemetry-otlp")]
         let mut tap_consumer = None;
         #[cfg(feature = "telemetry-otlp")]
@@ -1288,10 +1305,10 @@ impl GatewayProxy {
         let client_ip = crate::io::net::canonical_ip(client_ip);
         snap.ip_policy.bind_request(&mut parts);
         // trusted XFF 可使同一 H2 connection 的每个 stream 拥有不同 client_ip；只有最终
-        // 权威地址仍等于 connection real_peer 时才移动预编码值进入转发上下文。普通直连与
+        // 权威地址仍等于 connection real_peer 时才共享预编码值。普通直连与
         // PROXY protocol 命中该快路，代理 multiplex 不同租户时自动回退逐请求构造。
         let connection_client_ip_header =
-            connection_client_ip_header.and_then(|cached| cached.into_value_for(client_ip));
+            connection_client_ip_header.and_then(|cached| cached.value_for(client_ip));
         // server span 在信任边界确定后创建：只采信 trusted proxy 的远端上下文；HeaderMap 原地
         // 规范化为当前 server span，不 clone 请求 head/body。trace-id 以 Arc 与 access log 共享。
         let mut server_trace = self.telemetry.begin_server(
@@ -1332,7 +1349,7 @@ impl GatewayProxy {
                     elapsed: started.elapsed(),
                     // peer 只供 access log 消费；`finish_access` 关闭态不会执行闭包。把 SocketAddr/IP
                     // 格式化留在 producer 闭包里，避免关闭日志的 H2 每条 stream 重复分配 String。
-                    peer: audit_peer(&conn, client_ip, trusted_inbound),
+                    peer: audit_peer(conn, client_ip, trusted_inbound),
                     bytes_downstream_to_upstream: None,
                     bytes_upstream_to_downstream: None,
                 }
@@ -1496,7 +1513,7 @@ impl GatewayProxy {
                             upstream_attempts: 0,
                             status: resp.status().as_u16(),
                             elapsed: started.elapsed(),
-                            peer: audit_peer(&conn, client_ip, trusted_inbound),
+                            peer: audit_peer(conn, client_ip, trusted_inbound),
                             bytes_downstream_to_upstream: None,
                             bytes_upstream_to_downstream: None,
                         }
@@ -1550,7 +1567,7 @@ impl GatewayProxy {
             {
                 self.execute_layers(
                     layers::Input {
-                        snap: &snap,
+                        snap,
                         proxy: proxy_runtime,
                         plan,
                         client_ip,
@@ -1743,7 +1760,7 @@ impl GatewayProxy {
                         None
                     } else {
                         self.enforce_auth_chain(
-                            &snap,
+                            snap,
                             proxy_runtime,
                             &route,
                             &mut parts,
@@ -1807,7 +1824,7 @@ impl GatewayProxy {
             // 认证后的计量与策略使用同一消费者身份，任一拒绝都不能落入后续业务分派。
             if let Some(resp) = self
                 .admit_usage_meter(
-                    &snap,
+                    snap,
                     proxy_runtime.id.as_str(),
                     &route.id,
                     authorization_identity.consumer.as_deref(),
@@ -1822,7 +1839,7 @@ impl GatewayProxy {
             }
             if let Some(resp) = self
                 .enforce_scoped_policies(
-                    &snap,
+                    snap,
                     proxy_runtime.id.as_str(),
                     &route.id,
                     authorization_identity.authenticated,
@@ -1835,7 +1852,7 @@ impl GatewayProxy {
             }
             if let Some(resp) = self
                 .enforce_opa_authorization(
-                    &snap,
+                    snap,
                     proxy_runtime,
                     &route,
                     &mut parts,
@@ -1941,7 +1958,7 @@ impl GatewayProxy {
             // 外部处理器可能改写请求或直接结束请求，必须沿用各阶段的先后次序。
             if let Some(resp) = self
                 .enforce_external_request_headers(
-                    &snap,
+                    snap,
                     proxy_runtime,
                     &route,
                     &mut parts,
@@ -1956,7 +1973,7 @@ impl GatewayProxy {
             }
             if let Some(resp) = self
                 .enforce_ext_proc_request(
-                    &snap,
+                    snap,
                     proxy_runtime,
                     &route,
                     &mut parts,
@@ -2023,7 +2040,7 @@ impl GatewayProxy {
             if let Some(resp) = self
                 .enforce_usage_plan(
                     &parts,
-                    &snap,
+                    snap,
                     proxy_runtime.id.as_str(),
                     &route,
                     authorization_identity.consumer.as_deref(),
@@ -2242,7 +2259,7 @@ impl GatewayProxy {
                 .await
             } else if route.bff_aggregation.is_some() {
                 self.forward_bff(BffForwardRequest {
-                    snap: &snap,
+                    snap,
                     proxy: proxy_runtime,
                     route: &route,
                     parts,
@@ -2270,7 +2287,7 @@ impl GatewayProxy {
                             chain: layer_execution.chain.clone(),
                             tunnel: websocket_upgrade || connect_request,
                             forward: forward::ForwardRequest {
-                                snap: &snap,
+                                snap,
                                 proxy: proxy_runtime,
                                 route: &route,
                                 parts,
@@ -2369,7 +2386,7 @@ impl GatewayProxy {
                                 let circuit_started =
                                     (!circuit_permits.is_empty()).then(Instant::now);
                                 match self
-                                    .send_dubbo_request(&snap, proxy_runtime, &route, &invocation)
+                                    .send_dubbo_request(snap, proxy_runtime, &route, &invocation)
                                     .await
                                 {
                                     Ok(response) => {
@@ -2429,7 +2446,7 @@ impl GatewayProxy {
                 let circuit_started = (!circuit_permits.is_empty()).then(Instant::now);
                 match Box::pin(
                     self.forward_llm(LlmForwardRequest {
-                        snap: &snap,
+                        snap,
                         proxy: proxy_runtime,
                         route: &route,
                         #[cfg(feature = "ai-governance")]
@@ -2495,7 +2512,7 @@ impl GatewayProxy {
                 let circuit_started = (!circuit_permits.is_empty()).then(Instant::now);
                 match self
                     .forward(forward::ForwardRequest {
-                        snap: &snap,
+                        snap,
                         proxy: proxy_runtime,
                         route: &route,
                         parts,
@@ -2652,7 +2669,7 @@ impl GatewayProxy {
             )
         {
             if let Some(route) = matched_route.as_ref() {
-                self.invalidate_caches_after_write(&snap, proxy_runtime, route)
+                self.invalidate_caches_after_write(snap, proxy_runtime, route)
                     .await;
             }
         }
@@ -2696,7 +2713,7 @@ impl GatewayProxy {
                 if matched.external_plugins.is_some() {
                     if let Some(local) = self
                         .enforce_external_response_headers(
-                            &snap,
+                            snap,
                             proxy_runtime,
                             matched,
                             &mut resp,
@@ -3019,7 +3036,7 @@ impl GatewayProxy {
             .filter(|trace| trace.affinity_service.is_some())
             .cloned()
         {
-            forward::apply_session_affinity(&mut resp, &snap, &trace);
+            forward::apply_session_affinity(&mut resp, snap, &trace);
         }
         let status = resp.status();
         #[cfg(feature = "telemetry-otlp")]
@@ -3062,7 +3079,7 @@ impl GatewayProxy {
                 upstream_attempts,
                 status: status.as_u16(),
                 elapsed: started.elapsed(),
-                peer: audit_peer(&conn, client_ip, trusted_inbound),
+                peer: audit_peer(conn, client_ip, trusted_inbound),
                 bytes_downstream_to_upstream: None,
                 bytes_upstream_to_downstream: None,
             }

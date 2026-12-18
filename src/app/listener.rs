@@ -39,7 +39,7 @@ use gateway::config::{
 };
 use gateway::observability::metrics::Metrics;
 use gateway::protocols::proxy_protocol::{strip_proxy_protocol, ConnInfo};
-use gateway::proxy::{ConnectionClientIpHeader, DownstreamConnectionLease, GatewayProxy};
+use gateway::proxy::{DownstreamConnectionLease, GatewayProxy, HttpConnection};
 use gateway::tls::installed::{CertificateOwner, CertificateProtocol, CertificatePublisher};
 use gateway::tls::material::{
     build_server_material, spawn_material_watcher_until, CertificateObservation, ServerMaterial,
@@ -685,9 +685,6 @@ pub(super) fn spawn_downstream_connection<I>(
         },
         listener_snapshot,
     } = dispatch;
-    // IP header 只依赖已完成 PROXY protocol 校验的连接地址。提前到 accept/connection 层构造，
-    // 让 H2 多路复用的每个 RPC 只 clone 不可变 HeaderValue；trusted XFF 改写仍由请求层核对。
-    let connection_client_ip_header = ConnectionClientIpHeader::new(&conn);
     state.active_connections.fetch_add(1, Ordering::Relaxed);
     state.metrics.inc_active_connection();
     let connection_lifetime = DownstreamConnectionLease::new(ConnectionLifetime {
@@ -708,11 +705,16 @@ pub(super) fn spawn_downstream_connection<I>(
                 stream,
                 timeouts.downstream_write_timeout_ms,
             ));
-            let proxy = state.proxy.clone();
+            let peer = conn.real_peer;
+            // 每个流只持有连接上下文的一份引用。接入快照不能替代后续每次请求的配置选择。
+            let ingress = Arc::new(HttpConnection::new(
+                state.proxy,
+                conn,
+                downstream_proto,
+                proxy_id,
+                listener_snapshot,
+            ));
             let request_connection_lifetime = connection_lifetime.clone();
-            let request_client_ip_header = connection_client_ip_header;
-            let request_listener_snapshot = listener_snapshot;
-            let request_conn = conn.clone();
             let svc = service_fn(move |mut req: hyper::Request<Incoming>| {
                 // 只有带 Upgrade 头的候选请求才 clone/分配 Extensions。普通 HTTP/1 keep-alive 与
                 // HTTP/2 热路径完全不承担 WS 生命周期维护成本；proxy::handle 仍完整校验 GET、h1、
@@ -724,22 +726,9 @@ pub(super) fn spawn_downstream_connection<I>(
                 // Hyper 将 service future 嵌入每个 HTTP/2 流的任务。固定转发入口后，建流时只需移动指针。
                 // 正文仍持有原始 Bytes。拼接相邻帧前需核对下游协议，避免对 HTTP/1 客户端提前取帧。
                 let downstream_h2 = req.version() == http::Version::HTTP_2;
-                let proxy = proxy.clone();
-                let conn = request_conn.clone();
-                let proxy_id = proxy_id.clone();
-                let client_ip_header = request_client_ip_header.clone();
-                let snapshot = request_listener_snapshot.clone();
+                let ingress = ingress.clone();
                 Box::pin(async move {
-                    let response = proxy
-                        .handle_with_connection_ip_header(
-                            req,
-                            conn,
-                            downstream_proto,
-                            proxy_id,
-                            client_ip_header,
-                            snapshot,
-                        )
-                        .await?;
+                    let response = ingress.handle(req).await?;
                     Ok::<_, std::convert::Infallible>(grpc::DownstreamBody::wrap(
                         response,
                         downstream_h2,
@@ -760,7 +749,7 @@ pub(super) fn spawn_downstream_connection<I>(
                 {
                     Ok(result) => result,
                     Err(_) => {
-                        tracing::debug!(peer = %conn.real_peer, "connection closed by total timeout");
+                        tracing::debug!(%peer, "connection closed by total timeout");
                         return;
                     }
                 }

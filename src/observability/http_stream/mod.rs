@@ -8,12 +8,54 @@ use super::metrics::Metrics;
 use crate::BoxBody;
 use http::{Method, Response, StatusCode};
 use http_body_util::BodyExt;
-use hyper::body::Body;
+use hyper::body::{Body, Incoming};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
 pub(crate) use body::Observed;
+
+/// 下游适配器在进入业务管线之前持有请求正文的唯一观察权。
+pub(crate) trait InboundBody {
+    /// 业务作用：按传输层的结束语义安装正文观察，避免重放和镜像重复计量。
+    ///
+    /// 参数说明：
+    /// - `metrics`：本次请求所属的进程计数器。
+    ///
+    /// 返回：已确认的空正文立即结算，其余正文在实际消费或释放时结算。
+    fn observe_request(self, metrics: &Arc<Metrics>) -> BoxBody;
+}
+
+impl InboundBody for Incoming {
+    /// 业务作用：对 Hyper 已结束的零字节输入直接记账，避免为没有后续帧的流保留观察器。
+    ///
+    /// 参数说明：
+    /// - `metrics`：本次请求所属的进程计数器。
+    ///
+    /// 返回：已结束的空正文或保留原始帧、背压和传输错误的观察正文。
+    fn observe_request(self, metrics: &Arc<Metrics>) -> BoxBody {
+        // 长度为零仍可能有尾部或流错误，必须由传输层同时确认没有待交付的帧。
+        if self.size_hint().exact() == Some(0) && self.is_end_stream() {
+            Tracker::record_request(metrics, Outcome::Eof);
+            return BoxBody::default();
+        }
+        Observed::request(self, metrics.clone())
+            .map_err(Into::into)
+            .boxed()
+    }
+}
+
+impl InboundBody for BoxBody {
+    /// 业务作用：保留适配器对下游流和配额的所有权，不能因长度提示提前释放外部资源。
+    ///
+    /// 参数说明：
+    /// - `metrics`：本次请求所属的进程计数器。
+    ///
+    /// 返回：包裹原始适配器的观察正文，不提前读取或丢弃帧。
+    fn observe_request(self, metrics: &Arc<Metrics>) -> BoxBody {
+        Observed::request(self, metrics.clone()).boxed()
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Outcome {
@@ -124,6 +166,17 @@ impl Tracker {
         }
     }
 
+    /// 业务作用：统一记录传输层直接确认和消费过程中观察到的请求终态。
+    ///
+    /// 参数说明：
+    /// - `metrics`：本次请求的进程计数器。
+    /// - `outcome`：唯一观察者确认的消费终态。
+    ///
+    /// 返回：仅增加对应的请求方向计数，不改变响应在途量。
+    fn record_request(metrics: &Metrics, outcome: Outcome) {
+        metrics.http_stream.requests[outcome as usize].add(1);
+    }
+
     /// 业务作用：恰好一次记录消费终态，完整响应才进入完成分布，其余终态释放在途量。
     ///
     /// 参数说明：
@@ -153,7 +206,7 @@ impl Tracker {
             }
             counters.active.fetch_sub(1, Ordering::Relaxed);
         } else {
-            counters.requests[outcome as usize].add(1);
+            Self::record_request(&self.metrics, outcome);
         }
     }
 }
