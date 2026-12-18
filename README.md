@@ -4574,6 +4574,17 @@ Delta 的局部更新也会为同类型其它已订阅资源附带心跳，避�
 `gw_xds_server_streams`，没有节点名、资源名或秘密标签。`secret_send` 表示审计后进入输出队列的次数，
 不表示下游已接收。
 
+## HTTP 转发的尾部协商
+
+网关转发 HTTP/1.1 请求时会处理每一行 `Connection`，移除其中指定的本跳字段。
+若 `TE` 列表含有独立的 `trailers` 选项，网关会为下一跳生成单个 `TE: trailers`。
+HTTP/1.1 上游同时收到本跳的 `Connection: TE`，HTTP/2 和 HTTP/3 上游不携带
+`Connection`。WebSocket 升级只保留升级所需的连接选项。
+
+需要接收响应尾部的 HTTP/1.1 客户端应发送 `TE: trailers` 和 `Connection: TE`。
+接入层按不区分大小写的选项名识别 `trailers`，允许多个 `TE` 字段或用逗号分隔的列表。
+响应尾部仍须由上游提供，并由下游协议的分帧方式承载。
+
 ## Linux 上的分段传输
 
 HTTP/1.1 和 HTTP/2 入口在等待读取客户端数据时，通过 `TCP_QUICKACK` 提示内核尽快

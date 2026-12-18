@@ -4970,6 +4970,8 @@ fn ext_authz_target(policy: &ExtAuthzPolicy) -> Result<ExtAuthzTarget<'_>, Forwa
 /// - `trusted_inbound`: 入站连接是否可信。
 /// - `downstream_proto`: 下游协议 scheme。
 /// - `request_id`: 当前请求 ID。
+///
+/// 返回：生成仅供鉴权服务使用的请求头，地址或代理字段无法编码时拒绝发送。
 #[allow(clippy::too_many_arguments)]
 fn build_ext_authz_parts(
     policy: &ExtAuthzPolicy,
@@ -5024,8 +5026,9 @@ fn build_ext_authz_parts(
         request_id,
     )?;
     strip_request_body_headers(&mut parts);
-    sanitize_hop_headers(&mut parts, false);
-    parts.version = upstream_request_version(protocol, &parts);
+    let upstream_version = upstream_request_version(protocol, &parts);
+    sanitize_hop_headers(&mut parts, false, upstream_version);
+    parts.version = upstream_version;
     Ok(parts)
 }
 
@@ -5433,10 +5436,7 @@ fn prepare_attempt_parts_rendered(
     if !route.pass_request_body {
         strip_request_body_headers(&mut parts);
     }
-    // 先固定最终上游协议，再决定由哪一层清洗 hop-by-hop 头。Hyper 的 HTTP/2 client 在
-    // 编码 HEADERS frame 前必定按 RFC 9113 再清一次 Connection/TE/Upgrade 等字段；这里若
-    // 仍走 H1 的完整清洗，会让每条 gRPC stream 对同一 HeaderMap 重复做约十次哈希查表。
-    // HTTP/1.1（含 WS）没有这层协议兜底，仍严格执行 Naway 的完整 Connection-token 清洗。
+    // 逐跳协商取决于两端协议。清理前先选定下一跳，保留原版本供协议转换判断。
     let upstream_version = if is_ws {
         http::Version::HTTP_11
     } else {
@@ -8210,25 +8210,36 @@ fn render_request_headers(
         .collect()
 }
 
-/// 业务作用：移除逐跳协议头及 Connection 声明的附加字段，防止连接级状态泄漏到下一跳。
-fn sanitize_hop_headers(parts: &mut Parts, keep_upgrade: bool) {
+/// 业务作用：消费当前连接的逐跳声明，为下一跳重新确定升级或响应尾部协商。
+///
+/// 参数说明：
+/// - `parts`：完成路由头改写的请求，调用时仍保留下游版本。
+/// - `keep_upgrade`：当前请求是否建立 WebSocket 隧道。
+/// - `upstream_version`：下一跳已经选定的 HTTP 版本。
+///
+/// 返回：原地移除逐跳字段，只有下一跳允许的选项会重新写入。
+fn sanitize_hop_headers(parts: &mut Parts, keep_upgrade: bool, upstream_version: http::Version) {
+    // HTTP/1.1 可以用 Connection: TE 标记本跳协商。先读出接收尾部的能力，
+    // 再消费所有声明，避免删掉 TE 后丢失能力，或把本跳的其它传输编码带到下一跳。
+    let trailers = !keep_upgrade
+        && matches!(
+            upstream_version,
+            http::Version::HTTP_11 | http::Version::HTTP_2 | http::Version::HTTP_3
+        )
+        && parts.headers.get_all(TE).iter().any(accepts_trailers);
     let connection_tokens = parts
         .headers
-        .get(CONNECTION)
-        .and_then(|v| v.to_str().ok())
-        .map(|v| {
-            v.split(',')
-                .map(|token| token.trim().to_ascii_lowercase())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    for token in connection_tokens {
-        if let Ok(name) = HeaderName::from_bytes(token.as_bytes()) {
-            if keep_upgrade && name == UPGRADE {
-                continue;
-            }
-            parts.headers.remove(name);
+        .get_all(CONNECTION)
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|&byte| byte == b','))
+        .filter_map(|token| HeaderName::from_bytes(token.trim_ascii()).ok())
+        .collect::<Vec<_>>();
+    // 每一行 Connection 都能指定额外字段。清理范围不能取决于首行或最后一行。
+    for name in connection_tokens {
+        if keep_upgrade && name == UPGRADE {
+            continue;
         }
+        parts.headers.remove(name);
     }
 
     for name in [
@@ -8241,43 +8252,79 @@ fn sanitize_hop_headers(parts: &mut Parts, keep_upgrade: bool) {
         parts.headers.remove(name);
     }
     if keep_upgrade {
+        parts.headers.remove(TE);
         parts
             .headers
             .insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+        return;
+    }
+
+    parts.headers.remove(UPGRADE);
+    // 只为 HTTP/1.1 生成本跳的 TE 选项。HTTP/2 与 HTTP/3 禁止携带 Connection。
+    if trailers && upstream_version == http::Version::HTTP_11 {
+        parts
+            .headers
+            .insert(CONNECTION, HeaderValue::from_static("TE"));
     } else {
         parts.headers.remove(CONNECTION);
-        parts.headers.remove(UPGRADE);
     }
-    sanitize_te(parts);
+    if trailers {
+        parts
+            .headers
+            .insert(TE, HeaderValue::from_static("trailers"));
+    } else {
+        parts.headers.remove(TE);
+    }
 }
 
-/// 业务作用：按最终上游协议分工清理请求 hop-by-hop header，防止连接级字段泄漏到 origin。
-///
-/// HTTP/2 的 Hyper client 在真正编码 frame 的同一所有权链上强制移除 `Connection` 及其
-/// token、`Keep-Alive`、`Proxy-Connection`、`Transfer-Encoding`、`Upgrade`，并只允许
-/// `TE: trailers`。那一步无法绕过，也最接近 wire；Naway 不在前一层重复扫描这些字段，只补
-/// Hyper 不负责、但不能泄漏给 origin 的代理认证头。整个过程原地修改 HeaderMap，不复制
-/// header value，更不读取 body。HTTP/1.1 则由 Naway 完整清洗，并为保留 Trailer 声明的
-/// 普通请求选择分块编码，防止已聚合实体的精确长度使终止元数据被省略。
+/// 业务作用：识别 TE 列表中独立的 trailers 标记，忽略传输编码参数里的同名文本。
 ///
 /// 参数说明：
-/// - `parts`：是待转发请求头
-/// - `keep_upgrade`：表示保留 WebSocket upgrade
-/// - `upstream_version`：是已经冻结的最终上游 HTTP 版本。
+/// - `value`：一行 TE 的原始字段值。
 ///
-/// 返回：原地清理请求头并确定普通 HTTP/1.1 trailers 的分帧；HTTP/2 仅补充代理认证清理。
+/// 返回：存在完整的 trailers 选项时返回真，引号内的逗号和转义字符不产生新选项。
+fn accepts_trailers(value: &HeaderValue) -> bool {
+    let mut quoted = false;
+    let mut escaped = false;
+    value
+        .as_bytes()
+        .split(|&byte| {
+            if escaped {
+                escaped = false;
+            } else if quoted && byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                quoted = !quoted;
+            } else if !quoted && byte == b',' {
+                return true;
+            }
+            false
+        })
+        .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"trailers"))
+}
+
+/// 业务作用：按上下游协议清理逐跳字段，保留下一跳可表达的尾部协商。
+///
+/// 参数说明：
+/// - `parts`：下游请求经路由改写后的请求头。
+/// - `keep_upgrade`：是否保留 WebSocket 升级。
+/// - `upstream_version`：已经选定的下一跳 HTTP 版本。
+///
+/// 返回：原地完成协议转换，必要时为 HTTP/1.1 请求尾部选择分块编码。
 #[inline]
 fn sanitize_hop_headers_for_upstream(
     parts: &mut Parts,
     keep_upgrade: bool,
     upstream_version: http::Version,
 ) {
-    if upstream_version == http::Version::HTTP_2 {
+    // 原生 HTTP/2 没有 HTTP/1.1 的逐跳协商。由 Hyper 在编码时统一检查传输头，
+    // 此处只补上代理认证清理，避免每条 gRPC 流重复扫描整个逐跳字段集合。
+    if upstream_version == http::Version::HTTP_2 && parts.version == http::Version::HTTP_2 {
         parts.headers.remove(PROXY_AUTHENTICATE);
         parts.headers.remove(PROXY_AUTHORIZATION);
         return;
     }
-    sanitize_hop_headers(parts, keep_upgrade);
+    sanitize_hop_headers(parts, keep_upgrade, upstream_version);
     // 只有逐跳清理后仍保留的声明才能决定下一跳分帧；定长编码不会发送待重放的 trailers。
     if !keep_upgrade
         && upstream_version == http::Version::HTTP_11
@@ -8287,26 +8334,6 @@ fn sanitize_hop_headers_for_upstream(
         parts
             .headers
             .insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
-    }
-}
-
-/// 业务作用：只保留允许传播的 TE 语义，避免请求头改变下一跳实体分帧。
-fn sanitize_te(parts: &mut Parts) {
-    let keep_trailers = parts
-        .headers
-        .get(TE)
-        .and_then(|v| v.to_str().ok())
-        .map(|v| {
-            v.split(',')
-                .any(|token| token.trim().eq_ignore_ascii_case("trailers"))
-        })
-        .unwrap_or(false);
-    if keep_trailers {
-        parts
-            .headers
-            .insert(TE, HeaderValue::from_static("trailers"));
-    } else {
-        parts.headers.remove(TE);
     }
 }
 
