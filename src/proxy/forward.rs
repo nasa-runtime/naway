@@ -7500,6 +7500,8 @@ pub(super) struct HttpPoolCatalog {
     active: std::collections::HashSet<HttpPoolGeneration>,
     retain_ms: u64,
     now_ms: u64,
+    /// 失效池中最早可撤下的时刻，未命中旧池时无需启动计时任务。
+    next_expiry_ms: Option<u64>,
 }
 
 impl HttpPoolCatalog {
@@ -7507,10 +7509,12 @@ impl HttpPoolCatalog {
     ///
     /// 参数说明：
     /// - `listeners`：已发布快照中各入口的连接池与回收配置。
+    /// - `can_defer`：当前运行环境是否能为暂留的池安排到期复查。
     ///
     /// 返回：按实际协议和物理上限归一化的参数集合，以及共享旧池的最长保留期。
     pub(super) fn new<'a>(
         listeners: impl Iterator<Item = &'a crate::config::model::ServerLimitsCfg>,
+        can_defer: bool,
     ) -> Self {
         let mut active = std::collections::HashSet::new();
         let mut retain_ms = 0;
@@ -7519,12 +7523,16 @@ impl HttpPoolCatalog {
             // auto 入口可同时使用两种协议，单分片也不能混同两种连接。
             active.insert(policy.generation(false));
             active.insert(policy.generation(true));
-            retain_ms = retain_ms.max(policy.old_pool_retain_ms);
+            // 同步嵌入方未进入运行时时只能撤下旧缓存，不能留下没有到期回收者的名额。
+            if can_defer {
+                retain_ms = retain_ms.max(policy.old_pool_retain_ms);
+            }
         }
         Self {
             active,
             retain_ms,
             now_ms: pool_clock_millis(),
+            next_expiry_ms: None,
         }
     }
 
@@ -7534,14 +7542,30 @@ impl HttpPoolCatalog {
     /// - `pool`：缓存中的实际分片与连接参数。
     /// - `last_used_ms`：该池最近一次接纳请求的进程内时间。
     ///
-    /// 返回：仍然适用或仍在保留期内时保留。零保留期的过期参数立即退出主表与热入口。
-    pub(super) fn retains(&self, pool: &HttpPoolGeneration, last_used_ms: &AtomicU64) -> bool {
-        self.active.contains(pool)
-            || (self.retain_ms > 0
-                && self
-                    .now_ms
-                    .saturating_sub(last_used_ms.load(Ordering::Relaxed))
-                    <= self.retain_ms)
+    /// 返回：仍然适用或仍在保留期内时保留。对暂留的旧池登记最早复查时间。
+    pub(super) fn retains(&mut self, pool: &HttpPoolGeneration, last_used_ms: &AtomicU64) -> bool {
+        // 配置回滚或其它入口仍使用同一组参数时，不能沿用之前计算的淘汰时刻。
+        if self.active.contains(pool) {
+            return true;
+        }
+        let last = last_used_ms.load(Ordering::Relaxed);
+        if self.retain_ms == 0 || self.now_ms.saturating_sub(last) > self.retain_ms {
+            return false;
+        }
+        // 保留期包含截止毫秒。即使后续请求全部命中新池，也要主动撤下占用物理名额的旧句柄。
+        let expiry = last.saturating_add(self.retain_ms).saturating_add(1);
+        self.next_expiry_ms = Some(self.next_expiry_ms.map_or(expiry, |next| next.min(expiry)));
+        true
+    }
+
+    /// 业务作用：按单调时钟计算最早一次回收所需的等待时间，扣除扫描与取锁耗时。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：有待复查的连接池时返回等待时长，已到期则立即复查；无旧池时返回空。
+    pub(super) fn next_expiry(&self) -> Option<Duration> {
+        self.next_expiry_ms
+            .map(|deadline| Duration::from_millis(deadline.saturating_sub(pool_clock_millis())))
     }
 }
 

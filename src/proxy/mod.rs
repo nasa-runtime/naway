@@ -487,6 +487,10 @@ pub struct GatewayProxy {
     /// 读路径不阻塞 reload，也不争用 `h2c_clients` 的读者计数 cache line。key 不一致时
     /// 仍回退完整 map，故多上游、池参数热更和 keepalive generation 轮换语义不变。
     pub(super) h2c_client_hot: ArcSwapOption<CachedUpstreamH2cClient>,
+    /// 配置换版时为两类池共用一个到期任务，撤掉代理或再次换版即取消。
+    pool_expiry: Mutex<Option<tokio_util::task::AbortOnDropHandle<()>>>,
+    /// 计时任务只在复查时临时取得代理，不将缓存寿命绑定到最长保留期。
+    pool_owner: std::sync::Weak<Self>,
     /// H3 client cache 与 Hyper pool 隔离；关闭 `http3` feature 时字段和锁均不存在。
     #[cfg(feature = "http3")]
     h3_clients: ParkingRwLock<UpstreamH3ClientPool>,
@@ -899,7 +903,7 @@ impl GatewayProxy {
     ) -> Arc<Self> {
         // worker id 继续按 pid 低 6 位派生，与原 Snowflake 布局兼容；发号状态本身使用 CAS。
         let request_ids = RequestIdGenerator::new(u64::from(std::process::id()) & 0x3f);
-        Arc::new(Self {
+        Arc::new_cyclic(|owner| Self {
             workspace_runtime: crate::control::ownership::admission::Runtime::default(),
             workspace_state: crate::control::ownership::state::Registry::default(),
             #[cfg(feature = "enterprise-saml")]
@@ -914,6 +918,8 @@ impl GatewayProxy {
             http_client_hot: ArcSwapOption::empty(),
             h2c_clients: ParkingRwLock::new(HashMap::new()),
             h2c_client_hot: ArcSwapOption::empty(),
+            pool_expiry: Mutex::new(None),
+            pool_owner: owner.clone(),
             #[cfg(feature = "http3")]
             h3_clients: ParkingRwLock::new(HashMap::new()),
             upstream_connection_budgets: Mutex::new(HashMap::new()),
@@ -1020,11 +1026,100 @@ impl GatewayProxy {
         };
 
         // 换版后先撤下失效池，再对账物理预算。请求仍持有的句柄可以自然排空，不提前归还名额。
-        let pools = forward::HttpPoolCatalog::new(snap.proxies.iter().map(|proxy| &proxy.limits));
+        self.reconcile_http_pools(snap, &active_identities);
+        #[cfg(feature = "http3")]
+        self.h3_clients
+            .write()
+            .retain(|key, _| active_identities.contains(key.health_key.as_ref()));
+        let budget_len = {
+            let mut budgets = self.upstream_connection_budgets.lock();
+            budgets.retain(|(identity, _), entry| {
+                active_identities.contains(identity.as_ref())
+                    || Arc::strong_count(&entry.budget) > 1
+            });
+            budgets.len()
+        };
+        self.metrics
+            .set_upstream_identity_entries(inflight_len, pending_len, rr_len, budget_len);
+    }
+
+    /// 业务作用：换版时撤销上一轮计时，按当前快照为两类 HTTP 池合并安排到期回收。
+    ///
+    /// 参数说明：
+    /// - `snap`：已发布的配置，决定仍生效的连接参数和保留上限。
+    /// - `active_identities`：当前上游目录仍承认的完整实例身份。
+    ///
+    /// 返回：立即移除退场身份和已到期缓存，仅在仍有旧池时保留一个可取消的计时任务。
+    fn reconcile_http_pools(&self, snap: &GatewaySnapshot, active_identities: &HashSet<Arc<str>>) {
+        let mut timer = self.pool_expiry.lock();
+        // 配置切换与到期复查共用这把锁。先撤回旧任务的回收权，再检查新配置是否还需要计时。
+        *timer = None;
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        let mut pools = forward::HttpPoolCatalog::new(
+            snap.proxies.iter().map(|proxy| &proxy.limits),
+            runtime.is_some(),
+        );
+        self.prune_http_pools(&mut pools, Some(active_identities));
+        if let (Some(runtime), Some(delay)) = (runtime, pools.next_expiry()) {
+            // 等待期间只持弱引用，不能因为一个很长的保留期延长整个数据面的生命周期。
+            let task = Self::expire_http_pools(self.pool_owner.clone(), delay);
+            *timer = Some(tokio_util::task::AbortOnDropHandle::new(
+                runtime.spawn(task),
+            ));
+        }
+    }
+
+    /// 业务作用：在旧池到期时收回缓存，连续命中新池或没有后续流量时也能释放空闲传输。
+    ///
+    /// 参数说明：
+    /// - `owner`：代理的弱引用，停机后不再取得回收权。
+    /// - `wait`：当前最近一次到期前的剩余时间。
+    ///
+    /// 返回：旧池全部退出、计时任务被替换或代理已销毁时结束。
+    async fn expire_http_pools(owner: std::sync::Weak<Self>, mut wait: Duration) {
+        loop {
+            tokio::time::sleep(wait).await;
+            let Some(proxy) = owner.upgrade() else {
+                return;
+            };
+            // 取消可能与唤醒并发。只允许仍登记的任务撤下缓存，不能把无关的 xDS 版本变动当成任务替换。
+            let timer = proxy.pool_expiry.lock();
+            if timer
+                .as_ref()
+                .is_none_or(|task| task.as_ref().id() != tokio::task::id())
+            {
+                return;
+            }
+            // 重新读取最新监听器和每个句柄的使用时刻，不沿用首次安排时的淘汰集合。
+            let current = proxy.snap.load();
+            let mut pools = forward::HttpPoolCatalog::new(
+                current.proxies.iter().map(|listener| &listener.limits),
+                true,
+            );
+            proxy.prune_http_pools(&mut pools, None);
+            let Some(next) = pools.next_expiry() else {
+                return;
+            };
+            wait = next;
+        }
+    }
+
+    /// 业务作用：同步撤下旧连接池的主表和热入口引用，让空闲连接归还名额，在途响应仍可排空。
+    ///
+    /// 参数说明：
+    /// - `pools`：本次可用的连接参数与待复查时刻。
+    /// - `active_identities`：换版时使用的权威实例集合，定时复查只核对连接参数和使用时间。
+    ///
+    /// 返回：原地淘汰失效缓存，并在目录登记剩余旧池的最早到期时刻。
+    fn prune_http_pools(
+        &self,
+        pools: &mut forward::HttpPoolCatalog,
+        active_identities: Option<&HashSet<Arc<str>>>,
+    ) {
         {
             let mut clients = self.http_clients.write();
             clients.retain(|key, entry| {
-                active_identities.contains(key.health_key.as_ref())
+                active_identities.is_none_or(|ids| ids.contains(key.health_key.as_ref()))
                     && pools.retains(&key.pool, &entry.last_used_ms)
             });
             // 热入口与主表在同一把写锁下撤下，防止空闲连接占住下一代所需的最后一个物理名额。
@@ -1040,7 +1135,7 @@ impl GatewayProxy {
         {
             let mut clients = self.h2c_clients.write();
             clients.retain(|key, entry| {
-                active_identities.contains(key.health_key.as_ref())
+                active_identities.is_none_or(|ids| ids.contains(key.health_key.as_ref()))
                     && pools.retains(&key.pool, &entry.last_used_ms)
             });
             // 明文多路复用的发送端也会持有连接，撤销时不能清空并发创建的新分片。
@@ -1053,20 +1148,6 @@ impl GatewayProxy {
                 self.h2c_client_hot.store(None);
             }
         }
-        #[cfg(feature = "http3")]
-        self.h3_clients
-            .write()
-            .retain(|key, _| active_identities.contains(key.health_key.as_ref()));
-        let budget_len = {
-            let mut budgets = self.upstream_connection_budgets.lock();
-            budgets.retain(|(identity, _), entry| {
-                active_identities.contains(identity.as_ref())
-                    || Arc::strong_count(&entry.budget) > 1
-            });
-            budgets.len()
-        };
-        self.metrics
-            .set_upstream_identity_entries(inflight_len, pending_len, rr_len, budget_len);
     }
 
     /// 业务作用：在没有连接缓存时按当前快照处理独立的 Hyper 请求。
