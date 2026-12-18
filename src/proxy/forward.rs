@@ -8277,6 +8277,25 @@ fn sanitize_hop_headers(parts: &mut Parts, keep_upgrade: bool, upstream_version:
     }
 }
 
+/// 业务作用：按下游原始协议和请求头确定能否向客户端交付响应尾部。
+///
+/// 参数说明：
+/// - `version`：客户端实际使用的 HTTP 版本。
+/// - `headers`：路由改写和逐跳清理前的请求头。
+///
+/// 返回：HTTP/2 与 HTTP/3 可直接承载尾部，HTTP/1.1 需要显式协商，旧协议不允许。
+#[inline]
+pub(super) fn downstream_allows_trailers(
+    version: http::Version,
+    headers: &http::HeaderMap,
+) -> bool {
+    match version {
+        http::Version::HTTP_2 | http::Version::HTTP_3 => true,
+        http::Version::HTTP_11 => headers.get_all(TE).iter().any(accepts_trailers),
+        _ => false,
+    }
+}
+
 /// 业务作用：识别 TE 列表中独立的 trailers 标记，忽略传输编码参数里的同名文本。
 ///
 /// 参数说明：

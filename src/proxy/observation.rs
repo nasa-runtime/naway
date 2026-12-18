@@ -24,7 +24,7 @@ impl GatewayProxy {
     /// - `connection_client_ip_header`：同一连接的预编码客户端地址。
     /// - `listener_snapshot`：接受连接时的监听配置，可用于既有排空合同。
     ///
-    /// 返回：最终响应保留原有头和正文帧；等待取消、正文错误或丢弃均释放观察占用。
+    /// 返回：按下游协商限定响应尾部声明，正文仍逐帧交付。等待取消、正文错误或丢弃均释放观察占用。
     pub(super) async fn handle_observed<B>(
         self: Arc<Self>,
         req: Request<B>,
@@ -40,6 +40,8 @@ impl GatewayProxy {
     {
         let mut tracker = Tracker::response(self.metrics.clone());
         let method = req.method().clone();
+        // 上游可以有独立的逐跳协商。路由改写不能替客户端同意接收响应尾部。
+        let allow_trailers = forward::downstream_allows_trailers(req.version(), req.headers());
         // 先观察原始编码实体，再进入认证和解码；重试或镜像重放不能再次计为下游输入。
         let req = req.map(|body| {
             Observed::request(body, self.metrics.clone())
@@ -68,7 +70,7 @@ impl GatewayProxy {
             crate::observability::logging::scoped::Module::Http,
             Some(&proxy_id),
         );
-        let response = crate::observability::logging::scoped::route(
+        let mut response = crate::observability::logging::scoped::route(
             output.clone(),
             // 内层请求状态跨多次轮询，固定后切换日志作用域只需移动指针。
             Box::pin(self.handle_inner(
@@ -84,6 +86,11 @@ impl GatewayProxy {
             )),
         )
         .await?;
+        // HTTP/1 分块编码器仅发送 Trailer 声明过的字段。即使编码器把带引号参数中的
+        // 逗号误认作选项分隔符，也不能让未协商的尾部到达客户端。正文仍由原有观察器消费。
+        if !allow_trailers {
+            response.headers_mut().remove(http::header::TRAILER);
+        }
         let response = tracker.attach(response, &method);
         Ok(response.map(|body| crate::observability::logging::scoped::bind_body(output, body)))
     }
