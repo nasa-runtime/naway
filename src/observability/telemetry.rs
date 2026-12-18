@@ -355,8 +355,8 @@ impl TelemetryRuntime {
             trace_flags: TraceFlags::NOT_SAMPLED,
             trace_state: None,
         });
-        remove_trace_headers(headers);
         let span_id = fast_span_id();
+        // 只使用通过信任判定的父链路。统一注入时覆盖所有同名值并清除没有继承的字段。
         inject_fast_context(&fast, span_id, headers, self.b3_compat);
         #[cfg(feature = "telemetry-otlp")]
         let request_log = self.otlp.as_ref().and_then(|owner| {
@@ -495,14 +495,10 @@ impl SwappableTelemetryRuntime {
         scheme: &'static str,
         peer_ip: std::net::IpAddr,
     ) -> ServerTrace {
-        self.active.load_full().begin_server(
-            headers,
-            trusted_inbound,
-            method,
-            path,
-            scheme,
-            peer_ip,
-        )
+        // 同步建立上下文期间借用当前代。返回的守卫已持有本次请求所需的状态，不跨 await 借用。
+        self.active
+            .load()
+            .begin_server(headers, trusted_inbound, method, path, scheme, peer_ip)
     }
 
     /// 业务作用：发布新 exporter 代，保留旧 provider 一个有界排空窗口后 flush。
@@ -666,7 +662,14 @@ impl ServerTrace {
         Arc::from(trace_id.to_string())
     }
 
-    /// 业务作用：为一次真实上游尝试创建 client span，并覆盖传播头为该 client span。
+    /// 业务作用：为每次真实回源生成独立的子链路，在请求过滤器之后规范化传播头。
+    ///
+    /// 参数说明：
+    /// - `headers`：本次发送的请求头，同名传播字段全部替换。
+    /// - `upstream`：用于记录本次尝试的目标。
+    /// - `attempt`：本次请求的回源序号。
+    ///
+    /// 返回：本次尝试的跟踪守卫，关闭记录时仅传播身份。
     pub fn begin_client(
         &self,
         headers: &mut HeaderMap,
@@ -674,7 +677,6 @@ impl ServerTrace {
         attempt: usize,
     ) -> ClientTrace {
         if let Some(fast) = self.fast.as_ref() {
-            prepare_fast_client_trace_headers(headers, fast, self.b3_compat);
             inject_fast_context(fast, fast_span_id(), headers, self.b3_compat);
             return ClientTrace {
                 context: None,
@@ -702,7 +704,7 @@ impl ServerTrace {
             .expect("recording server trace has tracer")
             .build_with_context(builder, parent);
         let context = parent.with_span(span);
-        prepare_client_trace_headers(headers, self.b3_compat);
+        prepare_b3_headers(headers, self.b3_compat);
         inject_context(
             self.propagator
                 .as_ref()
@@ -943,14 +945,26 @@ fn fast_context_from_otel(context: &Context) -> Option<FastPropagationContext> {
     })
 }
 
-/// 业务作用：直接写固定名称的 W3C/B3 header。每个 HeaderValue 只有最终的一份必要存储；没有 SDK
-/// SpanBuilder、Context 链、String key 或 HeaderName 解析。
+/// 业务作用：在入口与每次回源统一写入已确定的追踪身份，避免重复字段绕过信任判定。
+///
+/// 参数说明：
+/// - `context`：可信父链路或本机生成的身份及其可继承状态。
+/// - `span_id`：本次入口或回源使用的子链路标识。
+/// - `headers`：即将交付给路由或上游的请求头。
+/// - `b3_compat`：是否同时发送 B3 单头。
+///
+/// 返回：原地覆盖传播头，清除未启用、未继承以及多头格式的旧值。
 fn inject_fast_context(
     context: &FastPropagationContext,
     span_id: SpanId,
     headers: &mut HeaderMap,
     b3_compat: bool,
 ) {
+    // insert 会替换同名字段的全部值。只显式清除不会被覆盖的字段，避免保留入口或过滤器写入的旁路身份。
+    prepare_b3_headers(headers, b3_compat);
+    if context.trace_state.is_none() {
+        headers.remove(TRACESTATE);
+    }
     let (traceparent, b3) =
         encode_fast_headers(context.trace_id, span_id, context.trace_flags, b3_compat);
     headers.insert(TRACEPARENT, traceparent);
@@ -962,12 +976,15 @@ fn inject_fast_context(
     }
 }
 
-/// 业务作用：编码关闭态传播头；启用 B3 时 W3C/B3 两个 HeaderValue 共享一块 immutable Bytes。
+/// 业务作用：关闭记录时只编码一次追踪标识，使 W3C 与 B3 传播同一身份。
 ///
-/// `HeaderValue::from_bytes` 会分别复制栈数组，因此默认 B3 兼容路径原来每个 server/client span
-/// 都做两次 allocator 调用和两次 payload copy。这里一次分配 106 字节、原地写入两个固定格式，
-/// freeze 后用 `Bytes::slice` 建两个共享 owner；HeaderMap 仍分别拥有合法值，删除/替换任一 header
-/// 都不会影响另一个。未启用 B3 时保留 55 字节栈缓冲，避免为了单个短值引入 BytesMut 管理。
+/// 参数说明：
+/// - `trace_id`：整条链路的追踪标识。
+/// - `span_id`：当前入口或回源的子链路标识。
+/// - `flags`：W3C 追踪标志，B3 只取采样位。
+/// - `b3_compat`：是否额外生成 B3 单头。
+///
+/// 返回：W3C traceparent 与可选的 B3 值。两者可独立替换，共享只读存储。
 fn encode_fast_headers(
     trace_id: TraceId,
     span_id: SpanId,
@@ -988,13 +1005,9 @@ fn encode_fast_headers(
 
     let mut encoded = BytesMut::with_capacity(TRACEPARENT_LEN + B3_LEN);
     encoded.resize(TRACEPARENT_LEN + B3_LEN, 0);
-    encode_traceparent_into(trace_id, span_id, flags, &mut encoded[..TRACEPARENT_LEN]);
-    encode_b3_into(
-        trace_id,
-        span_id,
-        flags.is_sampled(),
-        &mut encoded[TRACEPARENT_LEN..],
-    );
+    let (w3c, b3) = encoded.split_at_mut(TRACEPARENT_LEN);
+    encode_traceparent_into(trace_id, span_id, flags, w3c);
+    encode_b3_into(w3c, flags.is_sampled(), b3);
     let encoded = encoded.freeze();
     let traceparent = HeaderValue::from_maybe_shared(encoded.slice(..TRACEPARENT_LEN))
         .expect("fixed lowercase W3C traceparent");
@@ -1019,13 +1032,19 @@ fn encode_traceparent_into(
     encode_hex(&[flags.to_u8()], &mut encoded[53..55]);
 }
 
-/// 业务作用：按 B3 单头格式传播当前追踪身份，不引入第二套 span 生命周期。
-fn encode_b3_into(trace_id: TraceId, span_id: SpanId, sampled: bool, encoded: &mut [u8]) {
+/// 业务作用：复用本机刚编码的 W3C 身份字段，保持两种协议的追踪标识一致。
+///
+/// 参数说明：
+/// - `w3c`：本次生成的固定宽度 traceparent，不接受外部原始头。
+/// - `sampled`：当前链路的采样决定。
+/// - `encoded`：容纳 B3 单头的独立写入区。
+///
+/// 返回：写入追踪标识、子链路标识以及 B3 的单字节采样标记。
+fn encode_b3_into(w3c: &[u8], sampled: bool, encoded: &mut [u8]) {
+    debug_assert_eq!(w3c.len(), 55);
     debug_assert_eq!(encoded.len(), 51);
-    encode_hex(&trace_id.to_bytes(), &mut encoded[..32]);
-    encoded[32] = b'-';
-    encode_hex(&span_id.to_bytes(), &mut encoded[33..49]);
-    encoded[49] = b'-';
+    // 去掉 W3C 版本前缀与两位标志后，中间的 trace-id、分隔符和 span-id 可原样复用。
+    encoded[..50].copy_from_slice(&w3c[3..53]);
     encoded[50] = if sampled {
         b'1'
     } else {
@@ -1112,8 +1131,12 @@ fn remove_trace_headers(headers: &mut HeaderMap) {
     remove_legacy_b3_headers(headers);
 }
 
-/// 业务作用：清除 B3 multi-header 兼容字段。server trust boundary 与每次 client 最终盖章都会调用；
-/// 单独成函数可让 client 路径跳过马上会被 `insert` 覆盖的 W3C/B3 single 字段。
+/// 业务作用：清除 B3 多头的全部兼容字段，避免入口或回源链路存在第二套身份。
+///
+/// 参数说明：
+/// - `headers`：尚未写入本次追踪身份的请求头。
+///
+/// 返回：移除所有同名值，保留 W3C 和 B3 单头供调用方覆盖或清理。
 #[inline]
 fn remove_legacy_b3_headers(headers: &mut HeaderMap) {
     headers.remove(X_B3_TRACE_ID);
@@ -1123,31 +1146,18 @@ fn remove_legacy_b3_headers(headers: &mut HeaderMap) {
     headers.remove(X_B3_PARENT_SPAN_ID);
 }
 
-/// 业务作用：为 SDK client span 最终盖章清理旁路字段。
+/// 业务作用：在写入规范传播头前撤下所有 B3 旁路字段。
 ///
-/// `inject_context` 必定覆盖 traceparent，并对空 tracestate 执行删除；启用 B3 时也会覆盖 B3
-/// single。因此这里不做“先 remove、后 insert”的重复哈希查表，只清理注入器不会写的字段。
+/// 参数说明：
+/// - `headers`：即将由注入器覆盖传播身份的请求头。
+/// - `b3_compat`：是否会写入新的 B3 单头。
+///
+/// 返回：完整清除 B3 多头。关闭 B3 兼容时一并清除原有单头。
 #[inline]
-fn prepare_client_trace_headers(headers: &mut HeaderMap, b3_compat: bool) {
+fn prepare_b3_headers(headers: &mut HeaderMap, b3_compat: bool) {
     remove_legacy_b3_headers(headers);
     if !b3_compat {
         headers.remove(B3);
-    }
-}
-
-/// 业务作用：telemetry 关闭态的无 SDK client 盖章准备。
-///
-/// fast injector 总会覆盖 traceparent；有 trace state/B3 时也会覆盖对应字段。缺失时必须显式
-/// 删除用户 filter/plugin 可能在 server span 之后写入的旧值，确保优化不削弱最终信任边界。
-#[inline]
-fn prepare_fast_client_trace_headers(
-    headers: &mut HeaderMap,
-    context: &FastPropagationContext,
-    b3_compat: bool,
-) {
-    prepare_client_trace_headers(headers, b3_compat);
-    if context.trace_state.is_none() {
-        headers.remove(TRACESTATE);
     }
 }
 
