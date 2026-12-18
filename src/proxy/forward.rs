@@ -2037,17 +2037,19 @@ impl super::GatewayProxy {
         let dynamic_upstream =
             ctx.upstream_override.is_none() && matches!(upstream_target, Cow::Owned(_));
         // 固定直连目标已随快照校验；请求覆盖、变量渲染及服务引用仍需复验。
-        if ctx.upstream_override.is_some()
+        let service = if ctx.upstream_override.is_some()
             || dynamic_upstream
             || upstream_target.starts_with("lb://")
         {
-            validate_upstream_target(ctx.snap, upstream_target.as_ref(), dynamic_upstream)?;
-        }
+            validate_upstream_target(ctx.snap, upstream_target.as_ref(), dynamic_upstream)?
+        } else {
+            None
+        };
         // 一致性哈希键与会话亲和令牌在重试链开始前算一次:多次 attempt 必须共用同一键,
         // 否则换实例重试会把一致性哈希退化成随机选择,也会让会话在重试后漂移。
         let (lb_hints, affinity) = self.lb_select_hints(
             ctx.snap,
-            upstream_target.as_ref(),
+            service,
             &ctx.parts,
             ctx.client_ip,
             ctx.consumer.as_deref(),
@@ -2078,18 +2080,19 @@ impl super::GatewayProxy {
         };
         // 组上游 URI:base(http://host:port) + StripPrefix 后的 path + query。必须放在可能
         // 替换 mirror body 的可变借用之后，默认路径才能安全地直接借用 ctx.parts URI。
-        let rewritten: Cow<'_, str> = if let Some(path) = ctx.path_override {
-            Cow::Borrowed(path)
+        // 改写后的路径独立于请求头。保留原路径时按需从本次尝试的 URI 借用，
+        // 这样最后一次发送可以直接接管请求头，不必只为路径保留第二份 HeaderMap。
+        let rewritten = if let Some(path) = ctx.path_override {
+            Some(Cow::Borrowed(path))
         } else if let Some(path) = ctx.route.gateway_rewrite_full_path.as_deref() {
-            Cow::Borrowed(path)
+            Some(Cow::Borrowed(path))
         } else if ctx.route.strip_prefix == 0 && ctx.route.rewrite_prefix.is_none() {
-            // 绝大多数普通 route 不改 path；直接借用当前请求 URI，避免先由 strip 复制一次、
-            // 再由 rewrite 的 no-op 分支复制第二次。最终 Uri parser 只做唯一必要 owned 构造。
-            Cow::Borrowed(ctx.parts.uri.path())
+            None
         } else {
             let stripped = strip_n_segments(ctx.parts.uri.path(), ctx.route.strip_prefix);
-            Cow::Owned(rewrite_prefix(stripped.as_ref(), ctx.route))
+            Some(Cow::Owned(rewrite_prefix(stripped.as_ref(), ctx.route)))
         };
+        let path = rewritten.as_deref().unwrap_or_else(|| ctx.parts.uri.path());
         let query = if ctx.path_override.is_some() {
             String::new()
         } else {
@@ -2102,7 +2105,7 @@ impl super::GatewayProxy {
         if !ctx.route.mirrors.is_empty() && ctx.downstream_upgrade.is_none() {
             self.spawn_mirror_requests(
                 &ctx,
-                &rewritten,
+                path,
                 &query,
                 downstream_version,
                 mirror_body.as_ref(),
@@ -2120,7 +2123,7 @@ impl super::GatewayProxy {
                 lb_hints,
                 ctx.inference_endpoints,
             )?;
-            let uri = upstream_uri(&reservation.base, &rewritten, &query)?;
+            let uri = upstream_uri(&reservation.base, path, &query)?;
             let mut parts = prepare_attempt_parts(
                 &ctx.parts,
                 uri,
@@ -2171,10 +2174,8 @@ impl super::GatewayProxy {
                 .await;
         }
 
-        let lb_service = upstream_target.strip_prefix("lb://");
-        let retry_policy = lb_service
-            .and_then(|svc| ctx.snap.upstreams.next_upstream_policy(svc))
-            .cloned();
+        let lb_service = service.map(|svc| svc.name);
+        let retry_policy = service.map(|svc| svc.config.next_upstream.clone());
         // Agent 已在动作授权后预留一次副作用预算，通用实例重试不能隐式增加实际工具调用次数。
         #[cfg(feature = "ai-governance")]
         let retry_policy = retry_policy.filter(|_| {
@@ -2183,8 +2184,8 @@ impl super::GatewayProxy {
                 .get::<super::agent::SingleAttempt>()
                 .is_none()
         });
-        let passive_policy = lb_service
-            .and_then(|svc| ctx.snap.upstreams.passive_health_policy(svc))
+        let passive_policy = service
+            .map(|svc| svc.config.passive_health)
             .unwrap_or_else(PassiveHealthPolicy::disabled);
         // 文件写响应可能丢失在提交之后；显式 DAV 操作不能因客户端幂等头或服务重试选项重复执行。
         #[cfg(feature = "webdav")]
@@ -2218,8 +2219,8 @@ impl super::GatewayProxy {
                 // 只有两个不同实例都取得预留时，才为并行尝试分配状态，避免普通请求也常驻两套发送状态。
                 // 两次尝试仍由当前请求轮询，总期限到达或下游取消时会一起释放预留。
                 return Box::pin(async {
-                    let primary_uri = upstream_uri(&primary.base, &rewritten, &query)?;
-                    let secondary_uri = upstream_uri(&secondary.base, &rewritten, &query)?;
+                    let primary_uri = upstream_uri(&primary.base, path, &query)?;
+                    let secondary_uri = upstream_uri(&secondary.base, path, &query)?;
                     let primary_upstream = primary.base.clone();
                     let secondary_upstream = secondary.base.clone();
                     let secondary_health_key = secondary.health_key.clone();
@@ -2414,12 +2415,11 @@ impl super::GatewayProxy {
             let mut last_response = None;
             // 预算状态在重试链外取一次:每次 attempt 重新查表既浪费,也可能在
             // 换代瞬间拿到不同实例,导致同一请求的重试被两份预算分别计数。
-            let retry_budget_gate = lb_service.and_then(|service| {
-                ctx.snap
-                    .upstreams
-                    .retry_budget(service)
-                    .cloned()
-                    .map(|policy| (policy, self.retry_budget_state(service)))
+            let retry_budget_gate = service.and_then(|svc| {
+                svc.config
+                    .retry_budget
+                    .as_ref()
+                    .map(|policy| (policy, self.retry_budget_state(svc.name)))
             });
             if let Some((policy, state)) = retry_budget_gate.as_ref() {
                 // 滚动请求量只统计进入该 backend 的**请求**,不含重试自身,
@@ -2430,16 +2430,14 @@ impl super::GatewayProxy {
                 .as_ref()
                 .map(NextUpstreamPolicy::max_attempts)
                 .unwrap_or(usize::MAX);
+            // 静态单实例在本次快照中没有第二个健康身份。动态服务即使暂时只有一个实例，
+            // 退避期间仍可能出现新目标，必须保留原始请求头并按新目录重选。
+            let single_static = service.is_some_and(|svc| {
+                svc.config.source == crate::upstream::ServiceSource::Static
+                    && svc.config.instances.len() == 1
+            });
+            let mut original = ctx.parts;
             loop {
-                if attempted.len() >= max_attempts {
-                    self.metrics.inc_upstream_retry_exhausted();
-                    if let Some(resp) = last_response {
-                        return Ok(resp);
-                    }
-                    if let Some(err) = last_error {
-                        return Err(err);
-                    }
-                }
                 let reservation = match self.resolve_upstream_base_excluding(
                     ctx.snap,
                     upstream_target.as_ref(),
@@ -2461,11 +2459,12 @@ impl super::GatewayProxy {
                         return Err(e);
                     }
                 };
-                let uri = upstream_uri(&reservation.base, &rewritten, &query)?;
-                attempted.push(reservation.health_key.clone());
+                let path = rewritten.as_deref().unwrap_or_else(|| original.uri.path());
+                let uri = upstream_uri(&reservation.base, path, &query)?;
                 let attempt_upstream = reservation.base.clone();
                 let attempt_health_key = reservation.health_key.clone();
-                let attempt_count = attempted.len();
+                // 只有进入下一次选择时才需记录排除身份，首发成功无需为重试向量分配内存。
+                let attempt_count = attempted.len() + 1;
                 // retry budget：route 的 next_upstream 只决定「能不能重试」，
                 //   预算决定「现在还能不能再发」。第一次尝试不占预算,只有真正的
                 //   重试才申请名额;拿不到就停止重试并返回既有结果,而不是继续放大风暴。
@@ -2493,11 +2492,13 @@ impl super::GatewayProxy {
                 } else {
                     None
                 };
-                let admission_permit = self.acquire_admission(ctx.snap, lb_service).await?;
+                let admission_permit = self.acquire_admission(service).await?;
                 // 每次 attempt 单独计时:重试后的耗时不能算到上一个实例头上。
                 let attempt_started = std::time::Instant::now();
-                let parts = prepare_attempt_parts(
-                    &ctx.parts,
+                let (head, replay) =
+                    split_attempt_head(original, !single_static && attempt_count < max_attempts);
+                let parts = prepare_attempt_parts_owned(
+                    head,
                     uri,
                     ctx.route,
                     reservation.protocol,
@@ -2547,14 +2548,13 @@ impl super::GatewayProxy {
                             self.record_upstream_success(&attempt_health_key);
                         }
                         self.record_admission(
-                            ctx.snap,
-                            lb_service,
+                            service,
                             crate::runtime::admission::AdmissionOutcome::UpstreamResponded,
                             elapsed,
                         );
                         let annotated = annotate_upstream_trace(
                             resp,
-                            attempt_upstream.clone(),
+                            attempt_upstream,
                             attempt_count,
                             lb_service.map(Arc::from),
                             affinity,
@@ -2566,9 +2566,14 @@ impl super::GatewayProxy {
                                 status = annotated.status().as_u16(),
                                 "retry next upstream by response status"
                             );
-                            last_response = Some(annotated);
+                            // 先归还准入名额再退避。没有其它静态目标时沿用耗尽语义，保留本次响应。
                             retry_backoff(retry_policy.as_ref()).await;
-                            continue;
+                            if let Some(next) = replay {
+                                original = next;
+                                attempted.push(attempt_health_key);
+                                last_response = Some(annotated);
+                                continue;
+                            }
                         }
                         if should_retry {
                             self.metrics.inc_upstream_retry_exhausted();
@@ -2582,8 +2587,7 @@ impl super::GatewayProxy {
                         }
                         self.record_upstream_failure(&attempt_health_key, passive_policy);
                         self.record_admission(
-                            ctx.snap,
-                            lb_service,
+                            service,
                             crate::runtime::admission::AdmissionOutcome::UpstreamRejected,
                             elapsed,
                         );
@@ -2598,9 +2602,14 @@ impl super::GatewayProxy {
                                 error = %e,
                                 "retry next upstream by error"
                             );
-                            last_error = Some(e);
+                            // 已排除的健康身份不得因重试复用；新的尝试只使用未注入转发头的原始请求。
                             retry_backoff(retry_policy.as_ref()).await;
-                            continue;
+                            if let Some(next) = replay {
+                                original = next;
+                                attempted.push(attempt_health_key);
+                                last_error = Some(e);
+                                continue;
+                            }
                         }
                         if should_retry {
                             self.metrics.inc_upstream_retry_exhausted();
@@ -2619,7 +2628,7 @@ impl super::GatewayProxy {
             lb_hints,
             ctx.inference_endpoints,
         )?;
-        let uri = upstream_uri(&reservation.base, &rewritten, &query)?;
+        let uri = upstream_uri(&reservation.base, path, &query)?;
         let attempt_upstream = reservation.base.clone();
         let attempt_health_key = reservation.health_key.clone();
         // 非重试主路径只发送一次，原始 downstream Parts 在此后不再读取；直接转移所有权并
@@ -2650,7 +2659,7 @@ impl super::GatewayProxy {
             ctx.proxy.timeouts.stream_idle_timeout_ms,
         );
         // 自适应并发名额必须在发出请求之前取得:过载要挡在网关,而不是传导给后端。
-        let admission_permit = self.acquire_admission(ctx.snap, lb_service).await?;
+        let admission_permit = self.acquire_admission(service).await?;
         // 反馈用「发出请求 → 拿到响应头」的耗时,而不是整请求耗时:后者被 body 大小
         // 与下游读取速度支配,反映的是流量特征而非后端负载。
         let attempt_started = std::time::Instant::now();
@@ -2688,8 +2697,7 @@ impl super::GatewayProxy {
                 {
                     // 混有本地限速的时间不是后端处理时间，不用于缩减健康后端的并发上限。
                     self.record_admission(
-                        ctx.snap,
-                        lb_service,
+                        service,
                         crate::runtime::admission::AdmissionOutcome::UpstreamResponded,
                         elapsed,
                     );
@@ -2714,8 +2722,7 @@ impl super::GatewayProxy {
                 // 上游明确失败与超时是后端事实,但不能作为延迟样本:它们的耗时由
                 // 超时配置而非后端能力决定,拿去调节并发只会得到错误的基线。
                 self.record_admission(
-                    ctx.snap,
-                    lb_service,
+                    service,
                     crate::runtime::admission::AdmissionOutcome::UpstreamRejected,
                     attempt_started.elapsed(),
                 );
@@ -5285,11 +5292,38 @@ fn prepare_attempt_parts(
     )
 }
 
-/// 业务作用：为单次、不可重试的上游请求原地改写 downstream head。
+/// 业务作用：只有下次仍可能选到其它目标时才保留一份未注入代理头的原始请求。
 ///
-/// 变量必须在 Host/XFF 等代理头覆盖前按原始请求求值，因此先借用 `parts` 渲染少量显式
-/// `proxy_set_header`，借用结束后才移动并修改它。默认没有此类规则时空 Vec 不分配；Method、
-/// Uri、Extensions 和 HeaderMap 全部沿用原 allocation，不复制 body 或 header table。
+/// 参数说明：
+/// - `original`：尚未写入本次上游地址、凭据、链路与代理头的下游请求头。
+/// - `may_replay`：策略仍允许重试，且不能排除后续出现另一健康身份。
+///
+/// 返回：本次发送使用的请求头及可选的原始请求。没有后续机会时直接转移所有权。
+fn split_attempt_head(original: Parts, may_replay: bool) -> (Parts, Option<Parts>) {
+    if may_replay {
+        // 每次只在副本上计算代理头，避免重试叠加 X-Forwarded-For 或继承前一个上游的认证信息。
+        (original.clone(), Some(original))
+    } else {
+        (original, None)
+    }
+}
+
+/// 业务作用：按本次尝试持有的请求头构建上游请求，变量使用覆盖 Host 和代理头之前的原始值。
+///
+/// 参数说明：
+/// - `parts`：允许本次独占修改的下游请求头。
+/// - `uri`：本次选定的完整上游地址。
+/// - `route`：当前命中的路由与请求头规则。
+/// - `protocol`：所选目标的上游协议。
+/// - `client_ip`：经入口信任边界确认的客户端地址。
+/// - `client_ip_header`：与客户端地址核验一致的预编码值。
+/// - `trusted_inbound`：是否允许沿用入站代理链。
+/// - `client_cert_verified`：本连接的客户端证书是否已通过验证。
+/// - `downstream_proto`：可信入口协议。
+/// - `request_id`：网关生成的请求标识。
+/// - `is_ws`：是否保留 WebSocket 升级语义。
+///
+/// 返回：可转发的请求头。变量渲染、协议约束或头字段校验失败时停止本次尝试。
 #[allow(clippy::too_many_arguments)]
 fn prepare_attempt_parts_owned(
     parts: Parts,
@@ -6632,28 +6666,26 @@ impl super::GatewayProxy {
     /// 排队和响应正文传输都不计入上游响应时间，避免慢客户端持续占用准入容量。
     ///
     /// 参数说明：
-    /// - `snap`: 当前请求快照。
-    /// - `service`：`lb://` 逻辑服务名，直连上游不参与自适应并发。
+    /// - `service`：已校验的服务及其快照策略，直连目标不占用自适应并发名额。
     ///
     /// 返回：无需准入时为空，取得名额时返回 RAII 令牌。并发满且无法入队、排队到期分别记录并返回 503。
     async fn acquire_admission(
         &self,
-        snap: &GatewaySnapshot,
-        service: Option<&str>,
+        service: Option<ValidatedService<'_>>,
     ) -> Result<Option<crate::runtime::admission::ConcurrencyPermit>, ForwardError> {
         let Some(service) = service else {
             return Ok(None);
         };
-        let Some(policy) = snap.upstreams.adaptive_concurrency(service).cloned() else {
+        let Some(policy) = service.config.adaptive_concurrency.as_ref() else {
             return Ok(None);
         };
-        let state = self.admission_state(service, &policy);
+        let state = self.admission_state(service.name, policy);
         if let Some(permit) = state.try_acquire() {
             return Ok(Some(permit));
         }
         // 在占用排队位之前固定期限，排队竞争和调度延迟都不能延长它。没有队列位置时立即拒绝。
         let deadline = TokioInstant::now() + Duration::from_millis(policy.queue_deadline_ms);
-        let Some(slot) = state.try_enqueue(&policy) else {
+        let Some(slot) = state.try_enqueue(policy) else {
             self.metrics.inc_upstream_overloaded();
             return Err(ForwardError::Overloaded(UpstreamOverload::Admission));
         };
@@ -6671,26 +6703,24 @@ impl super::GatewayProxy {
     /// 业务作用：把一次上游结果并入自适应并发的采样,并推进上限调节。
     ///
     /// 参数说明：
-    /// - `snap`：定位策略与状态
-    /// - `service`：定位策略与状态
-    /// - `outcome`：是结果分类
-    /// - `rtt`：是响应头耗时。
+    /// - `service`：本次尝试获取准入名额时使用的同一服务声明。
+    /// - `outcome`：后端已响应或请求失败的分类。
+    /// - `rtt`：等待响应头的耗时，不含准入排队。
     ///
     /// 返回：无；未配置自适应并发的服务不产生运行态写入。
     fn record_admission(
         &self,
-        snap: &GatewaySnapshot,
-        service: Option<&str>,
+        service: Option<ValidatedService<'_>>,
         outcome: crate::runtime::admission::AdmissionOutcome,
         rtt: Duration,
     ) {
         let Some(service) = service else {
             return;
         };
-        let Some(policy) = snap.upstreams.adaptive_concurrency(service) else {
+        let Some(policy) = service.config.adaptive_concurrency.as_ref() else {
             return;
         };
-        let state = self.admission_state(service, policy);
+        let state = self.admission_state(service.name, policy);
         state.record(policy, outcome, rtt.as_micros() as u64);
     }
 
@@ -6702,7 +6732,7 @@ impl super::GatewayProxy {
     ///
     /// 参数说明：
     /// - `snap`: 当前请求固定的配置快照。
-    /// - `upstream_target`: 渲染后的上游目标;非 `lb://` 直连没有 LB 概念。
+    /// - `service`：与路由校验使用同一快照的逻辑服务，直连目标没有选址提示。
     /// - `parts`: 下游请求 head,用于读取 allowlist 内的 header/cookie。
     /// - `client_ip`: 经可信代理链与连接元数据判定的真实客户端 IP。
     /// - `consumer`: 已验证 consumer 身份;未认证时为 None。
@@ -6715,7 +6745,7 @@ impl super::GatewayProxy {
     fn lb_select_hints(
         &self,
         snap: &GatewaySnapshot,
-        upstream_target: &str,
+        service: Option<ValidatedService<'_>>,
         parts: &Parts,
         client_ip: IpAddr,
         consumer: Option<&str>,
@@ -6728,10 +6758,10 @@ impl super::GatewayProxy {
     ) {
         use crate::upstream::{LbHashSource, SessionAffinityMode};
         let mut hints = crate::upstream::LbSelectHints::default();
-        let Some(service) = upstream_target.strip_prefix("lb://") else {
+        let Some(service) = service else {
             return (hints, None);
         };
-        if let Some(source) = snap.upstreams.hash_source(service) {
+        if let Some(source) = service.config.hash.as_ref().map(|hash| &hash.source) {
             let owned;
             let value: Option<&str> = match source {
                 LbHashSource::Consumer => consumer,
@@ -6767,7 +6797,7 @@ impl super::GatewayProxy {
                 .filter(|value| !value.is_empty())
                 .map(|value| crate::upstream::hash::stable_hash(value.as_bytes()));
         }
-        if let Some(policy) = snap.upstreams.session_affinity(service) {
+        if let Some(policy) = service.config.session_affinity.as_ref() {
             let raw = match &policy.mode {
                 SessionAffinityMode::Cookie {
                     name,
@@ -6813,15 +6843,20 @@ impl super::GatewayProxy {
         inference_endpoints: Option<&InferenceEndpointSelection>,
     ) -> Result<UpstreamReservation, ForwardError> {
         if let Some(service) = upstream.strip_prefix("lb://") {
-            let passive_policy = snap
+            // 一次分派使用同一份服务策略。无法确认被动健康策略时关闭分派，不能按未配置处理。
+            let config = snap
                 .upstreams
-                .passive_health_policy(service)
-                .unwrap_or_else(PassiveHealthPolicy::disabled);
-            // 被动健康状态无法建立时不能绕开摘除规则发流量，也不能误报为实例在途数满。
-            let outlier_group = snap
-                .upstreams
-                .outlier_group(&self.upstream_health, service, snap.version)
-                .map_err(|_| ForwardError::Overloaded(UpstreamOverload::OutlierState))?;
+                .service_snapshot(service)
+                .ok_or(ForwardError::Overloaded(UpstreamOverload::OutlierState))?;
+            let passive_policy = config.passive_health;
+            let outlier_group = if config.outlier.is_some() {
+                // 启用窗口策略后必须从当前发布代际取得状态，缺失时不能绕过摘除继续回源。
+                snap.upstreams
+                    .outlier_group(&self.upstream_health, service, snap.version)
+                    .map_err(|_| ForwardError::Overloaded(UpstreamOverload::OutlierState))?
+            } else {
+                None
+            };
             let window_excluded = outlier_group
                 .as_ref()
                 .map(|group| group.blocked())
@@ -6829,15 +6864,21 @@ impl super::GatewayProxy {
             // 被后台探测判为不健康的实例也要排除，与被动摘除叠加后才能避免继续选择已失效目标。
             // 只借用本服务当前策略的拒绝集合，不把整份事实克隆进 Vec，也不沿用旧策略或其它服务状态。
             let passive_excluded = self.ejected_upstreams(passive_policy);
-            let active_facts = self.active_health.unhealthy_set();
-            let active_unhealthy =
-                active_facts.service(service, snap.upstreams.active_health_identity(service));
+            let active_facts = config.active_health.as_ref().map(|policy| {
+                (
+                    self.active_health.unhealthy_set(),
+                    policy.identity(config.protocol),
+                )
+            });
+            let active_unhealthy = active_facts
+                .as_ref()
+                .map(|(facts, identity)| facts.service(service, Some(*identity)));
             // 关闭反馈时无需克隆订阅策略或读取时钟。启用时基线和候选比较共用同一时刻，
             // 防止相邻候选因样本刚好过期而使用不同量纲。
-            let load_policy = snap
-                .upstreams
-                .load_feedback(service)
-                .filter(|policy| policy.enabled());
+            let load_policy = config
+                .load_feedback
+                .enabled()
+                .then_some(&config.load_feedback);
             let load_baseline = load_policy.and_then(|policy| {
                 let now_ms = crate::upstream::load::monotonic_ms();
                 snap.upstreams
@@ -6848,7 +6889,6 @@ impl super::GatewayProxy {
             });
             let has_attempted = !excluded.is_empty();
             let has_passive_excluded = !passive_excluded.is_empty();
-            let has_active_unhealthy = !active_unhealthy.is_empty();
             let has_inference_subset = inference_endpoints.is_some();
             // least_conn 计数放在 DashMap entry 的 AtomicU64 中：不同 hash shard 可并行，命中
             // 同一实例也只拿共享读 guard。选择仍是并发近似快照；最终 reserve 在 Arc 原子上完成。
@@ -6870,7 +6910,7 @@ impl super::GatewayProxy {
                                 && passive_excluded
                                     .iter()
                                     .any(|excluded| excluded == health_key))
-                            || (has_active_unhealthy && active_unhealthy.contains(health_key))
+                            || active_unhealthy.is_some_and(|set| set.contains(health_key))
                             || (has_inference_subset
                                 && !inference_endpoints
                                     .expect("subset presence was checked")
@@ -6917,7 +6957,7 @@ impl super::GatewayProxy {
             });
             // least_conn 与双选策略依赖在途数。即使当前只剩一个实例，仍需保留真实负载，
             // 使热更新加入第二个实例时能立即比较。
-            let counter = snap.upstreams.uses_least_conn(service).then(|| {
+            let counter = config.lb_policy.uses_inflight().then(|| {
                 self.upstream_inflight
                     .get(health_key.as_ref())
                     .map(|counter| counter.value().clone())
@@ -7294,7 +7334,14 @@ fn route_upstream_target<'a>(
     )
 }
 
-/// 业务作用：校验渲染后的 upstream target。
+/// 固定请求快照中的已声明服务。只复用配置，动态端点、健康状态和准入名额仍按每次尝试获取。
+#[derive(Clone, Copy)]
+struct ValidatedService<'a> {
+    name: &'a str,
+    config: &'a crate::upstream::ServiceSnapshot,
+}
+
+/// 业务作用：校验渲染后的上游目标，并为当前转发链借用已核对的服务声明。
 ///
 /// 动态 target 只允许 `lb://已声明服务`,防止把 header/query 拼成任意外网 URL 形成 SSRF。
 ///
@@ -7303,26 +7350,34 @@ fn route_upstream_target<'a>(
 /// - `target`: 静态或模板渲染后的 upstream target。
 /// - `dynamic`: target 是否来自运行期模板渲染。
 ///
-/// 返回：已声明服务或合法直连覆盖可转发；未声明服务、非法目标及动态直连返回 BadGateway。
-fn validate_upstream_target(
-    snap: &GatewaySnapshot,
-    target: &str,
+/// 返回：已声明的负载均衡服务返回对应策略，合法直连返回 `None`。未知服务、非法地址或动态直连返回 BadGateway。
+fn validate_upstream_target<'a>(
+    snap: &'a GatewaySnapshot,
+    target: &'a str,
     dynamic: bool,
-) -> Result<(), ForwardError> {
-    if let Some(service) = target.strip_prefix("lb://") {
-        if service.is_empty() || !snap.upstreams.has_service(service) {
-            return Err(ForwardError::BadGateway(anyhow::anyhow!(
-                "unknown upstream service `{service}`"
-            )));
-        }
-        return Ok(());
+) -> Result<Option<ValidatedService<'a>>, ForwardError> {
+    if let Some(name) = target.strip_prefix("lb://") {
+        // 只有同一快照中声明的服务可以接收动态流量，空名称也不能退化为直连地址。
+        let config = snap
+            .upstreams
+            .service_snapshot(name)
+            .filter(|_| !name.is_empty())
+            .ok_or_else(|| {
+                ForwardError::BadGateway(anyhow::anyhow!("unknown upstream service `{name}`"))
+            })?;
+        return Ok(Some(ValidatedService {
+            name,
+            config,
+        }));
     }
     if dynamic {
+        // 运行期模板可包含入站字段，禁止其直接决定连接目的地址。
         return Err(ForwardError::BadGateway(anyhow::anyhow!(
             "dynamic route upstream must resolve to lb://<declared-service>"
         )));
     }
-    crate::routing::validate_direct_upstream(target).map_err(ForwardError::BadGateway)
+    crate::routing::validate_direct_upstream(target).map_err(ForwardError::BadGateway)?;
+    Ok(None)
 }
 
 /// 固化在单次上游预留中的 Hyper 连接池策略。

@@ -1090,10 +1090,22 @@ impl UpstreamDirectory {
         })
     }
 
+    /// 业务作用：为单次路由决策借用当前快照的服务策略，避免重试、健康与准入各自重复查找。
+    ///
+    /// 参数说明：
+    /// - `service`：去掉 `lb://` 前缀的服务名。
+    ///
+    /// 返回：已声明服务的策略视图，未知服务返回 `None`。动态实例仍须在每次分派时重新取值。
+    pub(crate) fn service_snapshot(&self, service: &str) -> Option<&ServiceSnapshot> {
+        self.services.get(service)
+    }
+
     /// 业务作用：判断逻辑服务是否已在当前快照中声明。
     ///
     /// 参数说明：
-    /// - `service`: `lb://service` 去掉前缀后的服务名。
+    /// - `service`：去掉 `lb://` 前缀的服务名。
+    ///
+    /// 返回：快照中已声明该服务时为真，不表示当前存在可用实例。
     pub fn has_service(&self, service: &str) -> bool {
         self.services.contains_key(service)
     }
