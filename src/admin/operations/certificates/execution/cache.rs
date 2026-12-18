@@ -23,6 +23,12 @@ pub(in crate::admin::operations) struct Entry {
     candidate: tokio::sync::Mutex<Option<Authenticated>>,
 }
 
+/// 本次确认所见的持久身份。已确认的任务即使随后被回收，也不能降级成首次创建。
+pub(in crate::admin::operations) struct Prepared {
+    pub entry: Arc<Entry>,
+    pub replay_only: bool,
+}
+
 impl Default for Cache {
     /// 业务作用：给同一共享owner提供有限任务缓存和真实候选帧许可，退出缓存不提前归还仍被投递持有的名额。
     ///
@@ -48,7 +54,7 @@ impl Cache {
     /// - `proposal`：原材料提案身份。
     /// - `principal`：实际认证执行请求者。
     ///
-    /// 返回：尚未缓存或创建节点责任的完整原任务；任何权限、密文或身份失败不触发节点动作。
+    /// 返回：已获权的完整来源与本次是否只允许重放。准备阶段不创建节点责任。
     pub(in crate::admin::operations) async fn prepare(
         &self,
         authority: &Authority<'_>,
@@ -56,7 +62,7 @@ impl Cache {
         scope: &str,
         proposal: &str,
         principal: &str,
-    ) -> Result<Arc<Entry>, Error> {
+    ) -> Result<Prepared, Error> {
         if let Some(entry) = self
             .entries
             .lock()
@@ -67,11 +73,16 @@ impl Cache {
             .cloned()
         {
             authority.check(store, &entry.frozen, false, Some(principal))?;
-            return Ok(entry);
+            // 只有已经提交的任务才会进入共享缓存，不允许将命中项用作新的创建依据。
+            return Ok(Prepared {
+                entry,
+                replay_only: true,
+            });
         }
         let original = Original::proposal(store, scope, proposal).await?;
         original.authorize(authority, store, Some(principal))?;
-        let candidate = if original.candidate().is_some() {
+        let replay_only = original.candidate().is_some();
+        let candidate = if replay_only {
             // 已有任务的重放不需要重新读取已不再使用的候选，旧钥退休不能抹去释放和结果查询责任。
             None
         } else {
@@ -95,11 +106,14 @@ impl Cache {
             .ok_or(Error::Unavailable)?;
         let (frozen, secret) = original.freeze(digest)?;
         authority.check(store, &frozen, false, Some(principal))?;
-        Ok(Arc::new(Entry {
-            frozen,
-            secret,
-            candidate: tokio::sync::Mutex::new(candidate),
-        }))
+        Ok(Prepared {
+            entry: Arc::new(Entry {
+                frozen,
+                secret,
+                candidate: tokio::sync::Mutex::new(candidate),
+            }),
+            replay_only,
+        })
     }
 
     /// 业务作用：复用原任务树或串行冷加载同一完整批准，释放与投递不会各自重建一份大来源关系。

@@ -128,7 +128,7 @@ pub(in crate::admin::operations::certificates) async fn dispatch(
     // 持久审计先于候选解密和任务创建；取消请求不能把审计尚未确认当成已获执行资格。
     audit::persist(context, event.clone()).await?;
     let authority = Authority::new(context.state, context.snapshot.clone()).await;
-    let entry = context
+    let prepared = context
         .store
         .material_cache
         .prepare(
@@ -139,27 +139,50 @@ pub(in crate::admin::operations::certificates) async fn dispatch(
             context.principal,
         )
         .await?;
-    let first = entry.frozen.nodes.first().ok_or(Error::Conflict)?;
+    let first = prepared.entry.frozen.nodes.first().ok_or(Error::Conflict)?;
     if first.impact_id != confirmation.impact_id
         || hex(&first.impact_sha256) != confirmation.impact_sha256
     {
         return Err(Error::Conflict);
     }
-    // 原审批与当前配置必须共同覆盖持久决定，候选认证等待后才持发布权，避免在KDF期间阻塞配置发布。
-    let publication = tokio::time::timeout(
-        Duration::from_secs(2),
-        context.state.apply_coordinator.lock_owned(),
-    )
-    .await
-    .map_err(|_| Error::Capacity)?;
-    let authorize = |frozen: &Frozen, initial| {
+    let authorize = |frozen: &Frozen, initial: bool| {
         current(context)?;
+        // 准备时已见原任务，事务复验时缺失只能拒绝，不得回退到新建分支重新分配节点责任。
+        if initial && prepared.replay_only {
+            return Err(Error::Conflict);
+        }
         authority.check(context.store, frozen, initial, Some(context.principal))
     };
-    let started = context
-        .store
-        .start_material_execution(entry, &authorize)
-        .await?;
+    // 重放退避与等待发布权共用两秒预算。首次创建仍立即报告工作流争用，不能重试未知提交。
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut backoff = [20, 40, 80, 160, 320].into_iter();
+    let (publication, started) = loop {
+        // 候选认证完成后才持发布权。等待期间可能换版或撤权，必须在每次进入事务前重新校验。
+        let publication =
+            tokio::time::timeout_at(deadline, context.state.apply_coordinator.lock_owned())
+                .await
+                .map_err(|_| Error::Capacity)?;
+        // 调度延迟可使锁和计时器同时就绪，超出预算后不能再开始一次持久决定。
+        if tokio::time::Instant::now() >= deadline {
+            return Err(Error::Capacity);
+        }
+        authorize(&prepared.entry.frozen, false)?;
+        let result = context
+            .store
+            .start_material_execution(prepared.entry.clone(), &authorize)
+            .await;
+        if !prepared.replay_only || !matches!(result, Err(Error::Capacity)) {
+            break (publication, result?);
+        }
+        // 已有任务与后台推进可能同时竞争工作流锁。仅在确认本次没有提交时让出发布权和数据库连接。
+        drop(publication);
+        let delay = backoff.next().ok_or(Error::Capacity)?;
+        let retry_at = tokio::time::Instant::now() + Duration::from_millis(delay);
+        if retry_at >= deadline {
+            return Err(Error::Capacity);
+        }
+        tokio::time::sleep_until(retry_at).await;
+    };
     let entry = context
         .store
         .material_cache

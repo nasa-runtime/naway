@@ -9,7 +9,7 @@ use sqlx::Row;
 /// - `store`：已验证实际迁移事实的存储。
 /// - `connection`：持有集群行锁的同源事务。
 ///
-/// 返回：已安装时锁定现有 owner；未启用过的 namespace 可以没有 owner，不创建新记录。
+/// 返回：存在时阻止并发修改与回收，允许外键只验证身份。未登记过的范围不创建记录。
 pub(in crate::admin::operations::certificates) async fn lock_retention(
     store: &Store,
     connection: &mut sqlx::PgConnection,
@@ -17,8 +17,10 @@ pub(in crate::admin::operations::certificates) async fn lock_retention(
     if !store.material_impact_installed {
         return Ok(());
     }
+    // 租约先持有投递水位，推进材料水位时外键还会对影响 owner 取得 KEY SHARE。
+    // 此处只核对期限，不改父键。保留写互斥但兼容该外键校验，避免双方相互等待。
     let keep: Option<i64> = sqlx::query_scalar(
-        "SELECT retain_ms FROM naway_material_impact_owners WHERE cluster_id=$1 FOR UPDATE",
+        "SELECT retain_ms FROM naway_material_impact_owners WHERE cluster_id=$1 FOR NO KEY UPDATE",
     )
     .bind(&store.plan.config.cluster_id)
     .fetch_optional(connection)
