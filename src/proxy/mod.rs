@@ -291,6 +291,8 @@ pub(super) type UpstreamH2cClient = forward::DirectH2Client;
 
 /// 普通 HTTP/HTTPS client cache 项。
 pub(super) struct CachedUpstreamHttpClient {
+    /// 只有实例、协议、TLS 与全部拨号和池参数一致才能从热入口复用连接。
+    pub key: UpstreamHttpClientCacheKey,
     /// 独立 Hyper client 分片。h1 固定 1；auto/h2 按配置拆分，避免共享一条 h2 connection 锁。
     pub clients: Vec<UpstreamHttpClient>,
     /// 相对进程池时钟的最后命中毫秒；原子更新使共享读 guard 下无需升级独占锁。
@@ -360,49 +362,23 @@ pub(super) struct UpstreamHttpClientCacheKey {
     pub health_key: Arc<str>,
     /// h1/auto/h2 连接池必须分开，避免协议策略串池。
     pub protocol: UpstreamProtocol,
-    /// 单分片下 auto 仍可能分别发起 HTTP/1 和 HTTP/2 请求，不能只用分片数区分。
-    pub h2_request: bool,
     /// TCP connect timeout；CDS 热更后必须换代 connector，不能复用旧拨号策略。
     pub connect_timeout_ms: u64,
     /// 自定义 TLS profile 的非敏感指纹；None 表示系统根证书默认 profile。
     pub profile_key: Option<Arc<str>>,
-    /// 每 authority 最多保留的 idle 连接数。
-    pub max_idle_per_upstream: usize,
-    /// auto/h2 client 的独立连接池分片数。
-    pub h2_connection_shards_per_upstream: usize,
-    /// H2 stream 初始 flow-control window；纳入 key，热更后建立新 transport。
-    pub h2_initial_stream_window_bytes: u32,
-    /// H2 connection 初始 flow-control window；纳入 key，热更后建立新 transport。
-    pub h2_initial_connection_window_bytes: u32,
-    /// 该结构化上游身份的物理 socket 总上限。
-    pub max_connections_per_upstream: usize,
-    /// 单 generation 请求数上限；0 表示不轮换。
-    pub keepalive_requests: u64,
-    /// idle 连接回收超时(ms)。
-    pub idle_timeout_ms: u64,
+    /// 与当前监听器配置逐字段匹配的普通 HTTP 连接池参数。
+    pool: forward::HttpPoolGeneration,
 }
 
-/// h2c client 的结构化 cache key；没有 TLS profile，字段全部 Copy。
+/// 明文 HTTP/2 连接池按完整上游身份、拨号期限和分片策略隔离。
 #[derive(Clone, Hash, PartialEq, Eq)]
 pub(super) struct UpstreamH2cClientCacheKey {
     /// 完整实例身份；即使 authority 相同，不同服务/TLS 身份也不串预算。
     pub health_key: Arc<str>,
     /// TCP connect timeout；纳入 generation key 避免新旧 CDS 语义串池。
     pub connect_timeout_ms: u64,
-    /// 每 authority 最多保留的 idle h2c 连接数。
-    pub max_idle_per_upstream: usize,
-    /// 独立 h2c 连接池分片数。
-    pub h2_connection_shards_per_upstream: usize,
-    /// H2 stream 初始 flow-control window；纳入 key，避免新旧策略串池。
-    pub h2_initial_stream_window_bytes: u32,
-    /// H2 connection 初始 flow-control window；纳入 key，避免新旧策略串池。
-    pub h2_initial_connection_window_bytes: u32,
-    /// 该结构化上游身份的物理 socket 总上限。
-    pub max_connections_per_upstream: usize,
-    /// 单 generation 请求数上限；0 表示不轮换。
-    pub keepalive_requests: u64,
-    /// idle h2c 连接回收超时(ms)。
-    pub idle_timeout_ms: u64,
+    /// 明文 HTTP/2 与普通池共用参数归一化和换代判断。
+    pool: forward::HttpPoolGeneration,
 }
 
 /// 已完成/正在执行的一次性预热身份。字段覆盖真实 Hyper client cache key、预热 path 和
@@ -426,7 +402,7 @@ pub(super) struct PrewarmedUpstreamKey {
 }
 
 /// 普通 HTTP/HTTPS client cache：`TLS profile + pool policy` -> client。
-type UpstreamHttpClientPool = HashMap<UpstreamHttpClientCacheKey, CachedUpstreamHttpClient>;
+type UpstreamHttpClientPool = HashMap<UpstreamHttpClientCacheKey, Arc<CachedUpstreamHttpClient>>;
 /// h2c client cache：`pool policy` -> client。
 type UpstreamH2cClientPool = HashMap<UpstreamH2cClientCacheKey, Arc<CachedUpstreamH2cClient>>;
 
@@ -503,6 +479,8 @@ pub struct GatewayProxy {
     /// 普通 h1/h2/HTTPS client cache。cache key 含 TLS profile + 显式池参数；Hyper 内部再按
     /// scheme/authority 分池，因此 `pool_max_idle_per_host` 的执行边界就是每 Upstream authority。
     pub(super) http_clients: ParkingRwLock<UpstreamHttpClientPool>,
+    /// 最近创建的不限次单分片池。只在主表写锁内发布或撤销，避免不同目标交替命中时反复替换。
+    pub(super) http_client_hot: ArcSwapOption<CachedUpstreamHttpClient>,
     /// h2c prior-knowledge 专用 client cache（必须 `http2_only`，不能与 auto client 混用）。
     pub(super) h2c_clients: ParkingRwLock<UpstreamH2cClientPool>,
     /// 最近命中的 h2c client generation。稳定的单/少量上游是数据面的主流形态；ArcSwap
@@ -933,6 +911,7 @@ impl GatewayProxy {
             webdav_audit: runtime_state.webdav_audit,
             acme_http01: crate::tls::acme::Http01ChallengeStore::new(),
             http_clients: ParkingRwLock::new(HashMap::new()),
+            http_client_hot: ArcSwapOption::empty(),
             h2c_clients: ParkingRwLock::new(HashMap::new()),
             h2c_client_hot: ArcSwapOption::empty(),
             #[cfg(feature = "http3")]
@@ -995,6 +974,11 @@ impl GatewayProxy {
     /// 只删除已不在新快照、计数为 0 且 map 是唯一 `Arc` owner 的 entry；旧请求/body/
     /// transport 仍持有 handle 时必须保留，避免同 identity 重建第二个计数器突破上限。
     /// 扫描只发生在 reload reconcile，不进入每请求成功路径。
+    ///
+    /// 参数说明：
+    /// - `snap`：决定哪些服务与实例仍然可用的网关快照。
+    ///
+    /// 返回：撤下失效实例的缓存并保留在途请求仍需的计数器与物理连接预算。
     pub fn reconcile_runtime_identities(&self, snap: &GatewaySnapshot) {
         self.workspace_runtime.reconcile(&snap.ownership);
         let (active_services, active_identities) = snap.upstreams.runtime_identities();
@@ -1035,29 +1019,44 @@ impl GatewayProxy {
             self.upstream_rr.len()
         };
 
-        // 先从 client cache 移除无效 identity；在途 request 的 client clone 仍可自然 drain。每把锁都单独
-        // 持有，避免与请求路径的 budget→client 顺序形成反向锁嵌套。
-        self.http_clients
-            .write()
-            .retain(|key, _| active_identities.contains(key.health_key.as_ref()));
-        self.h2c_clients
-            .write()
-            .retain(|key, _| active_identities.contains(key.health_key.as_ref()));
+        // 换版后先撤下失效池，再对账物理预算。请求仍持有的句柄可以自然排空，不提前归还名额。
+        let pools = forward::HttpPoolCatalog::new(snap.proxies.iter().map(|proxy| &proxy.limits));
+        {
+            let mut clients = self.http_clients.write();
+            clients.retain(|key, entry| {
+                active_identities.contains(key.health_key.as_ref())
+                    && pools.retains(&key.pool, &entry.last_used_ms)
+            });
+            // 热入口与主表在同一把写锁下撤下，防止空闲连接占住下一代所需的最后一个物理名额。
+            if self
+                .http_client_hot
+                .load()
+                .as_ref()
+                .is_some_and(|entry| !clients.contains_key(&entry.key))
+            {
+                self.http_client_hot.store(None);
+            }
+        }
+        {
+            let mut clients = self.h2c_clients.write();
+            clients.retain(|key, entry| {
+                active_identities.contains(key.health_key.as_ref())
+                    && pools.retains(&key.pool, &entry.last_used_ms)
+            });
+            // 明文多路复用的发送端也会持有连接，撤销时不能清空并发创建的新分片。
+            if self
+                .h2c_client_hot
+                .load()
+                .as_ref()
+                .is_some_and(|entry| !clients.contains_key(&entry.key))
+            {
+                self.h2c_client_hot.store(None);
+            }
+        }
         #[cfg(feature = "http3")]
         self.h3_clients
             .write()
             .retain(|key, _| active_identities.contains(key.health_key.as_ref()));
-        // ArcSwap 热入口也不能无限持有已从配置/发现目录消失的 generation。先借用检查、再在
-        // guard 离开作用域后清空；并发请求已经 clone 的 client/transport 仍按 body 生命周期
-        // 自然 drain，不会因控制面清理中断在途 frame。
-        let hot_h2c_is_stale = self
-            .h2c_client_hot
-            .load()
-            .as_ref()
-            .is_some_and(|entry| !active_identities.contains(entry.key.health_key.as_ref()));
-        if hot_h2c_is_stale {
-            self.h2c_client_hot.store(None);
-        }
         let budget_len = {
             let mut budgets = self.upstream_connection_budgets.lock();
             budgets.retain(|(identity, _), entry| {

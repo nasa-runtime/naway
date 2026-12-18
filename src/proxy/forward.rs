@@ -924,7 +924,7 @@ impl super::CachedUpstreamH2cClient {
         now_ms: u64,
         access: PoolAccess,
     ) -> Option<DirectH2Client> {
-        let limit = self.key.keepalive_requests;
+        let limit = self.key.pool.keepalive_requests;
         let request_no = reserve_client_request(&self.requests_served, limit, shard_hint, access)?;
         record_pool_use(&self.last_used_ms, now_ms);
         let preferred_index = client_shard_index(request_no, self.clients.len());
@@ -6408,36 +6408,30 @@ impl super::GatewayProxy {
         h2_request: bool,
         shard_hint: Option<u64>,
     ) -> super::UpstreamHttpClient {
-        // protocol=auto 可能在同一 upstream 同时承载 h1 与 gRPC/h2；按本次 request version
-        // 分开 cache，普通 h1 继续复用单池，只有 h2 才轮转独立 mux 连接。
-        let shard_count = if h2_request {
-            reservation.pool_policy.h2_connection_shards_per_upstream
-        } else {
-            1
-        };
+        let pool = reservation.pool_policy.generation(h2_request);
+        let shard_count = pool.shards;
         let cache_key = super::UpstreamHttpClientCacheKey {
             health_key: reservation.health_key.clone(),
             protocol: reservation.protocol,
-            h2_request,
             connect_timeout_ms: reservation.connect_timeout_ms,
             profile_key: reservation
                 .tls_profile
                 .as_ref()
                 .map(|profile| profile.key.clone()),
-            max_idle_per_upstream: reservation.pool_policy.max_idle_per_upstream,
-            h2_connection_shards_per_upstream: shard_count,
-            h2_initial_stream_window_bytes: reservation.pool_policy.h2_initial_stream_window_bytes,
-            h2_initial_connection_window_bytes: reservation
-                .pool_policy
-                .h2_initial_connection_window_bytes,
-            max_connections_per_upstream: reservation.pool_policy.max_connections_per_upstream,
-            keepalive_requests: reservation.pool_policy.keepalive_requests,
-            idle_timeout_ms: reservation.pool_policy.idle_timeout_ms,
+            pool,
         };
         let now_ms = pool_clock_millis();
+        // 单分片且不限次数时无需领取轮转序号。完整键同时约束证书和拨号策略，配置变化必须重新选池。
+        let cache_single = pool.keepalive_requests == 0 && shard_count == 1;
+        if cache_single {
+            let hot = self.http_client_hot.load();
+            if let Some(entry) = hot.as_ref().filter(|entry| entry.key == cache_key) {
+                record_pool_use(&entry.last_used_ms, now_ms);
+                return entry.clients[0].clone();
+            }
+        }
         {
-            // 稳态只拿 parking_lot 共享读锁；请求序号由 entry 内原子占位。不同 Tokio worker
-            // 可并行选择 client，不再被 std::Mutex 串行，也不触碰物理预算/清旧表。
+            // 有限池必须逐次占位，最后一次分配仍由写方连同缓存撤销一起完成。
             let clients = self.http_clients.read();
             if let Some(entry) = clients.get(&cache_key) {
                 if let Some(request_no) = reserve_client_request(
@@ -6468,9 +6462,7 @@ impl super::GatewayProxy {
                 record_pool_use(&entry.last_used_ms, now_ms);
                 let shard = client_shard_index(request_no, entry.clients.len());
                 let client = entry.clients[shard].clone();
-                if cache_key.keepalive_requests != 0
-                    && request_no + 1 == cache_key.keepalive_requests
-                {
+                if pool.keepalive_requests != 0 && request_no + 1 == pool.keepalive_requests {
                     // 最后一次分配后立即放开缓存持有的连接。已分配请求仍持有自己的句柄，
                     // 等下一代拨号时才撤下会让已经排空的旧池占住最后一个物理名额。
                     clients.remove(&cache_key);
@@ -6484,8 +6476,17 @@ impl super::GatewayProxy {
             now_ms,
             reservation.pool_policy.old_pool_retain_ms,
         );
+        // 单次使用的池会直接交给调用方。即使后续不发布新热入口，也必须释放已淘汰池持有的连接。
+        if self
+            .http_client_hot
+            .load()
+            .as_ref()
+            .is_some_and(|entry| !clients.contains_key(&entry.key))
+        {
+            self.http_client_hot.store(None);
+        }
         // 单次使用的池没有后继请求。只创建一个分片，交给本次调用持有直到发送结束。
-        let shard_count = if cache_key.keepalive_requests == 1 {
+        let shard_count = if pool.keepalive_requests == 1 {
             1
         } else {
             shard_count
@@ -6511,17 +6512,20 @@ impl super::GatewayProxy {
             })
             .collect::<Vec<_>>();
         let client = client_shards[0].clone();
-        if cache_key.keepalive_requests == 1 {
+        if pool.keepalive_requests == 1 {
             return client;
         }
-        clients.insert(
-            cache_key,
-            super::CachedUpstreamHttpClient {
-                clients: client_shards,
-                last_used_ms: AtomicU64::new(now_ms),
-                requests_served: AtomicU64::new(1),
-            },
-        );
+        let entry = Arc::new(super::CachedUpstreamHttpClient {
+            key: cache_key.clone(),
+            clients: client_shards,
+            last_used_ms: AtomicU64::new(now_ms),
+            requests_served: AtomicU64::new(1),
+        });
+        // 主表先接管同一代连接，热入口只能借用已经纳入回收范围的单分片池。
+        clients.insert(cache_key, entry.clone());
+        if cache_single {
+            self.http_client_hot.store(Some(entry));
+        }
         client
     }
 
@@ -6629,20 +6633,11 @@ impl super::GatewayProxy {
         reservation: &UpstreamReservation,
         shard_hint: Option<u64>,
     ) -> super::UpstreamH2cClient {
+        let pool = reservation.pool_policy.generation(true);
         let cache_key = super::UpstreamH2cClientCacheKey {
             health_key: reservation.health_key.clone(),
             connect_timeout_ms: reservation.connect_timeout_ms,
-            max_idle_per_upstream: reservation.pool_policy.max_idle_per_upstream,
-            h2_connection_shards_per_upstream: reservation
-                .pool_policy
-                .h2_connection_shards_per_upstream,
-            h2_initial_stream_window_bytes: reservation.pool_policy.h2_initial_stream_window_bytes,
-            h2_initial_connection_window_bytes: reservation
-                .pool_policy
-                .h2_initial_connection_window_bytes,
-            max_connections_per_upstream: reservation.pool_policy.max_connections_per_upstream,
-            keepalive_requests: reservation.pool_policy.keepalive_requests,
-            idle_timeout_ms: reservation.pool_policy.idle_timeout_ms,
+            pool,
         };
         let now_ms = pool_clock_millis();
 
@@ -6672,8 +6667,8 @@ impl super::GatewayProxy {
         let mut clients = self.h2c_clients.write();
         if let Some(entry) = clients.get(&cache_key) {
             if let Some(client) = entry.reserve_shard(shard_hint, now_ms, PoolAccess::Exclusive) {
-                if cache_key.keepalive_requests != 0
-                    && entry.requests_served.load(Ordering::Relaxed) == cache_key.keepalive_requests
+                if pool.keepalive_requests != 0
+                    && entry.requests_served.load(Ordering::Relaxed) == pool.keepalive_requests
                 {
                     // 两处缓存都可能保留已用尽的发送端。仅撤下本代，避免清空其他实例的热分片。
                     if self
@@ -6697,8 +6692,17 @@ impl super::GatewayProxy {
             now_ms,
             reservation.pool_policy.old_pool_retain_ms,
         );
-        let shards = reservation.pool_policy.h2_connection_shards_per_upstream;
-        if cache_key.keepalive_requests == 1 {
+        // 新池只用一次时不会覆盖旧热入口，回收主表时一并释放已经失效的发送端。
+        if self
+            .h2c_client_hot
+            .load()
+            .as_ref()
+            .is_some_and(|entry| !clients.contains_key(&entry.key))
+        {
+            self.h2c_client_hot.store(None);
+        }
+        let shards = pool.shards;
+        if pool.keepalive_requests == 1 {
             // 唯一的请求已经用尽本代名额，不向主表或热缓存发布它的发送端。
             return build_h2c_client(
                 reservation.pool_policy,
@@ -7478,7 +7482,94 @@ struct HttpPoolPolicy {
     old_pool_retain_ms: u64,
 }
 
+/// HTTP 与明文 HTTP/2 的实际拨号和复用参数。旧池保留时间只决定回收时刻，不参与连接复用。
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+pub(super) struct HttpPoolGeneration {
+    h2_request: bool,
+    shards: usize,
+    max_idle_per_upstream: usize,
+    h2_initial_stream_window_bytes: u32,
+    h2_initial_connection_window_bytes: u32,
+    max_connections_per_upstream: usize,
+    keepalive_requests: u64,
+    idle_timeout_ms: u64,
+}
+
+/// 一次换版时所有入口仍能选用的连接池参数，在取得连接池写锁前完成归一化。
+pub(super) struct HttpPoolCatalog {
+    active: std::collections::HashSet<HttpPoolGeneration>,
+    retain_ms: u64,
+    now_ms: u64,
+}
+
+impl HttpPoolCatalog {
+    /// 业务作用：汇总当前各监听器可复用的池，避免某一入口改配置时误撤其它入口的分片。
+    ///
+    /// 参数说明：
+    /// - `listeners`：已发布快照中各入口的连接池与回收配置。
+    ///
+    /// 返回：按实际协议和物理上限归一化的参数集合，以及共享旧池的最长保留期。
+    pub(super) fn new<'a>(
+        listeners: impl Iterator<Item = &'a crate::config::model::ServerLimitsCfg>,
+    ) -> Self {
+        let mut active = std::collections::HashSet::new();
+        let mut retain_ms = 0;
+        for limits in listeners {
+            let policy = HttpPoolPolicy::from_limits(limits);
+            // auto 入口可同时使用两种协议，单分片也不能混同两种连接。
+            active.insert(policy.generation(false));
+            active.insert(policy.generation(true));
+            retain_ms = retain_ms.max(policy.old_pool_retain_ms);
+        }
+        Self {
+            active,
+            retain_ms,
+            now_ms: pool_clock_millis(),
+        }
+    }
+
+    /// 业务作用：在配置切换时识别应立即撤下的旧池，使空闲传输尽早释放物理预算。
+    ///
+    /// 参数说明：
+    /// - `pool`：缓存中的实际分片与连接参数。
+    /// - `last_used_ms`：该池最近一次接纳请求的进程内时间。
+    ///
+    /// 返回：仍然适用或仍在保留期内时保留。零保留期的过期参数立即退出主表与热入口。
+    pub(super) fn retains(&self, pool: &HttpPoolGeneration, last_used_ms: &AtomicU64) -> bool {
+        self.active.contains(pool)
+            || (self.retain_ms > 0
+                && self
+                    .now_ms
+                    .saturating_sub(last_used_ms.load(Ordering::Relaxed))
+                    <= self.retain_ms)
+    }
+}
+
 impl HttpPoolPolicy {
+    /// 业务作用：统一请求选池和配置换版的复用边界，避免 HTTP/1 因无关的 H2 分片数改动换池。
+    ///
+    /// 参数说明：
+    /// - `h2_request`：本次回源是否使用 HTTP/2。
+    ///
+    /// 返回：按实际协议和可用物理连接数确定的池参数，不含回收时长。
+    fn generation(&self, h2_request: bool) -> HttpPoolGeneration {
+        let shards = if h2_request {
+            self.h2_connection_shards_per_upstream
+        } else {
+            1
+        };
+        HttpPoolGeneration {
+            h2_request,
+            shards,
+            max_idle_per_upstream: self.max_idle_per_upstream,
+            h2_initial_stream_window_bytes: self.h2_initial_stream_window_bytes,
+            h2_initial_connection_window_bytes: self.h2_initial_connection_window_bytes,
+            max_connections_per_upstream: self.max_connections_per_upstream,
+            keepalive_requests: self.keepalive_requests,
+            idle_timeout_ms: self.idle_timeout_ms,
+        }
+    }
+
     /// 业务作用：为同代直连 HTTP/2 分片分配共用的空闲名额，不限制活跃连接数。
     ///
     /// 参数说明：
@@ -8200,14 +8291,13 @@ fn inject_forward_headers(
             value
         }
     };
-    // X-Forwarded-For：可信入站则在原链后【追加】本跳客户端;不可信则用真实客户端 IP 覆盖
-    // (忽略可伪造的入站 XFF)。X-Real-IP 始终为算出的真实客户端。
-    let xff_header = match parts
-        .headers
-        .get(X_FORWARDED_FOR)
+    // 只有可信代理提交的地址链可以参与拼接。其它请求直接覆盖全部同名值。
+    let xff_header = match trusted_inbound
+        .then(|| parts.headers.get(X_FORWARDED_FOR))
+        .flatten()
         .and_then(|v| v.to_str().ok())
     {
-        Some(existing) if trusted_inbound && !existing.trim().is_empty() => {
+        Some(existing) if !existing.trim().is_empty() => {
             // 可信代理链本来就必须产生合并后的新值；这里只在该慢路径分配合并 String。
             let client_ip_text = generated_ip_text
                 .get_or_insert_with(|| IpText::new(client_ip))
@@ -8225,16 +8315,16 @@ fn inject_forward_headers(
         X_FORWARDED_PROTO,
         HeaderValue::from_static(downstream_proto),
     );
-    // request-id:入站值保留到 x-original-request-id,网关始终写自己的权威 x-request-id。
-    if let Some(original) = parts.headers.get(X_REQUEST_ID).cloned() {
+    // 一次替换全部入站请求标识，只用首个旧值补齐缺失的原始标识，避免覆盖已有链路信息。
+    if let Some(original) = parts
+        .headers
+        .insert(X_REQUEST_ID, header_value(request_id, "x-request-id")?)
+    {
         parts
             .headers
             .entry(X_ORIGINAL_REQUEST_ID)
             .or_insert(original);
     }
-    parts
-        .headers
-        .insert(X_REQUEST_ID, header_value(request_id, "x-request-id")?);
     Ok(())
 }
 
