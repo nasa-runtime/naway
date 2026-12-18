@@ -1,6 +1,6 @@
 //! 归属权威使用固定字段顺序，独立 Data 与 Admin 构建必须得到同一授权摘要。
 
-use super::{Object, config::OwnershipCfg};
+use super::{config::OwnershipCfg, Object};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, io};

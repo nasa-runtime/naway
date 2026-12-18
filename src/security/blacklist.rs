@@ -397,22 +397,45 @@ impl BlacklistCache {
         store: &dyn DynamicStore,
         collection: &str,
     ) -> Result<usize> {
+        self.refresh_authorized_from_store(store, collection, || Ok(()))
+            .await?;
+        Ok(self.entries.load().len())
+    }
+
+    /// 业务作用：在原发布令牌和调用者当前权威同时有效时发布完整封禁快照。
+    ///
+    /// 参数说明：
+    /// - `store`：带有调用者读写限制的实际动态事实源。
+    /// - `collection`：同一配置实例绑定的封禁集合。
+    /// - `authorize`：每次新决定前复验原工作资格的同步门。
+    ///
+    /// 返回：本次读取确实发布时为真；被后来刷新或配置撤销时为假，读取或授权失败保留当前缓存。
+    pub(crate) async fn refresh_authorized_from_store(
+        &self,
+        store: &dyn DynamicStore,
+        collection: &str,
+        authorize: impl Fn() -> Result<()>,
+    ) -> Result<bool> {
+        authorize()?;
         let ticket = {
             let mut publication = self.publication.lock();
             if !self.is_enabled() || *self.collection.read() != collection {
                 // 非当前集合没有发布资格，避免旧配置调用把另一来源的封禁带回。
-                return Ok(self.entries.load().len());
+                return Ok(false);
             }
             *publication = Arc::new(());
             publication.clone()
         };
         let entries = load_blacklist_ips(store, collection).await?;
         let publication = self.publication.lock();
+        // 读取等待不能延长外部工作权；在同一发布锁内复验，失权后不改变请求裁决。
+        authorize()?;
         if Arc::ptr_eq(&publication, &ticket) {
             // 撤销和新刷新领取都在同一锁下改变令牌，发布点复验封住迟到结果。
             self.entries.store(Arc::new(entries));
+            return Ok(true);
         }
-        Ok(self.entries.load().len())
+        Ok(false)
     }
 
     /// 业务作用：提供动态黑名单的后台对账周期，不让请求线程承担事实源轮询。

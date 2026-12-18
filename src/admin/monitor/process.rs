@@ -39,9 +39,7 @@ fn cpu_nanos() -> Option<u64> {
             tv_nsec: 0,
         };
         // 栈对象大小与系统ABI一致；只读取进程时钟，不将墙钟跳变当CPU消耗。
-        if unsafe {
-            libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time)
-        } != 0 {
+        if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) } != 0 {
             return None;
         }
         u64::try_from(time.tv_sec)
@@ -97,9 +95,7 @@ fn resident_bytes() -> Option<u64> {
         if written != size {
             return None;
         }
-        Some(unsafe {
-            info.assume_init()
-        }.pti_resident_size)
+        Some(unsafe { info.assume_init() }.pti_resident_size)
     }
     #[cfg(target_os = "linux")]
     {
@@ -112,9 +108,7 @@ fn resident_bytes() -> Option<u64> {
             .ok()?;
         let pages = bytes.split_whitespace().nth(1)?.parse::<u64>().ok()?;
         // sysconf只读取本机页大小；负值不能转换成巨大的驻留字节数。
-        let page_size = u64::try_from(unsafe {
-            libc::sysconf(libc::_SC_PAGESIZE)
-        }).ok()?;
+        let page_size = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
         pages.checked_mul(page_size)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]

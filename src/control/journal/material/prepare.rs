@@ -53,6 +53,8 @@ impl Journal {
         let current = storage
             .as_ref()
             .context("material journal storage not initialized")?;
+        // 运行态未决责任不是可抢占的材料空槽，先拒绝才能避免为另一写者读取和准备秘密来源。
+        current.require_no_runtime()?;
         // 原节点、未关闭epoch和独立永久fence共同裁决首次受理；当前boot不能继承另一启动的准备请求。
         ensure!(
             current.material().is_none()

@@ -26,11 +26,7 @@ pub(super) const OUTCOMES: [&str; 11] = [
     "shutdown",
     "collector_warning",
 ];
-pub(super) static COUNTERS: [[AtomicU64; 11]; 3] = [const {
-    [const {
-        AtomicU64::new(0)
-    }; 11]
-}; 3];
+pub(super) static COUNTERS: [[AtomicU64; 11]; 3] = [const { [const { AtomicU64::new(0) }; 11] }; 3];
 
 #[derive(Debug)]
 enum Work {

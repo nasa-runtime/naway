@@ -1,8 +1,8 @@
 //! 只读影响查询不解密材料，也不把客户端自报目标转化为持久审批事实。
 
 use super::{
-    Error, Store,
     model::{self, Record},
+    Error, Store,
 };
 
 pub(super) enum Selection<'a> {

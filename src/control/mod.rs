@@ -15,6 +15,7 @@ pub mod ownership;
 pub(crate) mod providers;
 pub(crate) mod publication_status;
 pub mod reload;
+pub(crate) mod runtime_actions;
 #[cfg(feature = "xds-client")]
 pub mod xds;
 #[cfg(feature = "xds-client")]

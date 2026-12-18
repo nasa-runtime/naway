@@ -187,6 +187,7 @@ pub(in crate::admin::operations) fn running(
     snapshot: &Arc<GatewaySnapshot>,
 ) -> Result<Arc<crate::admin::management::Plan>, Error> {
     if store.stopping.is_cancelled()
+        || !store.outbox_accounting_installed
         || !store.delivery_installed
         || store.workflow.get().is_none()
         || !state

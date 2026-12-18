@@ -411,6 +411,8 @@ async fn read(store: &Store, query: &Query, suffix: &str) -> Result<serde_json::
         }
     }
     value["cluster_id"] = store.plan.config.cluster_id.clone().into();
+    value["runtime_schema_installed"] = store.runtime_installed.into();
+    value["outbox_accounting_installed"] = store.outbox_accounting_installed.into();
     value["targets_validated"] = false.into();
     value["validation"] = "syntax_only".into();
     Ok(value)

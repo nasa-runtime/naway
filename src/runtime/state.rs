@@ -1,6 +1,8 @@
 //! 运行态动态数据与限流接口。低频事实支持 file、Redis 与 Nacos，令牌结算支持 local/Redis；
 //! 所有远端 I/O 都在请求转发契约之外保持有界并显式失败。
 
+#[cfg(feature = "node-actions")]
+pub(crate) mod actions;
 mod buckets;
 mod file_watch;
 
@@ -29,6 +31,16 @@ use crate::config::resolve_relative;
 
 /// 动态集合存储:黑名单、临时禁用、动态规则等低频运行态事实源。
 pub trait DynamicStore: Send + Sync {
+    /// 业务作用：让低频治理识别实际内置事务后端，自定义存储缺少原子能力时保持明确不可用。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：内置后端的类型视图或空；类型识别本身不授予读取、写入或发布资格。
+    #[cfg(feature = "node-actions")]
+    fn native_instance(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        None
+    }
+
     /// 业务作用：读取按工作区隔离的派生缓存；持久文档后端仍由值内过期合同裁决。
     ///
     /// 参数说明：
@@ -122,9 +134,7 @@ pub trait DynamicStore: Send + Sync {
         expected: &'a [u8],
     ) -> StoreFuture<'a, Result<bool>> {
         let _ = (collection, key, expected);
-        Box::pin(async {
-            Ok(false)
-        })
+        Box::pin(async { Ok(false) })
     }
 
     /// 业务作用：列出 collection 当前全部 key；只供低频控制面刷新使用。
@@ -146,9 +156,7 @@ pub trait DynamicStore: Send + Sync {
         collection: &'a str,
     ) -> StoreFuture<'a, Result<Option<DynamicStoreWatcher>>> {
         let _ = collection;
-        Box::pin(async {
-            Ok(None)
-        })
+        Box::pin(async { Ok(None) })
     }
 }
 
@@ -677,6 +685,16 @@ impl RedisDynamicStore {
 
 #[cfg(feature = "redis-runtime")]
 impl DynamicStore for RedisDynamicStore {
+    /// 业务作用：暴露当前实际Redis后端的低频事务类型，避免从配置字符串推断原子能力。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：本实例只读类型视图，不创建连接或取得业务权威。
+    #[cfg(feature = "node-actions")]
+    fn native_instance(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        Some(self)
+    }
+
     /// 业务作用：读取工作区同 slot 的独立 TTL 缓存值，平台保留原集合布局。
     ///
     /// 参数说明：
@@ -995,6 +1013,28 @@ pub struct NacosDynamicStore {
 
 #[cfg(feature = "nacos-sdk")]
 enum NacosStoreCommand {
+    #[cfg(feature = "node-actions")]
+    RuntimeDomain {
+        data_id: String,
+        request: actions::initialize::Request,
+        reply: tokio::sync::oneshot::Sender<Result<actions::initialize::Status>>,
+    },
+    #[cfg(feature = "node-actions")]
+    RuntimeSnapshot {
+        data_id: String,
+        reply: tokio::sync::oneshot::Sender<Result<actions::snapshot::Raw>>,
+    },
+    #[cfg(feature = "node-actions")]
+    RuntimeFact {
+        data_id: String,
+        write: actions::facts::Write,
+        reply: tokio::sync::oneshot::Sender<Result<actions::facts::Applied>>,
+    },
+    #[cfg(feature = "node-actions")]
+    Control {
+        data_id: String,
+        reply: tokio::sync::oneshot::Sender<Result<Option<Vec<u8>>>>,
+    },
     Get {
         data_id: String,
         key: String,
@@ -1043,6 +1083,8 @@ struct NacosDynamicDocument {
     schema_version: u32,
     revision: u64,
     entries: StrictNacosEntries,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime_control: Option<String>,
 }
 
 #[cfg(feature = "nacos-sdk")]
@@ -1107,11 +1149,12 @@ impl<'de> Deserialize<'de> for StrictNacosEntries {
 struct NacosDynamicSnapshot {
     revision: u64,
     entries: BTreeMap<String, Vec<u8>>,
+    runtime_control: Option<Vec<u8>>,
 }
 
 #[cfg(feature = "nacos-sdk")]
 impl Default for NacosDynamicSnapshot {
-    /// 业务作用：创建 revision=0 的空 collection，作为首次 CAS 发布的唯一规范初态。
+    /// 业务作用：提供普通首次发布的空集合初态；共享域模式不能借此自动创建文档。
     ///
     /// 参数说明: 无。
     ///
@@ -1120,6 +1163,7 @@ impl Default for NacosDynamicSnapshot {
         Self {
             revision: 0,
             entries: BTreeMap::new(),
+            runtime_control: None,
         }
     }
 }
@@ -1204,6 +1248,16 @@ impl NacosDynamicStore {
 
 #[cfg(feature = "nacos-sdk")]
 impl DynamicStore for NacosDynamicStore {
+    /// 业务作用：将实际Nacos事务后端交给受控低频入口辨认，不把普通配置来源升级为写权。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：本actor句柄所属类型，不建立第二个SDK连接。
+    #[cfg(feature = "node-actions")]
+    fn native_instance(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        Some(self)
+    }
+
     /// 业务作用：从 Nacos collection 文档读取一个动态事实，并隔离 SDK 的线程约束。
     ///
     /// 参数说明：
@@ -1238,14 +1292,14 @@ impl DynamicStore for NacosDynamicStore {
         })
     }
 
-    /// 业务作用：通过 Nacos 文档 CAS 创建或覆盖一个动态事实。
+    /// 业务作用：通过 Nacos 文档条件写入更新动态事实，共享域模式只允许修改已存在文档。
     ///
     /// 参数说明：
     /// - `collection`：定位事实
     /// - `key`：定位事实
     /// - `value`：是受单值与聚合文档硬门约束的原始内容。
     ///
-    /// 返回：CAS 发布成功返回成功；输入超限、冲突耗尽或远端错误返回失败且不声称已写入。
+    /// 返回：后端确认发布返回成功；输入超限、冲突耗尽或远端错误返回失败且不声称已写入。
     fn put<'a>(
         &'a self,
         collection: &'a str,
@@ -1491,6 +1545,95 @@ async fn run_nacos_store_actor(
     let _ = ready.send(Ok(()));
     while let Some(command) = commands.recv().await {
         match command {
+            #[cfg(feature = "node-actions")]
+            NacosStoreCommand::RuntimeDomain {
+                data_id,
+                request,
+                reply,
+            } => {
+                // 普通写者必须同时关闭首次发布，否则缺失读取可能覆盖已经绑定的永久域。
+                let result = if cfg.require_existing {
+                    actions::initialize::nacos(
+                        &client,
+                        &data_id,
+                        &cfg.group,
+                        cfg.max_document_bytes as usize,
+                        request,
+                    )
+                    .await
+                } else {
+                    Err(anyhow::anyhow!(
+                        "Nacos runtime domains require require_existing=true"
+                    ))
+                };
+                let _ = reply.send(result);
+            }
+            #[cfg(feature = "node-actions")]
+            NacosStoreCommand::RuntimeSnapshot {
+                data_id,
+                reply,
+            } => {
+                // 允许普通首次发布的后端不能证明永久域不会被缺失读取覆盖，拒绝共享观察资格。
+                if !cfg.require_existing {
+                    let _ = reply.send(Err(anyhow::anyhow!(
+                        "Nacos runtime domains require require_existing=true"
+                    )));
+                    continue;
+                }
+                let result = actions::snapshot::nacos(
+                    &client,
+                    &data_id,
+                    &cfg.group,
+                    cfg.max_document_bytes as usize,
+                )
+                .await;
+                let _ = reply.send(result);
+            }
+            #[cfg(feature = "node-actions")]
+            NacosStoreCommand::RuntimeFact {
+                data_id,
+                write,
+                reply,
+            } => {
+                // 共享写权依赖永久域不能被普通创建路径重置，未开启保护时不能进入事实事务。
+                if !cfg.require_existing {
+                    let _ = reply.send(Err(anyhow::anyhow!(
+                        "Nacos runtime domains require require_existing=true"
+                    )));
+                    continue;
+                }
+                let result = actions::facts::nacos(
+                    &client,
+                    &data_id,
+                    &cfg.group,
+                    cfg.max_document_bytes as usize,
+                    write,
+                )
+                .await;
+                let _ = reply.send(result);
+            }
+            #[cfg(feature = "node-actions")]
+            NacosStoreCommand::Control {
+                data_id,
+                reply,
+            } => {
+                // 条件检查沿用实际后端保护声明，不能仅因文档里出现域就授予共享资格。
+                if !cfg.require_existing {
+                    let _ = reply.send(Err(anyhow::anyhow!(
+                        "Nacos runtime domains require require_existing=true"
+                    )));
+                    continue;
+                }
+                let result = nacos_load_snapshot(
+                    &client,
+                    &data_id,
+                    &cfg.group,
+                    cfg.max_document_bytes as usize,
+                )
+                .await
+                .map(|snapshot| snapshot.and_then(|snapshot| snapshot.0.runtime_control));
+                let _ = reply.send(result);
+            }
             NacosStoreCommand::Get {
                 data_id,
                 key,
@@ -1522,6 +1665,7 @@ async fn run_nacos_store_actor(
                     key,
                     value,
                     None,
+                    cfg.require_existing,
                 )
                 .await
                 .map(|_| ());
@@ -1577,6 +1721,7 @@ async fn run_nacos_store_actor(
                     key,
                     value,
                     Some(max_entries),
+                    cfg.require_existing,
                 )
                 .await;
                 let _ = reply.send(result);
@@ -1592,6 +1737,7 @@ async fn run_nacos_store_actor(
                     &cfg.group,
                     cfg.max_document_bytes as usize,
                     collection,
+                    cfg.require_existing,
                 )
                 .await;
                 let _ = reply.send(result);
@@ -1667,7 +1813,7 @@ async fn nacos_load_snapshot(
 }
 
 #[cfg(feature = "nacos-sdk")]
-/// 业务作用：用最多八次 CAS 重试创建或覆盖 Nacos collection key，并原子执行可选容量 admission。
+/// 业务作用：用最多八次 CAS 重试写入 Nacos collection key，并原子执行可选容量 admission。
 ///
 /// 参数说明：
 /// - `client`：固定身份的 Nacos 配置客户端。
@@ -1677,6 +1823,7 @@ async fn nacos_load_snapshot(
 /// - `key`：已经验证的条目键。
 /// - `value`：已经验证的条目值。
 /// - `max_entries`：可选条目容量上限，满额时禁止创建新键。
+/// - `require_existing`：共享域保护要求缺失文档立即拒绝，不能使用非原子的首次发布。
 ///
 /// 返回：写入成功返回 Stored，容量不足返回 CapacityReached；冲突耗尽、网络或文档超限返回错误。
 #[allow(clippy::too_many_arguments)]
@@ -1688,9 +1835,15 @@ async fn nacos_put_value(
     key: String,
     value: Vec<u8>,
     max_entries: Option<usize>,
+    require_existing: bool,
 ) -> Result<StoreCapacityOutcome> {
-    for _ in 0..8 {
+    for attempt in 0..8 {
         let current = nacos_load_snapshot(client, data_id, group, max_document_bytes).await?;
+        // 缺失读取不能证明服务端没有永久域；共享域模式宁可拒绝，不能用首次发布覆盖未知现状。
+        anyhow::ensure!(
+            !require_existing || current.is_some(),
+            "Nacos dynamic store requires an existing collection document"
+        );
         let (mut snapshot, md5) = current
             .map(|(snapshot, md5)| (snapshot, Some(md5)))
             .unwrap_or_else(|| (NacosDynamicSnapshot::default(), None));
@@ -1727,7 +1880,10 @@ async fn nacos_put_value(
         if published {
             return Ok(StoreCapacityOutcome::Stored);
         }
-        tokio::task::yield_now().await;
+        if attempt + 1 < 8 {
+            // 只有服务端明确拒绝本次CAS才可重读；留出传播时间，避免连续使用尚未更新的读取快照。
+            tokio::time::sleep(Duration::from_millis(75)).await;
+        }
     }
     anyhow::bail!("Nacos dynamic store CAS conflict retry limit exceeded")
 }
@@ -1752,7 +1908,7 @@ async fn nacos_delete_value(
     key: &str,
     expected: Option<&[u8]>,
 ) -> Result<bool> {
-    for _ in 0..8 {
+    for attempt in 0..8 {
         let Some((mut snapshot, md5)) =
             nacos_load_snapshot(client, data_id, group, max_document_bytes).await?
         else {
@@ -1777,7 +1933,10 @@ async fn nacos_delete_value(
         {
             return Ok(true);
         }
-        tokio::task::yield_now().await;
+        if attempt + 1 < 8 {
+            // 条件失配证明此次删除未提交；有界等待后仍须重读并重新核对原值，不能追删后来事实。
+            tokio::time::sleep(Duration::from_millis(75)).await;
+        }
     }
     anyhow::bail!("Nacos dynamic store delete CAS conflict retry limit exceeded")
 }
@@ -1791,6 +1950,7 @@ async fn nacos_delete_value(
 /// - `group`：定位集合
 /// - `collection`：进入事件
 /// - `max_document_bytes`：限制每次推送解析。
+/// - `require_existing`：共享域模式禁止watch用非原子首次发布创建缺失文档。
 ///
 /// 返回：监听注册与初值解析成功时返回有界 receiver/cancel；初始化、注册或坏文档失败时返回错误且不泄漏 guard。
 async fn nacos_start_watch(
@@ -1799,6 +1959,7 @@ async fn nacos_start_watch(
     group: &str,
     max_document_bytes: usize,
     collection: String,
+    require_existing: bool,
 ) -> Result<NacosWatchRegistration> {
     if retry_nacos_query(data_id, group, || {
         client.fetch_optional_with_md5(data_id, group)
@@ -1806,6 +1967,11 @@ async fn nacos_start_watch(
     .await?
     .is_none()
     {
+        // 共享域初始化必须基于现存文档CAS；订阅不能改变事实源或重新分配永久域。
+        anyhow::ensure!(
+            !require_existing,
+            "Nacos dynamic store watch requires an existing collection document"
+        );
         let content =
             encode_nacos_dynamic_document(&NacosDynamicSnapshot::default(), max_document_bytes)?;
         // 订阅只能用创建条件补齐空文档，竞争失败后继续读现存事实并建立监听。
@@ -1882,7 +2048,7 @@ async fn nacos_start_watch(
 /// - `content`：是 Nacos 原文
 /// - `max_document_bytes`：是 route-independent 文档硬上限。
 ///
-/// 返回：schema v1 合法时返回二进制 entries；超限、重复/非法 key、Base64 或单值超限时失败闭合。
+/// 返回：合同合法时返回二进制事实和受限控制元信息；超限、重复/非法key、Base64或单值超限时拒绝。
 fn parse_nacos_dynamic_document(
     content: &[u8],
     max_document_bytes: usize,
@@ -1917,6 +2083,23 @@ fn parse_nacos_dynamic_document(
     Ok(NacosDynamicSnapshot {
         revision: document.revision,
         entries,
+        runtime_control: document
+            .runtime_control
+            .map(|value| {
+                anyhow::ensure!(
+                    value.len() <= 24 * 1024,
+                    "Nacos runtime control exceeds encoded limit"
+                );
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(value.as_bytes())
+                    .context("decode Nacos runtime control")?;
+                anyhow::ensure!(
+                    bytes.len() <= 16 * 1024,
+                    "Nacos runtime control exceeds limit"
+                );
+                Ok::<_, anyhow::Error>(bytes)
+            })
+            .transpose()?,
     })
 }
 
@@ -1933,6 +2116,13 @@ fn encode_nacos_dynamic_document(
     max_document_bytes: usize,
 ) -> Result<String> {
     anyhow::ensure!(
+        snapshot
+            .runtime_control
+            .as_ref()
+            .is_none_or(|bytes| bytes.len() <= 16 * 1024),
+        "Nacos runtime control exceeds limit"
+    );
+    anyhow::ensure!(
         snapshot.entries.len() <= MAX_DYNAMIC_KEYS,
         "Nacos dynamic store collection exceeds {MAX_DYNAMIC_KEYS} keys"
     );
@@ -1948,10 +2138,15 @@ fn encode_nacos_dynamic_document(
             base64::engine::general_purpose::STANDARD.encode(value),
         );
     }
+    // 控制元信息与事实共用文档CAS，普通写者必须保留永久域与原收据，不能把已确认效果重新解释为空。
     let content = serde_json::to_string(&NacosDynamicDocument {
         schema_version: 1,
         revision: snapshot.revision,
         entries: StrictNacosEntries(entries),
+        runtime_control: snapshot
+            .runtime_control
+            .as_ref()
+            .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes)),
     })
     .context("encode Nacos dynamic store document")?;
     anyhow::ensure!(
@@ -2013,9 +2208,7 @@ fn validate_nacos_data_id_prefix(prefix: &str) -> Result<()> {
             && prefix.len() <= 128
             && prefix
                 .bytes()
-                .all(|byte| {
-                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
-                }),
+                .all(|byte| { byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-') }),
         "runtime_state.store.nacos.data_id_prefix must be 1..=128 ASCII [A-Za-z0-9._-]"
     );
     Ok(())
@@ -2104,9 +2297,7 @@ impl DynamicStore for SwappableDynamicStore {
         expected: &'a [u8],
     ) -> StoreFuture<'a, Result<bool>> {
         let current = self.current();
-        Box::pin(async move {
-            current.delete_if_value(collection, key, expected).await
-        })
+        Box::pin(async move { current.delete_if_value(collection, key, expected).await })
     }
 
     /// 业务作用：将派生缓存读取交给一次冻结的后端代次，不跨代拼接数据。
@@ -2124,9 +2315,7 @@ impl DynamicStore for SwappableDynamicStore {
         budget: Option<&'a crate::control::ownership::state::Budget>,
     ) -> StoreFuture<'a, Result<Option<Vec<u8>>>> {
         let inner = self.current();
-        Box::pin(async move {
-            inner.get_cache(collection, key, budget).await
-        })
+        Box::pin(async move { inner.get_cache(collection, key, budget).await })
     }
 
     /// 业务作用：在同一后端代次执行有归属的原子缓存容量写入。
@@ -2172,9 +2361,7 @@ impl DynamicStore for SwappableDynamicStore {
         budget: Option<&'a crate::control::ownership::state::Budget>,
     ) -> StoreFuture<'a, Result<()>> {
         let inner = self.current();
-        Box::pin(async move {
-            inner.delete_cache(collection, key, budget).await
-        })
+        Box::pin(async move { inner.delete_cache(collection, key, budget).await })
     }
     /// 业务作用：从当前选定的事实后端读取指定集合和键，不把缺失值伪装为有效规则。
     fn get<'a>(
@@ -2183,9 +2370,7 @@ impl DynamicStore for SwappableDynamicStore {
         key: &'a str,
     ) -> StoreFuture<'a, Result<Option<Vec<u8>>>> {
         let inner = self.current();
-        Box::pin(async move {
-            inner.get(collection, key).await
-        })
+        Box::pin(async move { inner.get(collection, key).await })
     }
 
     /// 业务作用：把指定动态事实写入当前后端，供黑名单、接口关闭等治理读面同步。
@@ -2196,25 +2381,19 @@ impl DynamicStore for SwappableDynamicStore {
         value: &'a [u8],
     ) -> StoreFuture<'a, Result<()>> {
         let inner = self.current();
-        Box::pin(async move {
-            inner.put(collection, key, value).await
-        })
+        Box::pin(async move { inner.put(collection, key, value).await })
     }
 
     /// 业务作用：撤销指定集合中的事实键，使后续治理判定不再使用已删除声明。
     fn delete<'a>(&'a self, collection: &'a str, key: &'a str) -> StoreFuture<'a, Result<()>> {
         let inner = self.current();
-        Box::pin(async move {
-            inner.delete(collection, key).await
-        })
+        Box::pin(async move { inner.delete(collection, key).await })
     }
 
     /// 业务作用：读取当前集合的事实目录，供有界缓存重建与对账使用。
     fn list_keys<'a>(&'a self, collection: &'a str) -> StoreFuture<'a, Result<Vec<String>>> {
         let inner = self.current();
-        Box::pin(async move {
-            inner.list_keys(collection).await
-        })
+        Box::pin(async move { inner.list_keys(collection).await })
     }
 
     /// 业务作用：在集合容量约束下写入动态事实，避免新增身份绕过状态基数上限。
@@ -2239,9 +2418,7 @@ impl DynamicStore for SwappableDynamicStore {
         collection: &'a str,
     ) -> StoreFuture<'a, Result<Option<DynamicStoreWatcher>>> {
         let inner = self.current();
-        Box::pin(async move {
-            inner.watch(collection).await
-        })
+        Box::pin(async move { inner.watch(collection).await })
     }
 }
 
@@ -2270,9 +2447,7 @@ pub trait RateLimiter: Send + Sync {
         context: crate::runtime::sentinel::queue::Context,
     ) -> crate::runtime::sentinel::queue::AdmissionFuture<'a> {
         let _ = (request, policy, context);
-        Box::pin(async {
-            Err(crate::runtime::sentinel::queue::Rejected::Unavailable)
-        })
+        Box::pin(async { Err(crate::runtime::sentinel::queue::Rejected::Unavailable) })
     }
     /// 业务作用：向显式共享流量策略借用已经验证的 Redis 连接，不另建连接或改变后端失败模式。
     ///
@@ -2543,9 +2718,7 @@ impl RateLimiter for LocalRateLimiter {
     ///
     /// 返回：实际扣账或拒绝结果；容量不足不新增状态。
     fn allow<'a>(&'a self, request: RateLimitRequest<'a>) -> RateLimitFuture<'a> {
-        Box::pin(async move {
-            self.allow_sync(request)
-        })
+        Box::pin(async move { self.allow_sync(request) })
     }
 
     /// 业务作用：在本地桶中原子预留 provider 最大成本，并生成绑定原桶账本的幂等结算句柄。
@@ -2770,9 +2943,7 @@ impl RateLimiter for SwappableRateLimiter {
         context: crate::runtime::sentinel::queue::Context,
     ) -> crate::runtime::sentinel::queue::AdmissionFuture<'a> {
         let inner = self.inner.read().clone();
-        Box::pin(async move {
-            inner.queue(request, policy, context).await
-        })
+        Box::pin(async move { inner.queue(request, policy, context).await })
     }
     /// 业务作用：冻结当前共享连接供一次流量操作使用，等待中不切换到新后端。
     ///
@@ -2813,16 +2984,12 @@ impl RateLimiter for SwappableRateLimiter {
         generation: u64,
     ) -> RateLimitFuture<'a> {
         let inner = self.inner.read().clone();
-        Box::pin(async move {
-            inner.allow_preallocated(request, generation).await
-        })
+        Box::pin(async move { inner.allow_preallocated(request, generation).await })
     }
     /// 业务作用：在当前选定的限流后端执行速率准入，结果同时包含允许与拒绝的可观测依据。
     fn allow<'a>(&'a self, request: RateLimitRequest<'a>) -> RateLimitFuture<'a> {
         let inner = self.inner.read().clone();
-        Box::pin(async move {
-            inner.allow(request).await
-        })
+        Box::pin(async move { inner.allow(request).await })
     }
 
     /// 业务作用：从当前后端创建 reservation，并让结算句柄跨 reload 继续绑定预留时的原后端。
@@ -2842,9 +3009,7 @@ impl RateLimiter for SwappableRateLimiter {
         let inner = self.inner.read().clone();
         // reservation 由当前 inner 创建并捕获其状态；reload 只影响后续预留，不能把在途
         // provider usage 结算到新后端，否则会同时在旧桶保留扣减并污染新桶。
-        Box::pin(async move {
-            inner.reserve(request, reservation_id, max_actual).await
-        })
+        Box::pin(async move { inner.reserve(request, reservation_id, max_actual).await })
     }
 }
 
@@ -3511,9 +3676,7 @@ impl CircuitStats for LocalCircuitStats {
         window: Duration,
         budget: Option<&'a crate::control::ownership::state::Budget>,
     ) -> CircuitStatsRecordFuture<'a> {
-        Box::pin(async move {
-            self.record_sync(key, success, window, budget)
-        })
+        Box::pin(async move { self.record_sync(key, success, window, budget) })
     }
 
     /// 业务作用：恢复后释放本地统计及其名额。
@@ -3564,9 +3727,7 @@ impl CircuitStats for SwappableCircuitStats {
         window: Duration,
     ) -> CircuitStatsRecordFuture<'a> {
         let inner = self.inner.read().clone();
-        Box::pin(async move {
-            inner.record(key, success, window).await
-        })
+        Box::pin(async move { inner.record(key, success, window).await })
     }
 
     /// 业务作用：把受信预算传给本次冻结的统计后端。
@@ -3586,9 +3747,7 @@ impl CircuitStats for SwappableCircuitStats {
         budget: Option<&'a crate::control::ownership::state::Budget>,
     ) -> CircuitStatsRecordFuture<'a> {
         let inner = self.inner.read().clone();
-        Box::pin(async move {
-            inner.record_scoped(key, success, window, budget).await
-        })
+        Box::pin(async move { inner.record_scoped(key, success, window, budget).await })
     }
 
     /// 业务作用：通过冻结后端清除恢复成功的统计。
@@ -3599,9 +3758,7 @@ impl CircuitStats for SwappableCircuitStats {
     /// 返回：完成该后端清除尝试。
     fn reset<'a>(&'a self, key: &'a str) -> CircuitStatsResetFuture<'a> {
         let inner = self.inner.read().clone();
-        Box::pin(async move {
-            inner.reset(key).await
-        })
+        Box::pin(async move { inner.reset(key).await })
     }
 
     /// 业务作用：在原工作区远端命名空间清除统计。
@@ -3617,9 +3774,7 @@ impl CircuitStats for SwappableCircuitStats {
         budget: Option<&'a crate::control::ownership::state::Budget>,
     ) -> CircuitStatsResetFuture<'a> {
         let inner = self.inner.read().clone();
-        Box::pin(async move {
-            inner.reset_scoped(key, budget).await
-        })
+        Box::pin(async move { inner.reset_scoped(key, budget).await })
     }
 }
 
@@ -3652,9 +3807,7 @@ pub trait ReplayGuard: Send + Sync {
         budget: Option<&'a crate::control::ownership::state::Budget>,
     ) -> ReplayGuardFuture<'a> {
         let _ = (authority, expires_at, key, ttl, budget);
-        Box::pin(async {
-            false
-        })
+        Box::pin(async { false })
     }
 
     /// 业务作用：记录一个一次性 token,返回是否【首次出现】。
@@ -3825,9 +3978,7 @@ impl ReplayGuard for LocalReplayGuard {
 
     /// 业务作用：原子判断并登记防重放身份，使同一有效期内的重复 nonce 被拒绝。
     fn check_and_set<'a>(&'a self, key: &'a str, ttl: Duration) -> ReplayGuardFuture<'a> {
-        Box::pin(async move {
-            self.check_and_set_sync(key, ttl, None)
-        })
+        Box::pin(async move { self.check_and_set_sync(key, ttl, None) })
     }
 
     /// 业务作用：把防重放条目绑定到请求的配置预算，满载始终失败闭合。
@@ -3844,9 +3995,7 @@ impl ReplayGuard for LocalReplayGuard {
         ttl: Duration,
         budget: Option<&'a crate::control::ownership::state::Budget>,
     ) -> ReplayGuardFuture<'a> {
-        Box::pin(async move {
-            self.check_and_set_sync(key, ttl, budget)
-        })
+        Box::pin(async move { self.check_and_set_sync(key, ttl, budget) })
     }
 }
 
@@ -3917,16 +4066,12 @@ impl ReplayGuard for SwappableReplayGuard {
         budget: Option<&'a crate::control::ownership::state::Budget>,
     ) -> ReplayGuardFuture<'a> {
         let inner = self.inner.read().clone();
-        Box::pin(async move {
-            inner.check_and_set_scoped(key, ttl, budget).await
-        })
+        Box::pin(async move { inner.check_and_set_scoped(key, ttl, budget).await })
     }
     /// 业务作用：原子判断并登记防重放身份，使同一有效期内的重复 nonce 被拒绝。
     fn check_and_set<'a>(&'a self, key: &'a str, ttl: Duration) -> ReplayGuardFuture<'a> {
         let inner = self.inner.read().clone();
-        Box::pin(async move {
-            inner.check_and_set(key, ttl).await
-        })
+        Box::pin(async move { inner.check_and_set(key, ttl).await })
     }
 }
 
@@ -4070,7 +4215,7 @@ pub fn dynamic_store_config_signature(cfg: &RuntimeStateCfg) -> String {
     let redis = &cfg.store.redis;
     let nacos = &cfg.store.nacos;
     format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         cfg.store.backend.trim(),
         cfg.store.file.root.trim(),
         redis.url.trim(),
@@ -4085,6 +4230,7 @@ pub fn dynamic_store_config_signature(cfg: &RuntimeStateCfg) -> String {
         nacos.password.trim(),
         nacos.data_id_prefix.trim(),
         nacos.max_document_bytes,
+        nacos.require_existing,
     )
 }
 

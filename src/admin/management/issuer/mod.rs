@@ -2,6 +2,8 @@
 
 #[cfg(feature = "node-actions")]
 mod command;
+#[cfg(any(feature = "config-providers", feature = "telemetry-otlp"))]
+mod console;
 #[cfg(feature = "node-actions")]
 mod material;
 #[cfg(feature = "node-actions")]
@@ -13,6 +15,8 @@ mod preview;
 mod proof;
 #[cfg(feature = "node-actions")]
 mod release;
+#[cfg(feature = "node-actions")]
+mod runtime;
 
 use super::{plan::stamp, protocol, security};
 use crate::config::management::{Issuer, TrustedIssuer};

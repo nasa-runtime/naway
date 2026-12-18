@@ -22,9 +22,7 @@ use tokio::{
 type Head = http::response::Parts;
 type Sender = mpsc::Sender<Result<Frame<Bytes>, BoxError>>;
 type HeadSender = Option<oneshot::Sender<Result<Head, BoxError>>>;
-static FAILURES: [AtomicU64; 3] = [const {
-    AtomicU64::new(0)
-}; 3];
+static FAILURES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 const CHUNK: usize = 16 * 1024;
 
 /// 业务作用：在记录边界保留可直接进入流式 body 的稳定错误类型。
@@ -295,9 +293,7 @@ impl Decoder {
                     self.expected = parts
                         .headers
                         .get(http::header::CONTENT_LENGTH)
-                        .map(|v| -> Result<u64, BoxError> {
-                            Ok(v.to_str()?.parse()?)
-                        })
+                        .map(|v| -> Result<u64, BoxError> { Ok(v.to_str()?.parse()?) })
                         .transpose()?;
                     self.no_body |= parts.status == StatusCode::NO_CONTENT
                         || parts.status == StatusCode::NOT_MODIFIED;

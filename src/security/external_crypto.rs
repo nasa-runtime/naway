@@ -1438,9 +1438,7 @@ pub fn build_envelope_plan(
         .cloned()
         .context("remote secret envelope crypto provider is missing")?;
     anyhow::ensure!(
-        matches!(&provider.backend, ExternalCryptoBackend::Https {
-            ..
-        }),
+        matches!(&provider.backend, ExternalCryptoBackend::Https { .. }),
         "remote secret envelope requires an HTTPS crypto provider"
     );
     anyhow::ensure!(

@@ -160,10 +160,14 @@ impl Manager {
         let offer = Arc::new(offer);
         let mut slots = self.action_deliveries.lock();
         let materials = self.material_action_deliveries.lock();
-        // 两类写入按配置槽、材料槽的固定锁序原子排他；未知结果期间不能交付同节点另一类动作。
-        if slots.len() + materials.len() >= 128
+        let runtime = self.runtime_action_deliveries.lock();
+        // 按配置、材料、运行态、控制台的固定锁序原子排他，未知结果期间不能跨领域并行动作。
+        let (console_count, console_busy) = self.console_occupancy(offer.node());
+        if slots.len() + materials.len() + runtime.len() + console_count >= 128
+            || console_busy
             || slots.contains_key(offer.node())
             || materials.contains_key(offer.node())
+            || runtime.contains_key(offer.node())
         {
             return Err(Status::resource_exhausted(
                 "node delivery capacity unavailable",

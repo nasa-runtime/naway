@@ -684,9 +684,7 @@ impl Body for StreamingCodecBody {
             let mut output = this.output.take().expect("codec output buffer");
             // SAFETY: `read` 来自 ReadBuf::filled，仅覆盖 codec 已初始化的 spare 前缀，且
             // 不超过创建 BytesMut 时的 capacity；因此 set_len 后所有可见字节都已初始化。
-            unsafe {
-                output.set_len(read)
-            };
+            unsafe { output.set_len(read) };
             this.shared.observation.output(read);
             return Poll::Ready(Some(Ok(Frame::data(output.freeze()))));
         }

@@ -1,4 +1,4 @@
-import { request } from "../core/http.js";
+import { request as nativeRequest } from "../core/http.js";
 import { card, element } from "../core/dom.js";
 import { yamlEditor } from "../core/yaml_editor.js";
 
@@ -55,13 +55,15 @@ function invalid(message) {
 }
 
 /**
- * 业务作用：仅访问当前接入节点已授权的来源，不把本地来源状态当成集群发布结果。
+ * 业务作用：读取明确节点已授权的来源，不把单节点原结果当成集群发布结果。
  * 参数说明：
  * - root：管理壳提供的页面容器。
  * - session：当前认证会话及原生功能、领域权限。
+ * - transport：可选的固定集群用途适配与原节点说明；缺省使用本机原生入口。
  * 返回：取消请求、清除原文和可见事实的退出函数，不使用浏览器存储或自动轮询。
  */
-export function mount(root, session) {
+export function mount(root, session, transport = null) {
+  const request = transport?.request ?? nativeRequest;
   if (
     !session.features?.config_providers ||
     !(
@@ -186,8 +188,8 @@ export function mount(root, session) {
   root.replaceChildren(
     element(
       "p",
-      "接入节点：" +
-        location.host +
+      (transport ? "原节点：" : "接入节点：") +
+        (transport?.nodeLabel ?? location.host) +
         "。以下是最近一次显式读取结果，年龄和阶段以读取时为准；不是集群汇总或持续可服务证明。",
       "subtle",
     ),
@@ -383,7 +385,7 @@ export function mount(root, session) {
    * 返回：显示最新低敏目录；失败或取消不保留此前来源存在性。
    */
   async function list() {
-    clear("正在读取接入节点来源…");
+    clear("正在读取所选节点来源…");
     sources = [];
     directory.replaceChildren();
     if (!alive || document.hidden) {
@@ -415,7 +417,7 @@ export function mount(root, session) {
       }
       sources = rows;
       renderSources();
-      status.textContent = "已读取接入节点的授权来源；选择一个来源查看。";
+      status.textContent = "已读取所选节点的授权来源；选择一个来源查看原结果。";
     } catch (error) {
       if (alive && round === epoch && error.name !== "AbortError") {
         failed(error);
@@ -724,7 +726,9 @@ export function mount(root, session) {
   candidate.addEventListener("input", clearResults);
   document.addEventListener("visibilitychange", visibility);
   controls();
-  void list();
+  if (!transport?.manualOnly) {
+    void list();
+  }
 
   /**
    * 业务作用：退出当前页面时清除来源身份、配置原文与迟到请求的显示资格。

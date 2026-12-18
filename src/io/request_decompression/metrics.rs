@@ -3,12 +3,8 @@
 use nametrics_core::{MetricDescriptor, MetricKind, MetricSample, MetricValue};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub(super) static EVENTS: [AtomicU64; 7] = [const {
-    AtomicU64::new(0)
-}; 7];
-pub(super) static BYTES: [AtomicU64; 2] = [const {
-    AtomicU64::new(0)
-}; 2];
+pub(super) static EVENTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+pub(super) static BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub(crate) static DESCRIPTORS: [MetricDescriptor; 4] = [
     MetricDescriptor {
         name: "gw_request_decompression_events_total",

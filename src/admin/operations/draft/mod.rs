@@ -7,7 +7,7 @@ mod objects;
 mod roles;
 mod sequence;
 
-use super::model::{Domain, Error, hex};
+use super::model::{hex, Domain, Error};
 use crate::admin::{self, AdminState, BoxBody};
 use bytes::Bytes;
 use http::{Response, StatusCode};

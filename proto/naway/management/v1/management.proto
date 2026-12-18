@@ -23,6 +23,11 @@ service NodeManagement {
   rpc MaterialConditionsResult(MaterialConditionsResultRequest) returns (MaterialConditionsResultResponse);
   rpc MaterialPreviewData(MaterialPreviewDataRequest) returns (MaterialPreviewDataResponse);
   rpc MaterialPreviewResult(MaterialPreviewResultRequest) returns (MaterialPreviewResultResponse);
+  rpc RuntimeActionResult(RuntimeActionResultRequest) returns (RuntimeActionResultResponse);
+  rpc RuntimeInspectionResult(RuntimeInspectionResultRequest) returns (RuntimeInspectionResultResponse);
+  rpc ConsolePoll(ConsolePollRequest) returns (ConsolePollResponse);
+  rpc ConsoleData(ConsoleDataRequest) returns (ConsoleDataResponse);
+  rpc ConsoleResult(ConsoleResultRequest) returns (ConsoleResultResponse);
 }
 
 // 文件复制仅接受动态会话所绑定的节点，文档标识不携带接收节点的路径。
@@ -146,6 +151,9 @@ message ReportRequest {
   bool material_actions_enabled = 22;
   // 逻辑材料目标独立绑定到原证书目录，缺席时只支持公开身份观察。
   optional bytes certificate_targets_digest = 23;
+  // 运行态执行独立协商，配置和材料能力不能隐式授予本领域写权。
+  bool runtime_actions_supported = 24;
+  bool runtime_actions_enabled = 25;
 }
 
 // 当前本地文件决定与业务就绪分开；没有历史、路径或恢复命令令牌。
@@ -204,6 +212,10 @@ message ReportResponse {
   bool route_sentinel_supported = 14;
   // HTTP入口守卫事实独立协商，不授予全局规则或动态管理权限。
   bool ingress_protection_supported = 15;
+  RuntimeActionOffer runtime_action = 16;
+  RuntimeInspectionOffer runtime_inspection = 17;
+  // 仅显式开启集群来源或诊断的接收端允许协商本领域，不增加默认关闭时的外呼。
+  bool console_supported = 18;
 }
 
 // 原目标字段复用结构，内层 signature 必须为空；只有外层独立签名可以授权候选下载。
@@ -1077,4 +1089,366 @@ message CertificatesRequest {
   bool capacity = 9;
   repeated CertificateEntry entries = 10;
   optional bytes targets_digest = 11;
+}
+
+// 运行态命令不沿用配置Saga身份，取消只封闭未进入副作用的准备，不表示回滚。
+enum RuntimeActionPhase {
+  RUNTIME_ACTION_PHASE_UNSPECIFIED = 0;
+  RUNTIME_ACTION_PHASE_PREPARE = 1;
+  RUNTIME_ACTION_PHASE_EXECUTE = 2;
+  RUNTIME_ACTION_PHASE_QUERY = 3;
+  RUNTIME_ACTION_PHASE_CANCEL = 4;
+  RUNTIME_ACTION_PHASE_RELEASE = 5;
+}
+
+enum RuntimeActionEffectKind {
+  RUNTIME_ACTION_EFFECT_KIND_UNSPECIFIED = 0;
+  RUNTIME_ACTION_EFFECT_KIND_LOCAL = 1;
+  RUNTIME_ACTION_EFFECT_KIND_SHARED_WRITER = 2;
+  RUNTIME_ACTION_EFFECT_KIND_SHARED_OBSERVER = 3;
+}
+
+message RuntimeActionEffect {
+  RuntimeActionEffectKind kind = 1;
+  string group = 2;
+  string writer = 3;
+}
+
+message RuntimeActionTarget {
+  string node_id = 1;
+  string boot_id = 2;
+  uint64 config_version = 3;
+  uint64 config_fingerprint = 4;
+  NodeBaseline baseline = 5;
+  RuntimeActionEffect effect = 6;
+}
+
+message RuntimeActionBlacklist {
+  string ip = 1;
+  bool blocked = 2;
+  optional uint64 ttl_ms = 3;
+}
+
+message RuntimeActionRule {
+  string path = 1;
+  repeated string methods = 2;
+  uint32 status = 3;
+  string body = 4;
+  optional uint64 ttl_ms = 5;
+}
+
+message RuntimeActionInterface {
+  string id = 1;
+  bool disabled = 2;
+  RuntimeActionRule rule = 3;
+}
+
+message RuntimeActionStale {
+  uint64 before = 1;
+  uint64 grace_ms = 2;
+}
+
+message RuntimeActionConnections {
+  oneof selector {
+    string route = 1;
+    string ip = 2;
+    string consumer = 3;
+    RuntimeActionStale stale = 4;
+  }
+}
+
+message RuntimeActionCache {
+  string proxy = 1;
+  string route = 2;
+}
+
+message RuntimeActionInput {
+  oneof action {
+    RuntimeActionBlacklist blacklist = 1;
+    RuntimeActionInterface interface_disable = 2;
+    RuntimeActionConnections connections = 3;
+    RuntimeActionCache cache_invalidate = 4;
+  }
+}
+
+message RuntimeActionIntent {
+  uint32 schema = 1;
+  string execution_store = 2;
+  string operation_id = 3;
+  uint32 target_index = 4;
+  uint32 target_count = 5;
+  string principal = 6;
+  string scope = 7;
+  bytes authority_sha256 = 8;
+  uint64 created_at_ms = 9;
+  uint64 deadline_at_ms = 10;
+  optional uint64 expires_at_ms = 11;
+  RuntimeActionInput action = 12;
+  RuntimeActionTarget target = 13;
+}
+
+message RuntimeActionOffer {
+  uint32 schema = 1;
+  RuntimeActionIntent intent = 2;
+  RuntimeActionPhase phase = 3;
+  ActionDelivery delivery = 4;
+  string signature = 5;
+}
+
+enum RuntimeActionStage {
+  RUNTIME_ACTION_STAGE_UNSPECIFIED = 0;
+  RUNTIME_ACTION_STAGE_UNSEEN = 1;
+  RUNTIME_ACTION_STAGE_PREPARED = 2;
+  RUNTIME_ACTION_STAGE_ENTERED = 3;
+  RUNTIME_ACTION_STAGE_COMPLETED = 4;
+  RUNTIME_ACTION_STAGE_REJECTED = 5;
+  RUNTIME_ACTION_STAGE_CLOSED = 6;
+}
+
+enum RuntimeActionReason {
+  RUNTIME_ACTION_REASON_UNSPECIFIED = 0;
+  RUNTIME_ACTION_REASON_CONDITION_CHANGED = 1;
+  RUNTIME_ACTION_REASON_EXPIRED = 2;
+  RUNTIME_ACTION_REASON_PERMISSION_DENIED = 3;
+  RUNTIME_ACTION_REASON_UNSUPPORTED = 4;
+  RUNTIME_ACTION_REASON_CAPACITY = 5;
+  RUNTIME_ACTION_REASON_RUNTIME_UNAVAILABLE = 6;
+  RUNTIME_ACTION_REASON_CANCELLED = 7;
+}
+
+message RuntimeActionConnectionObservation {
+  uint64 matched = 1;
+  uint64 signalled = 2;
+  uint64 remaining = 3;
+}
+
+message RuntimeActionFactObservation {
+  bool authority_written = 1;
+  bool local_observed = 2;
+  uint64 close_signals = 3;
+}
+
+message RuntimeActionCacheObservation {
+  bool l1_invalidated = 1;
+  bool l2_advanced = 2;
+  optional uint64 generation = 3;
+  // 共享失效必须同时携带随机域，单独计数不能区分权威重建前后的效果。
+  optional string generation_epoch = 4;
+}
+
+// Entered缺少结果时保持未知；Closed只证明原代际不可再受理。
+message RuntimeActionReport {
+  uint32 schema = 1;
+  bytes intent_sha256 = 2;
+  RuntimeActionStage stage = 3;
+  optional uint64 cohort_before = 4;
+  oneof observation {
+    RuntimeActionConnectionObservation connections = 5;
+    RuntimeActionFactObservation fact = 6;
+    RuntimeActionCacheObservation cache = 7;
+  }
+  RuntimeActionReason rejection = 8;
+}
+
+message RuntimeActionResultRequest {
+  string node_id = 1;
+  string boot_id = 2;
+  bytes session = 3;
+  string offer_id = 4;
+  RuntimeActionReport report = 5;
+}
+
+message RuntimeActionResultResponse {
+  string accepted_offer_id = 1;
+}
+
+message RuntimeInspectionTarget {
+  string node_id = 1;
+  string boot_id = 2;
+  uint64 config_version = 3;
+  uint64 config_fingerprint = 4;
+  NodeBaseline baseline = 5;
+}
+
+message RuntimeInspectionRequest {
+  uint32 schema = 1;
+  string inspection_id = 2;
+  string principal = 3;
+  string scope = 4;
+  RuntimeActionInput action = 5;
+  RuntimeInspectionTarget target = 6;
+}
+
+message RuntimeInspectionOffer {
+  RuntimeInspectionRequest request = 1;
+  string issuer_node_id = 2;
+  bytes session = 3;
+  uint64 issued_at_ms = 4;
+  uint64 expires_at_ms = 5;
+  string signature = 6;
+}
+
+message RuntimeInspectionAvailable {
+  bytes authority_sha256 = 1;
+  oneof effect {
+    bool local = 2;
+    string shared_group = 3;
+  }
+}
+
+message RuntimeInspectionEvidence {
+  uint32 schema = 1;
+  bytes request_sha256 = 2;
+  oneof outcome {
+    bool unsupported = 3;
+    RuntimeInspectionAvailable available = 4;
+  }
+}
+
+message RuntimeInspectionResultRequest {
+  string node_id = 1;
+  string boot_id = 2;
+  bytes session = 3;
+  string offer_id = 4;
+  RuntimeInspectionEvidence evidence = 5;
+}
+
+message RuntimeInspectionResultResponse {
+  string accepted_offer_id = 1;
+}
+
+// 原生用途各自封闭，不接受任意管理地址、HTTP路径、身份凭据或发行端权限位。
+message ConsoleCommand {
+  uint32 schema = 1;
+  string cluster_id = 2;
+  string issuer_node_id = 3;
+  bytes session = 4;
+  string request_id = 5;
+  string principal = 6;
+  string scope = 7;
+  ConsoleTarget target = 8;
+  uint32 body_bytes = 9;
+  bytes body_sha256 = 10;
+  uint64 issued_at_ms = 11;
+  uint64 expires_at_ms = 12;
+  string signature = 13;
+  optional bytes scope_authority_sha256 = 14;
+  oneof purpose {
+    bool sources = 20;
+    string source_status = 21;
+    ConsoleSourceExplain source_explain = 22;
+    ConsoleSourceCondition source_export = 23;
+    ConsoleSourceCandidate source_candidate = 24;
+    bool diagnostics = 25;
+    bool diagnostics_propose = 26;
+    ConsoleDiagnosticApprove diagnostics_approve = 27;
+    string diagnostics_stop = 28;
+    string diagnostics_download = 29;
+    ConsoleResolve resolve = 30;
+  }
+}
+
+message ConsoleTarget {
+  string node_id = 1;
+  string boot_id = 2;
+  uint64 config_version = 3;
+}
+
+message ConsoleSourceExplain {
+  string source = 1;
+  uint32 offset = 2;
+  uint32 limit = 3;
+  optional string etag = 4;
+}
+
+message ConsoleSourceCondition {
+  string source = 1;
+  string etag = 2;
+}
+
+enum ConsoleSourceFormat {
+  CONSOLE_SOURCE_FORMAT_UNSPECIFIED = 0;
+  CONSOLE_SOURCE_FORMAT_JSON = 1;
+  CONSOLE_SOURCE_FORMAT_YAML = 2;
+}
+
+message ConsoleSourceCandidate {
+  string source = 1;
+  string etag = 2;
+  bool diff = 3;
+  ConsoleSourceFormat format = 4;
+}
+
+message ConsoleDiagnosticApprove {
+  string task = 1;
+  string digest = 2;
+}
+
+enum ConsoleFamily {
+  CONSOLE_FAMILY_UNSPECIFIED = 0;
+  CONSOLE_FAMILY_SOURCES = 1;
+  CONSOLE_FAMILY_DIAGNOSTICS = 2;
+}
+
+message ConsoleResolve {
+  ConsoleFamily family = 1;
+  string original_request_id = 2;
+}
+
+// 协商只更新当前能力，不更新节点心跳；繁忙节点仍可声明能力但不能接收另一份工作。
+message ConsolePollRequest {
+  string node_id = 1;
+  string boot_id = 2;
+  bytes session = 3;
+  uint64 config_version = 4;
+  bool sources_supported = 5;
+  bool sources_enabled = 6;
+  bool diagnostics_supported = 7;
+  bool diagnostics_enabled = 8;
+  bool accept_work = 9;
+  bool sources_configured = 10;
+  bool diagnostics_configured = 11;
+  // 固定低敏中心查询摘要；不含地址、凭据或配置正文，空值表示未提供观测。
+  bytes center_observations = 12;
+}
+
+message ConsolePollResponse {
+  ConsoleCommand command = 1;
+}
+
+message ConsoleDataRequest {
+  string node_id = 1;
+  string boot_id = 2;
+  bytes session = 3;
+  string request_id = 4;
+  uint32 offset = 5;
+}
+
+message ConsoleDataResponse {
+  string request_id = 1;
+  uint32 offset = 2;
+  bytes data = 3;
+  bool eof = 4;
+}
+
+// 每片重复绑定同一有界结果头，头部变化、错序或重放不能拼成可交付正文。
+message ConsoleResultRequest {
+  string node_id = 1;
+  string boot_id = 2;
+  bytes session = 3;
+  string request_id = 4;
+  uint32 status = 5;
+  optional string etag = 6;
+  bool json = 7;
+  uint32 body_bytes = 8;
+  bytes body_sha256 = 9;
+  uint32 offset = 10;
+  bytes data = 11;
+  bool eof = 12;
+}
+
+message ConsoleResultResponse {
+  string accepted_request_id = 1;
+  uint32 accepted_offset = 2;
+  bool complete = 3;
 }

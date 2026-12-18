@@ -334,9 +334,7 @@ impl ScopeCatalog {
                     } => id == proxy && name == &route.id,
                     _ => true,
                 };
-                let shared = matches!(policy.scope, Scope::Global | Scope::Service {
-                    ..
-                });
+                let shared = matches!(policy.scope, Scope::Global | Scope::Service { .. });
                 if !matches || !ownership.policy_applies(&policy.id, proxy, &route.id, shared) {
                     continue;
                 }

@@ -49,9 +49,7 @@ impl OwnershipCatalog {
         workspace: &str,
         mutation: Mutation,
     ) -> Result<()> {
-        let action = if matches!(mutation, Mutation::Delegate {
-            ..
-        }) {
+        let action = if matches!(mutation, Mutation::Delegate { .. }) {
             Action::Delegate
         } else {
             Action::Write

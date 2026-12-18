@@ -41,6 +41,48 @@ impl Journal {
         let Ok(permit) = self.observation.clone().try_acquire_owned() else {
             return Observation::empty("unavailable");
         };
+        self.observe_acquired(
+            snapshot,
+            permit,
+            tokio::time::Instant::now() + Duration::from_secs(1),
+        )
+        .await
+    }
+
+    /// 业务作用：允许定时报告或已准入的只读预览等待当前目录观察结束，再独立取得原目标证据。
+    ///
+    /// 参数说明：
+    /// - `snapshot`：本轮报告或预览冻结的活动配置。
+    ///
+    /// 返回：在同一秒预算内取得的本轮观察；超时、取消或目录保护都不能沿用历史基线。
+    pub(crate) async fn observe_with_wait(
+        self: &Arc<Self>,
+        snapshot: Arc<GatewaySnapshot>,
+    ) -> Observation {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        // 每节点只有一个报告循环，预览另有准入上限；等待许可不启动磁盘任务或增加并行读取。
+        let Ok(Ok(permit)) =
+            tokio::time::timeout_at(deadline, self.observation.clone().acquire_owned()).await
+        else {
+            return Observation::empty("unavailable");
+        };
+        self.observe_acquired(snapshot, permit, deadline).await
+    }
+
+    /// 业务作用：持有唯一磁盘读取许可时复验当前永久目录，并按调用方剩余期限交付证据。
+    ///
+    /// 参数说明：
+    /// - `snapshot`：本轮观察冻结的配置。
+    /// - `permit`：随真实磁盘工作持有的唯一许可。
+    /// - `deadline`：包含准入等待时间的绝对截止时刻。
+    ///
+    /// 返回：本次读到的发布状态及可用基线；过期或任务退出时报告不可用。
+    async fn observe_acquired(
+        self: &Arc<Self>,
+        snapshot: Arc<GatewaySnapshot>,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        deadline: tokio::time::Instant,
+    ) -> Observation {
         let owner = self.clone();
         // 许可进入真实阻塞工作，外层超时或任务取消不得允许下一轮再积累一个磁盘读取任务。
         let work = tokio::task::spawn_blocking(move || {
@@ -60,7 +102,10 @@ impl Journal {
                 return Observation::empty("uninitialized");
             };
             #[cfg(feature = "node-actions")]
-            if storage.action().is_some() || storage.material().is_some() {
+            if storage.action().is_some()
+                || storage.material().is_some()
+                || storage.runtime().is_some()
+            {
                 // 现有文件状态协议不能表达远程效果；撤下新提案基线，不能把仍占用动作槽的节点报为空闲。
                 return Observation::empty("protected");
             }
@@ -100,7 +145,7 @@ impl Journal {
                 publication,
             }
         });
-        tokio::time::timeout(Duration::from_secs(1), work)
+        tokio::time::timeout_at(deadline, work)
             .await
             .ok()
             .and_then(Result::ok)

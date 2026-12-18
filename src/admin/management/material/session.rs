@@ -1,15 +1,15 @@
 //! 材料观察保持当前会话与实际工作许可，取消等待不能释放仍在访问文件的任务。
 
-use super::{Reason, command::Command};
+use super::{command::Command, Reason};
 use crate::{
     admin::{
+        management::{actions::window::Window, issuer::Verifier, Plan},
         AdminState,
-        management::{Plan, actions::window::Window, issuer::Verifier},
     },
     config::GatewaySnapshot,
     control::{material::authorization, ownership::config::Action},
 };
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::{atomic::Ordering, Arc};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
 

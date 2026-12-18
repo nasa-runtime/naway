@@ -3,7 +3,7 @@
 use super::{CertificateProtocol, InstalledCertificate, InstalledSnapshot};
 use crate::{
     config::{GatewaySnapshot, TlsRuntimeCfg},
-    control::material::installation::{Batch, Group, MAX_TARGETS, Observation, State, Target},
+    control::material::installation::{Batch, Group, Observation, State, Target, MAX_TARGETS},
     tls::{
         keypair::conditions,
         material::{MaterialProvenance, ObservationState},

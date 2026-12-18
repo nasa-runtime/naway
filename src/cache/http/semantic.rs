@@ -25,7 +25,6 @@ impl PartialEq for HttpCachePolicy {
             // 工作区绑定、失效代际与正在回填的请求属于运行事实；store 仅提供冻结容量。
             workspace_budget: _,
             generation: _,
-            generation_loaded: _,
             flights: _,
         } = self;
         ttl == &other.ttl

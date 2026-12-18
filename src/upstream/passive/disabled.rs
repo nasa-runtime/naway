@@ -114,9 +114,7 @@ impl Attempt {
     {
         // 多协议组合的 future 也需要稳定的栈边界；不因关闭健康统计而重新嵌入各层调用状态机。
         let operation = Box::pin(future);
-        async move {
-            Ok(operation.await)
-        }
+        async move { Ok(operation.await) }
     }
 
     /// 业务作用：使关闭态协议代码无法取得探测期限。

@@ -22,6 +22,8 @@ pub struct Store {
     pub(super) certificates_installed: bool,
     pub(super) material_impact_installed: bool,
     pub(super) material_execution_installed: bool,
+    pub(super) runtime_installed: bool,
+    pub(super) outbox_accounting_installed: bool,
     pub(super) certificate_workers: Option<Arc<tokio::sync::Semaphore>>,
     #[cfg(feature = "admin-operations-workflow-pgsql")]
     pub(super) workflow: std::sync::OnceLock<super::workflow::Workflow>,
@@ -150,6 +152,8 @@ impl Store {
             certificates_installed: installed.certificates,
             material_impact_installed: installed.material_impact,
             material_execution_installed: installed.material_execution,
+            runtime_installed: installed.runtime_actions,
+            outbox_accounting_installed: installed.outbox_accounting,
             #[cfg(feature = "admin-operations-workflow-pgsql")]
             workflow: std::sync::OnceLock::new(),
             #[cfg(all(feature = "admin-operations-workflow-pgsql", feature = "node-actions"))]

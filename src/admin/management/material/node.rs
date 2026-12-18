@@ -1,6 +1,6 @@
 //! 材料条件在固定锁序内读取，原请求取消不释放仍在访问文件的实际许可。
 
-use super::{Inspection, Reason, command::Query, session::Work};
+use super::{command::Query, session::Work, Inspection, Reason};
 use crate::{admin::AdminState, control::material::authorization, tls::keypair::conditions};
 use std::{sync::Arc, time::Duration};
 

@@ -1179,11 +1179,7 @@ where
         // 必须先占位再创建 inner future；`inner.call` 可能立即开始拨号，不能先产生 I/O 再等待额度。
         let slot = match self.budget.try_acquire() {
             Ok(slot) => slot,
-            Err(error) => {
-                return Box::pin(async move {
-                    Err(Box::new(error) as BoxError)
-                })
-            }
+            Err(error) => return Box::pin(async move { Err(Box::new(error) as BoxError) }),
         };
         let fut = Service::call(&mut self.inner, uri);
         Box::pin(async move {

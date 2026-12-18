@@ -1,10 +1,14 @@
-//! 固定三个任务共用唯一命令扫描器，两类执行分别授权定时器与终态释放。
+//! 固定三个任务共用唯一命令扫描器，各业务域分别授权定时器与终态释放。
 
 use super::{authority, cache::Cache, publisher::Publisher, release::Cursor};
 use crate::admin::{
     operations::{
-        certificates::execution::authority as material_authority, model::Error, store::DATASOURCE,
-        workflow::dispatch::Family, Store,
+        certificates::execution::authority as material_authority,
+        model::Error,
+        runtime_actions::{authority as runtime_authority, tasks as runtime_tasks},
+        store::DATASOURCE,
+        workflow::dispatch::Family,
+        Store,
     },
     AdminState,
 };
@@ -18,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 pub(in crate::admin::operations) struct Runtime {
     tasks: [JoinHandle<()>; 3],
+    owner: [u8; 16],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -49,6 +54,10 @@ impl Store {
             material_authority::running(state, self, &state.snap.load_full())
                 .map_err(|_| anyhow::anyhow!("material execution authority unavailable"))?;
         }
+        if self.plan.config.runtime_actions.enabled {
+            runtime_authority::running(state, self, &state.snap.load_full())
+                .map_err(|_| anyhow::anyhow!("runtime execution authority unavailable"))?;
+        }
         ensure!(
             self.executor.get().is_none(),
             "operations executor already installed"
@@ -69,9 +78,31 @@ impl Store {
         self.executor
             .set(tokio::sync::Mutex::new(Some(Runtime {
                 tasks,
+                owner,
             })))
             .map_err(|_| anyhow::anyhow!("operations executor owner changed"))?;
         Ok(())
+    }
+
+    /// 业务作用：显式控制请求沿用本进程发送owner，不从数据库读出其它Admin的owner冒充租约持有者。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：当前唯一后台执行owner；停机、尚未安装或正在关闭时拒绝，不等待持锁的网络工作。
+    pub(in crate::admin::operations) fn execution_owner(&self) -> Result<[u8; 16], Error> {
+        if self.stopping.is_cancelled() {
+            return Err(Error::Unavailable);
+        }
+        let runtime = self
+            .executor
+            .get()
+            .ok_or(Error::Unavailable)?
+            .try_lock()
+            .map_err(|_| Error::Unavailable)?;
+        runtime
+            .as_ref()
+            .map(|runtime| runtime.owner)
+            .ok_or(Error::Unavailable)
     }
 }
 
@@ -130,7 +161,8 @@ async fn drive(
     let mut dispatch_cursor = nasa::outbox::pgsql::AggregateCursor::default();
     let mut materials =
         crate::admin::operations::certificates::execution::release::Cursor::default();
-    let mut material_turn = false;
+    let mut release_turn = 0;
+    let mut runtime_cursor = String::new();
     let name = crate::admin::operations::model::hex(&owner);
     let mut last: Option<(Error, Instant)> = None;
     loop {
@@ -154,21 +186,50 @@ async fn drive(
         }
         let run = async {
             match task {
-                Task::Timers => store
-                    .advance_timers(&name, &authorize, &enabled)
-                    .await
-                    .map(|_| ()),
+                Task::Timers => {
+                    if enabled(Family::Configuration) || enabled(Family::Material) {
+                        store.advance_timers(&name, &authorize, &enabled).await?;
+                    }
+                    if runtime_authority::running(&state, &store, &snapshot).is_ok() {
+                        runtime_tasks::advance(
+                            &state,
+                            &store,
+                            &snapshot,
+                            &owner,
+                            &mut runtime_cursor,
+                            false,
+                        )
+                        .await?;
+                    }
+                    Ok(())
+                }
                 Task::Release => {
-                    let configuration = enabled(Family::Configuration);
-                    let material = enabled(Family::Material);
-                    let use_material = material && (material_turn || !configuration);
-                    material_turn = !use_material;
-                    if use_material {
-                        materials.advance(&state, &store, &owner).await
-                    } else if configuration {
-                        cursor.advance(&state, &store, &owner, &cache).await
-                    } else {
-                        Ok(())
+                    let active = [
+                        enabled(Family::Configuration),
+                        enabled(Family::Material),
+                        runtime_authority::running(&state, &store, &snapshot).is_ok(),
+                    ];
+                    let selected = (0..3)
+                        .map(|offset| (release_turn + offset) % 3)
+                        .find(|index| active[*index]);
+                    if let Some(index) = selected {
+                        release_turn = (index + 1) % 3;
+                    }
+                    match selected {
+                        Some(0) => cursor.advance(&state, &store, &owner, &cache).await,
+                        Some(1) => materials.advance(&state, &store, &owner).await,
+                        Some(2) => {
+                            runtime_tasks::advance(
+                                &state,
+                                &store,
+                                &snapshot,
+                                &owner,
+                                &mut runtime_cursor,
+                                true,
+                            )
+                            .await
+                        }
+                        _ => Ok(()),
                     }
                 }
                 Task::Dispatch => {
@@ -226,7 +287,7 @@ async fn drive(
     }
 }
 
-/// 业务作用：按原业务域复验精确快照与独立执行开关，共享扫描和计时器不合并两种写权。
+/// 业务作用：按原工作流领域复验精确快照与独立执行开关，共享扫描和计时器不合并领域写权。
 ///
 /// 参数说明：
 /// - `state`：实际控制面owner。
@@ -254,7 +315,7 @@ fn enabled(
 /// - `store`：已绑定集群的共享存储。
 /// - `snapshot`：本轮领取、事务和提交复用的活动实例。
 ///
-/// 返回：共同运行门成立时成功；两个域均关闭、快照变化或停机时拒绝读取和推进。
+/// 返回：共同运行门成立时成功；所有域均关闭、快照变化或停机时拒绝读取和推进。
 fn running(
     state: &AdminState,
     store: &Store,
@@ -262,6 +323,7 @@ fn running(
 ) -> Result<(), Error> {
     if enabled(state, store, snapshot, Family::Configuration)
         || enabled(state, store, snapshot, Family::Material)
+        || runtime_authority::running(state, store, snapshot).is_ok()
     {
         Ok(())
     } else {

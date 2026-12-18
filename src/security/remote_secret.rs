@@ -1080,9 +1080,7 @@ fn append_path(endpoint: &Url, secret_path: &str) -> Result<Url> {
 fn adapter_accepts_media_type(adapter: &PreparedAdapter, media_type: &str) -> bool {
     media_type == "application/json"
         || media_type.ends_with("+json")
-        || matches!(adapter, PreparedAdapter::AwsSecretsManager {
-            ..
-        })
+        || matches!(adapter, PreparedAdapter::AwsSecretsManager { .. })
             && media_type == "application/x-amz-json-1.1"
 }
 

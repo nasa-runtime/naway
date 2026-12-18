@@ -950,6 +950,10 @@ fn spawn_registry_poll(
             let attempt =
                 tokio::time::timeout(timeout, fetch_registry_instances(&client, &backend, &spec))
                     .await;
+            // 实际读取与候选安装是不同证据；失权后不能把旧查询记到新来源，也不能推进旧实例年龄。
+            if !publisher.record_query(matches!(&attempt, Ok(Ok(_)))) {
+                return;
+            }
             match attempt {
                 Ok(Ok(discovered)) => match registry_instances_to_upstreams(&spec, discovered) {
                     Ok(upstreams) => {
@@ -1736,6 +1740,10 @@ fn spawn_nacos_watch(
         let reconnect_backoff = Duration::from_millis(cfg.reconnect_backoff_ms.max(100));
         while publisher.is_current() {
             if let Err(e) = run_nacos_watch_once(&cfg, &spec, &publisher, &log).await {
+                // 订阅通道可在SDK内部查询失败后继续存活；只有实际查询才提供续期和连接观测。
+                if !publisher.record_query(false) {
+                    return;
+                }
                 log.record(|| {
                     tracing::warn!(
                         service = %spec.logical_service,
@@ -1750,7 +1758,7 @@ fn spawn_nacos_watch(
     })
 }
 
-/// 业务作用：建立一次 Nacos watch 并发布其完整实例事件，订阅失败交给外层退避处理。
+/// 业务作用：用Nacos通知唤醒完整远端查询，只有查询成功才能发布或延长原实例事实。
 ///
 /// 参数说明：
 /// - `cfg`：本次连接使用的固定 Nacos 权限与预算。
@@ -1758,7 +1766,7 @@ fn spawn_nacos_watch(
 /// - `publisher`：发布事件及续期均须复验的原 owner。
 /// - `log`：已发布的模块文件输出。
 ///
-/// 返回：失权时正常结束；连接或订阅失败返回错误，不延长最后确认事实的有效期。
+/// 返回：失权时正常结束；连接、查询或订阅失败交给外层退避，不延长最后确认事实。
 async fn run_nacos_watch_once(
     cfg: &NacosDiscoveryCfg,
     spec: &NacosWatchSpec,
@@ -1767,41 +1775,45 @@ async fn run_nacos_watch_once(
 ) -> anyhow::Result<()> {
     let props = nacos_props(cfg);
     let client = nasa::discovery::nacos::NacosDiscoveryClient::connect(&props).await?;
-    let options = nasa::discovery::nacos::SubscribeOptions::new()
-        .with_poll_interval(Duration::from_millis(cfg.poll_interval_ms.max(100)))
-        .with_clusters(spec.clusters.clone());
-    let (guard, mut rx) = client
-        .subscribe_channel_with_options(&spec.nacos_service, options)
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let callback = wake.clone();
+    let guard = client
+        .subscribe_with_clusters(&spec.nacos_service, spec.clusters.clone(), move |_| {
+            callback.notify_one()
+        })
         .await?;
     let _guard = guard;
-
-    let initial = rx.borrow().clone();
-    log.record(|| apply_discovery_snapshot(publisher, spec, &initial));
-    // watch 存活期间周期性更新 last-known-good 的有效时间。Nacos 对稳定不变的服务不会重复推送,
-    //   若不触活,updated_at 会停在上次【变更】时刻,超过 stale_ttl 后未变更实例也会过期 →
-    //   critical readyz 无谓抖到 503、被前置 LB 摘流。触活周期取 poll 间隔;watch 一旦断
-    //   (`rx.changed` Err → 本函数返回、交 spawn_nacos_watch 重连退避),触活随之停止 → stale_ttl 正常计时降级。
-    let mut liveness = tokio::time::interval(Duration::from_millis(cfg.poll_interval_ms.max(100)));
-    liveness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    liveness.tick().await; // 首个 tick 立即就绪,丢弃——刚 apply 过、不必立即再触活。
+    let mut poll = tokio::time::interval(Duration::from_millis(cfg.poll_interval_ms.max(100)));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    poll.tick().await;
+    let mut previous = None;
     loop {
         if !publisher.is_current() {
-            // 网络仍连接不构成当前发布权，停止旧订阅而不触碰后来实例。
+            // 网络仍连接不构成当前发布权，旧通知不能给后来实例续期。
             return Ok(());
         }
+        let snapshot = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.discover_with_clusters(&spec.nacos_service, spec.clusters.clone()),
+        )
+        .await
+        .context("Nacos discovery read deadline exceeded")??;
+        if !publisher.record_query(true) {
+            return Ok(());
+        }
+        if previous.as_ref() == Some(&snapshot) {
+            // 内容未变仍需本轮真正远端查询；SDK通知或本地timer不能独立维持LKG。
+            if !publisher.touch() {
+                return Ok(());
+            }
+        } else {
+            if log.record(|| apply_discovery_snapshot(publisher, spec, &snapshot)) {
+                previous = Some(snapshot);
+            }
+        }
         tokio::select! {
-            changed = rx.changed() => {
-                // watch 关闭 → Err → 退出本次 run(由外层重连退避);停止触活,让 stale_ttl 正常计时。
-                changed?;
-                let snapshot = rx.borrow().clone();
-                log.record(|| apply_discovery_snapshot(publisher, spec, &snapshot));
-            }
-            _ = liveness.tick() => {
-                // watch 仍连着时也必须复验原 owner，不能为已经接管的新来源延长有效期。
-                if !publisher.touch() {
-                    return Ok(());
-                }
-            }
+            _ = wake.notified() => {}
+            _ = poll.tick() => {}
         }
     }
 }
@@ -1844,18 +1856,18 @@ pub(crate) fn self_register_service_name(cfg: &NacosDiscoveryCfg) -> Option<Stri
 /// - `spec`：本代已冻结的转换合同。
 /// - `instances`：SDK 交付的完整实例事件。
 ///
-/// 返回：无；有效且仍获权时原子替换，非法或失权结果保持当前目录。
+/// 返回：有效且仍获权时原子替换并返回真，非法或失权结果保持当前目录并返回假。
 fn apply_discovery_snapshot(
     publisher: &ServicePublisher,
     spec: &NacosWatchSpec,
     instances: &[nasa::discovery::Instance],
-) {
+) -> bool {
     match discovery_instances_to_upstreams(spec, instances) {
         Ok(upstreams) => {
             let count = upstreams.len();
             if !publisher.publish(upstreams) {
                 // 旧 SDK 事件不能重新取得已被新订阅接管的名称，也不记录成一次有效发布。
-                return;
+                return false;
             }
             tracing::info!(
                 service = %spec.logical_service,
@@ -1863,6 +1875,7 @@ fn apply_discovery_snapshot(
                 instances = count,
                 "Nacos upstream snapshot applied"
             );
+            true
         }
         Err(e) => {
             tracing::warn!(
@@ -1871,6 +1884,7 @@ fn apply_discovery_snapshot(
                 error = %e,
                 "skip invalid Nacos upstream snapshot"
             );
+            false
         }
     }
 }

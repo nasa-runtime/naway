@@ -58,12 +58,16 @@ pub(in crate::admin) async fn recheck(
     }
     let observation = state
         .config_history
-        .node_observation(snapshot.clone())
+        .node_observation_with_wait(snapshot.clone())
         .await;
     state
         .management
         .action_plan(snapshot, &intent.baseline.cluster_id)
         .map_err(|_| Reason::Denied)?;
+    // 节点可能在等待读许可时开始摘流；交付前必须按此刻的就绪状态撤下旧结果。
+    if !state.ready.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(Reason::BaselineChanged);
+    }
     // 未取得当前证明时只能撤下结果，不能将观察繁忙当成已确认的基线变化或继续使用旧证明。
     let baseline = observation.baseline.as_ref().ok_or(Reason::Unavailable)?;
     if baseline != &intent.baseline {

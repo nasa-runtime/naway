@@ -19,13 +19,13 @@ impl ConfigHistory {
     /// 业务作用：让远程动作与全部本地配置写入共用独占文件事务，动作阶段由其自身持久门判定。
     ///
     /// 参数说明：
-    /// - `work`：已持真实许可的同步动作，不得重入文件事务或执行异步等待。
+    /// - `work`：已持真实许可的同步动作；不得重入文件事务，含外部I/O的动作须在专用阻塞线程执行并全程保留owner。
     ///
     /// 返回：原动作结果；未安装永久 owner 时拒绝，不借普通空闲门清理未知动作。
     #[cfg(feature = "node-actions")]
     pub(crate) fn with_node_action<T>(
         &self,
-        work: impl FnOnce(&crate::control::journal::Journal) -> Result<T>,
+        work: impl FnOnce(&Arc<crate::control::journal::Journal>) -> Result<T>,
     ) -> Result<T> {
         let _transaction = self.file_transaction.write();
         let owner = self

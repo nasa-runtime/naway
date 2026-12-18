@@ -2,6 +2,8 @@
 
 pub mod admission;
 pub mod connections;
+#[cfg(feature = "node-actions")]
+pub use state::actions::initialize as domains;
 #[cfg(feature = "rate-preallocation")]
 pub(crate) mod ratelimit;
 pub mod sentinel;

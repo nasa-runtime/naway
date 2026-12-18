@@ -1,11 +1,11 @@
 //! 材料条件查询投递槽只服务一次有限请求，取消后精确回收，不产生重试或执行收据。
 
-use super::{Inspection, Reason, command::Command, wire};
-use crate::admin::management::{Manager, actions::window::Window, protocol};
+use super::{command::Command, wire, Inspection, Reason};
+use crate::admin::management::{actions::window::Window, protocol, Manager};
 use crate::config::GatewaySnapshot;
 use nasa::grpc::Status;
 use std::sync::{Arc, Weak};
-use tokio::sync::{OwnedSemaphorePermit, oneshot};
+use tokio::sync::{oneshot, OwnedSemaphorePermit};
 
 pub(in crate::admin::management) struct Offer {
     pub(in crate::admin::management) command: Command,

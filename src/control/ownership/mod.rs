@@ -16,9 +16,9 @@ pub use reservation::ReservationDenied;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use crate::config::model::GatewayConfig;
 use config::{Action, OwnershipCfg, Role, WorkspaceCfg};

@@ -15,8 +15,27 @@ use std::time::Duration;
 use dashmap::DashMap;
 use futures::task::AtomicWaker;
 use parking_lot::Mutex;
+#[cfg(any(feature = "node-actions", test))]
+use parking_lot::RwLock;
 use tokio::sync::watch;
 use tokio::time::Instant;
+
+/// 本次动作冻结的连接选择范围；截止序号由同一注册表提供，不能来自客户端自报。
+#[cfg(any(feature = "node-actions", test))]
+pub(crate) enum CohortSelector<'a> {
+    Route(&'a str),
+    Ip(IpAddr),
+    Consumer(&'a str),
+    OlderThan(u64),
+}
+
+/// 注册表中的当前观察；关闭信号不代表客户端已经接收或完成关闭。
+#[cfg(any(feature = "node-actions", test))]
+pub(crate) struct CloseObservation {
+    pub(crate) matched: u64,
+    pub(crate) signalled: u64,
+    pub(crate) remaining: u64,
+}
 
 /// 长连接协议类型:决定优雅关闭语义。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,6 +95,9 @@ pub struct ConnectionRegistry {
     // DashMap 按 hash shard，只锁命中的桶，同时仍让管理面获得逐项一致的安全访问。
     conns: DashMap<u64, Arc<ConnEntry>>,
     next_id: AtomicU64,
+    /// 登记并行持有共享许可，冻结原集合时以独占许可等待已经取得序号的登记完成。
+    #[cfg(any(feature = "node-actions", test))]
+    registration: RwLock<()>,
     /// 与数据面共用的稳定缓存；登记完成后复验，避免迟到握手错过已经结束的封禁扫描。
     blacklist: Option<Arc<crate::security::blacklist::BlacklistCache>>,
     /// reload 控制面的有界 drain 调度器。只在确有 stale 连接且 grace>0 时惰性启动一个
@@ -115,6 +137,8 @@ impl ConnectionRegistry {
         Arc::new(Self {
             conns: DashMap::new(),
             next_id: AtomicU64::new(1),
+            #[cfg(any(feature = "node-actions", test))]
+            registration: RwLock::new(()),
             blacklist,
             stale_drain_schedule: Mutex::new(None),
         })
@@ -130,7 +154,7 @@ impl ConnectionRegistry {
     /// - `snapshot_version`: 建连时配置版本(判 current/stale、按版本清旧用)。
     /// - `proto`: 长连接协议(决定关闭语义)。
     ///
-    /// 返回：自动注销的连接守卫；若绑定的缓存已经封禁该地址，守卫从返回时即持有关闭信号。
+    /// 返回：自动注销的连接守卫；已封禁地址或序号耗尽时，守卫从返回时即持有关闭信号。
     pub fn register(
         self: &Arc<Self>,
         route_id: Arc<str>,
@@ -139,7 +163,6 @@ impl ConnectionRegistry {
         snapshot_version: u64,
         proto: LongProto,
     ) -> ConnGuard {
-        let conn_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         // registry 与 guard 共享这一份 entry；关闭状态、waker 和元数据都内联其中。gRPC body
         // 无论有多少消息帧都不再为通知机制建立额外 Arc/Box，也不复制任何帧数据。
         let entry = Arc::new(ConnEntry {
@@ -151,7 +174,23 @@ impl ConnectionRegistry {
             close_waker: AtomicWaker::new(),
             ws_close_code: AtomicU16::new(0),
         });
-        self.conns.insert(conn_id, entry.clone());
+        // 冻结方必须等已取得序号的连接进入目录，避免原范围包含当时无法关闭的连接。
+        #[cfg(any(feature = "node-actions", test))]
+        let registration = self.registration.read();
+        let conn_id = self
+            .next_id
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |next| {
+                next.checked_add(1)
+            })
+            .ok();
+        if let Some(conn_id) = conn_id {
+            self.conns.insert(conn_id, entry.clone());
+        } else {
+            // 序号耗尽的连接不能进入目录，立即关闭以免回绕后落入旧动作范围。
+            entry.ws_close_code.store(1001, Ordering::Relaxed);
+        }
+        #[cfg(any(feature = "node-actions", test))]
+        drop(registration);
         // 先登记再复验：先到的封禁扫描可能没有看见本连接；后到的扫描则能命中已登记项。
         // 首个关闭原因仍由 CAS 决定，不能覆盖已经并发到达的 drain 或其它策略信号。
         if self
@@ -167,9 +206,79 @@ impl ConnectionRegistry {
         }
         ConnGuard {
             registry: self.clone(),
-            conn_id,
+            conn_id: conn_id.unwrap_or(0),
             entry,
         }
+    }
+
+    /// 业务作用：与目录登记使用同一冻结点，使关闭只作用于当时已登记的原连接范围。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：尚未分配的首个序号；调用方必须同时绑定原进程启动身份，跨重启不能复用。
+    #[cfg(any(feature = "node-actions", test))]
+    pub(crate) fn cohort_boundary(&self) -> u64 {
+        // 已取号但尚未插入的登记必须先完成，随后才允许新连接取得截止序号之后的身份。
+        let _registration = self.registration.write();
+        self.next_id.load(Ordering::Acquire)
+    }
+
+    /// 业务作用：只向原冻结范围内仍匹配的连接发送首次关闭信号，迟到命令不能扩大目标范围。
+    ///
+    /// 参数说明：
+    /// - `before`：同一进程注册表在动作受理时冻结的排他截止序号。
+    /// - `selector`：已经完成权限及工作区约束验证的精确选择范围。
+    ///
+    /// 返回：本轮匹配数、首次信号数与随后仍登记的数量；非法截止拒绝，剩余数不代表对端确认。
+    #[cfg(any(feature = "node-actions", test))]
+    pub(crate) fn close_cohort(
+        &self,
+        before: u64,
+        selector: CohortSelector<'_>,
+    ) -> anyhow::Result<CloseObservation> {
+        anyhow::ensure!(
+            before > 0 && before <= self.cohort_boundary(),
+            "connection cohort boundary differs"
+        );
+        let matches = |entry: &ConnEntry| match selector {
+            CohortSelector::Route(route) => entry.route_id.as_ref() == route,
+            CohortSelector::Ip(ip) => {
+                crate::io::net::canonical_ip(entry.peer_ip) == crate::io::net::canonical_ip(ip)
+            }
+            CohortSelector::Consumer(consumer) => entry.consumer.as_deref() == Some(consumer),
+            CohortSelector::OlderThan(version) => entry.snapshot_version < version,
+        };
+        let close_code = match selector {
+            CohortSelector::Ip(_) | CohortSelector::Consumer(_) => 1008,
+            CohortSelector::Route(_) | CohortSelector::OlderThan(_) => 1001,
+        };
+        let mut matched = 0;
+        let mut signalled = 0;
+        for entry in &self.conns {
+            if *entry.key() >= before || !matches(entry.value()) {
+                continue;
+            }
+            matched += 1;
+            // 首个关闭原因不可覆盖，重投或其它策略命中也不能重复计为本次关闭信号。
+            if entry
+                .ws_close_code
+                .compare_exchange(0, close_code, Ordering::Release, Ordering::Acquire)
+                .is_ok()
+            {
+                entry.close_waker.wake();
+                signalled += 1;
+            }
+        }
+        let remaining = self
+            .conns
+            .iter()
+            .filter(|entry| *entry.key() < before && matches(entry.value()))
+            .count() as u64;
+        Ok(CloseObservation {
+            matched,
+            signalled,
+            remaining,
+        })
     }
 
     /// 业务作用：在连接结束时移除治理索引和活动计数，防止关闭的连接继续消耗注册表容量。

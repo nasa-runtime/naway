@@ -148,7 +148,7 @@ pub(in crate::admin::management) fn fixed(bytes: Vec<u8>) -> Result<[u8; 32], St
 ///
 /// 返回：保留完整 u64 代际与 SHA-256 的类型化字段，不重新读取节点状态。
 #[cfg(feature = "admin-operations-workflow-pgsql")]
-fn encode_baseline(value: NodeBaseline) -> protocol::NodeBaseline {
+pub(in crate::admin::management) fn encode_baseline(value: NodeBaseline) -> protocol::NodeBaseline {
     let documents_sha256 = value
         .documents_sha256
         .as_bytes()
@@ -171,4 +171,24 @@ fn encode_baseline(value: NodeBaseline) -> protocol::NodeBaseline {
             .expect("validated node epoch"),
         documents_sha256,
     }
+}
+
+/// 业务作用：为不同类型化命令统一读取永久基线，缺失摘要不能补成当前节点身份。
+///
+/// 参数说明：
+/// - `value`：受管理消息上限约束的原基线字段。
+///
+/// 返回：schema及完整摘要有效时的原声明；当前节点归属仍由各业务合同复验。
+pub(in crate::admin::management) fn decode_baseline(
+    value: protocol::NodeBaseline,
+) -> Result<NodeBaseline, Status> {
+    if value.schema != 1 {
+        return Err(Status::invalid_argument("invalid node baseline schema"));
+    }
+    Ok(NodeBaseline::from_parts(
+        value.cluster_id,
+        value.store_id,
+        value.node_admission_epoch,
+        &fixed(value.documents_sha256)?,
+    ))
 }

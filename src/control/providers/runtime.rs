@@ -20,6 +20,22 @@ use crate::control::{
 };
 use crate::observability::logging::scoped::Module;
 
+/// 来源读取日志仅接受本地固定阶段，远端正文、标签和连接凭据不得进入日志。
+#[derive(Debug)]
+pub(super) struct ReadStage(pub(super) &'static str);
+
+impl std::fmt::Display for ReadStage {
+    /// 业务作用：向来源观测日志提供可聚合的固定阶段名称。
+    ///
+    /// 参数说明：
+    /// - `formatter`：承接本地阶段名称的输出。
+    ///
+    /// 返回：写入阶段名称；输出失败时返回格式化错误。
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
 struct Read {
     observation: Observation,
     etag: Option<http::HeaderValue>,
@@ -119,7 +135,7 @@ pub(crate) fn spawn(
                     let result =
                         tokio::time::timeout(deadline, fetch(plan, &id, etag, cached, workload))
                             .await
-                            .map_err(|_| anyhow::anyhow!("provider read deadline exceeded"))
+                            .context(ReadStage("deadline"))
                             .and_then(|value| value);
                     (signature, id, result)
                 });
@@ -147,9 +163,10 @@ pub(crate) fn spawn(
                                 super::metrics::Outcome::Rejected
                             }
                         }
-                        Err(_) => {
+                        Err(error) => {
+                            let stage = error.downcast_ref::<ReadStage>().map_or("source_read", |stage| stage.0);
                             active.scoped_log.record_module(Module::Providers, || {
-                                tracing::warn!(source = id, "configuration provider observation unavailable");
+                                tracing::warn!(source = id, stage, "configuration provider observation unavailable");
                             });
                             super::metrics::Outcome::Unavailable
                         }

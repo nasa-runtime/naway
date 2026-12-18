@@ -1,10 +1,10 @@
 //! 同一原目标批次分别走本机材料观察或受信主动通道，不替换目标或转发到任意管理地址。
 
 use super::{
-    Reason,
     command::{Command, Intent},
     node,
     session::{Session, Work},
+    Reason,
 };
 use crate::{admin::AdminState, config::GatewaySnapshot};
 use std::{sync::Arc, time::Duration};

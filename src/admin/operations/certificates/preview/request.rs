@@ -1,21 +1,22 @@
 //! 原提案按节点聚合但保留全部目标分母，缺席或拒绝不会变成省略的成功。
 
-use super::{Context, current, response, source::Source};
+use super::{current, response, source::Source, Context};
 use crate::{
     admin::{
-        BoxBody,
         management::{
             material,
             material_preview::{
-                self, Completed, Reason,
+                self,
                 command::{Intent, Pair},
+                Completed, Reason,
             },
         },
         operations::certificates::Error,
+        BoxBody,
     },
     control::material::authorization,
 };
-use futures::{StreamExt, stream};
+use futures::{stream, StreamExt};
 use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},

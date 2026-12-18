@@ -8,6 +8,8 @@
 //! - `GET /readyz`:readiness,配置已加载且数据面监听就绪 → 200,否则 503(供前置 LB / K8s 判是否分流)。
 
 pub mod audit;
+#[cfg(any(feature = "config-providers", feature = "telemetry-otlp"))]
+mod caller;
 mod candidate;
 use candidate::build as build_cluster_candidate_snapshot;
 mod catalog;
@@ -23,6 +25,11 @@ use diff::semantic_config_diff;
 #[cfg(feature = "admin-grpc")]
 pub mod management;
 mod monitor;
+#[cfg(all(
+    feature = "admin-grpc",
+    any(feature = "config-providers", feature = "telemetry-otlp")
+))]
+mod node_console;
 #[cfg(feature = "admin-operations-pgsql")]
 pub mod operations;
 mod portal;
@@ -632,8 +639,24 @@ async fn dispatch_request(req: AdminRequest, state: Arc<AdminState>) -> Response
     if req.uri().path() == "/api/providers" || req.uri().path().starts_with("/api/providers/") {
         return providers::handle(req, state).await;
     }
+    #[cfg(all(
+        feature = "admin-grpc",
+        any(feature = "config-providers", feature = "telemetry-otlp")
+    ))]
+    if req.uri().path().starts_with("/api/cluster/node-console/") {
+        return Box::pin(node_console::handle(req, state)).await;
+    }
     if req.uri().path() == "/api/runtime-actions" {
         return Box::pin(runtime_actions::handle(req, state)).await;
+    }
+    #[cfg(all(feature = "admin-operations-workflow-pgsql", feature = "node-actions"))]
+    if req.uri().path() == "/api/cluster/runtime-actions"
+        || req
+            .uri()
+            .path()
+            .starts_with("/api/cluster/runtime-actions/")
+    {
+        return Box::pin(operations::handle_cluster_runtime(req, state)).await;
     }
     #[cfg(feature = "telemetry-otlp")]
     if req.uri().path() == "/api/diagnostics" || req.uri().path().starts_with("/api/diagnostics/") {
@@ -1464,6 +1487,7 @@ async fn purge_http_cache(req: &AdminRequestParts, state: &AdminState) -> Respon
             }),
         );
     }
+    // 策略与归属必须取自同一快照，不能把换代后的owner拼到较早的缓存对象上。
     let (policy, namespace) = {
         let snapshot = state.snap.load();
         let policy = snapshot
@@ -5127,7 +5151,7 @@ enum CanaryOverrideOperation {
 /// - `nodes`：限定 override 集合
 /// - `operation`：决定发布或安全清理。
 ///
-/// 返回：所有 override 完成时成功；任一节点并发冲突、归属丢失或网络错误时失败。
+/// 返回：全部覆盖层操作达到读回条件时成功；节点并发冲突、归属丢失、读回超时或 I/O 错误时失败。
 async fn run_canary_overrides_offloaded(
     nacos: crate::config::model::NacosConfigSourceCfg,
     rollout_id: String,
@@ -5232,14 +5256,10 @@ async fn canary_overrides_once(
                     // 其它内容意味着失权；等待期间不重发，避免把传播延迟变成第二次写入。
                     let verified = if published {
                         owned.push(node.data_id.clone());
-                        await_owned_canary_visibility(
-                            &client,
-                            &node.data_id,
-                            group,
-                            target,
-                            rollout_id,
-                            &released,
-                        )
+                        await_canary_override_visibility(&client, &node.data_id, group, &released, |remote| {
+                            let parsed = crate::control::reload::parse_atomic_nacos_bundle(remote)?;
+                            Ok(canary_bundle_owned(&parsed, target, rollout_id))
+                        })
                         .await?
                     } else {
                         false
@@ -5274,39 +5294,36 @@ async fn canary_overrides_once(
     }
 }
 
-/// 业务作用：确认已获发布 ACK 的节点候选可读且仍属于同一次发布，不把传播期间的缺席当作归属。
+/// 业务作用：在推进发布或回滚终态前，从 Nacos 读回已经确认写入的节点覆盖层。
 ///
 /// 参数说明：
-/// - `client`：定位远端候选
-/// - `data_id`：定位远端候选
-/// - `group`：定位远端候选
-/// - `target`：固定文档和身份
-/// - `rollout_id`：固定文档和身份
-/// - `previous`：是 CAS 消费的精确释放标记。
+/// - `client`：节点覆盖层所在命名空间的客户端。
+/// - `data_id`：节点覆盖层的固定标识。
+/// - `group`：节点覆盖层所属分组。
+/// - `previous`：本次 CAS 消费的精确原文。
+/// - `matches`：确认已读到的替代内容是否属于本次写入。
 ///
-/// 返回：五秒内读取到完全一致的候选时成功；其它候选立即返回 false，旧标记或缺席只等待，超时或读取故障失败。
-async fn await_owned_canary_visibility(
+/// 返回：五秒内读回本次写入时为真；读到其它替代内容时为假，超时或读取失败时返回错误。
+async fn await_canary_override_visibility(
     client: &nasa::config::nacos::NacosConfigClient,
     data_id: &str,
     group: &str,
-    target: &crate::control::history::ArchivedDocs,
-    rollout_id: &str,
     previous: &str,
+    matches: impl Fn(&str) -> anyhow::Result<bool>,
 ) -> anyhow::Result<bool> {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Some((remote, _)) = client.fetch_optional_with_md5(data_id, group).await? {
                 if remote != previous {
-                    let parsed = crate::control::reload::parse_atomic_nacos_bundle(&remote)?;
-                    return Ok(canary_bundle_owned(&parsed, target, rollout_id));
+                    return matches(&remote);
                 }
             }
-            // 没有可见证据时不开放业务路由，也不把缺席解释为可以重新取得发布权。
+            // 缺席或原文仍可见时只等待读回，不重发 CAS，也不开放下一次覆盖层发布。
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
     .await
-    .map_err(|_| anyhow::anyhow!("canary publication visibility deadline exceeded"))?
+    .map_err(|_| anyhow::anyhow!("canary override visibility deadline exceeded"))?
 }
 
 /// 业务作用：只原子释放仍与本 rollout 一致的覆盖层，防止读取后删除误删并发新候选。
@@ -5318,7 +5335,7 @@ async fn await_owned_canary_visibility(
 /// - `target`：用于证明本次 rollout 所有权的完整文档。
 /// - `rollout_id`：必须与远端拥有者一致的 rollout 标识。
 ///
-/// 返回：缺席、已由本次释放或 CAS 释放成功时成功；内容换主或 CAS 失配时不修改远端。
+/// 返回：缺席或已读回本次释放标记时成功；内容换主、CAS 失配或释放未获读回确认时返回错误。
 async fn remove_owned_canary_override(
     client: &nasa::config::nacos::NacosConfigClient,
     data_id: &str,
@@ -5349,6 +5366,15 @@ async fn remove_owned_canary_override(
             .publish_cas_typed(data_id, group, &release, "json", &md5)
             .await?,
         "canary override changed before release CAS: {data_id}"
+    );
+    // 写入 ACK 可能早于读取侧可见。提前宣告终态会让后继发布仍把旧覆盖层认作在用。
+    let released = await_canary_override_visibility(client, data_id, group, &remote, |value| {
+        Ok(crate::control::reload::released_canary_owner(value).as_deref() == Some(rollout_id))
+    })
+    .await?;
+    anyhow::ensure!(
+        released,
+        "canary release changed before confirmation: {data_id}"
     );
     Ok(())
 }
@@ -5712,7 +5738,7 @@ async fn fail_canary_rollout(
 /// - `rollout_id`：定位冻结候选与节点集
 /// - `reason`：是低敏失败证据。
 ///
-/// 返回：无显式返回值；覆盖层 CAS 释放成功记为 `rolled_back`，归属复验或释放失败记为 `cleanup_failed`。
+/// 返回：无显式返回值；覆盖层已释放记为 `rolled_back`，归属复验、释放或读回失败记为 `cleanup_failed`。
 async fn rollback_canary_rollout(state: &AdminState, rollout_id: &str, reason: String) {
     let Some(record) = state.rollouts.get(rollout_id) else {
         return;
@@ -5730,6 +5756,7 @@ async fn rollback_canary_rollout(state: &AdminState, rollout_id: &str, reason: S
         }
         _ => Err(anyhow::anyhow!("rollout cleanup snapshot is incomplete")),
     };
+    // 释放尚未得到读回证据时保留失败终态，后续发布必须重新核验槽归属。
     let (phase, final_reason) = match cleanup {
         Ok(()) => ("rolled_back", reason),
         Err(error) => (
@@ -5895,6 +5922,7 @@ async fn promote_canary_rollout(state: Arc<AdminState>, record: RolloutRecord) {
         CanaryOverrideOperation::Cleanup,
     )
     .await;
+    // 全局快照已经发布，只有选中节点的覆盖层释放完成才报告成功。
     match cleanup {
         Ok(()) => {
             state.rollouts.update(&record.id, |record| {

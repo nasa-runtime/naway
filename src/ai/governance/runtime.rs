@@ -653,9 +653,7 @@ impl crate::ai::guardrail::StreamGate for Execution {
     ///
     /// 返回：异步裁决，丢弃 future 会同时停止本次外呼等待。
     fn inspect(self: Arc<Self>, text: String) -> futures::future::BoxFuture<'static, Result<()>> {
-        Box::pin(async move {
-            Execution::inspect(&self, text).await
-        })
+        Box::pin(async move { Execution::inspect(&self, text).await })
     }
 }
 

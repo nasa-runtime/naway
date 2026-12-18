@@ -169,9 +169,7 @@ impl SessionDirectory {
         let key = self.user_key(tenant, user);
         // h_get_all 返回 field→value 映射;value 即持有该 session 的 node_id。
         let fields: std::collections::HashMap<String, String> = match self
-            .with_timeout_value(async {
-                Ok(self.client.h_get_all(&key).await?)
-            })
+            .with_timeout_value(async { Ok(self.client.h_get_all(&key).await?) })
             .await
         {
             Ok(fields) => fields,

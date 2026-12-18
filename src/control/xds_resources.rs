@@ -493,18 +493,14 @@ impl XdsPolicyCache {
                 };
                 if !matches!(
                     self.accepted_secrets.get(&tls.certificate_secret),
-                    Some(XdsSecretPlan::TlsCertificate {
-                        ..
-                    })
+                    Some(XdsSecretPlan::TlsCertificate { .. })
                 ) {
                     missing.insert(format!("sds:certificate:{}", tls.certificate_secret));
                 }
                 if let Some(validation_secret) = &tls.validation_secret {
                     if !matches!(
                         self.accepted_secrets.get(validation_secret),
-                        Some(XdsSecretPlan::ValidationContext {
-                            ..
-                        })
+                        Some(XdsSecretPlan::ValidationContext { .. })
                     ) {
                         missing.insert(format!("sds:validation:{validation_secret}"));
                     }

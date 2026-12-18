@@ -63,9 +63,7 @@ pub(super) async fn handle(req: AdminRequest, state: Arc<AdminState>) -> Respons
     let saml = if callback && parts.method == Method::POST {
         if !matches!(
             management.cfg.sso,
-            crate::portal::management::SsoCfg::Saml {
-                ..
-            }
+            crate::portal::management::SsoCfg::Saml { .. }
         ) || !request_content_type(&parts, "application/x-www-form-urlencoded")
         {
             return plain(

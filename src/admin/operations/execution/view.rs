@@ -26,16 +26,20 @@ impl Store {
         domain: Domain,
         id: &str,
     ) -> Result<Value, Error> {
-        self.transaction(Box::pin(async {
+        let mut stage = "open_transaction";
+        let result = self.transaction(Box::pin(async {
             let (started, execution, targets) = {
                 let mut connection = nasa::tx::pgsql::mandatory_conn_for(DATASOURCE).await.map_err(|_| Error::Unavailable)?;
                 // 提案、目标投影与 NASA 步骤必须同代读取，避免并发推进被拼成虚假的完成比例。
+                stage = "open_snapshot";
                 sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").execute(connection.as_mut()).await.map_err(|_| Error::Unavailable)?;
+                stage = "read_proposal";
                 let proposal = sqlx::query("SELECT execution_started FROM naway_operation_proposals WHERE cluster_id=$1 AND scope=$2 AND domain=$3 AND id=$4")
                     .bind(&self.plan.config.cluster_id).bind(scope).bind(domain.identity().0).bind(id)
                     .fetch_optional(connection.as_mut()).await.map_err(|_| Error::Unavailable)?.ok_or(Error::Missing)?;
                 let started: bool = proposal.try_get("execution_started").map_err(|_| Error::Unavailable)?;
                 if !started {
+                    stage = "close_snapshot";
                     return Ok(json!({
                         "operation_id": id,
                         "cluster_id": self.plan.config.cluster_id,
@@ -43,6 +47,7 @@ impl Store {
                         "lifecycle": "not_started"
                     }));
                 }
+                stage = "read_execution";
                 if !self.delivery_installed || self.workflow.get().is_none() {
                     return Err(Error::Unavailable);
                 }
@@ -53,6 +58,7 @@ impl Store {
                     "FROM naway_delivery_executions e JOIN naway_operation_proposals p ON p.cluster_id=e.cluster_id AND p.id=e.operation_id ",
                     "WHERE e.cluster_id=$1 AND e.operation_id=$2"
                 )).bind(&self.plan.config.cluster_id).bind(id).fetch_optional(connection.as_mut()).await.map_err(|_| Error::Unavailable)?.ok_or(Error::Unavailable)?;
+                stage = "read_targets";
                 let targets = sqlx::query(concat!(
                     "SELECT node_id,target_index,store_id,node_epoch::text AS epoch,prepare_outcome,apply_outcome,",
                     "prepare_compensation,apply_compensation,released FROM naway_delivery_targets ",
@@ -60,6 +66,7 @@ impl Store {
                 )).bind(&self.plan.config.cluster_id).bind(id).fetch_all(connection.as_mut()).await.map_err(|_| Error::Unavailable)?;
                 (started, execution, targets)
             };
+            stage = "validate_frozen_targets";
             let raw: &[u8] = execution.try_get("targets").map_err(|_| Error::Unavailable)?;
             if !(2..=65536).contains(&raw.len()) {
                 return Err(Error::Unavailable);
@@ -73,10 +80,13 @@ impl Store {
                 || original.windows(2).any(|pair| pair[0].node_id >= pair[1].node_id) {
                 return Err(Error::Unavailable);
             }
+            stage = "read_workflow_instance";
             let backend = nasa::saga::pgsql::PgSagaBackend::with_datasource(DATASOURCE).map_err(|_| Error::Unavailable)?;
             let saga = SagaId::new(id).map_err(|_| Error::Invalid)?;
             let instance = backend.store().load_instance(&saga).await.map_err(|_| Error::Unavailable)?.ok_or(Error::Unavailable)?;
+            stage = "read_workflow_steps";
             let steps = backend.store().load_steps(&saga).await.map_err(|_| Error::Unavailable)?;
+            stage = "validate_progress";
             if instance.saga_id != saga || instance.tenant.as_str() != self.plan.config.cluster_id || instance.business_key.as_str() != id
                 || instance.workflow != *definition.name() || instance.definition_version != definition.version()
                 || instance.definition_digest != definition.digest() || steps.len() != definition.steps().len()
@@ -95,7 +105,7 @@ impl Store {
                 || (lifecycle == "complete" && released != values.len()) {
                 return Err(Error::Unavailable);
             }
-            Ok(json!({
+            let view = json!({
                 "operation_id": id,
                 "cluster_id": self.plan.config.cluster_id,
                 "execution_started": started,
@@ -117,8 +127,20 @@ impl Store {
                 "steps": steps.iter().map(step_view).collect::<Vec<_>>(),
                 "created_at_ms": execution.try_get::<i64, _>("created_at_ms").map_err(|_| Error::Unavailable)?,
                 "updated_at_ms": execution.try_get::<i64, _>("updated_at_ms").map_err(|_| Error::Unavailable)?
-            }))
-        })).await
+            });
+            stage = "close_snapshot";
+            Ok(view)
+        })).await;
+        if matches!(&result, Err(Error::Unavailable | Error::OutcomeUnknown)) {
+            // 只记录读取阶段与连接数，避免把 SQL、候选或目标身份写入诊断日志。
+            tracing::debug!(
+                stage,
+                connections = self.pool.size(),
+                idle = self.pool.num_idle(),
+                "operations execution view unavailable"
+            );
+        }
+        result
     }
 }
 

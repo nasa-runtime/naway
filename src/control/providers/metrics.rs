@@ -41,9 +41,7 @@ impl Health {
     }
 }
 
-static COUNTERS: [AtomicU64; 3] = [const {
-    AtomicU64::new(0)
-}; 3];
+static COUNTERS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 pub(crate) static DESCRIPTOR: MetricDescriptor = MetricDescriptor {
     name: "gw_configuration_provider_observations_total",
     help: "Configuration source observations by fixed publication outcome.",

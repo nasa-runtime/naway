@@ -586,6 +586,21 @@ meter::-webkit-meter-optimum-value {
   font-size: 12px;
   line-height: 1.6;
 }
+.runtime-confirmation {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 16px 0;
+}
+.runtime-confirmation input {
+  width: auto;
+  flex: 0 0 auto;
+  margin: 0;
+  order: -1;
+}
+.runtime-action-result > button {
+  margin: 4px 8px 4px 0;
+}
 .diagnostics-form,
 .diagnostics-detail,
 .diagnostics-directory {
@@ -733,4 +748,7 @@ td:not(:first-child) {
   .monitor-toolbar {
     gap: 8px;
   }
+}
+.node-console-center {
+  overflow-wrap: anywhere;
 }

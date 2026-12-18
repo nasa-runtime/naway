@@ -51,6 +51,7 @@ pub struct AdminAuditPayload {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct WorkspaceAudit {
     pub binding: crate::control::ownership::Binding,
+    /// 受保护候选或冻结动作意图的摘要，不替代当前配置指纹。
     pub candidate_sha256: String,
     /// 审批已经授予发布权威的主体；申请阶段为空，后台晋级需继续复验该主体。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -316,11 +317,7 @@ impl AdminAuditLog {
     /// - `payload`：调用模块基于当前认证身份与配置权威生成的低敏操作事实。
     ///
     /// 返回：完整持久确认后成功；审计关闭、未同步刷盘、容量不足或存储失败均拒绝后续副作用。
-    #[cfg(any(
-        feature = "webdav",
-        feature = "xds-server",
-        all(feature = "admin-operations-workflow-pgsql", feature = "node-actions")
-    ))]
+    #[cfg(any(feature = "webdav", feature = "xds-server", feature = "node-actions"))]
     pub(crate) async fn record_required(&self, payload: AdminAuditPayload) -> Result<()> {
         static CAPACITY: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
             std::sync::OnceLock::new();
@@ -601,8 +598,13 @@ pub(super) const fn resource_name(resource: AdminResource) -> &'static str {
     }
 }
 
-/// 业务作用：固定动作字符串。
-const fn action_name(action: AdminAction) -> &'static str {
+/// 业务作用：为HTTP与内部类型化动作保留相同风险名称，避免来源不同导致审计检索失配。
+///
+/// 参数说明：
+/// - `action`：当前精确权限门使用的有限动作。
+///
+/// 返回：既有审计合同中的稳定动作名，不授予执行权。
+pub(super) const fn action_name(action: AdminAction) -> &'static str {
     match action {
         AdminAction::Read => "read",
         AdminAction::DryRun => "dry-run",

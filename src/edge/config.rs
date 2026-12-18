@@ -609,8 +609,13 @@ pub struct GrpcEdgeClusterPlan {
 impl GrpcEdgeClusterPlan {
     /// 业务作用：判断两个计划是否能由同一常驻 relay 运行态继续服务。
     ///
-    /// 当前 尚未把 relay socket 纳入 listener 两阶段重绑，因此任何会改变连接、认证、
-    /// 排队或路由语义的字段都必须视为拓扑变化并拒绝热更；证书文件内容轮换由独立 watcher 处理。
+    /// 连接、认证、排队或路由语义变化时，重载协调器必须准备新传输代，不能直接复用旧连接。
+    /// 同地址换代先暂停旧监听，候选准备失败时恢复旧代；证书文件内容轮换由独立 watcher 处理。
+    ///
+    /// 参数说明：
+    /// - `other`：已经通过完整配置校验的候选运行计划。
+    ///
+    /// 返回：拓扑一致时可复用当前传输；不一致时必须经过候选准备与原子发布流程。
     pub fn same_runtime_topology(&self, other: &Self) -> bool {
         self.mode == other.mode
             && self.cluster_id == other.cluster_id

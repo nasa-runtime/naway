@@ -3,9 +3,7 @@
 use nametrics_core::{MetricDescriptor, MetricKind, MetricSample, MetricValue};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-static COUNTERS: [AtomicU64; 40] = [const {
-    AtomicU64::new(0)
-}; 40];
+static COUNTERS: [AtomicU64; 40] = [const { AtomicU64::new(0) }; 40];
 const OUTCOMES: [&str; 5] = [
     "selected",
     "no_child",

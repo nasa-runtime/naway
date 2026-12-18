@@ -1408,9 +1408,7 @@ impl EdgeRedisStreamBus {
         if let Some(control) = self.strong_control.get() {
             control.shutdown().await;
         }
-        let subscription = {
-            self.subscription.lock().take()
-        };
+        let subscription = { self.subscription.lock().take() };
         if let Some(subscription) = subscription {
             subscription.shutdown().await;
         }

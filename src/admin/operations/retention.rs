@@ -1,11 +1,12 @@
 //! 有限保留与单调受理代际；删除事实之前先持久封闭原请求的新建能力。
 
 use super::{
+    connection::Reading,
     model::Error,
     store::{Store, DATASOURCE},
 };
 use sha2::{Digest, Sha256};
-use sqlx::{PgConnection, Row};
+use sqlx::{postgres::PgRow, PgConnection, Postgres, QueryBuilder, Row};
 use std::{sync::Arc, time::Duration};
 
 pub(super) struct Authority {
@@ -19,6 +20,24 @@ pub(super) struct Authority {
 }
 
 impl Authority {
+    /// 业务作用：让受理窗观察与变更从同一持久行读取完整容量和代际事实。
+    ///
+    /// 参数说明：
+    /// - `cluster`：已确认的集群身份。
+    ///
+    /// 返回：绑定集群的读取语句；需要变更的调用方须追加行锁，并在获锁后重读时钟。
+    fn select(cluster: &str) -> QueryBuilder<Postgres> {
+        let mut query = QueryBuilder::new(concat!(
+            "SELECT current_epoch, epoch_expires_at_ms, epoch_required, epoch_window_ms, ",
+            "retention_contract, capacity_revision, capacity_digest, capacity_previous_digest, ",
+            "max_records, max_records_per_scope, max_candidate_bytes, max_total_candidate_bytes, ",
+            "floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint AS observed_at_ms ",
+            "FROM naway_operation_clusters WHERE cluster_id = "
+        ));
+        query.push_bind(cluster);
+        query
+    }
+
     /// 业务作用：锁定唯一集群权威后读取数据库时钟，使等待锁的时间不会延长准入期限。
     ///
     /// 参数说明：
@@ -27,16 +46,32 @@ impl Authority {
     ///
     /// 返回：持锁的当前代际和保留合同；缺失或数据库失败时封闭本次操作。
     pub(super) async fn lock(connection: &mut PgConnection, cluster: &str) -> Result<Self, Error> {
-        let row = sqlx::query("SELECT current_epoch, epoch_expires_at_ms, epoch_required, epoch_window_ms, retention_contract, capacity_revision, capacity_digest, capacity_previous_digest, max_records, max_records_per_scope, max_candidate_bytes, max_total_candidate_bytes FROM naway_operation_clusters WHERE cluster_id = $1 FOR UPDATE")
-            .bind(cluster).fetch_one(&mut *connection).await.map_err(|_| Error::Unavailable)?;
+        let row = Self::select(cluster)
+            .push(" FOR UPDATE")
+            .build()
+            .fetch_one(&mut *connection)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        // 行锁等待可能跨过受理期限，因此只有锁成立之后读取的时钟可以裁决写入。
         let now = sqlx::query_scalar(
             "SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint",
         )
         .fetch_one(connection)
         .await
         .map_err(|_| Error::Unavailable)?;
+        Self::from_row(&row, now)
+    }
+
+    /// 业务作用：读取同一已提交版本的代际、时间和容量声明，避免将不同版本拼接为权限。
+    ///
+    /// 参数说明：
+    /// - `row`：从同一集群行取得的完整投影。
+    /// - `now`：读取时的数据库时间，写入路径使用获取行锁之后的时间。
+    ///
+    /// 返回：与数据库事实一致的上下文；列不完整或容量合同非法时失败。
+    fn from_row(row: &PgRow, now: i64) -> Result<Self, Error> {
         Ok(Self {
-            capacity: super::capacity::Contract::from_row(&row)?,
+            capacity: super::capacity::Contract::from_row(row)?,
             epoch: row
                 .try_get("current_epoch")
                 .map_err(|_| Error::Unavailable)?,
@@ -54,6 +89,15 @@ impl Authority {
                 .map_err(|_| Error::Unavailable)?,
             now,
         })
+    }
+
+    /// 业务作用：判断原受理代际能否沿用，避免把零值或已到期的窗口交付给客户端。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：窗口已经初始化且在其数据库观察时刻仍有效时返回真。
+    fn is_current(&self) -> bool {
+        self.epoch > 0 && self.now < self.expires
     }
 
     /// 业务作用：只允许当前未过期代际首次写入，兼容协议关闭后永久拒绝无代际新建。
@@ -80,7 +124,7 @@ impl Authority {
     ///
     /// 返回：更新当前事务中的代际事实；整数耗尽或数据库失败时拒绝发布新窗口。
     async fn refresh(&mut self, connection: &mut PgConnection, cluster: &str) -> Result<(), Error> {
-        if self.epoch > 0 && self.now < self.expires {
+        if self.is_current() {
             return Ok(());
         }
         self.epoch = self.epoch.checked_add(1).ok_or(Error::Unavailable)?;
@@ -132,13 +176,34 @@ impl Store {
     ///
     /// 参数说明: 无。
     ///
-    /// 返回：明确提交的当前代际；数据库不可用或提交未知时不交付猜测窗口。
+    /// 返回：已提交且有效的当前代际；过期时仅交付锁内复验并明确提交的结果。
     pub(super) async fn context(&self) -> Result<Authority, Error> {
+        let cluster = &self.plan.config.cluster_id;
+        // 有效窗口只读已提交的行版本，避免读请求争用写锁并占住进度与后台推进的连接。
+        let row = self
+            .read_query(async {
+                let mut connection = Reading::acquire(&self.pool).await?;
+                let row = Authority::select(cluster)
+                    .build()
+                    .fetch_one(connection.as_mut())
+                    .await?;
+                connection.release().await;
+                Ok(row)
+            })
+            .await?;
+        let current = Authority::from_row(
+            &row,
+            row.try_get("observed_at_ms")
+                .map_err(|_| Error::Unavailable)?,
+        )?;
+        if current.is_current() {
+            return Ok(current);
+        }
+        // 只有当前代际需要推进时才取写锁；锁内复验后，多节点竞争最多推进一次。
         self.transaction(Box::pin(async {
             let mut connection = nasa::tx::pgsql::mandatory_conn_for(DATASOURCE)
                 .await
                 .map_err(|_| Error::Unavailable)?;
-            let cluster = &self.plan.config.cluster_id;
             let mut authority = Authority::lock(connection.as_mut(), cluster).await?;
             authority.refresh(connection.as_mut(), cluster).await?;
             Ok(authority)
@@ -166,8 +231,20 @@ impl Store {
             }
             authority.refresh(connection.as_mut(), cluster).await?;
             let cutoff = authority.now.checked_sub(i64::from(policy.retain_seconds) * 1000).ok_or(Error::Unavailable)?;
+            let runtime = {
+                #[cfg(all(feature="admin-operations-workflow-pgsql",feature="node-actions"))]
+                {
+                    // 奇数名额按数据库周期轮换，多次Admin清理仍共享同一时钟和锁，避免新增领域长期占完保留预算。
+                    let extra = usize::from((authority.now / (i64::from(policy.interval_seconds) * 1000)) % 2 == 0);
+                    let budget = (policy.batch_size as usize + extra) / 2;
+                    super::runtime_actions::retention::collect(self,connection.as_mut(),cutoff,budget).await?
+                }
+                #[cfg(not(all(feature="admin-operations-workflow-pgsql",feature="node-actions")))]
+                { 0 }
+            };
+            let remaining = (policy.batch_size as usize).saturating_sub(runtime);
             let rows = sqlx::query("SELECT id, scope, creator, client_key, admission_epoch FROM naway_operation_proposals WHERE cluster_id = $1 AND NOT execution_started AND admission_epoch < $2 AND (CASE WHEN state IN ('rejected', 'cancelled') THEN updated_at_ms ELSE expires_at_ms END) <= $3 ORDER BY id LIMIT $4 FOR UPDATE")
-                .bind(cluster).bind(authority.epoch).bind(cutoff).bind(i64::from(policy.batch_size))
+                .bind(cluster).bind(authority.epoch).bind(cutoff).bind(remaining as i64)
                 .fetch_all(connection.as_mut()).await.map_err(|_| Error::Unavailable)?;
             for row in &rows {
                 let id: String = row.try_get("id").map_err(|_| Error::Unavailable)?;
@@ -189,8 +266,8 @@ impl Store {
                 }
             }
             let materials = super::certificates::collect(self, connection.as_mut(), authority.epoch, cutoff,
-                (policy.batch_size as usize).saturating_sub(rows.len())).await?;
-            Ok(rows.len() + materials)
+                remaining.saturating_sub(rows.len())).await?;
+            Ok(rows.len() + materials + runtime)
         })).await
     }
 

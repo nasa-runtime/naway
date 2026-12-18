@@ -298,22 +298,45 @@ impl DynamicInterfaceGuardCache {
         store: &dyn DynamicStore,
         collection: &str,
     ) -> Result<usize> {
+        self.refresh_authorized_from_store(store, collection, || Ok(()))
+            .await?;
+        Ok(self.guard.load().rule_count())
+    }
+
+    /// 业务作用：只在调用者资格与原刷新发布权共同有效时替换动态接口守卫。
+    ///
+    /// 参数说明：
+    /// - `store`：受当前工作资格限制的实际动态事实源。
+    /// - `collection`：同一配置实例绑定的接口规则集合。
+    /// - `authorize`：读取前和最终发布前复验原工作权威的同步门。
+    ///
+    /// 返回：本次完整规则确实发布时为真；失去发布令牌为假，读取、编译或授权失败保持当前规则。
+    pub(crate) async fn refresh_authorized_from_store(
+        &self,
+        store: &dyn DynamicStore,
+        collection: &str,
+        authorize: impl Fn() -> Result<()>,
+    ) -> Result<bool> {
+        authorize()?;
         let ticket = {
             let mut publication = self.publication.lock();
             if !self.is_enabled() || *self.collection.read() != collection {
                 // 旧集合不再具有当前配置的发布资格，不能把另一来源的关闭带入当前管线。
-                return Ok(self.guard.load().rule_count());
+                return Ok(false);
             }
             *publication = Arc::new(());
             publication.clone()
         };
         let guard = load_dynamic_interface_guard(store, collection).await?;
         let publication = self.publication.lock();
+        // 规则完整读取不等于仍有发布资格，失权后的结果不得改变请求裁决。
+        authorize()?;
         if Arc::ptr_eq(&publication, &ticket) {
             // 新刷新、清空和配置发布都会撤销令牌；只允许最后仍有权的完整读取替换快照。
             self.guard.store(Arc::new(guard));
+            return Ok(true);
         }
-        Ok(self.guard.load().rule_count())
+        Ok(false)
     }
 
     /// 业务作用：直接替换已编译规则。

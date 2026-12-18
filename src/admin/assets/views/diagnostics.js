@@ -1,4 +1,4 @@
-import { request } from "../core/http.js";
+import { request as nativeRequest } from "../core/http.js";
 import { card, element } from "../core/dom.js";
 import {
   bounded,
@@ -49,13 +49,15 @@ function fieldList(value) {
 }
 
 /**
- * 业务作用：在接入进程上申请、双人复核和显式交付限时诊断，不推断远端节点已采集。
+ * 业务作用：在明确节点上申请、双人复核和显式交付限时诊断，不推断其它节点已采集。
  * 参数说明：
  * - root：管理壳的页面容器。
  * - session：当前主体实际诊断动作位和本机配置能力。
+ * - transport：可选的固定集群用途适配与原节点说明；缺省使用本机原生入口。
  * 返回：清除申请输入、已交付样本、定时器与旧请求权威的退出函数。
  */
-export function mount(root, session) {
+export function mount(root, session, transport = null) {
+  const request = transport?.request ?? nativeRequest;
   const permissions = session.permissions?.diagnostics ?? [];
   const readable = permissions.includes("read");
   const writable = permissions.includes("write");
@@ -161,9 +163,9 @@ export function mount(root, session) {
   root.replaceChildren(
     element(
       "p",
-      "接入节点：" +
-        location.host +
-        "。只操作当前进程的本机诊断目录，不是集群或远端 Data 诊断。最多8个待批或活动会话，待批窗口60秒；页面不自动续期、刷新或采样。",
+      (transport ? "原节点：" : "接入节点：") +
+        (transport?.nodeLabel ?? location.host) +
+        "。只操作此节点的原生诊断目录。最多8个待批或活动会话，待批窗口60秒；页面不自动续期、刷新或采样。",
       "subtle",
     ),
     toolbar,
@@ -290,12 +292,12 @@ export function mount(root, session) {
   }
 
   /**
-   * 业务作用：展示最多八个本机低敏会话，选择时先清除另一会话的样本。
+   * 业务作用：展示所选节点最多八个低敏会话，选择时先清除另一会话的样本。
    * 参数说明: 无。
    * 返回：有限目录；不保存以前的目录或跨节点合并结果。
    */
   function renderDirectory() {
-    directory.replaceChildren(element("h2", "本机诊断会话"));
+    directory.replaceChildren(element("h2", "所选节点诊断会话"));
     for (const row of rows) {
       const article = element("article", "", "panel");
       const open = element("button", row.id);
@@ -329,7 +331,7 @@ export function mount(root, session) {
         element(
           "p",
           readable
-            ? "本次没有仍有效的本机会话。"
+            ? "本次没有仍有效的节点会话。"
             : "当前主体没有会话列表读取权限；可以提交申请，不能据此推断其它会话不存在。",
           "subtle",
         ),
@@ -398,7 +400,7 @@ export function mount(root, session) {
   /**
    * 业务作用：单条有界请求链隔离迟到结果；任何已发出的动作失败都按可能已提交处理。
    * 参数说明：
-   * - path：固定本机诊断路径。
+   * - path：固定原生诊断路径，由明确节点的用途适配交付。
    * - options：固定动作方法、正文和原摘要。
    * - publish：验证响应后发布有限结果。
    * 返回：成功时更新页面；失败不重试，动作恢复必须先显式回读。
@@ -451,13 +453,13 @@ export function mount(root, session) {
   /**
    * 业务作用：显式读取最新目录解除未知动作门，旧样本、范围和摘要在请求前即撤下。
    * 参数说明: 无。
-   * 返回：最新最多八个本机有效会话；读取失败继续保持动作关闭。
+   * 返回：所选节点最新最多八个有效会话；读取失败继续保持动作关闭。
    */
   async function list() {
     if (!readable || controller) {
       return;
     }
-    clear("正在重新读取本机诊断目录…");
+    clear("正在重新读取所选节点诊断目录…");
     blocked = true;
     await run("/api/diagnostics", {}, (response, started) => {
       if (
@@ -471,7 +473,7 @@ export function mount(root, session) {
         throw invalid();
       }
       rows = next;
-      status.textContent = "已重新读取本机目录；选择会话复核完整范围。";
+      status.textContent = "已重新读取节点目录；选择会话复核完整范围。";
     });
   }
 
@@ -699,7 +701,7 @@ export function mount(root, session) {
   }
   document.addEventListener("visibilitychange", visibility);
   controls();
-  if (readable) {
+  if (readable && !transport?.manualOnly) {
     void list();
   } else {
     renderDirectory();

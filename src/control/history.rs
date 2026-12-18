@@ -162,6 +162,23 @@ impl ConfigHistory {
         }
     }
 
+    /// 业务作用：为定时报告和已准入的预览复验原目标日志，短暂的读许可竞争可在本轮期限内完成。
+    ///
+    /// 参数说明：
+    /// - `snapshot`：当前报告或预览冻结的配置，不能用更新的成员或配置替代。
+    ///
+    /// 返回：原目录的一次完整观察；未安装目录时返回禁用，证据不足时不提供基线。
+    #[cfg(feature = "node-journal")]
+    pub(crate) async fn node_observation_with_wait(
+        &self,
+        snapshot: Arc<GatewaySnapshot>,
+    ) -> crate::control::journal::Observation {
+        match self.node_journal.get() {
+            Some(owner) => owner.observe_with_wait(snapshot).await,
+            None => crate::control::journal::Observation::empty("disabled"),
+        }
+    }
+
     /// 业务作用：把启动时取得的永久节点owner交给唯一文件事务，禁止安装第二份目录权威。
     ///
     /// 参数说明：
@@ -191,7 +208,8 @@ impl ConfigHistory {
                     || plan.previews_enabled
                     || plan.material_previews_enabled
                     || plan.material_installations_enabled
-                    || plan.material_actions_enabled)
+                    || plan.material_actions_enabled
+                    || plan.runtime_actions_enabled)
                 || self.node_journal.get().is_some(),
             "node actions, previews and material observations require an installed journal owner"
         );

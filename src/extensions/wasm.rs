@@ -3813,9 +3813,7 @@ fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
          _metadata_ptr: i32,
          _metadata_size: i32,
          _out_token: i32|
-         -> i32 {
-             PROXY_STATUS_UNIMPLEMENTED
-         },
+         -> i32 { PROXY_STATUS_UNIMPLEMENTED },
     )?;
     linker.func_wrap(
         "env",
@@ -3825,16 +3823,12 @@ fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
          _message_ptr: i32,
          _message_size: i32,
          _end_stream: i32|
-         -> i32 {
-             PROXY_STATUS_UNIMPLEMENTED
-         },
+         -> i32 { PROXY_STATUS_UNIMPLEMENTED },
     )?;
     linker.func_wrap(
         "env",
         "proxy_grpc_close",
-        |_caller: Caller<'_, HostState>, _token: i32| -> i32 {
-            PROXY_STATUS_UNIMPLEMENTED
-        },
+        |_caller: Caller<'_, HostState>, _token: i32| -> i32 { PROXY_STATUS_UNIMPLEMENTED },
     )?;
     linker.func_wrap(
         "env",
@@ -3881,9 +3875,7 @@ fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
          _arguments_size: i32,
          _out_ptr: i32,
          _out_size: i32|
-         -> i32 {
-             PROXY_STATUS_UNIMPLEMENTED
-         },
+         -> i32 { PROXY_STATUS_UNIMPLEMENTED },
     )?;
     linker.func_wrap(
         "env",

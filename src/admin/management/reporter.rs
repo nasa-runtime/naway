@@ -28,6 +28,8 @@ struct Target {
     route_sentinel_supported: bool,
     ingress_protection_supported: bool,
     issuer: Option<Arc<super::issuer::Verifier>>,
+    #[cfg(any(feature = "config-providers", feature = "telemetry-otlp"))]
+    console: super::console::client::Channel,
     configuration: Option<tokio_util::task::AbortOnDropHandle<()>>,
     configuration_snapshot: Weak<crate::config::GatewaySnapshot>,
     last_configuration_check: Instant,
@@ -41,6 +43,8 @@ struct Target {
     material_preview: super::material_preview::Channel,
     #[cfg(feature = "node-actions")]
     material_actions: super::material_actions::Channel,
+    #[cfg(feature = "node-actions")]
+    runtime_actions: super::runtime_actions::Channel,
 }
 
 /// 同次报告借用唯一事实和样本，各目标只保留自己的会话与传输进度。
@@ -79,6 +83,13 @@ pub(super) async fn run(owner: Weak<AdminState>) {
         if state.management.stopping.is_cancelled() {
             return;
         }
+        #[cfg(any(feature = "config-providers", feature = "telemetry-otlp"))]
+        state
+            .management
+            .console
+            .receipts
+            .lock()
+            .sweep(&state, Instant::now());
         let interested = state.management.metrics_interest() > 0;
         state
             .management
@@ -127,6 +138,8 @@ pub(super) async fn run(owner: Weak<AdminState>) {
                     route_sentinel_supported: false,
                     ingress_protection_supported: false,
                     issuer: target.issuer.clone(),
+                    #[cfg(any(feature = "config-providers", feature = "telemetry-otlp"))]
+                    console: super::console::client::Channel::default(),
                     configuration: None,
                     configuration_snapshot: Weak::new(),
                     last_configuration_check: Instant::now() - Duration::from_secs(2),
@@ -140,6 +153,8 @@ pub(super) async fn run(owner: Weak<AdminState>) {
                     material_preview: super::material_preview::Channel::default(),
                     #[cfg(feature = "node-actions")]
                     material_actions: super::material_actions::Channel::default(),
+                    #[cfg(feature = "node-actions")]
+                    runtime_actions: super::runtime_actions::Channel::default(),
                 })
                 .collect();
             generation = Arc::downgrade(&plan);
@@ -148,15 +163,16 @@ pub(super) async fn run(owner: Weak<AdminState>) {
             return;
         };
         sequence = next_sequence;
-        let facts = protocol::encode(
-            crate::admin::cluster::facts::collect(&state, &snapshot),
-            &plan.node_id,
-        );
-        let baseline = crate::admin::cluster::baseline::collect(&state, &snapshot).await;
+        let baseline = crate::admin::cluster::baseline::collect_report(&state, &snapshot).await;
         if !Arc::ptr_eq(&state.snap.load_full(), &snapshot) {
             // 基线观察跨越配置发布后，整份报告必须从新快照重建。
             continue;
         }
+        // 基线读取可能排在另一次目录观察之后，就绪事实须在等待读取结束后采集。
+        let facts = protocol::encode(
+            crate::admin::cluster::facts::collect(&state, &snapshot),
+            &plan.node_id,
+        );
         let catalog = state.catalog.local(&snapshot);
         let consumers = state.consumers.local(&snapshot);
         let certificates = state.certificates.local(
@@ -312,12 +328,18 @@ async fn send(target: &mut Target, round: &Round<'_>) {
     if matches!(result, Ok(Ok(()))) {
         target.failures = 0;
         target.next = Instant::now();
+        #[cfg(any(feature = "config-providers", feature = "telemetry-otlp"))]
+        if target.console.busy() {
+            // 控制台使用原第二条工作RPC，目录与样本不能在其间新增第三条在途流。
+            return;
+        }
         #[cfg(feature = "node-actions")]
         if target.actions.busy()
             || target.previews.busy()
             || target.material.busy()
             || target.material_preview.busy()
             || target.material_actions.busy()
+            || target.runtime_actions.busy()
         {
             // 动作或预览已经占用第二条 RPC，心跳独立继续，目录和样本不能挤占工作或突破连接预算。
             return;
@@ -436,6 +458,8 @@ async fn send(target: &mut Target, round: &Round<'_>) {
             target.catalog_generation = None;
             target.consumers = consumers::Upload::default();
             target.certificates = certificates::Upload::default();
+            #[cfg(any(feature = "config-providers", feature = "telemetry-otlp"))]
+            target.console.clear();
             #[cfg(feature = "node-actions")]
             target.actions.clear();
             #[cfg(feature = "node-actions")]
@@ -446,6 +470,8 @@ async fn send(target: &mut Target, round: &Round<'_>) {
             target.material_preview.clear();
             #[cfg(feature = "node-actions")]
             target.material_actions.clear();
+            #[cfg(feature = "node-actions")]
+            target.runtime_actions.clear();
         }
     }
 }
@@ -642,6 +668,18 @@ async fn exchange(
             .material_actions
             .open(plan.clone(), target.issuer.clone(), &session)
             .map_err(|_| Status::permission_denied("material action session denied"))?;
+        #[cfg(feature = "node-actions")]
+        target
+            .runtime_actions
+            .open(plan.clone(), target.issuer.clone(), &session)
+            .map_err(|_| Status::permission_denied("runtime action session denied"))?;
+        #[cfg(any(feature = "config-providers", feature = "telemetry-otlp"))]
+        target.console.open(
+            plan.clone(),
+            target.issuer.clone(),
+            &session,
+            target.expires_at,
+        )?;
         target.session = session;
     }
     let request = timed_request(
@@ -663,6 +701,10 @@ async fn exchange(
                 .as_deref()
                 .and_then(super::baseline::encode),
             local_publication: super::publication::encode(&baseline.local_publication),
+            runtime_actions_supported: cfg!(feature = "node-actions"),
+            runtime_actions_enabled: cfg!(feature = "node-actions")
+                && plan.runtime_actions_enabled
+                && state.mode.runs_data(),
             actions_supported: cfg!(feature = "node-actions"),
             material_actions_supported: cfg!(feature = "node-actions"),
             material_actions_enabled: cfg!(feature = "node-actions")
@@ -722,90 +764,203 @@ async fn exchange(
         // 已在发送配置正文，动作报价保留在发行端，心跳不能同时开启第三条流。
         return Ok(());
     }
+    #[cfg(all(
+        feature = "node-actions",
+        any(feature = "config-providers", feature = "telemetry-otlp")
+    ))]
+    let console_busy = state.management.console.node_jobs.available_permits() == 0;
+    #[cfg(all(
+        feature = "node-actions",
+        not(any(feature = "config-providers", feature = "telemetry-otlp"))
+    ))]
+    let console_busy = false;
     #[cfg(feature = "node-actions")]
-    match (
-        response.action,
-        response.release,
-        response.preview,
-        response.material_conditions,
-        response.material_preview,
-        response.material_action,
-        response.material_release,
-    ) {
-        (Some(offer), None, None, None, None, None, None)
-            if !target.previews.busy()
-                && !target.material.busy()
-                && !target.material_preview.busy()
-                && !target.material_actions.busy() =>
-        {
-            // 无效或忙碌命令不撤销已经成功的心跳；发行端仍须依靠持久结果判断是否重投。
-            let _ = target
-                .actions
-                .start(state.clone(), target.client.clone(), offer);
-        }
-        (None, Some(offer), None, None, None, None, None)
-            if !target.previews.busy()
-                && !target.material.busy()
-                && !target.material_preview.busy()
-                && !target.material_actions.busy() =>
-        {
-            let _ = target
-                .actions
-                .start_release(state.clone(), target.client.clone(), offer);
-        }
-        (None, None, Some(offer), None, None, None, None)
-            if !target.actions.busy()
-                && !target.material.busy()
-                && !target.material_preview.busy()
-                && !target.material_actions.busy() =>
-        {
-            let _ = target
-                .previews
-                .start(state.clone(), target.client.clone(), offer);
-        }
-        (None, None, None, Some(offer), None, None, None)
-            if !target.actions.busy()
-                && !target.previews.busy()
-                && !target.material_preview.busy()
-                && !target.material_actions.busy() =>
-        {
-            let _ = target
-                .material
-                .start(state.clone(), target.client.clone(), offer);
-        }
-        (None, None, None, None, Some(offer), None, None)
-            if !target.actions.busy()
-                && !target.previews.busy()
-                && !target.material.busy()
-                && !target.material_actions.busy() =>
-        {
-            let _ = target
-                .material_preview
-                .start(state.clone(), target.client.clone(), offer);
-        }
-        (None, None, None, None, None, Some(offer), None)
-            if !target.actions.busy()
-                && !target.previews.busy()
-                && !target.material.busy()
-                && !target.material_preview.busy() =>
-        {
-            let _ = target
-                .material_actions
-                .start(state.clone(), target.client.clone(), offer);
-        }
-        (None, None, None, None, None, None, Some(offer))
-            if !target.actions.busy()
-                && !target.previews.busy()
-                && !target.material.busy()
-                && !target.material_preview.busy() =>
-        {
-            let _ =
-                target
-                    .material_actions
+    if !console_busy {
+        match (
+            response.action,
+            response.release,
+            response.preview,
+            response.material_conditions,
+            response.material_preview,
+            response.material_action,
+            response.material_release,
+            response.runtime_action,
+            response.runtime_inspection,
+        ) {
+            (Some(offer), None, None, None, None, None, None, None, None)
+                if !target.previews.busy()
+                    && !target.material.busy()
+                    && !target.material_preview.busy()
+                    && !target.material_actions.busy()
+                    && !target.runtime_actions.busy() =>
+            {
+                // 无效或忙碌命令不撤销已经成功的心跳；发行端仍须依靠持久结果判断是否重投。
+                let _ = target
+                    .actions
+                    .start(state.clone(), target.client.clone(), offer);
+            }
+            (None, Some(offer), None, None, None, None, None, None, None)
+                if !target.previews.busy()
+                    && !target.material.busy()
+                    && !target.material_preview.busy()
+                    && !target.material_actions.busy()
+                    && !target.runtime_actions.busy() =>
+            {
+                let _ = target
+                    .actions
                     .start_release(state.clone(), target.client.clone(), offer);
+            }
+            (None, None, Some(offer), None, None, None, None, None, None)
+                if !target.actions.busy()
+                    && !target.material.busy()
+                    && !target.material_preview.busy()
+                    && !target.material_actions.busy()
+                    && !target.runtime_actions.busy() =>
+            {
+                let _ = target
+                    .previews
+                    .start(state.clone(), target.client.clone(), offer);
+            }
+            (None, None, None, Some(offer), None, None, None, None, None)
+                if !target.actions.busy()
+                    && !target.previews.busy()
+                    && !target.material_preview.busy()
+                    && !target.material_actions.busy()
+                    && !target.runtime_actions.busy() =>
+            {
+                let _ = target
+                    .material
+                    .start(state.clone(), target.client.clone(), offer);
+            }
+            (None, None, None, None, Some(offer), None, None, None, None)
+                if !target.actions.busy()
+                    && !target.previews.busy()
+                    && !target.material.busy()
+                    && !target.material_actions.busy()
+                    && !target.runtime_actions.busy() =>
+            {
+                let _ = target
+                    .material_preview
+                    .start(state.clone(), target.client.clone(), offer);
+            }
+            (None, None, None, None, None, Some(offer), None, None, None)
+                if !target.actions.busy()
+                    && !target.previews.busy()
+                    && !target.material.busy()
+                    && !target.material_preview.busy()
+                    && !target.runtime_actions.busy() =>
+            {
+                let _ = target
+                    .material_actions
+                    .start(state.clone(), target.client.clone(), offer);
+            }
+            (None, None, None, None, None, None, Some(offer), None, None)
+                if !target.actions.busy()
+                    && !target.previews.busy()
+                    && !target.material.busy()
+                    && !target.material_preview.busy()
+                    && !target.runtime_actions.busy() =>
+            {
+                let _ = target.material_actions.start_release(
+                    state.clone(),
+                    target.client.clone(),
+                    offer,
+                );
+            }
+            (None, None, None, None, None, None, None, Some(offer), None)
+                if !target.actions.busy()
+                    && !target.previews.busy()
+                    && !target.material.busy()
+                    && !target.material_preview.busy()
+                    && !target.material_actions.busy() =>
+            {
+                let _ = target
+                    .runtime_actions
+                    .start(state.clone(), target.client.clone(), offer);
+            }
+            (None, None, None, None, None, None, None, None, Some(offer))
+                if !target.actions.busy()
+                    && !target.previews.busy()
+                    && !target.material.busy()
+                    && !target.material_preview.busy()
+                    && !target.material_actions.busy() =>
+            {
+                let _ = target.runtime_actions.start_inspection(
+                    state.clone(),
+                    target.client.clone(),
+                    offer,
+                );
+            }
+            // 单槽不可能合法地同时产生多类声明，矛盾响应不选择其中任意一个执行。
+            _ => {}
         }
-        // 单槽不可能合法地同时产生多类声明，矛盾响应不选择其中任意一个执行。
-        _ => {}
+    }
+    #[cfg(any(feature = "config-providers", feature = "telemetry-otlp"))]
+    if response.console_supported && target.issuer.is_some() {
+        let accept_work = (plan.sources_enabled || plan.diagnostics_enabled)
+            && !target.console.busy()
+            && state.management.console.node_jobs.available_permits() > 0;
+        #[cfg(feature = "node-actions")]
+        let accept_work = accept_work
+            && state.management.action_permits.available_permits() > 0
+            && !target.actions.busy()
+            && !target.previews.busy()
+            && !target.material.busy()
+            && !target.material_preview.busy()
+            && !target.material_actions.busy()
+            && !target.runtime_actions.busy();
+        let request = protocol::ConsolePollRequest {
+            node_id: facts.node_id.clone(),
+            boot_id: facts.boot_id.clone(),
+            session: target.session.clone(),
+            config_version: facts.config_version,
+            sources_supported: cfg!(feature = "config-providers"),
+            sources_enabled: plan.sources_enabled,
+            diagnostics_supported: cfg!(feature = "telemetry-otlp"),
+            diagnostics_enabled: plan.diagnostics_enabled,
+            accept_work,
+            sources_configured: {
+                #[cfg(feature = "config-providers")]
+                {
+                    round.snapshot.providers.is_some()
+                }
+                #[cfg(not(feature = "config-providers"))]
+                {
+                    false
+                }
+            },
+            diagnostics_configured: {
+                #[cfg(feature = "telemetry-otlp")]
+                {
+                    crate::observability::telemetry::tap::enabled(round.snapshot)
+                }
+                #[cfg(not(feature = "telemetry-otlp"))]
+                {
+                    false
+                }
+            },
+            // 使用同一报告快照并保守计入完整RPC预算，网络交付不能把旧查询年龄归零。
+            center_observations: serde_json::to_vec(
+                &round
+                    .snapshot
+                    .upstreams
+                    .center_observations(round.snapshot)
+                    .aged(RPC_TIMEOUT),
+            )
+            .expect("fixed center summary serializes"),
+        };
+        if let Ok(request) = timed_request(request, deadline) {
+            // 能力协商不改变已确认心跳；旧端点或短暂失败不能把未知推断为领域同意。
+            if let Ok(reply) = target.client.console_poll(request).await {
+                if accept_work {
+                    if let Some(command) = reply.into_inner().command {
+                        let _ = target
+                            .console
+                            .start(state.clone(), target.client.clone(), command);
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }

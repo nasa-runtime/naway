@@ -11,8 +11,7 @@ import {
 } from "../views/configuration.js";
 import { mount as routeTraffic } from "../views/routes.js";
 import { mount as ingressProtection } from "../views/ingress.js";
-import { mount as providers } from "../views/providers.js";
-import { mount as diagnostics } from "../views/diagnostics.js";
+import { mount as nodeConsole } from "../views/node_console.js";
 import { mount as runtimeActions } from "../views/runtime_actions.js";
 import { mount as streamTraffic } from "../views/streams.js";
 import { mount as services } from "../views/services.js";
@@ -140,32 +139,37 @@ function navigate(name, service = "") {
     dispose = routeTraffic(root, session);
   } else if (
     name === "providers" &&
-    session.providers?.enabled &&
+    (session.providers?.enabled || session.node_console?.sources) &&
     (allowed("config") || session.workspaces?.length)
   ) {
     document.getElementById("title").textContent = "配置来源";
     document.getElementById("subtitle").textContent =
-      "接入节点 · 已发布来源、对象解释与不发布的候选校验";
-    dispose = providers(root, session);
+      "集群或工作区 · 明确原节点、对象解释与不发布的候选校验";
+    dispose = nodeConsole(root, session, "sources");
   } else if (
     name === "diagnostics" &&
-    session.diagnostics?.enabled &&
+    (session.diagnostics?.enabled || session.node_console?.diagnostics) &&
     (allowed("diagnostics") || allowed("diagnostics", "write"))
   ) {
     document.getElementById("title").textContent = "限时诊断";
     document.getElementById("subtitle").textContent =
-      "接入进程 · 双人复核、有限脱敏样本与显式交付";
-    dispose = diagnostics(root, session);
+      "明确原节点 · 双人复核、有限脱敏样本与原键核实";
+    dispose = nodeConsole(root, session, "diagnostics");
   } else if (
     name === "runtime-actions" &&
     (allowed("acl", "emergency-kill") ||
       allowed("interface-guard", "emergency-kill") ||
       allowed("connections", "emergency-kill") ||
-      allowed("cache", "write"))
+      allowed("cache", "write") ||
+      (allowed("cluster") &&
+        ["acl", "interface-guard", "connections", "cache"].some((resource) =>
+          allowed(resource),
+        )) ||
+      (allowed("cache") && session.workspaces?.length))
   ) {
     document.getElementById("title").textContent = "运行态治理";
     document.getElementById("subtitle").textContent =
-      "接入进程 · 明确范围、原条件与一次显式执行";
+      "明确选择接入进程、集群或工作区 · 原条件、完整分母与持久事实";
     dispose = runtimeActions(root, session);
   } else if (
     name === "ingress" &&
@@ -374,14 +378,19 @@ async function login(event) {
       allowed("acl", "emergency-kill") ||
       allowed("interface-guard", "emergency-kill") ||
       allowed("connections", "emergency-kill") ||
-      allowed("cache", "write")
+      allowed("cache", "write") ||
+      (allowed("cluster") &&
+        ["acl", "interface-guard", "connections", "cache"].some((resource) =>
+          allowed(resource),
+        )) ||
+      (allowed("cache") && session.workspaces?.length)
     );
     document.getElementById("diagnostics-nav").disabled = !(
-      session.diagnostics?.enabled &&
+      (session.diagnostics?.enabled || session.node_console?.diagnostics) &&
       (allowed("diagnostics") || allowed("diagnostics", "write"))
     );
     document.getElementById("providers-nav").disabled = !(
-      session.providers?.enabled &&
+      (session.providers?.enabled || session.node_console?.sources) &&
       (allowed("config") || session.workspaces?.length)
     );
     document.getElementById("services-nav").disabled = !(

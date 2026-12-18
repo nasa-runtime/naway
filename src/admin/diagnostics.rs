@@ -10,16 +10,34 @@ use super::*;
 ///
 /// 返回：低敏元信息或已脱敏样本；任何权限、预算、审计或配置失配都不产生新的采集权威。
 pub(super) async fn handle(request: AdminRequest, state: Arc<AdminState>) -> Response<BoxBody> {
+    serve(request, state, caller::Caller::Http).await
+}
+
+/// 业务作用：由同一原生诊断注册表处理公开请求与验真的固定节点用途，双人审批和下载额度不另建副本。
+///
+/// 参数说明：
+/// - `request`：原生请求或固定诊断用途构造的内部请求。
+/// - `state`：目标节点的实际诊断与审计状态。
+/// - `caller`：当前节点可重新认证的原主体声明。
+///
+/// 返回：原生限时元信息或脱敏样本；Data节点仅能经独立验真内部用途访问，不开放公开HTTP诊断。
+pub(in crate::admin) async fn serve(
+    request: AdminRequest,
+    state: Arc<AdminState>,
+    caller: caller::Caller,
+) -> Response<BoxBody> {
     let (parts, body) = request.into_parts();
     let generation = state.snap.load().version;
-    let identity = match authenticate_admin_request(&parts, &state) {
+    let identity = match caller.resolve(&parts, &state) {
         Ok(identity) => identity,
         Err(response) => return *response,
     };
-    if let Some(response) = reject_untrusted_admin_browser_origin(&parts, &state) {
-        return response;
+    if caller.is_http() {
+        if let Some(response) = reject_untrusted_admin_browser_origin(&parts, &state) {
+            return response;
+        }
     }
-    if !state.mode.full_control_plane()
+    if (caller.is_http() && !state.mode.full_control_plane())
         || !crate::observability::telemetry::tap::enabled(&state.snap.load())
     {
         return plain(StatusCode::NOT_FOUND, "not found\n");
@@ -105,6 +123,13 @@ pub(super) async fn handle(request: AdminRequest, state: Arc<AdminState>) -> Res
         return plain(StatusCode::CONFLICT, "diagnostics generation changed\n");
     }
     drop(current);
+    // 持久审计等待可能跨过权限撤销；实际采集或下载计数前必须重新读取目标节点权限。
+    if !caller
+        .resolve(&parts, &state)
+        .is_ok_and(|current| current.allows(AdminResource::Diagnostics, permission))
+    {
+        return plain(StatusCode::FORBIDDEN, "forbidden\n");
+    }
     let registry = &state.telemetry.tap;
     let mut download_permit = None;
     let result = match action {
@@ -163,7 +188,11 @@ pub(super) async fn handle(request: AdminRequest, state: Arc<AdminState>) -> Res
         }
     }
     // 审计等待期间发生的配置换代不得把旧样本交付给新权限域。
-    if state.snap.load().version != generation {
+    if state.snap.load().version != generation
+        || !caller
+            .resolve(&parts, &state)
+            .is_ok_and(|current| current.allows(AdminResource::Diagnostics, permission))
+    {
         return plain(StatusCode::CONFLICT, "diagnostics generation changed\n");
     }
     if let Ok(value) = &result {

@@ -277,6 +277,9 @@ impl Default for DynamicStoreBackendCfg {
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct NacosStoreCfg {
+    /// 禁止普通写入和watch创建缺失文档；共享运行态域要求显式开启，旧制品会拒绝此配置键。
+    #[serde(default)]
+    pub require_existing: bool,
     /// Nacos server 地址。
     #[serde(default)]
     pub server_addr: String,
@@ -311,6 +314,7 @@ impl Default for NacosStoreCfg {
     /// 返回：返回 public namespace、规范 group/app/prefix 与有界文档上限的默认值。
     fn default() -> Self {
         Self {
+            require_existing: false,
             server_addr: String::new(),
             namespace: String::new(),
             group: default_nacos_group(),

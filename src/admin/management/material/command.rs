@@ -5,7 +5,7 @@ use crate::{
     control::{actions::authorization::Scope, baseline::NodeBaseline},
     tls::targets::Target,
 };
-use anyhow::{Result, ensure};
+use anyhow::{ensure, Result};
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy, PartialEq, Eq)]

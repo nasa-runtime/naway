@@ -68,9 +68,7 @@ pub(in crate::admin) async fn publish_validated_config(
     );
     // 只唤醒唯一 reload worker;admin 不自行换版,避免与 file watcher 双重 reload。
     // SAFETY:kill 只向本进程发 SIGHUP,不解引用指针。
-    let rc = unsafe {
-        libc::kill(std::process::id() as i32, libc::SIGHUP)
-    };
+    let rc = unsafe { libc::kill(std::process::id() as i32, libc::SIGHUP) };
     if rc != 0 {
         // 文件观察者可能已接手候选；只有仍处于旧快照且文件归属未变时才撤销本次发布。
         if publication_still_owned(state, observed_before, expected_fingerprint) {

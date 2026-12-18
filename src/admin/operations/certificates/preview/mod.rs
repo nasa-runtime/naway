@@ -3,10 +3,10 @@
 mod request;
 mod response;
 mod source;
-pub(in crate::admin::operations::certificates) use request::{Observation, confirm, observe};
+pub(in crate::admin::operations::certificates) use request::{confirm, observe, Observation};
 pub(in crate::admin::operations::certificates) use source::Stamp;
 
-use super::{Error, Store, authorization::Scope};
+use super::{authorization::Scope, Error, Store};
 use crate::{
     admin::{self, AdminState, BoxBody},
     config::GatewaySnapshot,

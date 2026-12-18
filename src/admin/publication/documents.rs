@@ -126,9 +126,7 @@ pub(in crate::admin) async fn publish_scoped_document_set(
         "publish_scheduled",
     );
     // 三文档已经在事务锁内完成替换；只唤醒唯一 reload worker，由它负责最终 ArcSwap 发布。
-    let signal = unsafe {
-        libc::kill(std::process::id() as i32, libc::SIGHUP)
-    };
+    let signal = unsafe { libc::kill(std::process::id() as i32, libc::SIGHUP) };
     if signal != 0 {
         let history = state.config_history.clone();
         let cfg_path = state.cfg_path.clone();

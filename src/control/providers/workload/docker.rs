@@ -117,9 +117,7 @@ impl Reader {
         if let Some(authorization) = &self.authorization {
             request = request.header(http::header::AUTHORIZATION, authorization.clone());
         }
-        let (containers, _): (Vec<Container>, _) = response(request, &mut {
-            maximum
-        }).await?;
+        let (containers, _): (Vec<Container>, _) = response(request, &mut { maximum }).await?;
         ensure!(
             containers.len() <= 4096,
             "Docker container capacity reached"

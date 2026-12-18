@@ -6,6 +6,8 @@ mod install;
 #[cfg(feature = "node-actions")]
 pub(super) mod material;
 mod record;
+#[cfg(feature = "node-actions")]
+pub(super) mod runtime;
 
 use super::{filesystem::Root, identity::Identity};
 use anyhow::{ensure, Context, Result};
@@ -41,6 +43,9 @@ pub(super) struct Status {
     #[cfg(feature = "node-actions")]
     #[serde(skip_serializing_if = "Option::is_none")]
     material_action: Option<super::material::Status>,
+    #[cfg(feature = "node-actions")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runtime_action: Option<super::runtime::Status>,
 }
 
 impl Snapshot {
@@ -66,7 +71,7 @@ impl Snapshot {
     ///
     /// 参数说明: 无。
     ///
-    /// 返回：当前revision、受理代际、关闭水位及比较令牌。
+    /// 返回：当前revision、代际、关闭水位与比较令牌，并明确区分材料和运行态责任。
     pub(super) fn status(&self) -> Status {
         Status {
             revision: self.state.revision,
@@ -76,6 +81,10 @@ impl Snapshot {
             local_publication: self.local().map(super::local::Status::from_plan),
             #[cfg(feature = "node-actions")]
             material_action: self.material().map(super::material::Record::status),
+            #[cfg(feature = "node-actions")]
+            runtime_action: self
+                .runtime_fence()
+                .map(|fence| fence.status(self.runtime().map(|record| record.as_ref()))),
         }
     }
 
@@ -98,13 +107,14 @@ impl Snapshot {
         self.state.material.as_deref()
     }
 
-    /// 业务作用：在普通写入和旧释放协议前保护材料保留责任，不允许借关闭代际遗失恢复证据。
+    /// 业务作用：在普通写入和旧释放协议前保护材料与运行态保留，不允许借另一动作遗失恢复证据。
     ///
     /// 参数说明: 无。
     ///
-    /// 返回：没有材料记录时成功；任何保留阶段都拒绝，不依据终态猜测释放许可。
+    /// 返回：没有材料或运行态记录时成功；任何保留阶段都拒绝，不依据终态猜测释放许可。
     #[cfg(feature = "node-actions")]
     pub(super) fn require_no_material(&self) -> Result<()> {
+        self.require_no_runtime()?;
         ensure!(
             self.material().is_none(),
             "node journal retains material authority"

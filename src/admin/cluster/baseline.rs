@@ -50,9 +50,40 @@ pub(in crate::admin) async fn collect(
     state: &AdminState,
     snapshot: &Arc<GatewaySnapshot>,
 ) -> Observation {
+    collect_local(state, snapshot, false).await
+}
+
+/// 业务作用：为一个报告周期重新读取本机基线，短暂的读竞争无需让所有远端同时失去证明。
+///
+/// 参数说明：
+/// - `state`：唯一报告循环所属的节点。
+/// - `snapshot`：当前报告采用的活动配置。
+///
+/// 返回：本周期独立核验的基线与文件状态；证据过期、受保护或配置变化时撤下。
+#[cfg(feature = "admin-grpc")]
+pub(in crate::admin) async fn collect_report(
+    state: &AdminState,
+    snapshot: &Arc<GatewaySnapshot>,
+) -> Observation {
+    collect_local(state, snapshot, true).await
+}
+
+/// 业务作用：按调用入口的读预算生成同一快照的当前基线与文件状态。
+///
+/// 参数说明：
+/// - `state`：拥有当前配置和持久日志的本机。
+/// - `snapshot`：开始取证时的活动配置。
+/// - `wait_for_reader`：仅定时报告可限时等待读许可，普通查询繁忙时立即撤下证明。
+///
+/// 返回：读取并复验得到的当前证据；节点没有数据职能或取证失败时不给出基线。
+async fn collect_local(
+    state: &AdminState,
+    snapshot: &Arc<GatewaySnapshot>,
+    wait_for_reader: bool,
+) -> Observation {
     #[cfg(not(feature = "node-journal"))]
     {
-        let _ = (state, snapshot);
+        let _ = (state, snapshot, wait_for_reader);
         Observation::unsupported()
     }
     #[cfg(feature = "node-journal")]
@@ -60,10 +91,17 @@ pub(in crate::admin) async fn collect(
         if !state.mode.runs_data() {
             return Observation::unsupported();
         }
-        let observation = state
-            .config_history
-            .node_observation(snapshot.clone())
-            .await;
+        let observation = if wait_for_reader {
+            state
+                .config_history
+                .node_observation_with_wait(snapshot.clone())
+                .await
+        } else {
+            state
+                .config_history
+                .node_observation(snapshot.clone())
+                .await
+        };
         // 异步读取不能把旧配置的存储证明附到热更后的当前节点事实。
         if !Arc::ptr_eq(&state.snap.load_full(), snapshot) {
             let mut observation = Observation::unsupported();

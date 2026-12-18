@@ -236,7 +236,7 @@ impl Work {
         self.authorize(state)?;
         let observation = state
             .config_history
-            .node_observation(self.active.clone())
+            .node_observation_with_wait(self.active.clone())
             .await;
         self.authorize(state)?;
         // 当前观察缺席不能证明发生换代，也不能借用上次基线；保留不可用结果并撤下本次差异。

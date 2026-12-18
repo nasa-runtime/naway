@@ -1,6 +1,7 @@
 //! 进程启动、控制面与数据面装配、有序停机。
 
 mod cli;
+mod domains;
 mod journal;
 mod listener;
 mod stream;
@@ -48,6 +49,10 @@ pub(super) async fn run() -> Result<()> {
     }
 
     let cfg_path = config_path(&args);
+    // 离线域维护不进入自举、journal占用或任何监听；配置缺失与未知写入都不能转为普通启动。
+    if domains::prepare(&args, &cfg_path).await? {
+        return Ok(());
+    }
     // journal来源固定在CLI，必须先核对未完成存储；缺失YAML不能让自动bootstrap绕过永久节点保护。
     let node_journal = journal::prepare(&args, run_mode, &cfg_path)?;
     if node_journal.maintenance {

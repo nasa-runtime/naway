@@ -12,6 +12,8 @@ use std::time::Instant;
 
 #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
 mod actions;
+#[cfg(any(feature = "config-providers", feature = "telemetry-otlp"))]
+mod console;
 #[cfg(feature = "node-actions")]
 mod material;
 #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
@@ -20,6 +22,8 @@ mod material_actions;
 mod material_preview;
 #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
 mod preview;
+#[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+mod runtime_actions;
 
 #[derive(Default)]
 pub(super) struct Store {
@@ -34,6 +38,8 @@ struct Entry {
     at: Instant,
     conflict: Option<Instant>,
     facts: Option<Arc<Facts>>,
+    #[cfg(any(feature = "config-providers", feature = "telemetry-otlp"))]
+    console: Option<super::console::runtime::Capabilities>,
     catalog: catalog::State,
     consumers: consumers::State,
     consumers_supported: bool,
@@ -46,6 +52,8 @@ struct Entry {
     actions_enabled: bool,
     #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
     material_actions_enabled: bool,
+    #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+    runtime_actions_enabled: bool,
     #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
     previews_supported: bool,
     #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
@@ -139,6 +147,8 @@ impl Store {
                 at: now,
                 conflict: None,
                 facts: None,
+                #[cfg(any(feature = "config-providers", feature = "telemetry-otlp"))]
+                console: None,
                 catalog: catalog::State::default(),
                 consumers: consumers::State::default(),
                 consumers_supported: false,
@@ -151,6 +161,8 @@ impl Store {
                 actions_enabled: false,
                 #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
                 material_actions_enabled: false,
+                #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+                runtime_actions_enabled: false,
                 #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
                 previews_supported: false,
                 #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
@@ -222,6 +234,10 @@ impl Store {
         }) {
             // 心跳宣布新配置后，旧对象目录立即失去权威，不能等待下一份目录完成再撤下。
             entry.catalog = catalog::State::default();
+            #[cfg(any(feature = "config-providers", feature = "telemetry-otlp"))]
+            {
+                entry.console = None;
+            }
             entry.consumers = consumers::State::default();
             entry.certificates = certificates::State::default();
             entry.certificates_digest = None;
@@ -882,6 +898,7 @@ impl protocol::node_management_server::NodeManagement for Service {
         )?;
         let value = request.into_inner();
         if value.actions_enabled && !value.actions_supported
+            || value.runtime_actions_enabled && !value.runtime_actions_supported
             || value.material_actions_enabled && !value.material_actions_supported
             || value.previews_enabled && !value.previews_supported
             || value.material_previews_enabled && !value.material_previews_supported
@@ -966,6 +983,8 @@ impl protocol::node_management_server::NodeManagement for Service {
             entry.actions_enabled = value.actions_supported && value.actions_enabled;
             entry.material_actions_enabled =
                 value.material_actions_supported && value.material_actions_enabled;
+            entry.runtime_actions_enabled =
+                value.runtime_actions_supported && value.runtime_actions_enabled;
             entry.previews_supported = value.previews_supported;
             entry.previews_enabled = value.previews_supported && value.previews_enabled;
         }
@@ -1043,7 +1062,34 @@ impl protocol::node_management_server::NodeManagement for Service {
         #[cfg(not(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql")))]
         let (material_action, material_release) = (None, None);
         #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+        let (runtime_action, runtime_inspection) = if action.is_none()
+            && release.is_none()
+            && material_action.is_none()
+            && material_release.is_none()
+        {
+            manager
+                .runtime_action_deliveries
+                .lock()
+                .get(&node_id)
+                .filter(|offer| {
+                    store
+                        .runtime_authority(&plan, &node_id, &boot, &value.session, offer.phase())
+                        .is_ok()
+                        && offer
+                            .authorize(&manager, &node_id, &boot, &value.session, None)
+                            .is_ok()
+                })
+                .map(|offer| offer.wire())
+                .unwrap_or_default()
+        } else {
+            (None, None)
+        };
+        #[cfg(not(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql")))]
+        let (runtime_action, runtime_inspection) = (None, None);
+        #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
         let preview = if action.is_none()
+            && runtime_action.is_none()
+            && runtime_inspection.is_none()
             && release.is_none()
             && material_action.is_none()
             && material_release.is_none()
@@ -1074,6 +1120,8 @@ impl protocol::node_management_server::NodeManagement for Service {
         let preview = None;
         #[cfg(feature = "node-actions")]
         let material_conditions = if action.is_none()
+            && runtime_action.is_none()
+            && runtime_inspection.is_none()
             && release.is_none()
             && preview.is_none()
             && material_action.is_none()
@@ -1105,6 +1153,8 @@ impl protocol::node_management_server::NodeManagement for Service {
         let material_conditions = None;
         #[cfg(all(feature = "node-actions", feature = "admin-operations-pgsql"))]
         let material_preview = if action.is_none()
+            && runtime_action.is_none()
+            && runtime_inspection.is_none()
             && release.is_none()
             && material_action.is_none()
             && material_release.is_none()
@@ -1155,7 +1205,121 @@ impl protocol::node_management_server::NodeManagement for Service {
             material_preview,
             material_action,
             material_release,
+            runtime_action,
+            runtime_inspection,
+            console_supported: cfg!(any(
+                feature = "config-providers",
+                feature = "telemetry-otlp"
+            )) && plan
+                .receiver
+                .as_ref()
+                .is_some_and(|receiver| receiver.sources || receiver.diagnostics),
         }))
+    }
+
+    /// 业务作用：协商来源与诊断独立能力，仅在当前认证会话空闲时交付一份固定用途。
+    ///
+    /// 参数说明：
+    /// - `request`：实际mTLS身份与同代能力声明。
+    ///
+    /// 返回：原命令或明确无工作；无对应业务制品能力时不开放替代路径。
+    async fn console_poll(
+        &self,
+        request: Request<protocol::ConsolePollRequest>,
+    ) -> Result<Response<protocol::ConsolePollResponse>, Status> {
+        #[cfg(any(feature = "config-providers", feature = "telemetry-otlp"))]
+        {
+            self.poll_console(request)
+        }
+        #[cfg(not(any(feature = "config-providers", feature = "telemetry-otlp")))]
+        {
+            let _ = request;
+            Err(Status::unimplemented("console capability unavailable"))
+        }
+    }
+
+    /// 业务作用：仅向当前原目标传递候选的一片原文，候选读取不执行配置发布。
+    ///
+    /// 参数说明：
+    /// - `request`：同一原请求与精确偏移。
+    ///
+    /// 返回：有限原文或固定拒绝；不支持的制品保持明确不可用。
+    async fn console_data(
+        &self,
+        request: Request<protocol::ConsoleDataRequest>,
+    ) -> Result<Response<protocol::ConsoleDataResponse>, Status> {
+        #[cfg(any(feature = "config-providers", feature = "telemetry-otlp"))]
+        {
+            self.read_console_data(request)
+        }
+        #[cfg(not(any(feature = "config-providers", feature = "telemetry-otlp")))]
+        {
+            let _ = request;
+            Err(Status::unimplemented("console capability unavailable"))
+        }
+    }
+
+    /// 业务作用：仅完整结果交接后确认原传输，不把ACK丢失解释为再次执行诊断的许可。
+    ///
+    /// 参数说明：
+    /// - `request`：mTLS原会话绑定的连续结果片段。
+    ///
+    /// 返回：准确连续偏移及完整状态；无业务能力或任何权威失配均拒绝。
+    async fn console_result(
+        &self,
+        request: Request<protocol::ConsoleResultRequest>,
+    ) -> Result<Response<protocol::ConsoleResultResponse>, Status> {
+        #[cfg(any(feature = "config-providers", feature = "telemetry-otlp"))]
+        {
+            self.receive_console_result(request)
+        }
+        #[cfg(not(any(feature = "config-providers", feature = "telemetry-otlp")))]
+        {
+            let _ = request;
+            Err(Status::unimplemented("console capability unavailable"))
+        }
+    }
+
+    /// 业务作用：仅交接独立只读检查结果，不产生执行收据或共享写入确认。
+    ///
+    /// 参数说明：
+    /// - `request`：mTLS绑定的原检查与当前会话。
+    ///
+    /// 返回：严格原条件交接成功后ACK；缺少独立能力时拒绝。
+    async fn runtime_inspection_result(
+        &self,
+        request: Request<protocol::RuntimeInspectionResultRequest>,
+    ) -> Result<Response<protocol::RuntimeInspectionResultResponse>, Status> {
+        #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+        {
+            self.receive_runtime_inspection_result(request).await
+        }
+        #[cfg(not(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql")))]
+        {
+            let _ = request;
+            Err(Status::unimplemented("runtime inspection unavailable"))
+        }
+    }
+
+    /// 业务作用：仅将独立运行态完整报告交给共享结果 owner，不借配置或材料能力确认效果。
+    ///
+    /// 参数说明：
+    /// - `request`：mTLS 绑定的原投递、会话和完整报告。
+    ///
+    /// 返回：共享提交与当前权限均成立后才 ACK；未编入共享执行能力时明确拒绝。
+    async fn runtime_action_result(
+        &self,
+        request: Request<protocol::RuntimeActionResultRequest>,
+    ) -> Result<Response<protocol::RuntimeActionResultResponse>, Status> {
+        #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+        {
+            self.receive_runtime_action_result(request).await
+        }
+        #[cfg(not(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql")))]
+        {
+            let _ = request;
+            Err(Status::unimplemented("runtime execution unavailable"))
+        }
     }
 
     /// 业务作用：仅向独立材料准备命令交付原秘密分片，旧配置动作通道不能读取该正文。

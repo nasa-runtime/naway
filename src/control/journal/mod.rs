@@ -8,6 +8,8 @@ mod local;
 #[cfg(feature = "node-actions")]
 mod material;
 mod observation;
+#[cfg(feature = "node-actions")]
+mod runtime;
 mod storage;
 
 #[cfg(feature = "node-actions")]
@@ -16,6 +18,8 @@ pub(crate) use local::{Input as LocalInput, Receipt as LocalReceipt};
 #[cfg(feature = "node-actions")]
 pub(crate) use material::{MaterialEffect, Stage as MaterialStage};
 pub(crate) use observation::Observation;
+#[cfg(feature = "node-actions")]
+pub(crate) use runtime::{RuntimeAdmission, RuntimePreparation};
 
 use anyhow::{ensure, Context, Result};
 use filesystem::{Root, IDENTITY, INITIALIZING};
@@ -228,7 +232,8 @@ impl Journal {
                     || plan.previews_enabled
                     || plan.material_previews_enabled
                     || plan.material_installations_enabled
-                    || plan.material_actions_enabled)
+                    || plan.material_actions_enabled
+                    || plan.runtime_actions_enabled)
                 || storage.is_some(),
             "node actions, previews and material observations require initialized journal storage"
         );

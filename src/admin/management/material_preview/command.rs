@@ -1,7 +1,7 @@
 //! 候选预检独立绑定原提案和材料，条件查询签名不能授权秘密下载。
 
 use crate::admin::management::material::command as conditions;
-use anyhow::{Result, ensure};
+use anyhow::{ensure, Result};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 

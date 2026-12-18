@@ -10,9 +10,7 @@ pub(crate) static DESCRIPTOR: MetricDescriptor = MetricDescriptor {
     label_names: &["mode", "outcome"],
     histogram_bounds: &[],
 };
-static COUNTERS: [AtomicU64; 8] = [const {
-    AtomicU64::new(0)
-}; 8];
+static COUNTERS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 pub(crate) struct Operation {
     base: usize,
     finished: bool,

@@ -575,10 +575,10 @@ pub struct NacosDiscoveryCfg {
     /// Nacos 鉴权密码。
     #[serde(default)]
     pub password: String,
-    /// subscribe_channel 的 discover 轮询兜底间隔。
+    /// 实际远端实例查询的间隔；订阅事件只提前唤醒查询，不独立刷新实例年龄。
     #[serde(default = "default_nacos_poll_interval_ms")]
     pub poll_interval_ms: u64,
-    /// watch 中断后 last-known-good 可被视为 fresh 的时间;超出后 readyz 对 critical 服务降级。
+    /// 最后实际查询成功后last-known-good可被视为fresh的时间；超出后critical服务降级。
     #[serde(default = "default_nacos_stale_ttl_ms")]
     pub stale_ttl_ms: u64,
     /// watch/connect 失败后的重连退避。

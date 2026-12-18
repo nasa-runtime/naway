@@ -1,5 +1,6 @@
 import { request } from "../core/http.js";
 import { element } from "../core/dom.js";
+import { mount as mountClusterRuntime } from "./runtime_cluster_actions.js";
 
 const kinds = {
   blacklist: ["IP封禁与解封", "acl", "emergency-kill"],
@@ -67,7 +68,7 @@ function text(value, maximum) {
  * - session：已认证主体的原生独立动作位。
  * 返回：撤销显示权威、清空用户输入和释放监听器的退出函数，不保存历史或浏览器存储。
  */
-export function mount(root, session) {
+function mountLocal(root, session) {
   /**
    * 业务作用：把页面动作与登录时的实际资源动作位相交，不能通过角色名扩大权限。
    * 参数说明：
@@ -787,6 +788,55 @@ export function mount(root, session) {
     alive = false;
     clear("");
     document.removeEventListener("visibilitychange", visibility);
+    root.replaceChildren();
+  };
+}
+
+/**
+ * 业务作用：让操作者明确选择接入进程或持久集群范围，切换时撤销前一页面的输入和显示权威。
+ * 参数说明：
+ * - root：当前管理页面容器。
+ * - session：当前已认证资源动作与工作区目录。
+ * 返回：销毁当前子页面和范围控件的退出函数，不跨范围沿用复核正文。
+ */
+export function mount(root, session) {
+  const label = element("label", "治理范围");
+  const scope = element("select");
+  scope.setAttribute("aria-label", "治理范围");
+  const local = element("option", "接入进程");
+  local.value = "local";
+  const cluster = element("option", "集群及工作区");
+  cluster.value = "cluster";
+  const canRead = Object.values(kinds).some((kind) =>
+    session.permissions?.[kind[1]]?.includes("read"),
+  );
+  cluster.disabled = !(
+    (session.permissions?.cluster?.includes("read") && canRead) ||
+    (session.permissions?.cache?.includes("read") && session.workspaces?.length)
+  );
+  scope.append(local, cluster);
+  scope.value = "local";
+  label.append(scope);
+  const content = element("div");
+  root.replaceChildren(label, content);
+  let dispose = mountLocal(content, session);
+  scope.addEventListener("change", () => {
+    if (
+      scope.value !== "local" &&
+      (scope.value !== "cluster" || cluster.disabled)
+    ) {
+      scope.value = "local";
+      return;
+    }
+    dispose();
+    content.replaceChildren();
+    dispose =
+      scope.value === "cluster"
+        ? mountClusterRuntime(content, session)
+        : mountLocal(content, session);
+  });
+  return () => {
+    dispose();
     root.replaceChildren();
   };
 }

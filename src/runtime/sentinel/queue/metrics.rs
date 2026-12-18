@@ -18,9 +18,7 @@ const OUTCOMES: [&str; 11] = [
     "queued",
     "state_fail_open",
 ];
-static EVENTS: [AtomicU64; 11] = [const {
-    AtomicU64::new(0)
-}; 11];
+static EVENTS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 static WAITING: AtomicU64 = AtomicU64::new(0);
 static WAIT_COUNT: AtomicU64 = AtomicU64::new(0);
 static WAIT_MICROS: AtomicU64 = AtomicU64::new(0);

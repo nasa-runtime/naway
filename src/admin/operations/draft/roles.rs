@@ -1,6 +1,6 @@
 //! 门户成员角色动作只选择固定映射，原始身份键不解释为路径或外部引用。
 
-use super::{Domain, Error, objects::Object};
+use super::{objects::Object, Domain, Error};
 use crate::portal::management::Role;
 use serde::Deserialize;
 use serde_json::{Map, Value};

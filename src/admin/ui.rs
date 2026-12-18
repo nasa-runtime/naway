@@ -94,6 +94,14 @@ pub(super) fn asset(path: &str, state: &AdminState) -> Option<Response<BoxBody>>
             "application/javascript; charset=utf-8",
             include_bytes!("assets/views/providers.js"),
         ),
+        "/ui/views/node_console.js" => (
+            "application/javascript; charset=utf-8",
+            include_bytes!("assets/views/node_console.js"),
+        ),
+        "/ui/views/node_console_model.js" => (
+            "application/javascript; charset=utf-8",
+            include_bytes!("assets/views/node_console_model.js"),
+        ),
         "/ui/views/diagnostics.js" => (
             "application/javascript; charset=utf-8",
             include_bytes!("assets/views/diagnostics.js"),
@@ -101,6 +109,10 @@ pub(super) fn asset(path: &str, state: &AdminState) -> Option<Response<BoxBody>>
         "/ui/views/runtime_actions.js" => (
             "application/javascript; charset=utf-8",
             include_bytes!("assets/views/runtime_actions.js"),
+        ),
+        "/ui/views/runtime_cluster_actions.js" => (
+            "text/javascript; charset=utf-8",
+            include_bytes!("assets/views/runtime_cluster_actions.js"),
         ),
         "/ui/views/diagnostics/model.js" => (
             "application/javascript; charset=utf-8",

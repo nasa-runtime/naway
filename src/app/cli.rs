@@ -44,6 +44,30 @@ pub(super) struct Args {
     /// 只读复验工作流结构与在途定义后退出，不创建后台任务。
     #[arg(long, group = "operations_maintenance", conflicts_with = "signal")]
     pub(super) admin_operations_workflow_status: bool,
+    /// 只读查看固定共享事实集合或缓存路由的永久域，不开放服务监听。
+    #[arg(long, group = "domain_maintenance", conflicts_with_all = ["signal", "operations_maintenance", "node_journal"], requires_all = ["runtime_domain_target", "runtime_domain_cluster"])]
+    pub(super) runtime_domain_status: bool,
+    /// 按原状态SHA-256令牌离线绑定缺失永久域后退出，已有域不能重置。
+    #[arg(long, group = "domain_maintenance", conflicts_with_all = ["signal", "operations_maintenance", "node_journal"], requires_all = ["runtime_domain_target", "runtime_domain_cluster", "runtime_domain_offline"], value_name = "SHA256")]
+    pub(super) runtime_domain_init_expected: Option<String>,
+    /// 固定配置目标，不接受后端地址、Redis键或Nacos文档定位。
+    #[arg(long, requires = "domain_maintenance", value_parser = ["blacklist", "interfaces", "cache"])]
+    pub(super) runtime_domain_target: Option<String>,
+    /// 永久域唯一绑定的发行集群。
+    #[arg(long, requires = "domain_maintenance")]
+    pub(super) runtime_domain_cluster: Option<String>,
+    /// 缓存目标的固定入口；仅用于cache目标。
+    #[arg(long, requires_all = ["domain_maintenance", "runtime_domain_route"])]
+    pub(super) runtime_domain_proxy: Option<String>,
+    /// 缓存目标的固定路由；仅用于cache目标。
+    #[arg(long, requires_all = ["domain_maintenance", "runtime_domain_proxy"])]
+    pub(super) runtime_domain_route: Option<String>,
+    /// 确认已停止该共享目标的全部业务写者和初始化者。
+    #[arg(long, requires = "runtime_domain_init_expected")]
+    pub(super) runtime_domain_offline: bool,
+    /// 确认Nacos全部读写者均支持控制字段且配置require_existing=true。
+    #[arg(long, requires = "runtime_domain_init_expected")]
+    pub(super) runtime_domain_nacos_upgraded: bool,
     /// 固定节点journal目录；启用时先验证存储owner，再自动补齐配置或开放资源。
     #[arg(long, value_name = "DIR", conflicts_with_all = ["signal", "operations_maintenance"])]
     pub(super) node_journal: Option<PathBuf>,
@@ -171,7 +195,8 @@ pub(super) fn config_path(args: &Args) -> PathBuf {
 fn directory_config(directory: PathBuf) -> PathBuf {
     let entry = directory.join(DEFAULT_CONFIG_FILE);
     let legacy = directory.join("naway.yml");
-    if entry.exists() || !legacy.exists() || gateway::config::bootstrap::needs_named_entry(&legacy) {
+    if entry.exists() || !legacy.exists() || gateway::config::bootstrap::needs_named_entry(&legacy)
+    {
         entry
     } else {
         legacy
@@ -211,9 +236,7 @@ pub(super) fn send_signal(sig: &str) -> Result<()> {
         .with_context(|| format!("pidfile {} is not UTF-8", pf.display()))?;
     let pid = parse_reload_pid(raw_pid)?;
     // SAFETY: kill(2) 只发信号,不解引用指针。
-    let rc = unsafe {
-        libc::kill(pid, libc::SIGHUP)
-    };
+    let rc = unsafe { libc::kill(pid, libc::SIGHUP) };
     if rc != 0 {
         anyhow::bail!(
             "kill {pid} SIGHUP failed: {}",

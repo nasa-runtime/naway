@@ -122,9 +122,7 @@ impl Reader {
             request = request.header("x-nomad-token", authorization.clone());
         }
         let (mut registrations, headers): (Vec<Registration>, _) =
-            response(request, &mut {
-                maximum
-            }).await?;
+            response(request, &mut { maximum }).await?;
         let index = headers
             .get("x-nomad-index")
             .and_then(|value| value.to_str().ok())

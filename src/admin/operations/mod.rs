@@ -10,6 +10,8 @@ mod execution;
 mod model;
 mod reading;
 mod retention;
+#[cfg(all(feature = "admin-operations-workflow-pgsql", feature = "node-actions"))]
+mod runtime_actions;
 mod schema;
 mod store;
 #[cfg(feature = "admin-operations-workflow-pgsql")]
@@ -18,6 +20,8 @@ mod workflow;
 use super::AdminState;
 pub(super) use api::handle;
 pub(super) use certificates::handle as handle_certificates;
+#[cfg(all(feature = "admin-operations-workflow-pgsql", feature = "node-actions"))]
+pub(super) use runtime_actions::handle as handle_cluster_runtime;
 use std::sync::Arc;
 pub use store::Store;
 

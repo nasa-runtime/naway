@@ -6,6 +6,7 @@ pub(super) mod nomad;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::runtime::ReadStage;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -334,35 +335,32 @@ pub(super) async fn response<T: for<'de> Deserialize<'de>>(
     let mut response = request
         .send()
         .await
-        .map_err(|_| anyhow::anyhow!("workload API unavailable"))?;
+        .map_err(|_| anyhow::Error::msg(ReadStage("workload_transport")))?;
     ensure!(
         response.status() == http::StatusCode::OK
             && response
                 .headers()
                 .get(http::header::CONTENT_ENCODING)
                 .is_none_or(|value| value == "identity"),
-        "workload API response rejected"
+        ReadStage("workload_response")
     );
     ensure!(
         response
             .content_length()
             .is_none_or(|length| length <= *remaining as u64),
-        "workload API byte budget reached"
+        ReadStage("workload_size")
     );
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|_| anyhow::anyhow!("workload API interrupted"))?
+        .map_err(|_| anyhow::Error::msg(ReadStage("workload_body")))?
     {
-        ensure!(
-            chunk.len() <= *remaining,
-            "workload API byte budget reached"
-        );
+        ensure!(chunk.len() <= *remaining, ReadStage("workload_size"));
         *remaining -= chunk.len();
         bytes.extend_from_slice(&chunk);
     }
     let value = serde_json::from_slice(&bytes)
-        .map_err(|_| anyhow::anyhow!("workload API document rejected"))?;
+        .map_err(|_| anyhow::Error::msg(ReadStage("workload_decode")))?;
     Ok((value, response.headers().clone()))
 }

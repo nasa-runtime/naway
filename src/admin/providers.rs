@@ -18,16 +18,34 @@ static OPERATIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8)
 ///
 /// 返回：有界私有读模型；未授权来源隐藏存在性，候选只构建不发布也不连接远端来源。
 pub(super) async fn handle(req: AdminRequest, state: Arc<AdminState>) -> Response<BoxBody> {
+    serve(req, state, caller::Caller::Http).await
+}
+
+/// 业务作用：HTTP与验真节点请求共用原生来源构建器，签名范围额外限制目标节点的当前归属。
+///
+/// 参数说明：
+/// - `req`：原生HTTP输入或固定类型用途生成的内部请求。
+/// - `state`：目标节点的来源、权限与实际构建状态。
+/// - `caller`：独立认证来源，内部声明不得携带发行端权限或任意路径。
+///
+/// 返回：与本机来源接口相同的有界原文与语义；内部调用也必须通过当前节点原生授权和最终复验。
+pub(in crate::admin) async fn serve(
+    req: AdminRequest,
+    state: Arc<AdminState>,
+    caller: caller::Caller,
+) -> Response<BoxBody> {
     let (parts, body) = req.into_parts();
-    let identity = match authenticate_admin_request(&parts, &state) {
+    let identity = match caller.resolve(&parts, &state) {
         Ok(identity) => identity,
         Err(response) => return *response,
     };
-    if let Some(response) = reject_untrusted_admin_browser_origin(&parts, &state) {
-        return response;
-    }
-    if !state.mode.full_control_plane() {
-        return plain(StatusCode::NOT_FOUND, "not found\n");
+    if caller.is_http() {
+        if let Some(response) = reject_untrusted_admin_browser_origin(&parts, &state) {
+            return response;
+        }
+        if !state.mode.full_control_plane() {
+            return plain(StatusCode::NOT_FOUND, "not found\n");
+        }
     }
     let active = state.snap.load_full();
     let Some(providers) = active.providers.clone() else {
@@ -48,8 +66,18 @@ pub(super) async fn handle(req: AdminRequest, state: Arc<AdminState>) -> Respons
         }
         let sources: Vec<_> = providers
             .owners()
-            .filter(|(_, owner)| allowed(&active, &identity, owner, false))
-            .filter_map(|(id, _)| summary(&active, &identity, &providers, id))
+            .filter(|(_, owner)| {
+                allowed(&active, &identity, owner, false)
+                    && caller.source_allowed(&active, &identity, owner, false)
+            })
+            .filter_map(|(id, owner)| {
+                let mut value = summary(&active, &identity, &providers, id)?;
+                value["can_validate"] = serde_json::json!(
+                    allowed(&active, &identity, owner, true)
+                        && caller.source_allowed(&active, &identity, owner, true)
+                );
+                Some(value)
+            })
             .collect();
         if state.snap.load().version != active.version {
             return plain(StatusCode::CONFLICT, "source authority changed\n");
@@ -57,7 +85,7 @@ pub(super) async fn handle(req: AdminRequest, state: Arc<AdminState>) -> Respons
         let mut value = serde_json::json!({
             "sources":sources
         });
-        if identity.allows(AdminResource::Config, AdminAction::Read) {
+        if identity.allows(AdminResource::Config, AdminAction::Read) && caller.allows_federation() {
             value["federation_digest"] = serde_json::json!(providers.federation_digest());
         }
         return response(json(StatusCode::OK, value), None, Arc::new((global, None)));
@@ -92,7 +120,9 @@ pub(super) async fn handle(req: AdminRequest, state: Arc<AdminState>) -> Respons
         return plain(StatusCode::NOT_FOUND, "not found\n");
     };
     // 不因名称命中就暴露来源；工作区写者只能验证本域候选，不能取得平台配置编辑权。
-    if !allowed(&active, &identity, owner, candidate) {
+    if !allowed(&active, &identity, owner, candidate)
+        || !caller.source_allowed(&active, &identity, owner, candidate)
+    {
         return plain(StatusCode::NOT_FOUND, "not found\n");
     }
     let local = if owner.workspace == PLATFORM {
@@ -181,10 +211,14 @@ pub(super) async fn handle(req: AdminRequest, state: Arc<AdminState>) -> Respons
     } else {
         drop(body);
         match endpoint {
-            "status" => json(
-                StatusCode::OK,
-                summary(&active, &identity, &providers, id).expect("known source"),
-            ),
+            "status" => json(StatusCode::OK, {
+                let mut value = summary(&active, &identity, &providers, id).expect("known source");
+                value["can_validate"] = serde_json::json!(
+                    allowed(&active, &identity, owner, true)
+                        && caller.source_allowed(&active, &identity, owner, true)
+                );
+                value
+            }),
             "explain" => json(
                 StatusCode::OK,
                 providers.explain(id, offset, limit).expect("known source"),
@@ -200,7 +234,7 @@ pub(super) async fn handle(req: AdminRequest, state: Arc<AdminState>) -> Respons
         }
     };
     let current = state.snap.load_full();
-    let identity = match authenticate_admin_request(&parts, &state) {
+    let identity = match caller.resolve(&parts, &state) {
         Ok(identity) => identity,
         Err(_) => return response(plain(StatusCode::NOT_FOUND, "not found\n"), None, leases),
     };
@@ -209,6 +243,7 @@ pub(super) async fn handle(req: AdminRequest, state: Arc<AdminState>) -> Respons
             source == id
                 && current_owner == owner
                 && allowed(&current, &identity, current_owner, candidate)
+                && caller.source_allowed(&current, &identity, current_owner, candidate)
         })
     });
     // 审计或完整构建可能跨过撤权；交付前复验 owner、成员关系及来源语义，旧候选不能泄露撤权前声明。

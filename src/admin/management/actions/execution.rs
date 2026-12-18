@@ -55,9 +55,7 @@ pub(super) async fn finish(
         // 文件落位不等于资源已发布；只有现有 reload worker 能准备监听并发布唯一活动快照。
         // SAFETY: 只向本进程发送 SIGHUP，不解引用指针，信号处理器沿用已有有界事件通道。
         ensure!(
-            unsafe {
-                libc::kill(std::process::id() as i32, libc::SIGHUP)
-            } == 0,
+            unsafe { libc::kill(std::process::id() as i32, libc::SIGHUP) } == 0,
             "node reload signal unavailable"
         );
     }

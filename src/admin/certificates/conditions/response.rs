@@ -2,7 +2,7 @@
 
 use super::Observed;
 use crate::{
-    admin::{self, BoxBody, management::material::Reason},
+    admin::{self, management::material::Reason, BoxBody},
     tls::{keypair::conditions::Batch, targets::Target},
 };
 use http::{Response, StatusCode};

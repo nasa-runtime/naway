@@ -1169,9 +1169,7 @@ impl EdgeRelay {
         self.active.store(false, Ordering::Release);
         self.pending_listener.lock().take();
         self.pending_interest_rx.lock().take();
-        let accept_task = {
-            self.accept_task.lock().take()
-        };
+        let accept_task = { self.accept_task.lock().take() };
         if let Some(task) = accept_task {
             task.abort();
             let _ = task.await;
@@ -1188,9 +1186,7 @@ impl EdgeRelay {
         for task in tasks {
             let _ = task.await;
         }
-        let membership_task = {
-            self.membership_task.lock().take()
-        };
+        let membership_task = { self.membership_task.lock().take() };
         if let Some(task) = membership_task {
             task.abort();
             let _ = task.await;
@@ -1395,9 +1391,7 @@ impl EdgeRelay {
             let relay = self.clone();
             tasks.insert(
                 addr,
-                tokio::spawn(async move {
-                    dial_loop(relay, addr).await
-                }),
+                tokio::spawn(async move { dial_loop(relay, addr).await }),
             );
         }
         self.peer_count.store(desired.len(), Ordering::Release);
@@ -1672,9 +1666,7 @@ impl EdgeRelay {
     /// 返回：无返回值；后台释放只删除匹配 token，迟到消息不能伤及新会话。
     pub(crate) fn session_closed(self: &Arc<Self>, tenant: Arc<str>, user: Arc<str>, token: u64) {
         let relay = self.clone();
-        tokio::spawn(async move {
-            relay.release_single_session(tenant, user, token).await
-        });
+        tokio::spawn(async move { relay.release_single_session(tenant, user, token).await });
     }
 
     /// 业务作用：把 single-session release 送到确定 owner，并由 owner 幂等释放本地及全 mesh fence。
@@ -3071,9 +3063,7 @@ where
 {
     let service = hyper::service::service_fn(move |request| {
         let relay = relay.clone();
-        async move {
-            serve_relay_request(relay, request).await
-        }
+        async move { serve_relay_request(relay, request).await }
     });
     let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
         .serve_connection(TokioIo::new(stream), service)

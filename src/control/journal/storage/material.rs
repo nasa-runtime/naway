@@ -39,6 +39,8 @@ pub(in crate::control::journal) fn transition(
     current: &Snapshot,
     next: Record,
 ) -> Result<Snapshot> {
+    // 运行态责任没有材料补偿方向，即使材料水位更高也不能把原未知效果替换掉。
+    current.require_no_runtime()?;
     next.validate(identity, current.admission_epoch(), Some(&next.fence))?;
     ensure!(
         matches!(next.schema, 2 | 3) && current.local().is_none() && current.action().is_none(),

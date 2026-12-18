@@ -391,7 +391,13 @@ pub fn spawn_with_sighup(
     }
     // 使用已验证的启动快照决定是否授予订阅权，不能重新读文件把已关闭的中心悄然打开。
     if nacos_config.enabled {
-        spawn_nacos_config_watch(cfg_path.clone(), nacos_config, tx.clone(), history.clone());
+        spawn_nacos_config_watch(
+            cfg_path.clone(),
+            nacos_config,
+            tx.clone(),
+            history.clone(),
+            runtime.dynamic_upstreams.clone(),
+        );
     }
     tokio::spawn(reload_worker(
         ReloadWorkerState {
@@ -2118,6 +2124,7 @@ fn spawn_sighup(mut hup: tokio::signal::unix::Signal, tx: mpsc::Sender<ReloadEve
 /// - `cfg`：初始快照已验证且取得总开关授权的 Nacos 配置，线程不重新读取开关。
 /// - `tx`：通知 reload
 /// - `history`：提供文件事务。
+/// - `dynamic`：提供独立配置中心读取观测，不改变实例目录。
 ///
 /// 返回：启动观察线程；线程或 runtime 创建失败只记录错误，不开放未经验证的配置。
 fn spawn_nacos_config_watch(
@@ -2125,6 +2132,7 @@ fn spawn_nacos_config_watch(
     cfg: NacosConfigSourceCfg,
     tx: mpsc::Sender<ReloadEvent>,
     history: ConfigHistory,
+    dynamic: Arc<DynamicUpstreamStore>,
 ) {
     // Nacos SDK 配置 watch 组合出的 future 在真实 feature 下不保证满足 `tokio::spawn` 的 Send 约束。
     // 它是低频控制面任务,放进独立 current-thread runtime 可隔离该约束,也不占用数据面 worker。
@@ -2146,6 +2154,7 @@ fn spawn_nacos_config_watch(
                 cfg,
                 tx,
                 history,
+                dynamic,
             ));
         });
     if let Err(e) = spawn_result {
@@ -2160,6 +2169,7 @@ fn spawn_nacos_config_watch(
 /// - `cfg`：初始快照冻结的订阅身份和文档目录。
 /// - `tx`：提交通知
 /// - `history`：提供进程统一文件事务。
+/// - `dynamic`：保留同一bootstrap的实际读取结果。
 ///
 /// 返回：来源未启用或配置非法时结束，否则持续观察。
 async fn run_nacos_config_watch_loop(
@@ -2167,6 +2177,7 @@ async fn run_nacos_config_watch_loop(
     cfg: NacosConfigSourceCfg,
     tx: mpsc::Sender<ReloadEvent>,
     history: ConfigHistory,
+    dynamic: Arc<DynamicUpstreamStore>,
 ) {
     if !cfg.enabled {
         return;
@@ -2177,7 +2188,8 @@ async fn run_nacos_config_watch_loop(
     }
     let backoff = Duration::from_millis(cfg.reconnect_backoff_ms.max(100));
     loop {
-        if let Err(e) = run_nacos_config_watch_once(&bootstrap_cfg_path, &cfg, &tx, &history).await
+        if let Err(e) =
+            run_nacos_config_watch_once(&bootstrap_cfg_path, &cfg, &tx, &history, &dynamic).await
         {
             tracing::warn!(error = %e, "Nacos config watch failed; reconnecting");
         }
@@ -2192,6 +2204,7 @@ async fn run_nacos_config_watch_loop(
 /// - `cfg`：是固定来源
 /// - `tx`：通知 reload owner
 /// - `history`：串行化物化与发布。
+/// - `dynamic`：接收实际连接和完整读取观测，物化与发布仍独立裁决。
 ///
 /// 返回：连接、完整读取、物化或通知失败时退出并由外层退避重连，失败不发布混合文档。
 async fn run_nacos_config_watch_once(
@@ -2199,17 +2212,35 @@ async fn run_nacos_config_watch_once(
     cfg: &NacosConfigSourceCfg,
     tx: &mpsc::Sender<ReloadEvent>,
     history: &ConfigHistory,
+    dynamic: &DynamicUpstreamStore,
 ) -> Result<()> {
     let props = nacos_config_props(cfg);
-    let client = nasa::config::nacos::NacosConfigClient::connect(&props).await?;
+    let client = nasa::config::nacos::NacosConfigClient::connect(&props).await;
+    if client.is_err() {
+        dynamic.configuration_observations.record(cfg, false);
+    }
+    let client = client?;
     let refs = nacos_config_refs(cfg);
-    let (_guard, mut rx) = client.watch_many_channel(refs.clone()).await?;
+    let watched = client.watch_many_channel(refs.clone()).await;
+    if watched.is_err() {
+        dynamic.configuration_observations.record(cfg, false);
+    }
+    let (_guard, mut rx) = watched?;
     // 订阅缓存可保留已删除文档，不能成为撤回候选的事实源。专用读取连接不注册 listener，
     // 每次 fetch 都复核服务端完整集合；通知只是加速信号，不授予发布权。
-    let reader = nasa::config::nacos::NacosConfigClient::connect(&props).await?;
-    let mut current = tokio::time::timeout(Duration::from_secs(10), reader.fetch_many(&refs))
+    let reader = nasa::config::nacos::NacosConfigClient::connect(&props).await;
+    if reader.is_err() {
+        dynamic.configuration_observations.record(cfg, false);
+    }
+    let reader = reader?;
+    let fetched = tokio::time::timeout(Duration::from_secs(10), reader.fetch_many(&refs))
         .await
-        .context("Nacos configuration read deadline exceeded")??;
+        .context("Nacos configuration read deadline exceeded")
+        .and_then(|value| value);
+    dynamic
+        .configuration_observations
+        .record(cfg, fetched.is_ok());
+    let mut current = fetched?;
     let cfg_path = history.with_exclusive_local_files(|| {
         materialize_nacos_config_bundle(bootstrap_cfg_path, cfg, &current)
     })?;
@@ -2228,9 +2259,15 @@ async fn run_nacos_config_watch_once(
             }
             _ = reconcile.tick() => {}
         }
-        let next = tokio::time::timeout(Duration::from_secs(10), reader.fetch_many(&refs))
+        let fetched = tokio::time::timeout(Duration::from_secs(10), reader.fetch_many(&refs))
             .await
-            .context("Nacos configuration read deadline exceeded")??;
+            .context("Nacos configuration read deadline exceeded")
+            .and_then(|value| value);
+        // 配置内容未变仍是真正远端确认；物化或发布失败不能倒改这次读取结果。
+        dynamic
+            .configuration_observations
+            .record(cfg, fetched.is_ok());
+        let next = fetched?;
         if next == current {
             continue;
         }

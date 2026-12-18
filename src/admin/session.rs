@@ -91,6 +91,28 @@ pub(super) fn read(state: &AdminState, identity: &AdminIdentity) -> Response<Box
         state.mode.full_control_plane() && crate::observability::telemetry::tap::enabled(&snapshot);
     #[cfg(not(feature = "telemetry-otlp"))]
     let diagnostics_enabled = false;
+    #[cfg(all(feature = "admin-grpc", feature = "config-providers"))]
+    let cluster_sources = state.mode.full_control_plane()
+        && state
+            .management
+            .console_issuance(
+                &snapshot,
+                super::management::console::model::Family::Sources,
+            )
+            .is_some();
+    #[cfg(not(all(feature = "admin-grpc", feature = "config-providers")))]
+    let cluster_sources = false;
+    #[cfg(all(feature = "admin-grpc", feature = "telemetry-otlp"))]
+    let cluster_diagnostics = state.mode.full_control_plane()
+        && state
+            .management
+            .console_issuance(
+                &snapshot,
+                super::management::console::model::Family::Diagnostics,
+            )
+            .is_some();
+    #[cfg(not(all(feature = "admin-grpc", feature = "telemetry-otlp")))]
+    let cluster_diagnostics = false;
     // 本机来源接口同时要求完整管理面和活动来源配置，编译能力本身不能开放导航。
     #[cfg(feature = "config-providers")]
     let providers_enabled = state.mode.full_control_plane() && snapshot.providers.is_some();
@@ -110,6 +132,10 @@ pub(super) fn read(state: &AdminState, identity: &AdminIdentity) -> Response<Box
             },
             "diagnostics": {
                 "enabled": diagnostics_enabled,
+            },
+            "node_console": {
+                "sources": cluster_sources,
+                "diagnostics": cluster_diagnostics,
             },
             "monitor": {
                 "enabled": snapshot.admin_monitor.enabled,

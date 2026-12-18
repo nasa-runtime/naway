@@ -66,6 +66,12 @@ pub(super) struct State {
     #[cfg(feature = "node-actions")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) material: Option<std::sync::Arc<super::super::material::Record>>,
+    #[cfg(feature = "node-actions")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) runtime_fence: Option<super::super::runtime::Fence>,
+    #[cfg(feature = "node-actions")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) runtime: Option<std::sync::Arc<super::super::runtime::Record>>,
 }
 
 impl State {
@@ -90,6 +96,10 @@ impl State {
             material_fence: None,
             #[cfg(feature = "node-actions")]
             material: None,
+            #[cfg(feature = "node-actions")]
+            runtime_fence: None,
+            #[cfg(feature = "node-actions")]
+            runtime: None,
         }
     }
 
@@ -115,6 +125,19 @@ impl State {
         }
         #[cfg(feature = "node-actions")]
         {
+            if let Some(fence) = &self.runtime_fence {
+                fence.validate()?;
+            }
+            if let Some(runtime) = &self.runtime {
+                runtime.validate(identity, self.admission_epoch, self.runtime_fence.as_ref())?;
+                // 未决运行态责任不具备配置或材料补偿语义；同一head不能再授予另一动作写者。
+                ensure!(
+                    self.local_publication.is_none()
+                        && self.action.is_none()
+                        && self.material.is_none(),
+                    "node journal runtime and file owners overlap"
+                );
+            }
             if let Some(fence) = &self.material_fence {
                 fence.validate()?;
             }

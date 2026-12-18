@@ -6,6 +6,7 @@
 pub mod discovery;
 pub(crate) mod dynamic;
 pub use dynamic::DynamicUpstreamStore;
+pub(crate) mod centers;
 pub mod hash;
 pub mod health;
 pub mod load;
@@ -2926,9 +2927,7 @@ where
         }
         divisor.max(1)
     };
-    let share_of = |inst: &UpstreamInstance| -> u64 {
-        (raw_share(inst) / share_divisor).max(1)
-    };
+    let share_of = |inst: &UpstreamInstance| -> u64 { (raw_share(inst) / share_divisor).max(1) };
     match policy {
         LbPolicy::First => first().cloned(),
         LbPolicy::LeastConn => {

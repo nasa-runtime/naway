@@ -1,16 +1,16 @@
 //! 原材料预检只读取同一持久记录，开始与交付前精确核对状态和认证上下文。
 
-use super::{Context, current};
+use super::{current, Context};
 use crate::admin::{
     management::material_preview::Content,
     operations::{
-        certificates::{Error, authorization, crypto, model::Target},
+        certificates::{authorization, crypto, model::Target, Error},
         connection::Reading,
     },
 };
 use crate::control::ownership::config::Action;
 use sha2::{Digest, Sha256};
-use sqlx::{Row, postgres::PgRow};
+use sqlx::{postgres::PgRow, Row};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::OwnedSemaphorePermit;
 

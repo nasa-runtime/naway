@@ -1,9 +1,9 @@
 //! 材料条件查询读取与回报沿用当前 mTLS 会话，只接受原目标的同代完整事实。
 
-use super::{Service, Store, protocol};
+use super::{protocol, Service, Store};
 use crate::admin::management::{
-    FRESHNESS, Manager, Plan,
-    material::{Offer, Reason, command::Intent},
+    material::{command::Intent, Offer, Reason},
+    Manager, Plan, FRESHNESS,
 };
 use crate::config::GatewaySnapshot;
 use nasa::grpc::{PeerIdentity, Request, Response, Status};

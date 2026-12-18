@@ -13,7 +13,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub(crate) struct Plan {
+    #[cfg(any(feature = "config-providers", feature = "telemetry-otlp"))]
+    pub(in crate::admin) sources_enabled: bool,
+    #[cfg(any(feature = "config-providers", feature = "telemetry-otlp"))]
+    pub(in crate::admin) diagnostics_enabled: bool,
     pub(crate) actions_enabled: bool,
+    pub(crate) runtime_actions_enabled: bool,
     pub(crate) previews_enabled: bool,
     pub(crate) material_previews_enabled: bool,
     pub(crate) material_installations_enabled: bool,
@@ -27,9 +32,13 @@ pub(crate) struct Plan {
 
 pub(in crate::admin) struct Receiver {
     pub metrics: bool,
+    pub sources: bool,
+    pub diagnostics: bool,
     pub listen: SocketAddr,
     pub acceptor: GrpcTlsAcceptor,
     pub nodes: BTreeMap<String, String>,
+    #[cfg(feature = "admin-operations-workflow-pgsql")]
+    pub runtime_targets: BTreeSet<String>,
     pub expires_at: u64,
     pub(super) issuer: Option<issuer::Signer>,
 }
@@ -133,10 +142,31 @@ impl Plan {
                     "management receiver allows at most 127 remote nodes"
                 );
                 let mut nodes = BTreeMap::new();
+                #[cfg(feature = "admin-operations-workflow-pgsql")]
+                let mut runtime_targets = BTreeSet::new();
                 stamp(&mut authority, &[u8::from(receiver.metrics)]);
+                if receiver.sources || receiver.diagnostics {
+                    ensure!(
+                        !receiver.sources || cfg!(feature = "config-providers"),
+                        "management receiver sources require config-providers"
+                    );
+                    ensure!(
+                        !receiver.diagnostics || cfg!(feature = "telemetry-otlp"),
+                        "management receiver diagnostics require telemetry-otlp"
+                    );
+                    stamp(&mut authority, b"node_console_receiver");
+                    stamp(
+                        &mut authority,
+                        &[u8::from(receiver.sources), u8::from(receiver.diagnostics)],
+                    );
+                }
                 stamp(&mut authority, receiver.listen.as_bytes());
                 let mut certificates = BTreeSet::new();
                 for (id, member) in &receiver.nodes {
+                    ensure!(
+                        !member.runtime_target || cfg!(feature = "node-actions"),
+                        "management runtime_target requires node-actions"
+                    );
                     ensure!(
                         security::identifier(id) && id != &cfg.node_id,
                         "invalid or local management member id"
@@ -156,6 +186,12 @@ impl Plan {
                     nodes.insert(id.clone(), format!("sha256:{hash}"));
                     stamp(&mut authority, id.as_bytes());
                     stamp(&mut authority, hash.as_bytes());
+                    if member.runtime_target {
+                        // 固定目标变化必须撤销旧会话，缺席节点不能在新操作中被静默省略。
+                        #[cfg(feature = "admin-operations-workflow-pgsql")]
+                        runtime_targets.insert(id.clone());
+                        stamp(&mut authority, b"runtime_target");
+                    }
                 }
                 let certificate = security::pem(root, &receiver.tls.cert_file)?;
                 let key = security::pem(root, &receiver.tls.key_file)?;
@@ -165,18 +201,46 @@ impl Plan {
                 }
                 let identity = GrpcTlsIdentity::mutual(certificate, key, ca)?;
                 let issuer = issuer::Signer::build(&receiver.issuer, root, &mut authority)?;
+                ensure!(
+                    !(receiver.sources || receiver.diagnostics) || issuer.is_some(),
+                    "management console receiver requires issuer"
+                );
                 Ok::<_, anyhow::Error>(Receiver {
                     metrics: receiver.metrics,
+                    sources: receiver.sources,
+                    diagnostics: receiver.diagnostics,
                     listen,
                     expires_at: identity.certificate_expiry_timestamp()?,
                     acceptor: GrpcTlsAcceptor::prepare(&identity)?,
                     nodes,
+                    #[cfg(feature = "admin-operations-workflow-pgsql")]
+                    runtime_targets,
                     issuer,
                 })
             })
             .transpose()?;
         let mut targets = Vec::new();
         if let Some(reporter) = &cfg.reporter {
+            ensure!(
+                !reporter.sources || cfg!(feature = "config-providers"),
+                "management reporter sources require config-providers"
+            );
+            ensure!(
+                !reporter.diagnostics || cfg!(feature = "telemetry-otlp"),
+                "management reporter diagnostics require telemetry-otlp"
+            );
+            if reporter.sources || reporter.diagnostics {
+                // 领域同意属于接入权威；收回时原会话和尚未交付的正文同时失效。
+                stamp(&mut authority, b"node_console_reporter");
+                stamp(
+                    &mut authority,
+                    &[u8::from(reporter.sources), u8::from(reporter.diagnostics)],
+                );
+            }
+            ensure!(
+                !reporter.runtime_actions || cfg!(feature = "node-actions"),
+                "management reporter runtime_actions require node-actions"
+            );
             ensure!(
                 !reporter.actions || cfg!(feature = "node-actions"),
                 "management reporter actions require node-actions"
@@ -208,6 +272,9 @@ impl Plan {
             }
             if reporter.material_actions {
                 stamp(&mut authority, b"material_actions");
+            }
+            if reporter.runtime_actions {
+                stamp(&mut authority, b"runtime_actions");
             }
             stamp(&mut authority, &[u8::from(reporter.metrics)]);
             ensure!(
@@ -247,7 +314,10 @@ impl Plan {
                         || reporter.previews
                         || reporter.material_previews
                         || reporter.material_installations
-                        || reporter.material_actions)
+                        || reporter.material_actions
+                        || reporter.runtime_actions
+                        || reporter.sources
+                        || reporter.diagnostics)
                         || issuer.is_some(),
                     "management reporter actions and previews require trusted issuers"
                 );
@@ -278,6 +348,20 @@ impl Plan {
             }
         }
         Ok(Some(Arc::new(Self {
+            #[cfg(any(feature = "config-providers", feature = "telemetry-otlp"))]
+            sources_enabled: cfg
+                .reporter
+                .as_ref()
+                .is_some_and(|reporter| reporter.sources),
+            #[cfg(any(feature = "config-providers", feature = "telemetry-otlp"))]
+            diagnostics_enabled: cfg
+                .reporter
+                .as_ref()
+                .is_some_and(|reporter| reporter.diagnostics),
+            runtime_actions_enabled: cfg
+                .reporter
+                .as_ref()
+                .is_some_and(|reporter| reporter.runtime_actions),
             actions_enabled: cfg
                 .reporter
                 .as_ref()

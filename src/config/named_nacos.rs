@@ -29,7 +29,7 @@ const RECHECK: Duration = Duration::from_secs(2);
 /// 与现存配置的所有 MD5 都不匹配，用于将首次发布与覆盖已有配置分开。
 pub(crate) const MISSING_CAS: &str = "naway-create-only";
 const MAX_REVISION_BYTES: usize = 64 * 1024;
-const REVISION_VISIBILITY_TIMEOUT: Duration = Duration::from_secs(3);
+const REVISION_CLAIM_VISIBILITY_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug)]
 struct UnsettledRead(&'static str);
@@ -531,7 +531,7 @@ impl RevisionEdit {
             }
         };
         // 确认超时时，服务端仍可能已保存本次随机意图。只通过读回复验，禁止重发领取或借用其它意图写入。
-        let observed = tokio::time::timeout(REVISION_VISIBILITY_TIMEOUT, async {
+        let observed = tokio::time::timeout(REVISION_CLAIM_VISIBILITY_TIMEOUT, async {
             loop {
                 if let Ok((head, md5)) = read_revision(client, &self.id, &self.group).await {
                     if head == self.head {
@@ -561,30 +561,42 @@ impl RevisionEdit {
     /// - `client`：原写入所用的命名空间客户端。
     /// - `md5`：持有的写入意图摘要，用于拒绝替代标记。
     ///
-    /// 返回：提交得到确认时成功。不匹配或响应丢失时保留待确认状态。
+    /// 返回：提交得到确认时成功；候选不匹配、整组读回超时或提交未获确认时返回错误。
     async fn finish(self, client: &NacosConfigClient, md5: &str) -> Result<()> {
+        let mut last_observation = "no complete read";
+        // 两轮完整读回共用与常规整组读取相同的截止时间。超时仍保留待办，不重发已发出的写入。
         // 同组其它文档被运维改动时保留原活动代，并留下待办供同一意图恢复。
-        tokio::time::timeout(REVISION_VISIBILITY_TIMEOUT, async {
+        tokio::time::timeout(READ_TIMEOUT, async {
             loop {
-                if let Ok(bundle) = fetch_bundle(client, &self.refs).await {
-                    let documents = bundle_digests(&bundle);
-                    if documents == self.next.documents {
-                        return Ok(());
+                last_observation = match read_stable_documents(client, &self.refs).await {
+                    Ok(bundle) => {
+                        let documents = bundle_digests(&bundle);
+                        if documents == self.next.documents {
+                            return Ok(());
+                        }
+                        // 只等待本次意图允许的旧摘要与目标摘要收敛。第三种原文意味着写入权威已变化。
+                        ensure!(
+                            documents.len() == self.head.documents.len()
+                                && documents.iter().all(|(name, digest)| {
+                                    self.head.documents.get(name) == Some(digest)
+                                        || self.next.documents.get(name) == Some(digest)
+                                }),
+                            "Nacos configuration changed while the revision was pending"
+                        );
+                        "prior document digests are still visible"
                     }
-                    ensure!(
-                        documents.len() == self.head.documents.len()
-                            && documents.iter().all(|(name, digest)| {
-                                self.head.documents.get(name) == Some(digest)
-                                    || self.next.documents.get(name) == Some(digest)
-                            }),
-                        "Nacos configuration changed while the revision was pending"
-                    );
-                }
+                    Err(error) if error.is::<UnsettledRead>() => "document reads diverged",
+                    // 仅记录固定类别，底层错误可能携带远端输入。
+                    Err(_) => "document read failed",
+                };
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
         .await
-        .context("Nacos revision candidate is not visible")??;
+        .with_context(|| {
+            format!("Nacos revision candidate is not visible ({last_observation})")
+        })??;
+        // 只有完整候选的摘要匹配后才能推进标记；CAS 防止覆盖确认期间出现的其它标记。
         let body = document::encode(&serde_json::to_value(&self.next)?, MAX_REVISION_BYTES)?;
         let initial = publish_cas(client, &self.id, &self.group, &body, md5).await;
         if matches!(initial, Ok(true)) {
@@ -1098,18 +1110,27 @@ async fn fetch(client: &NacosConfigClient, plan: &Plan) -> Result<ConfigBundle> 
 ///
 /// 返回：两次读取一致的完整集合；缺席必需文档或观测漂移时拒绝。
 async fn fetch_bundle(client: &NacosConfigClient, refs: &[ConfigRef]) -> Result<ConfigBundle> {
-    tokio::time::timeout(READ_TIMEOUT, async {
-        let first = read_documents(client, refs).await?;
-        let second = read_documents(client, refs).await?;
-        if first != second {
-            return Err(
-                UnsettledRead("Nacos configuration changed during the complete read").into(),
-            );
-        }
-        Ok(first)
-    })
-    .await
-    .context("Nacos configuration read deadline exceeded")?
+    tokio::time::timeout(READ_TIMEOUT, read_stable_documents(client, refs))
+        .await
+        .context("Nacos configuration read deadline exceeded")?
+}
+
+/// 业务作用：用两轮完整观测排除跨 Data ID 读取时的配置漂移，由调用方控制整组预算。
+/// 参数说明：
+/// - `client`：该清单所属的事实权威。
+/// - `refs`：固定业务 Data ID 与分组。
+///
+/// 返回：两轮一致时返回完整文档；观测漂移、文档缺席、超限或读取失败时返回错误。
+async fn read_stable_documents(
+    client: &NacosConfigClient,
+    refs: &[ConfigRef],
+) -> Result<ConfigBundle> {
+    let first = read_documents(client, refs).await?;
+    let second = read_documents(client, refs).await?;
+    if first != second {
+        return Err(UnsettledRead("Nacos configuration changed during the complete read").into());
+    }
+    Ok(first)
 }
 
 /// 业务作用：读取管理写入的整代比较条件，区分已证实的正文漂移与事实读取失败。

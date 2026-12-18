@@ -34,9 +34,7 @@ const OUTCOMES: [&str; 14] = [
     "script",
     "dependency",
 ];
-static COUNTERS: [AtomicU64; 84] = [const {
-    AtomicU64::new(0)
-}; 84];
+static COUNTERS: [AtomicU64; 84] = [const { AtomicU64::new(0) }; 84];
 pub(super) struct Operation {
     base: usize,
     finished: bool,

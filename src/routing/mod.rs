@@ -585,9 +585,7 @@ impl Router {
             );
             let header_predicates = predicates
                 .iter()
-                .filter(|predicate| matches!(predicate, Predicate::Header {
-                    ..
-                }))
+                .filter(|predicate| matches!(predicate, Predicate::Header { .. }))
                 .count();
             anyhow::ensure!(
                 header_predicates <= MAX_HEADER_PREDICATES_PER_ROUTE,
@@ -2123,9 +2121,7 @@ impl Router {
             }
             let has_weight = predicates
                 .iter()
-                .any(|predicate| matches!(predicate, Predicate::Weight {
-                    ..
-                }));
+                .any(|predicate| matches!(predicate, Predicate::Weight { .. }));
             // 子层只参与同父级的受信上下文选择；公开入口冲突检查不能把父子或互斥 claim 当成同一入口。
             if let Some((_, existing)) = (!has_weight
                 && !layer_topology
@@ -2321,9 +2317,7 @@ impl Router {
                 || !route
                     .predicates
                     .iter()
-                    .filter(|predicate| !matches!(predicate, Predicate::Weight {
-                        ..
-                    }))
+                    .filter(|predicate| !matches!(predicate, Predicate::Weight { .. }))
                     .all(|predicate| predicate.matches(parts))
             {
                 continue;
@@ -3463,8 +3457,7 @@ impl CorsOriginPattern {
 }
 
 /// path 前缀改写规则,对应轻量 `rewrite` 子集。
-#[derive(Clone)]
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RewritePrefix {
     /// 需要匹配的原始前缀。
     pub from: String,
@@ -3811,9 +3804,7 @@ fn validate_bff_id(value: &str) -> Result<()> {
             && value.len() <= 64
             && value
                 .bytes()
-                .all(|byte| {
-                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
-                })
+                .all(|byte| { byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-') })
             && value != "_errors",
         "BFF target id must be 1..=64 safe ASCII and cannot be `_errors`"
     );
@@ -6404,9 +6395,7 @@ fn route_weight(route: &Route) -> Option<(&str, u32)> {
 fn non_weight_predicates_signature(predicates: &[Predicate]) -> String {
     let mut parts = predicates
         .iter()
-        .filter(|predicate| !matches!(predicate, Predicate::Weight {
-            ..
-        }))
+        .filter(|predicate| !matches!(predicate, Predicate::Weight { .. }))
         .map(Predicate::signature)
         .collect::<Vec<_>>();
     parts.sort_unstable();
@@ -9532,9 +9521,7 @@ fn split_cors_dns_authority(authority: &str, scheme: &str) -> Result<(String, u1
         !host.is_empty()
             && host
                 .bytes()
-                .all(|byte| {
-                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.')
-                }),
+                .all(|byte| { byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.') }),
         "gateway CORS wildcard host is invalid"
     );
     Ok((host.to_ascii_lowercase(), port))

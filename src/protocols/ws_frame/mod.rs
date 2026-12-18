@@ -837,9 +837,7 @@ where
                 match assembler.accept(policy, &header) {
                     Ok(disposition) => {
                         message_completes_after_payload =
-                            matches!(disposition, FrameDisposition::MessageComplete {
-                                ..
-                            });
+                            matches!(disposition, FrameDisposition::MessageComplete { .. });
                         match header.opcode {
                             OpCode::Text => {
                                 message_text = true;

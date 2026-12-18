@@ -10,6 +10,9 @@ mod certificates;
 mod delivery;
 mod material_execution;
 mod material_impact;
+mod outbox_accounting;
+pub(super) mod runtime_actions;
+mod runtime_identity;
 mod workflow;
 
 pub(super) struct Installed {
@@ -18,6 +21,8 @@ pub(super) struct Installed {
     pub certificates: bool,
     pub material_impact: bool,
     pub material_execution: bool,
+    pub runtime_actions: bool,
+    pub outbox_accounting: bool,
 }
 
 const MIGRATION: &str = concat!(
@@ -155,7 +160,29 @@ async fn gate_inner(
     allow_legacy_workflow: bool,
 ) -> anyhow::Result<Installed> {
     let installed = installed_tail(pool).await?;
-    let with_aggregate = installed >= 10 || (apply && with_workflow);
+    let with_identity = installed >= 13 || (apply && with_workflow);
+    // 未升级的旧库只允许维护或关闭运行态执行后启动，不能受理无法持久保存的认证身份。
+    anyhow::ensure!(
+        allow_legacy_workflow || !plan.config.runtime_actions.enabled || with_identity,
+        "runtime actions identity requires explicit workflow migration"
+    );
+    let with_accounting = installed >= 12 || (apply && with_workflow);
+    // 开启任一共享执行域之前必须已有提交时计数门，旧结构只允许显式维护读取，不能热开后绕过。
+    anyhow::ensure!(
+        allow_legacy_workflow
+            || with_accounting
+            || (!plan.config.runtime_actions.enabled
+                && !plan.config.execution.enabled
+                && !plan.config.certificates.execution.enabled),
+        "shared execution accounting requires explicit workflow migration"
+    );
+    let with_runtime = with_accounting || installed >= 11 || (apply && with_workflow);
+    // 运行态开关不能隐式写入结构；显式工作流维护可以补齐，普通启动必须先已有合同。
+    anyhow::ensure!(
+        allow_legacy_workflow || !plan.config.runtime_actions.enabled || with_runtime,
+        "runtime actions schema requires explicit workflow migration"
+    );
+    let with_aggregate = with_runtime || installed >= 10 || (apply && with_workflow);
     // 已有工作流的普通启动必须具备调度索引，避免先关闭执行启动后再热开启时绕过结构门。
     // 显式提案初始化仍可分步建立前置合同，只有工作流迁移会追加共享执行结构。
     anyhow::ensure!(
@@ -262,6 +289,33 @@ async fn gate_inner(
             false,
         ));
     }
+    if with_runtime {
+        migrations.push(sqlx::migrate::Migration::new(
+            11,
+            "persistent runtime actions".into(),
+            sqlx::migrate::MigrationType::Simple,
+            runtime_actions::MIGRATION.into_sql_str(),
+            false,
+        ));
+    }
+    if with_accounting {
+        migrations.push(sqlx::migrate::Migration::new(
+            12,
+            "shared event quota accounting".into(),
+            sqlx::migrate::MigrationType::Simple,
+            outbox_accounting::MIGRATION.into_sql_str(),
+            false,
+        ));
+    }
+    if with_identity {
+        migrations.push(sqlx::migrate::Migration::new(
+            13,
+            "runtime authenticated identity".into(),
+            sqlx::migrate::MigrationType::Simple,
+            runtime_identity::MIGRATION.into_sql_str(),
+            false,
+        ));
+    }
     let migrator = Migrator::with_migrations(migrations);
     let settings = MigrationSettings {
         mode: if apply {
@@ -276,7 +330,13 @@ async fn gate_inner(
         nasa::migration::pgsql::run_gate(pool, &plan.config.schema, &migrator, &settings).await
     {
         // 等待迁移锁期间另一入口可能已提交更长合同；只按已提交事实重新选择，未知尾部仍拒绝。
-        let selected = if with_aggregate {
+        let selected = if with_identity {
+            13
+        } else if with_accounting {
+            12
+        } else if with_runtime {
+            11
+        } else if with_aggregate {
             10
         } else if with_material_execution {
             9
@@ -292,7 +352,7 @@ async fn gate_inner(
             4
         };
         let committed = installed_tail(pool).await?;
-        if committed > selected && committed <= 10 {
+        if committed > selected && committed <= 13 {
             return Box::pin(gate_inner(pool, plan, apply, false, allow_legacy_workflow)).await;
         }
         return Err(error.into());
@@ -349,12 +409,30 @@ async fn gate_inner(
         )
         .await?;
     }
+    if with_runtime {
+        verify_shape(
+            pool,
+            "SELECT shape::text FROM naway_runtime_schema WHERE singleton",
+            runtime_actions::SHAPE,
+        )
+        .await?;
+    }
+    if with_accounting {
+        verify_shape(
+            pool,
+            "SELECT shape::text FROM naway_outbox_accounting_schema WHERE singleton",
+            outbox_accounting::SHAPE,
+        )
+        .await?;
+    }
     Ok(Installed {
         workflow: with_workflow,
         delivery: with_delivery,
         certificates: with_certificates,
         material_impact: with_material_impact,
         material_execution: with_material_execution,
+        runtime_actions: with_identity,
+        outbox_accounting: with_accounting,
     })
 }
 

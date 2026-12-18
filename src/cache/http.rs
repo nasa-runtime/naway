@@ -7,19 +7,23 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use crate::cache::expiry::ExpiringCache;
 
+#[cfg(all(feature = "node-actions", feature = "redis-runtime"))]
+pub(crate) mod actions;
+mod generation;
 mod semantic;
 #[cfg(feature = "redis-runtime")]
 use anyhow::Context as _;
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use bytes::{Bytes, BytesMut};
+use generation::{Current as CurrentGeneration, Generation};
 use http::header::{
     AGE, AUTHORIZATION, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_LOCATION,
     CONTENT_RANGE, COOKIE, DATE, ETAG, EXPIRES, HOST, IF_MATCH, IF_MODIFIED_SINCE, IF_NONE_MATCH,
@@ -53,11 +57,9 @@ const MAX_CACHE_RETENTION: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 /// 缓存响应头的独立防御上限。它不替代 HTTP parser 的 header 限制，而是保护 Redis 脏值解码。
 const MAX_CACHE_HEADER_COUNT: usize = 256;
 const MAX_CACHE_HEADER_BYTES: usize = 64 * 1024;
-/// route TTL 最大 7 天；generation 再多保留一天，确保 generation 回到 0 前旧 data 已自然过期。
+/// 不活跃失效域八天后回收；重新读取建立新随机域，旧表示和晚回填不能因计数归零而重新可达。
 #[cfg(feature = "redis-runtime")]
 const CACHE_GENERATION_TTL: Duration = Duration::from_secs(8 * 24 * 60 * 60);
-#[cfg(feature = "redis-runtime")]
-const CACHE_GENERATION_GET_LUA: &str = include_str!("redis/generation_get.lua");
 #[cfg(feature = "redis-runtime")]
 const CACHE_ENTRY_GET_LUA: &str = include_str!("redis/entry_get.lua");
 /// LLM 语义索引写入：exact response 已先用 PSETEX 写好；这里原子推进最近候选列表、裁上限、续 TTL。
@@ -102,25 +104,20 @@ enum HttpCacheBackend {
 /// route generation 广播。只传 route 身份与新代号，不传 URI/Vary，避免敏感 key 进入消息系统。
 #[cfg(feature = "redis-runtime")]
 #[derive(Serialize, Deserialize)]
-#[serde(untagged)]
-enum CacheInvalidation {
-    Owned {
-        target: OwnedInvalidationTarget,
-        generation: u64,
-    },
-    Platform {
-        proxy: String,
-        route: String,
-        generation: u64,
-    },
+#[serde(deny_unknown_fields)]
+struct CacheInvalidation {
+    schema: u32,
+    target: CacheInvalidationTarget,
+    generation: Generation,
 }
 
 #[cfg(feature = "redis-runtime")]
 #[derive(Serialize, Deserialize)]
-struct OwnedInvalidationTarget {
+#[serde(deny_unknown_fields)]
+struct CacheInvalidationTarget {
     proxy: String,
     route: String,
-    scope: String,
+    namespace: Option<String>,
 }
 
 impl HttpCacheRuntime {
@@ -372,18 +369,15 @@ impl HttpCacheRuntime {
         let _ = snap;
     }
 
-    /// 业务作用：管理面按 route 主动 PURGE：先推进 Redis generation，再清本机 L1，最后广播其它节点。
-    ///
-    /// 先改共享事实源可避免“本机先清、并发请求又从旧 L2 灌回”的复活竞态。Redis 失败时不清
-    /// 本地，返回错误让 operator 重试；local-only route 则只清本机。
+    /// 业务作用：先推进精确归属域的共享代号，再撤下本机表示并发送失效提示。
     ///
     /// 参数说明：
     /// - `proxy_id`: proxy 稳定 id。
     /// - `route_id`: route 稳定 id。
     /// - `policy`: 当前快照中的 route cache。
-    /// - `namespace`：可信路由归属的隔离域，平台路由为空。
+    /// - `namespace`：同一快照可信归属的固定命名域，平台未分域时为空。
     ///
-    /// 返回：共享失效确认后的代次，Redis 失败返回错误。
+    /// 返回：共享提交后的精确计数，本地动作返回0；失败可能发生在共享推进之后，不证明可以安全重放。
     pub(crate) async fn purge_route(
         &self,
         proxy_id: &str,
@@ -393,22 +387,29 @@ impl HttpCacheRuntime {
     ) -> Result<u64> {
         if !policy.l2_enabled {
             policy.invalidate_all();
-            return Ok(policy.generation.load(Ordering::Acquire));
+            return Ok(0);
         }
         let scope = cache_scope(proxy_id, route_id, namespace);
+        let observed = policy.generation.load_full();
         let next = self.bump_generation(&scope).await?;
-        policy.apply_generation(next);
-        self.publish_invalidation(proxy_id, route_id, namespace.map(|_| scope), next)
+        // 共享决定先于本机可见；晚到的旧响应不得覆盖并发已经观察到的新域或更大计数。
+        policy.reconcile_generation(&observed, next.clone());
+        self.publish_invalidation(proxy_id, route_id, namespace, &next)
             .await?;
-        Ok(next)
+        Ok(next.sequence)
     }
 
-    /// 业务作用：读取路由缓存的失效代号，使查找与回填绑定同一有效配置域。
-    async fn generation(&self, scope: &str) -> Result<u64> {
+    /// 业务作用：取得同一原子决定中的随机域与精确计数，不以缺失值恢复旧数据键。
+    ///
+    /// 参数说明：
+    /// - `scope`：可信归属与固定路由身份的摘要。
+    ///
+    /// 返回：有效共享权威；后端关闭、熵源、坏值或网络失败均拒绝本次共享缓存读取。
+    async fn generation(&self, scope: &str) -> Result<Generation> {
         #[cfg(not(feature = "redis-runtime"))]
         let _ = scope;
         match &self.backend {
-            HttpCacheBackend::Disabled => Ok(0),
+            HttpCacheBackend::Disabled => anyhow::bail!("HTTP cache shared generation unavailable"),
             #[cfg(feature = "redis-runtime")]
             HttpCacheBackend::Redis {
                 client,
@@ -416,28 +417,22 @@ impl HttpCacheRuntime {
                 ..
             } => {
                 let key = generation_redis_key(prefix, scope);
-                let generation: u64 = client
-                    .eval(CACHE_GENERATION_GET_LUA, &[key.as_str()], &[])
-                    .await
-                    .context("read HTTP cache route generation")?;
-                if generation > 0 {
-                    // 活跃 route 每次周期对账都续期 generation；只有 route 被配置删除超过 8 天才回收。
-                    // 因 data TTL 最长 7 天，generation 归零时旧 data 已全部自然消失。
-                    if let Err(error) = client.expire(&key, CACHE_GENERATION_TTL).await {
-                        tracing::warn!(%error, "HTTP cache generation TTL reconcile failed");
-                    }
-                }
-                Ok(generation)
+                generation::load(client, &key, false).await
             }
         }
     }
 
-    /// 业务作用：推进路由缓存失效代号，让旧表示在不同节点上停止命中。
-    async fn bump_generation(&self, scope: &str) -> Result<u64> {
+    /// 业务作用：在当前归属域的同一Redis决定中推进一次计数，原生溢出不得回绕至旧命名空间。
+    ///
+    /// 参数说明：
+    /// - `scope`：当前动作冻结的归属与路由摘要。
+    ///
+    /// 返回：共享推进后的完整代号；依赖错误保留提交可能未知，不执行重试或计数回退。
+    async fn bump_generation(&self, scope: &str) -> Result<Generation> {
         #[cfg(not(feature = "redis-runtime"))]
         let _ = scope;
         match &self.backend {
-            HttpCacheBackend::Disabled => Ok(0),
+            HttpCacheBackend::Disabled => anyhow::bail!("HTTP cache shared generation unavailable"),
             #[cfg(feature = "redis-runtime")]
             HttpCacheBackend::Redis {
                 client,
@@ -445,16 +440,7 @@ impl HttpCacheRuntime {
                 ..
             } => {
                 let key = generation_redis_key(prefix, scope);
-                let next = client
-                    .incr_by(&key, 1)
-                    .await
-                    .context("increment HTTP cache route generation")?;
-                anyhow::ensure!(next >= 0, "HTTP cache generation became negative");
-                // 若 EXPIRE 失败，代号仍是正确的新事实，只可能留下一个小的持久 key；不能回滚 INCR。
-                if let Err(error) = client.expire(&key, CACHE_GENERATION_TTL).await {
-                    tracing::warn!(%error, "HTTP cache generation TTL refresh failed");
-                }
-                Ok(next as u64)
+                generation::load(client, &key, true).await
             }
         }
     }
@@ -571,23 +557,24 @@ impl HttpCacheRuntime {
         }
     }
 
-    /// 业务作用：把缓存撤销事实投递到共享失效通道，失效通知不携带响应正文。
-    /// 参数说明：
-    /// - `proxy_id`：已验证的入口 ID。
-    /// - `route_id`：该入口内失效的路由 ID。
-    /// - `owned_scope`：工作区路由的共享键摘要，平台路由为空。
-    /// - `generation`：Redis 已确认推进的代次。
+    /// 业务作用：广播精确归属及完整失效域，通知不携带缓存正文或Redis连接身份。
     ///
-    /// 返回：完成广播时成功，发送失败由周期对账补回。
+    /// 参数说明：
+    /// - `proxy_id`：当前入口的固定身份。
+    /// - `route_id`：当前缓存路由的固定身份。
+    /// - `namespace`：服务端归属目录冻结的命名域，平台未分域时为空。
+    /// - `generation`：本次共享原子推进已经返回的完整代号。
+    ///
+    /// 返回：提示发布确认后成功；失败不撤销已提交的共享推进。
     async fn publish_invalidation(
         &self,
         proxy_id: &str,
         route_id: &str,
-        owned_scope: Option<String>,
-        generation: u64,
+        namespace: Option<&str>,
+        generation: &Generation,
     ) -> Result<()> {
         #[cfg(not(feature = "redis-runtime"))]
-        let _ = (proxy_id, route_id, owned_scope, generation);
+        let _ = (proxy_id, route_id, namespace, generation);
         match &self.backend {
             HttpCacheBackend::Disabled => Ok(()),
             #[cfg(feature = "redis-runtime")]
@@ -596,23 +583,15 @@ impl HttpCacheRuntime {
                 invalidation_channel,
                 ..
             } => {
-                // 工作区采用单独的目标形状，避免旧读者把新通知解释为平台级失效。
-                let event = match owned_scope {
-                    Some(scope) => CacheInvalidation::Owned {
-                        target: OwnedInvalidationTarget {
-                            proxy: proxy_id.to_owned(),
-                            route: route_id.to_owned(),
-                            scope,
-                        },
-                        generation,
+                let payload = serde_json::to_vec(&CacheInvalidation {
+                    schema: 1,
+                    target: CacheInvalidationTarget {
+                        proxy: proxy_id.to_string(),
+                        route: route_id.to_string(),
+                        namespace: namespace.map(str::to_owned),
                     },
-                    None => CacheInvalidation::Platform {
-                        proxy: proxy_id.to_owned(),
-                        route: route_id.to_owned(),
-                        generation,
-                    },
-                };
-                let payload = serde_json::to_vec(&event)?;
+                    generation: generation.clone(),
+                })?;
                 let _ = client
                     .r#pub(invalidation_channel, payload.as_slice())
                     .await
@@ -685,7 +664,7 @@ impl HttpCacheRuntime {
                                 let Some(message) = message else {
                                     break;
                                 };
-                                self.apply_invalidation_message(&snap, &message.payload);
+                                self.apply_invalidation_message(&snap, &message.payload).await;
                             }
                             _ = tick.tick() => self.reconcile_all_generations(&snap).await,
                         }
@@ -707,59 +686,70 @@ impl HttpCacheRuntime {
         }
     }
 
-    /// 业务作用：验证并应用单条缓存失效通知，只撤销被通知路由的本地表示。
-    /// 参数说明：
-    /// - `snap`：当前已发布的路由及其归属目录。
-    /// - `payload`：共享 Redis 通道交付的失效通知原文。
+    /// 业务作用：只对当前归属相同的路由处理提示，并重读共享权威，迟到广播不能恢复旧失效域。
     ///
-    /// 返回：只有代理、路由和隔离域均匹配时才应用代次。
+    /// 参数说明：
+    /// - `snap`：当前已发布的路由及可信归属。
+    /// - `payload`：共享通知通道的有界原文，不把自报代号直接当作当前权威。
+    ///
+    /// 返回：合法目标按权威重读校准；错域或旧协议拒绝，依赖失败撤下本次共享读取资格。
     #[cfg(feature = "redis-runtime")]
-    fn apply_invalidation_message(
+    async fn apply_invalidation_message(
         &self,
         snap: &arc_swap::ArcSwap<GatewaySnapshot>,
         payload: &[u8],
     ) {
+        if payload.len() > 4096 {
+            return;
+        }
         let Ok(event) = serde_json::from_slice::<CacheInvalidation>(payload) else {
             tracing::warn!("discard malformed HTTP cache invalidation message");
             return;
         };
-        let (proxy, route, target_scope, generation) = match event {
-            CacheInvalidation::Owned {
-                target,
-                generation,
-            } => (target.proxy, target.route, Some(target.scope), generation),
-            CacheInvalidation::Platform {
-                proxy,
-                route,
-                generation,
-            } => (proxy, route, None, generation),
-        };
-        if proxy.len() > 256
-            || route.len() > 256
-            || target_scope.as_ref().is_some_and(|scope| scope.len() != 64)
+        if event.schema != 1
+            || event.target.proxy.len() > 256
+            || event.target.route.len() > 256
+            || event
+                .target
+                .namespace
+                .as_ref()
+                .is_some_and(|value| value.len() > 512)
+            || event.generation.validate().is_err()
         {
             tracing::warn!("discard oversized HTTP cache invalidation identity");
             return;
         }
-        let snapshot = snap.load();
-        let local_scope = snapshot
+        let snapshot = snap.load_full();
+        let namespace = snapshot
             .ownership
-            .route_owner(&proxy, &route)
-            .map(|owner| cache_scope(&proxy, &route, Some(&owner.namespace())));
-        // 只凭同名路由不能授权改变本机代次。滚动时忽略旧节点缺少归属的工作区通知。
-        if target_scope != local_scope {
+            .route_owner(&event.target.proxy, &event.target.route)
+            .map(|owner| owner.namespace());
+        if namespace != event.target.namespace {
+            // 同名proxy/route不代表同一租户，旧归属的通知不能清理后来或另一归属的缓存。
             return;
         }
-        if let Some(policy) = find_cache_policy(&snapshot, &proxy, &route) {
-            policy.apply_generation(generation);
+        if let Some(policy) = find_cache_policy(&snapshot, &event.target.proxy, &event.target.route)
+        {
+            let observed = policy.generation.load_full();
+            policy.invalidate_all();
+            let scope = cache_scope(
+                &event.target.proxy,
+                &event.target.route,
+                namespace.as_deref(),
+            );
+            match self.generation(&scope).await {
+                Ok(generation) => policy.reconcile_generation(&observed, generation),
+                Err(_) => policy.clear_generation(&observed),
+            }
         }
     }
 
-    /// 业务作用：按共享代号对账活动缓存，弥补通知丢失或重连期间的失效空隙。
-    /// 参数说明：
-    /// - `snap`：提供本轮对账所用的同一快照与归属目录。
+    /// 业务作用：按可信归属逐路由对账完整失效域，通知丢失不使旧表示永久保留。
     ///
-    /// 返回：逐路由读取隔离域的当前代次，无法确认时失效对应本地表示。
+    /// 参数说明：
+    /// - `snap`：当前快照与同代归属目录。
+    ///
+    /// 返回：每条活动共享缓存独立校准；读取失败撤下共享资格且不阻塞其它路由的后续对账。
     #[cfg(feature = "redis-runtime")]
     async fn reconcile_all_generations(&self, snap: &arc_swap::ArcSwap<GatewaySnapshot>) {
         let snapshot = snap.load_full();
@@ -774,12 +764,12 @@ impl HttpCacheRuntime {
                     .route_owner(&proxy.id, &route.id)
                     .map(|owner| owner.namespace());
                 let scope = cache_scope(&proxy.id, &route.id, namespace.as_deref());
-                let observed = policy.generation.load(Ordering::Acquire);
+                let observed = policy.generation.load_full();
                 match self.generation(&scope).await {
-                    Ok(generation) => policy.reconcile_generation(observed, generation),
+                    Ok(generation) => policy.reconcile_generation(&observed, generation),
                     Err(error) => {
                         // 对账失败时清 L1 是 fail-safe：可能损失命中率，但不会在失效总线异常时长期返旧。
-                        policy.invalidate_all();
+                        policy.clear_generation(&observed);
                         tracing::warn!(proxy = %proxy.id, route = %route.id, %error, "HTTP cache generation reconcile failed; cleared L1");
                     }
                 }
@@ -789,6 +779,24 @@ impl HttpCacheRuntime {
 }
 
 impl SwappableHttpCacheRuntime {
+    /// 业务作用：为低频受管动作冻结当前实际缓存后端与可信归属，不能通过输入指定任意Redis键。
+    ///
+    /// 参数说明：
+    /// - `proxy`：当前原配置中的入口身份。
+    /// - `route`：当前原配置中的路由身份。
+    /// - `namespace`：当前服务端归属目录确定的隔离域。
+    ///
+    /// 返回：真实Redis后端的动作目标；本机缓存后端不提供共享权威。
+    #[cfg(all(feature = "node-actions", feature = "redis-runtime"))]
+    pub(crate) fn runtime_action_target(
+        &self,
+        proxy: &str,
+        route: &str,
+        namespace: Option<String>,
+    ) -> Option<actions::Target> {
+        actions::Target::new(self.active.load_full(), proxy, route, namespace)
+    }
+
     /// 业务作用：以已建立的 cache 代创建稳定句柄，使 Proxy/Admin 无需换指针。
     ///
     /// 参数说明：
@@ -840,8 +848,13 @@ impl SwappableHttpCacheRuntime {
         self.active.load().is_shared()
     }
 
-    /// 业务作用：读取路由缓存的失效代号，使查找与回填绑定同一有效配置域。
-    async fn generation(&self, scope: &str) -> Result<u64> {
+    /// 业务作用：通过一次冻结后端代读取完整失效权威，不在域和计数之间更换客户端。
+    ///
+    /// 参数说明：
+    /// - `scope`：同一可信归属与路由摘要。
+    ///
+    /// 返回：当前后端确认的完整代号；失败不构造初始0或继承其它域。
+    async fn generation(&self, scope: &str) -> Result<Generation> {
         self.active.load_full().generation(scope).await
     }
 
@@ -979,14 +992,15 @@ impl SwappableHttpCacheRuntime {
             .await
     }
 
-    /// 业务作用：通过活动缓存代撤销指定归属下的路由表示，使同一工作区的其它节点同步失效。
-    /// 参数说明：
-    /// - `proxy_id`：已通过管理授权的代理。
-    /// - `route_id`：该代理下的活动路由。
-    /// - `policy`：目标路由的缓存策略。
-    /// - `namespace`：活动配置校验得到的工作区，未分配时使用平台缓存。
+    /// 业务作用：沿同一后端代撤销精确归属的路由缓存，不依赖首次请求才绑定的状态预算。
     ///
-    /// 返回：失效成功后返回新代号，共享后端失败时返回错误。
+    /// 参数说明：
+    /// - `proxy_id`：原生入口固定身份。
+    /// - `route_id`：原生路由固定身份。
+    /// - `policy`：与归属同一快照的缓存策略。
+    /// - `namespace`：当前服务端归属目录给出的命名域，平台未分域时为空。
+    ///
+    /// 返回：已推进计数或本地0；错误不否认共享端可能已经完成推进。
     pub(crate) async fn purge_route(
         &self,
         proxy_id: &str,
@@ -1102,6 +1116,8 @@ pub(crate) struct HttpCacheFill;
 /// 一次 route cache 查询结果。miss 携带已经加入 route generation 的最终 storage key，
 /// 响应 EOF 回填直接复用，不在 response path 再拼 key。
 pub(crate) enum CacheLookup {
+    /// 本次缺少共享权威，透传业务且不读取或回填缓存。
+    Bypass,
     /// L1 或 L2 命中。
     Hit(Response<BoxBody>),
     /// stale 命中立即返回；可选 miss 由代理后台刷新，不阻塞当前响应。
@@ -1215,10 +1231,8 @@ pub(crate) struct HttpCachePolicy {
     l2_enabled: bool,
     /// 每 route 独立 TinyLFU L1；热更后旧快照连同旧 cache 自然退场。
     store: Arc<ExpiringCache<String, CachedResponse>>,
-    /// Redis route generation；PURGE 推进后旧 L1/L2 key 全部不可达。
-    generation: AtomicU64,
-    /// 启动/新快照后是否至少从 Redis 对账过一次 generation。
-    generation_loaded: AtomicBool,
+    /// 完整失效域的快照身份；无权威时不读取旧共享表示，迟到GET不能跨状态往返重新生效。
+    generation: ArcSwap<CurrentGeneration>,
     /// 同节点 follower 最长等待 leader 完整回填的时间；超时自行回源，避免慢流拖死请求。
     singleflight_wait: Duration,
     /// 是否启用请求合并；false 时 cache miss 保持直接回源。
@@ -1272,8 +1286,9 @@ impl HttpCachePolicy {
             vary_headers,
             l2_enabled,
             store: Arc::new(ExpiringCache::new(max_entries)),
-            generation: AtomicU64::new(0),
-            generation_loaded: AtomicBool::new(!l2_enabled),
+            generation: ArcSwap::from_pointee(CurrentGeneration {
+                value: None,
+            }),
             singleflight_wait,
             singleflight_enabled,
             max_inflight,
@@ -1408,28 +1423,40 @@ impl HttpCachePolicy {
         });
         self.store
             .bind_budget(self.workspace_budget.get().and_then(Option::as_ref));
+        // 归属由已匹配路由注入，不能用客户端同名头或首次请求的预算绑定替代失效域。
         let namespace = request
             .extensions
             .get::<crate::control::ownership::Owner>()
             .map(|owner| owner.namespace());
         let scope = cache_scope(proxy_id, route_id, namespace.as_deref());
         let generation = if self.l2_enabled {
-            if !self.generation_loaded.load(Ordering::Acquire) {
-                let observed = self.generation.load(Ordering::Acquire);
+            let observed = self.generation.load_full();
+            if observed.value.is_none() {
                 match runtime.generation(&scope).await {
-                    Ok(value) => self.reconcile_generation(observed, value),
+                    Ok(value) => self.reconcile_generation(&observed, value),
                     Err(error) => {
-                        // Redis 命令失败按 miss 回源；保留当前 generation 的有界 L1 能力。
+                        // 缺少当前失效权威不能借旧代读取或回填；业务继续透传，不把缓存依赖变成业务依赖。
                         metrics.inc_http_cache_l2_error();
-                        tracing::warn!(proxy = proxy_id, route = route_id, %error, "HTTP cache generation read failed; use local generation");
+                        tracing::warn!(proxy = proxy_id, route = route_id, %error, "HTTP cache generation unavailable; bypass cache");
+                        return CacheLookup::Bypass;
                     }
                 }
+                let current = self.generation.load_full();
+                if current.value.is_none() {
+                    return CacheLookup::Bypass;
+                }
+                Some(current)
+            } else {
+                Some(observed)
             }
-            self.generation.load(Ordering::Acquire)
         } else {
-            0
+            None
         };
-        let key = storage_key(&scope, generation, &digest);
+        let key = storage_key(
+            &scope,
+            generation.as_ref().and_then(|value| value.value.as_ref()),
+            &digest,
+        );
 
         if let Some(ready) = self
             .lookup_ready(&key, proxy_id, route_id, runtime, metrics, true)
@@ -1904,49 +1931,63 @@ impl HttpCachePolicy {
         self.store.invalidate_all();
     }
 
-    /// 业务作用：应用 Redis generation；只有发生变化才清 L1。Acquire/Release 保证先发布代号再让后续请求
-    /// 观察新 key，旧在途请求即使晚回填也只会写旧 generation，之后不可达并由 TTL 回收。
-    fn apply_generation(&self, generation: u64) {
-        self.generation_loaded.store(true, Ordering::Release);
-        let mut current = self.generation.load(Ordering::Acquire);
-        while generation > current {
-            match self.generation.compare_exchange_weak(
-                current,
-                generation,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
+    /// 业务作用：只用同次读取的原观察资格更换失效域，同域仅允许计数前进，晚到读取不得回滚已见权威。
+    ///
+    /// 参数说明：
+    /// - `observed`：开始Redis读取或推进之前保留的完整快照身份。
+    /// - `authoritative`：同一原子Redis返回的随机域与精确计数。
+    ///
+    /// 返回：合法单向校准后撤下旧L1；并发已换域或同域计数回退时不覆盖新权威。
+    fn reconcile_generation(&self, observed: &Arc<CurrentGeneration>, authoritative: Generation) {
+        if authoritative.validate().is_err() {
+            self.clear_generation(observed);
+            return;
+        }
+        let next = Arc::new(CurrentGeneration {
+            value: Some(authoritative),
+        });
+        let desired = next.value.as_ref().expect("validated generation");
+        let mut current = self.generation.load_full();
+        loop {
+            if let Some(value) = &current.value {
+                if value == desired {
+                    return;
+                }
+                if value.epoch == desired.epoch && value.sequence > desired.sequence {
                     self.invalidate_all();
                     return;
                 }
-                Err(observed) => current = observed,
             }
+            let same_domain_advance = current.value.as_ref().is_some_and(|value| {
+                value.epoch == desired.epoch && value.sequence < desired.sequence
+            });
+            if !Arc::ptr_eq(&current, observed) && !same_domain_advance {
+                // None→Some→None也具有不同快照身份，较早在途读取不能借空值恢复旧域。
+                return;
+            }
+            let previous = self.generation.compare_and_swap(&current, next.clone());
+            if Arc::ptr_eq(&previous, &current) {
+                self.invalidate_all();
+                return;
+            }
+            current = Arc::clone(&previous);
         }
     }
 
-    /// 业务作用：用一次 Redis 权威读取校准 generation，并允许 Redis 数据丢失后的代号回到较小值。
+    /// 业务作用：共享权威读取失败时只撤下同次观察的资格，不能清除并发已经确认的新域。
     ///
-    /// `observed_before_read` 解决“旧 GET 晚于新 PURGE 返回”的竞态：若网络等待期间本地代号
-    /// 已变化，只接受更大的结果；若未变化，则 Redis 返回的较小值代表事实源被 flush/重建，
-    /// 必须清 L1 并采用它，否则节点会永久停留在其它节点不可见的旧命名空间。
-    fn reconcile_generation(&self, observed_before_read: u64, authoritative: u64) {
-        self.generation_loaded.store(true, Ordering::Release);
-        match self.generation.compare_exchange(
-            observed_before_read,
-            authoritative,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(previous) => {
-                if previous != authoritative {
-                    self.invalidate_all();
-                }
-            }
-            // Pub/Sub/PURGE 已在本次 Redis GET 等待期间推进本地代号。旧 GET 不能回滚它；
-            // 仍复用单调应用逻辑，以便极少数情况下权威值更大时继续前进。
-            Err(_) => self.apply_generation(authoritative),
-        }
+    /// 参数说明：
+    /// - `observed`：本次失败读取开始前保留的状态身份。
+    ///
+    /// 返回：旧L1撤下且匹配状态不再授予共享读取；后续业务可以透传，不能复用旧数据键。
+    fn clear_generation(&self, observed: &Arc<CurrentGeneration>) {
+        let _previous = self.generation.compare_and_swap(
+            observed,
+            Arc::new(CurrentGeneration {
+                value: None,
+            }),
+        );
+        self.invalidate_all();
     }
 }
 
@@ -2241,32 +2282,56 @@ fn query_name(pair: &str) -> &str {
     pair.split_once('=').map(|(name, _)| name).unwrap_or(pair)
 }
 
-/// 业务作用：为查找、回填锁和失效代次绑定同一个路由归属，避免同名工作区路由串扰。
-/// 参数说明：
-/// - `proxy_id`：入口的稳定 ID。
-/// - `route_id`：入口内部的路由 ID。
-/// - `namespace`：可信配置目录提供的完整工作区隔离域，平台路由为空。
+/// 业务作用：将可信归属与路由身份共同摘要，同名路由不能共享另一归属的失效权威。
 ///
-/// 返回：固定长度的共享键摘要，平台沿用已有摘要。
+/// 参数说明：
+/// - `proxy_id`：入口固定身份。
+/// - `route_id`：路由固定身份。
+/// - `namespace`：服务端归属命名域，未启用分域时为空。
+///
+/// 返回：固定SHA-256键域，不包含明文路由名或工作区标识。
 fn cache_scope(proxy_id: &str, route_id: &str, namespace: Option<&str>) -> String {
     let mut hasher = Sha256::new();
+    hash_key_part(&mut hasher, b"naway-http-cache-scope");
+    if let Some(namespace) = namespace {
+        hash_key_part(&mut hasher, b"owned");
+        hash_key_part(&mut hasher, namespace.as_bytes());
+    } else {
+        hash_key_part(&mut hasher, b"platform");
+    }
     hash_key_part(&mut hasher, proxy_id.as_bytes());
     hash_key_part(&mut hasher, route_id.as_bytes());
-    if let Some(namespace) = namespace {
-        hash_key_part(&mut hasher, namespace.as_bytes());
-    }
     hex_digest(hasher.finalize().as_slice())
 }
 
-/// 业务作用：把 route generation 加入 data key。PURGE 只推进 generation，无需 SCAN/批量 DEL。
-fn storage_key(scope: &str, generation: u64, digest: &str) -> String {
-    format!("{scope}:{generation}:{digest}")
+/// 业务作用：将完整随机域与计数写入实体定位，初始计数重建不使旧实体或晚回填重新可达。
+///
+/// 参数说明：
+/// - `scope`：可信归属与固定路由摘要。
+/// - `generation`：共享缓存的完整权威，本地缓存为空。
+/// - `digest`：请求表示的固定摘要。
+///
+/// 返回：有界数据键；本地与共享表示使用独立编码，不需扫描或批量删除。
+fn storage_key(scope: &str, generation: Option<&Generation>, digest: &str) -> String {
+    match generation {
+        Some(generation) => format!(
+            "{scope}:{}:{}:{digest}",
+            generation.epoch, generation.sequence
+        ),
+        None => format!("{scope}:local:{digest}"),
+    }
 }
 
-/// 业务作用：构造路由失效代号的共享键，与实体数据键保持独立命名空间。
+/// 业务作用：为同一路由的随机域与计数提供相同Cluster hash tag，不与实体数据键混用。
+///
+/// 参数说明：
+/// - `prefix`：当前已验证后端的固定缓存前缀。
+/// - `scope`：可信归属与路由身份的固定摘要。
+///
+/// 返回：有界代号键，其epoch伴随键仍位于同一hash slot，支持一个原子决定。
 #[cfg(feature = "redis-runtime")]
 fn generation_redis_key(prefix: &str, scope: &str) -> String {
-    format!("{prefix}:gen:{scope}")
+    format!("{prefix}:gen:{{{scope}}}")
 }
 
 /// 业务作用：构造带路由和代际边界的缓存实体键，避免旧代内容被新代请求复用。

@@ -16,6 +16,7 @@ use std::time::Instant;
 
 pub struct DynamicUpstreamStore {
     pub(super) services: ArcSwap<HashMap<String, DynamicServiceState>>,
+    pub(crate) configuration_observations: super::centers::Configuration,
     /// 所有目录写入共用串行门，同时保存当前 EDS 整批发布者；不积累已退休身份。
     write_lock: Mutex<Option<Arc<()>>>,
 }
@@ -29,6 +30,7 @@ impl Default for DynamicUpstreamStore {
     fn default() -> Self {
         Self {
             services: ArcSwap::from_pointee(HashMap::new()),
+            configuration_observations: super::centers::Configuration::default(),
             write_lock: Mutex::new(None),
         }
     }
@@ -168,6 +170,7 @@ pub(super) struct DynamicServiceState {
     pub(super) updated_at: Instant,
     pub(super) binding: BindingIdentity,
     pub(super) confirmed: bool,
+    pub(super) last_query: Arc<Mutex<Option<super::centers::Query>>>,
     /// 已发布配置授予的当前凭据；未对账时使用本代转换规格中的初始材料。
     tls_authority: Option<credentials::TlsAuthority>,
     owner: Arc<()>,
@@ -228,6 +231,7 @@ fn install_owner(
         .filter(|state| state.binding == binding)
     {
         state.owner = owner.clone();
+        state.last_query = Arc::new(Mutex::new(None));
         return;
     }
     // 来源或转换语义改变后必须重新取得确认；空槽表示未知，不冒充注册中心返回空集。
@@ -238,6 +242,7 @@ fn install_owner(
             updated_at: Instant::now(),
             binding,
             confirmed: false,
+            last_query: Arc::new(Mutex::new(None)),
             tls_authority: None,
             owner: owner.clone(),
         },

@@ -49,6 +49,12 @@ impl Publisher<'_> {
     ///
     /// 返回：NASA 与目标事实已明确提交或原命令已被替代；失败不重选节点、不释放持久目标。
     async fn deliver(&self, event: &OutboxEvent) -> Result<(), Error> {
+        if event.aggregate_type == super::super::runtime_actions::AGGREGATE {
+            return super::super::runtime_actions::publisher::deliver(
+                self.state, self.store, self.owner, event,
+            )
+            .await;
+        }
         let pending = Pending::decode(event, &self.store.plan.config.cluster_id)?;
         if pending.family == Family::Material {
             return super::super::certificates::execution::publisher::deliver(

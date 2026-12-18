@@ -1388,6 +1388,17 @@ fn build_snapshot_from_config(
         "management receiver requires admin.auth.enabled=true"
     );
     let admin_audit = build_admin_audit(&cfg.admin, config_dir).context("build admin audit")?;
+    #[cfg(feature = "admin-grpc")]
+    anyhow::ensure!(
+        !admin_management
+            .as_ref()
+            .is_some_and(|plan| plan.runtime_actions_enabled)
+            || (admin_auth.enabled
+                && admin_auth.rbac_enabled
+                && admin_audit.enabled
+                && admin_audit.fsync),
+        "management reporter runtime_actions require authenticated RBAC and durable audit"
+    );
     anyhow::ensure!(
         !admin_operations.as_ref().is_some_and(|plan| {
             plan.config.execution.enabled || plan.config.certificates.execution.enabled
@@ -1402,6 +1413,33 @@ fn build_snapshot_from_config(
             .as_ref()
             .is_some_and(|plan| plan.can_issue(&cfg.admin.operations.cluster_id)),
         "configuration and material execution require a matching management issuer"
+    );
+    anyhow::ensure!(
+        !admin_operations
+            .as_ref()
+            .is_some_and(|plan| plan.config.runtime_actions.enabled)
+            || (admin_audit.enabled && admin_audit.fsync),
+        "runtime execution requires audit enabled and fsync"
+    );
+    #[cfg(feature = "node-actions")]
+    anyhow::ensure!(
+        !admin_operations
+            .as_ref()
+            .is_some_and(|plan| plan.config.runtime_actions.enabled)
+            || admin_management
+                .as_ref()
+                .is_some_and(|plan| plan.can_issue(&cfg.admin.operations.cluster_id)),
+        "runtime execution requires a matching management issuer"
+    );
+    #[cfg(feature = "node-actions")]
+    anyhow::ensure!(
+        !admin_operations
+            .as_ref()
+            .is_some_and(|plan| plan.config.runtime_actions.local_target)
+            || admin_management
+                .as_ref()
+                .is_some_and(|plan| plan.runtime_actions_enabled),
+        "runtime local target requires independent management runtime_actions"
     );
     #[cfg(feature = "admin-grpc")]
     anyhow::ensure!(

@@ -168,9 +168,7 @@ pub(super) fn validate(
             );
             for (name, value) in &scope.config.context {
                 ensure!(
-                    !matches!(value, ContextCfg::Claim {
-                        ..
-                    }) || claims,
+                    !matches!(value, ContextCfg::Claim { .. }) || claims,
                     "trusted context claim requires successful JWT verification"
                 );
                 variables.insert(name.clone());

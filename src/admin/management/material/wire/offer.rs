@@ -5,14 +5,14 @@ use crate::{
     admin::management::{
         baseline,
         material::{
-            Reason,
             command::{Command, Intent, Query},
+            Reason,
         },
         protocol,
     },
     control::baseline::NodeBaseline,
 };
-use nasa::grpc::{Status, codegen::prost::Message};
+use nasa::grpc::{codegen::prost::Message, Status};
 
 /// 业务作用：在验签前按原生字段恢复整批意图，非法字段不进入文件读取或任务名额。
 ///

@@ -20,6 +20,8 @@ pub struct Manager {
     pub(super) file_sync: Option<super::replication::Local>,
     interest: parking_lot::Mutex<Option<(std::sync::Weak<GatewaySnapshot>, Instant)>>,
     pub(super) sample_memory: Arc<tokio::sync::Semaphore>,
+    #[cfg(any(feature = "config-providers", feature = "telemetry-otlp"))]
+    pub(super) console: super::console::runtime::Runtime,
     #[cfg(feature = "node-actions")]
     pub(super) action_permits: Arc<tokio::sync::Semaphore>,
     #[cfg(feature = "node-actions")]
@@ -49,6 +51,9 @@ pub struct Manager {
     #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
     pub(super) material_action_deliveries:
         parking_lot::Mutex<std::collections::BTreeMap<String, Arc<super::material_actions::Offer>>>,
+    #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+    pub(super) runtime_action_deliveries:
+        parking_lot::Mutex<std::collections::BTreeMap<String, super::runtime_actions::Slot>>,
     mode: AdminPlaneMode,
     active: parking_lot::Mutex<Option<Active>>,
     reporter: OnceLock<AbortOnDropHandle<()>>,
@@ -90,6 +95,26 @@ impl GrpcTlsAcceptorSource for TlsSource {
 }
 
 impl Manager {
+    /// 业务作用：在已有动作共同锁序内核对控制台占用，来源与诊断不能绕过原单节点排他和总槽上限。
+    ///
+    /// 参数说明：
+    /// - `node`：正在安装原投递的稳定节点身份。
+    ///
+    /// 返回：控制台总占用与本节点占用；无来源或诊断制品时为零，不创建休眠资源。
+    #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+    pub(super) fn console_occupancy(&self, node: &str) -> (usize, bool) {
+        #[cfg(any(feature = "config-providers", feature = "telemetry-otlp"))]
+        {
+            let slots = self.console.deliveries.lock();
+            (slots.len(), slots.contains_key(node))
+        }
+        #[cfg(not(any(feature = "config-providers", feature = "telemetry-otlp")))]
+        {
+            let _ = node;
+            (0, false)
+        }
+    }
+
     /// 业务作用：在发行前绑定完整控制面、当前快照和同集群签名权，旧计划不能借新监听继续工作。
     ///
     /// 参数说明：
@@ -212,6 +237,8 @@ impl Manager {
             snapshots,
             interest: parking_lot::Mutex::new(None),
             sample_memory: Arc::new(tokio::sync::Semaphore::new(telemetry::STORE_BYTES)),
+            #[cfg(any(feature = "config-providers", feature = "telemetry-otlp"))]
+            console: super::console::runtime::Runtime::default(),
             #[cfg(feature = "node-actions")]
             action_permits: Arc::new(tokio::sync::Semaphore::new(1)),
             #[cfg(feature = "node-actions")]
@@ -236,6 +263,8 @@ impl Manager {
             action_deliveries: parking_lot::Mutex::new(std::collections::BTreeMap::new()),
             #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
             material_action_deliveries: parking_lot::Mutex::new(std::collections::BTreeMap::new()),
+            #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+            runtime_action_deliveries: parking_lot::Mutex::new(std::collections::BTreeMap::new()),
             mode,
             store: parking_lot::Mutex::new(receiver::Store::default()),
             publication: parking_lot::RwLock::new(()),
@@ -462,6 +491,11 @@ async fn bind(
         "ActionResult",
         "MaterialActionData",
         "MaterialActionResult",
+        "RuntimeActionResult",
+        "RuntimeInspectionResult",
+        "ConsolePoll",
+        "ConsoleData",
+        "ConsoleResult",
         "MaterialReleaseResult",
         "PreviewData",
         "PreviewResult",

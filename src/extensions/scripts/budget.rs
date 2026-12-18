@@ -119,9 +119,7 @@ fn cpu_time() -> Result<u64, Failure> {
             tv_nsec: 0,
         };
         // 指针指向有效栈对象；线程时钟不执行外部业务操作，失败时不回退无界运行。
-        if unsafe {
-            libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time)
-        } != 0 {
+        if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) } != 0 {
             return Err(Failure::Dependency);
         }
         Ok((time.tv_sec as u64)

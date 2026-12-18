@@ -16,6 +16,34 @@ pub(crate) struct ServicePublisher {
 }
 
 impl ServicePublisher {
+    /// 业务作用：记录当前来源实际查询结果，不能让失权或旧来源的网络结果进入新观测。
+    ///
+    /// 参数说明：
+    /// - `succeeded`：本次远端完整读取是否成功，不代表实例转换或发布成功。
+    ///
+    /// 返回：原owner仍有效时记录观测并返回真；失权时无副作用返回假。
+    pub(crate) fn record_query(&self, succeeded: bool) -> bool {
+        let _write = self
+            .store
+            .write_lock
+            .lock()
+            .expect("dynamic upstream write lock poisoned");
+        let current = self.store.services.load();
+        let Some(state) = current
+            .get(self.service.as_ref())
+            .filter(|state| self.owns(state))
+        else {
+            // 旧任务的成功或失败均不能覆盖新来源的连接观测。
+            return false;
+        };
+        *state
+            .last_query
+            .lock()
+            .expect("registry observation mutex poisoned") =
+            Some(super::super::centers::Query::new(succeeded));
+        true
+    }
+
     /// 业务作用：在原订阅仍拥有该服务时发布完整端点，失权结果不能覆盖新目录。
     ///
     /// 参数说明：
@@ -45,6 +73,7 @@ impl ServicePublisher {
                 updated_at: Instant::now(),
                 binding: self.binding,
                 confirmed: true,
+                last_query: previous.last_query.clone(),
                 tls_authority: previous.tls_authority.clone(),
                 owner: self.owner.clone(),
             },
@@ -53,11 +82,11 @@ impl ServicePublisher {
         true
     }
 
-    /// 业务作用：仅由当前存活订阅延长已确认非空事实的 freshness，旧心跳不能给新来源续期。
+    /// 业务作用：当前来源完成相同内容的实际查询后延长已确认事实，任务存活本身没有续期资格。
     ///
     /// 参数说明: 无。
     ///
-    /// 返回：当前 owner 返回真，未确认或空集不更新时间；已失权返回假，调用方应结束旧订阅。
+    /// 返回：当前owner且有尚未消费的成功查询时更新已确认事实年龄，包括空集；失权返回假。
     pub(crate) fn touch(&self) -> bool {
         let _write = self
             .store
@@ -72,7 +101,14 @@ impl ServicePublisher {
             // 旧连接仍活着不代表它有当前目录的续期权，不能让已失联的新来源永远新鲜。
             return false;
         };
-        if !previous.confirmed || previous.instances.is_empty() {
+        // 查询只消费一次；后台任务存活、旧成功或失败查询都不能把LKG的原年龄归零。
+        if !previous.confirmed
+            || !previous
+                .last_query
+                .lock()
+                .expect("registry observation mutex poisoned")
+                .is_some_and(|query| query.confirms_after(previous.updated_at))
+        {
             return true;
         }
         let mut next = current.as_ref().clone();
@@ -188,6 +224,7 @@ impl XdsPublisher {
                     updated_at: Instant::now(),
                     binding: *binding,
                     confirmed: true,
+                    last_query: previous.last_query.clone(),
                     tls_authority: previous.tls_authority.clone(),
                     owner: self.owner.clone(),
                 },

@@ -5,13 +5,14 @@ mod response;
 
 use crate::{
     admin::{
-        self, AdminRequest, AdminState, BoxBody,
-        management::material::{self, Completed, Reason, command::Intent},
+        self,
+        management::material::{self, command::Intent, Completed, Reason},
+        AdminRequest, AdminState, BoxBody,
     },
     config::GatewaySnapshot,
     control::{material::authorization, ownership::config::Action},
 };
-use futures::{StreamExt, stream};
+use futures::{stream, StreamExt};
 use http::{Response, StatusCode};
 use std::sync::Arc;
 

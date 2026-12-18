@@ -5,6 +5,8 @@ pub(in crate::admin) mod actions;
 mod baseline;
 mod catalog;
 mod certificates;
+#[cfg(any(feature = "config-providers", feature = "telemetry-otlp"))]
+pub(in crate::admin) mod console;
 mod consumers;
 mod issuer;
 #[cfg(feature = "node-actions")]
@@ -23,6 +25,8 @@ mod receiver;
 mod replication;
 mod reporter;
 mod runtime;
+#[cfg(feature = "node-actions")]
+pub(in crate::admin) mod runtime_actions;
 mod security;
 mod telemetry;
 

@@ -18,6 +18,12 @@ pub struct Config {
 pub struct Receiver {
     #[serde(default)]
     pub metrics: bool,
+    #[serde(default)]
+    /// 允许本管理节点发行固定用途的集群来源读取与候选验证，默认关闭。
+    pub sources: bool,
+    #[serde(default)]
+    /// 允许本管理节点发行固定节点的受控诊断用途，默认关闭。
+    pub diagnostics: bool,
     pub listen: String,
     pub tls: Tls,
     pub nodes: BTreeMap<String, Member>,
@@ -29,13 +35,25 @@ pub struct Receiver {
 #[serde(deny_unknown_fields)]
 pub struct Member {
     pub certificate_sha256: String,
+    #[serde(default)]
+    /// 将该受信成员纳入运行态动作的固定目标集合，离线时仍保留在操作分母中。
+    pub runtime_target: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reporter {
     #[serde(default)]
+    /// 独立同意受信发行者访问本节点来源；不允许发布候选或改写事实源，默认关闭。
+    pub sources: bool,
+    #[serde(default)]
+    /// 独立同意受信发行者使用本节点原生限时诊断和下载额度，默认关闭。
+    pub diagnostics: bool,
+    #[serde(default)]
     pub actions: bool,
+    #[serde(default)]
+    /// 允许受信发行者投递类型化运行态动作，独立于配置和材料动作且默认关闭。
+    pub runtime_actions: bool,
     #[serde(default)]
     /// 允许受信发行者只读构建原提案候选，独立于持久动作开关且默认关闭。
     pub previews: bool,

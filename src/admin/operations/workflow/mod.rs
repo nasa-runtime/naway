@@ -39,6 +39,19 @@ impl Workflow {
             "operations workflow schema is not initialized"
         );
         require_binding(store).await?;
+        if store.runtime_installed {
+            // 已安装域的身份缺席属于权威丢失；禁止普通启动补建后把原操作解释为另一永久域。
+            super::schema::runtime_actions::identity(store)
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!("runtime execution identity unavailable or differs")
+                })?;
+        }
+        // 配额声明必须先于任何受信 append 安装；仅有数据库账本并不会让库自动启用计数。
+        nasa::outbox::pgsql::install_outbox_tenant_quotas(
+            [(store.plan.config.cluster_id.clone(), 16)].into(),
+        )
+        .map_err(|_| anyhow::anyhow!("operations outbox quota authority differs"))?;
         verify_tenants(store).await?;
         let (registry, summary) = definition::registry()?;
         let config = OrchestratorConfig {
@@ -87,10 +100,17 @@ pub(super) async fn maintain(plan: Arc<Plan>, migrate: bool) -> anyhow::Result<s
             super::schema::gate(&store.pool, &store.plan, true, true).await.map_err(|_| {
                 anyhow::anyhow!("workflow initialization did not confirm completion; inspect the original cluster and schema before retrying")
             })?;
+            // 永久身份只由显式维护建立；普通启动即使发现已安装空表，也不能自行取得新的执行域。
+            let runtime_store = super::schema::runtime_actions::initialize(&store)
+                .await
+                .map_err(|_| anyhow::anyhow!("runtime execution identity initialization did not confirm completion; inspect the original cluster and schema"))?;
             return Ok(serde_json::json!({
                 "cluster_id": store.plan.config.cluster_id,
                 "workflow_schema_installed": true,
                 "delivery_schema_installed": true,
+                "runtime_schema_installed": true,
+                "outbox_accounting_installed": true,
+                "runtime_execution_store": runtime_store,
                 "execution_available": false,
             }));
         }
@@ -99,6 +119,8 @@ pub(super) async fn maintain(plan: Arc<Plan>, migrate: bool) -> anyhow::Result<s
             "cluster_id": store.plan.config.cluster_id,
             "workflow_schema_installed": true,
             "delivery_schema_installed": store.delivery_installed,
+            "runtime_schema_installed": store.runtime_installed,
+            "outbox_accounting_installed": store.outbox_accounting_installed,
             "workflow_storage_ready": true,
             "workflow": workflow.summary,
             "execution_available": false,
@@ -139,9 +161,10 @@ async fn verify_tenants(store: &Store) -> anyhow::Result<()> {
         let valid: bool = sqlx::query_scalar(
             "SELECT (SELECT count(*) = 1 AND coalesce(bool_and(tenant_id = $1 AND initialized), FALSE) FROM saga_tenant_quota) \
              AND (SELECT count(*) = 1 AND coalesce(bool_and(tenant_id = $1 AND initialized), FALSE) FROM outbox_tenant_quota) \
+             AND (SELECT in_flight BETWEEN 0 AND 16 AND in_flight = (SELECT count(*) FROM outbox_event WHERE tenant = $1 AND NOT dispatched AND NOT dead) FROM outbox_tenant_quota WHERE tenant_id = $1) \
              AND NOT EXISTS (SELECT 1 FROM saga_instance WHERE tenant_id <> $1) \
-             AND NOT EXISTS (SELECT 1 FROM outbox_event WHERE tenant <> $1 OR aggregate_type <> $2)"
-        ).bind(&store.plan.config.cluster_id).bind(nasa::saga::pgsql::SAGA_AGGREGATE_TYPE)
+             AND NOT EXISTS (SELECT 1 FROM outbox_event WHERE tenant <> $1 OR (aggregate_type <> $2 AND NOT ($3 AND aggregate_type = 'naway.runtime-actions')))"
+        ).bind(&store.plan.config.cluster_id).bind(nasa::saga::pgsql::SAGA_AGGREGATE_TYPE).bind(store.runtime_installed)
             .fetch_one(connection.as_mut()).await?;
         connection.release().await;
         Ok(valid)

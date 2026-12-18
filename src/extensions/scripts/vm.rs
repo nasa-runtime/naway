@@ -103,9 +103,7 @@ impl Drop for Vm {
     /// 返回：撤销宿主计数器指针；随后字段析构释放全部客体内存。
     fn drop(&mut self) {
         // 此 FFI 操作不分配内存，即使预算耗尽也可恢复；没有 Lua 句柄允许逃出本 Vm 作用域。
-        unsafe {
-            ffi::lua_setallocf(self.state, self.allocator.original, self.allocator.userdata)
-        };
+        unsafe { ffi::lua_setallocf(self.state, self.allocator.original, self.allocator.userdata) };
     }
 }
 /// 业务作用：在原内存门之外叠加累计分配门，失败返回 null 交由 Lua 受保护调用处理。
@@ -124,16 +122,12 @@ unsafe extern "C" fn allocate(
     new_size: usize,
 ) -> *mut c_void {
     // Lua 只在存活 Vm 的同一线程回调；共享引用配合 Cell，禁止跨 FFI unwind 或另行分配。
-    let state = unsafe {
-        &*userdata.cast::<Allocator>()
-    };
+    let state = unsafe { &*userdata.cast::<Allocator>() };
     if new_size > 0 && (pointer.is_null() || new_size > old_size) && state.guard.allocate().is_err()
     {
         return ptr::null_mut();
     }
-    let result = unsafe {
-        (state.original)(state.userdata, pointer, old_size, new_size)
-    };
+    let result = unsafe { (state.original)(state.userdata, pointer, old_size, new_size) };
     if new_size > 0 && result.is_null() {
         state.guard.deny(Failure::Memory);
     }

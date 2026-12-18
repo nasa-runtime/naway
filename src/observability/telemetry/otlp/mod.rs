@@ -331,9 +331,7 @@ impl SpanProcessor for Processor {
             .dropped_count
             .saturating_add(data.links.len() as u32);
         data.links.links.clear();
-        if matches!(data.status, opentelemetry::trace::Status::Error {
-            ..
-        }) {
+        if matches!(data.status, opentelemetry::trace::Status::Error { .. }) {
             data.status = opentelemetry::trace::Status::error("");
         }
         let mut span: Span = data.into();

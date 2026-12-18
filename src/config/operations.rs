@@ -5,6 +5,8 @@ use serde::Deserialize;
 use std::{fmt, path::Path, sync::Arc};
 
 pub(crate) mod certificates;
+mod runtime_actions;
+pub use runtime_actions::Config as RuntimeActions;
 
 pub(crate) const MAX_TARGETS: usize = 128;
 
@@ -23,6 +25,7 @@ pub struct Config {
     pub retention: Retention,
     pub workflow: Workflow,
     pub execution: Execution,
+    pub runtime_actions: RuntimeActions,
     pub certificates: certificates::Config,
 }
 
@@ -85,6 +88,7 @@ impl Default for Config {
             retention: Retention::default(),
             workflow: Workflow::default(),
             execution: Execution::default(),
+            runtime_actions: RuntimeActions::default(),
             certificates: certificates::Config::default(),
         }
     }
@@ -130,6 +134,20 @@ impl Plan {
         auth: &super::AdminAuthRuntimeCfg,
         root: &Path,
     ) -> Result<Option<Arc<Self>>> {
+        // 独立运行态写权不能因父资源关闭而被静默忽略，误配必须在任何存储或任务装配前拒绝。
+        ensure!(
+            config.enabled
+                || (!config.runtime_actions.enabled
+                    && !config.runtime_actions.accept_requests
+                    && !config.runtime_actions.local_target),
+            "admin.operations.runtime_actions require enabled operations"
+        );
+        ensure!(
+            config.runtime_actions.enabled
+                || (!config.runtime_actions.accept_requests
+                    && !config.runtime_actions.local_target),
+            "runtime request admission and local target require enabled runtime actions"
+        );
         if !config.enabled {
             return Ok(None);
         }
@@ -149,6 +167,11 @@ impl Plan {
             !config.execution.enabled
                 || (config.workflow.enabled && cfg!(feature = "node-actions")),
             "admin.operations.execution requires workflow and node-actions"
+        );
+        ensure!(
+            !config.runtime_actions.enabled
+                || (config.workflow.enabled && cfg!(feature = "node-actions")),
+            "admin.operations.runtime_actions require workflow and node-actions"
         );
         ensure!(
             !config.certificates.execution.enabled
@@ -227,6 +250,8 @@ impl Plan {
         right.accept_proposals = false;
         left.execution.enabled = false;
         right.execution.enabled = false;
+        left.runtime_actions = RuntimeActions::default();
+        right.runtime_actions = RuntimeActions::default();
         left.certificates.execution.enabled = false;
         right.certificates.execution.enabled = false;
         left.certificates.clear_dynamic();

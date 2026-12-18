@@ -41,6 +41,23 @@ impl<'a> Scope<'a> {
         })
     }
 
+    /// 业务作用：为独立运行态持久域保留完整工作区名，沿用既定权限摘要而不改变配置提案的存储边界。
+    ///
+    /// 参数说明：
+    /// - `key`：运行态原请求的平台或工作区范围。
+    ///
+    /// 返回：符合运行态身份合同的借用范围；非法输入拒绝，不对配置提案开放更长键。
+    #[cfg(any(feature = "admin-operations-pgsql", feature = "node-actions"))]
+    pub(crate) fn for_runtime(key: &'a str) -> Option<Self> {
+        if !crate::control::runtime_actions::identity::scope(key) {
+            return None;
+        }
+        Some(Self {
+            key,
+            workspace: key.strip_prefix("workspace."),
+        })
+    }
+
     /// 业务作用：按实际领域和风险动作验证当前主体，工作区授权不能继承平台权限或另一工作区角色。
     ///
     /// 参数说明：

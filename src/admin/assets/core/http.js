@@ -71,6 +71,26 @@ export async function request(path, options = {}) {
       /^\/api\/certificate-proposals\/[0-9a-f]{32}\/(?:preview|review|impact(?:\/review)?|execution)$/.test(
         target.pathname,
       ));
+  const clusterRuntime =
+    /^\/api\/cluster\/runtime-actions(?:\/(?:conditions|records|resolve|[0-9a-f]{32}(?:\/(?:cancel|recheck))?))?$/.test(
+      target.pathname,
+    );
+  const nodeConsole =
+    /^\/api\/cluster\/node-console\/(?:sources|diagnostics)(?:\/(?:request|resolve))?$/.test(
+      target.pathname,
+    );
+  const nodeConsoleResult =
+    nodeConsole &&
+    ((method === "POST" && target.pathname.endsWith("/request")) ||
+      (method === "GET" && target.pathname.endsWith("/resolve")));
+  if (
+    nodeConsoleResult &&
+    method === "POST" &&
+    (typeof options.body !== "string" ||
+      new TextEncoder().encode(options.body).length > 8 * 1024 * 1024 + 16384)
+  ) {
+    throw new Error("完整节点请求超过入口容量。");
+  }
   const controller = new AbortController();
   /**
    * 业务作用：把视图退出或绝对期限传递到网络读取，禁止无限等待。
@@ -85,13 +105,16 @@ export async function request(path, options = {}) {
   }
   options.signal?.addEventListener("abort", cancel, { once: true });
   active.add(controller);
-  // 原材料预检与完整影响读取有独立有界窗口；普通管理请求仍保持短期限。
+  // 集群独立条件、持久受理和材料预检有各自有限窗口，避免已提交请求在后置读取前被普通短期限截断。
   const timer = setTimeout(
     cancel,
-    writesModule || restoresModules
-      ? 50000
-      : materialWrite || (method === "GET" && (impact || execution))
-        ? 26000
+    writesModule || restoresModules ? 50000 : nodeConsoleResult ||
+      materialWrite ||
+      (method === "GET" && (impact || execution)) ||
+      (clusterRuntime && method === "POST")
+      ? 26000
+      : clusterRuntime && method === "GET"
+        ? 8000
         : 5000,
   );
   const headers = new Headers(options.headers);
@@ -132,7 +155,7 @@ export async function request(path, options = {}) {
     let length = 0;
     // 来源正文原生预算为4MiB，导出外壳另留有界余量；路径与方法共同决定该额度。
     // 配置原文与格式化预览允许16MiB输入，JSON转义另有有界外壳预算；不扩大普通管理响应。
-    const configCapacity =
+    const capacity =
       readsModuleText || (method === "GET" &&
         [
           "/api/config/current",
@@ -146,49 +169,51 @@ export async function request(path, options = {}) {
           "/api/interface-guard/format",
         ].includes(target.pathname))
         ? 6 * 16 * 1024 * 1024 + 16384
-        : null;
-    const regularCapacity =
-      (method === "GET" &&
-        /^\/api\/providers\/[A-Za-z0-9_-]{1,64}\/export$/.test(
-          target.pathname,
-        )) ||
-      (method === "POST" &&
-        /^\/api\/providers\/[A-Za-z0-9_-]{1,64}\/(dry-run|diff)$/.test(
-          target.pathname,
-        ))
-        ? 4 * 1024 * 1024 + 16384
-        : method === "GET" && execution
-          ? 4 * 1024 * 1024 + 128 * 128 * 1024 + 65536
-          : impact && ["GET", "POST"].includes(method)
+        : nodeConsoleResult
+          ? 4 * 1024 * 1024 + 16384
+          : (method === "GET" &&
+                /^\/api\/providers\/[A-Za-z0-9_-]{1,64}\/export$/.test(
+                  target.pathname,
+                )) ||
+              (method === "POST" &&
+                /^\/api\/providers\/[A-Za-z0-9_-]{1,64}\/(dry-run|diff)$/.test(
+                  target.pathname,
+                ))
             ? 4 * 1024 * 1024 + 16384
-            : (method === "POST" &&
-                  target.pathname === "/api/certificate-conditions") ||
-                (method === "GET" &&
-                  (target.pathname === "/api/certificate-proposals" ||
-                    /^\/api\/certificate-proposals\/targets(?:\/[A-Za-z0-9_.-]{1,128})?$/.test(
+            : method === "GET" && execution
+              ? 4 * 1024 * 1024 + 128 * 128 * 1024 + 65536
+              : impact && ["GET", "POST"].includes(method)
+                ? 4 * 1024 * 1024 + 16384
+                : (method === "POST" &&
+                      target.pathname === "/api/certificate-conditions") ||
+                    (method === "GET" &&
+                      (target.pathname === "/api/certificate-proposals" ||
+                        /^\/api\/certificate-proposals\/targets(?:\/[A-Za-z0-9_.-]{1,128})?$/.test(
+                          target.pathname,
+                        ))) ||
+                    (method === "POST" &&
+                      /^\/api\/certificate-proposals\/[0-9a-f]{32}\/preview$/.test(
+                        target.pathname,
+                      )) ||
+                    target.pathname === "/api/cluster/catalog" ||
+                    target.pathname === "/api/cluster/consumers" ||
+                    target.pathname === "/api/cluster/certificates" ||
+                    /^\/api\/workspaces\/[^/]+\/cluster\/certificates$/.test(
                       target.pathname,
-                    ))) ||
-                (method === "POST" &&
-                  /^\/api\/certificate-proposals\/[0-9a-f]{32}\/preview$/.test(
-                    target.pathname,
-                  )) ||
-                target.pathname === "/api/cluster/catalog" ||
-                target.pathname === "/api/cluster/consumers" ||
-                target.pathname === "/api/cluster/certificates" ||
-                /^\/api\/workspaces\/[^/]+\/cluster\/certificates$/.test(
-                  target.pathname,
-                ) ||
-                /^\/api\/workspaces\/[^/]+\/cluster\/consumers$/.test(
-                  target.pathname,
-                ) ||
-                target.pathname === "/api/operations/proposals" ||
-                /^\/api\/operations\/proposals\/[0-9a-f]{32}\/preview$/.test(
-                  target.pathname,
-                ) ||
-                target.pathname === "/api/operations/proposals/draft"
-              ? 4 * 1024 * 1024
-              : 1024 * 1024;
-    const capacity = configCapacity ?? regularCapacity;
+                    ) ||
+                    /^\/api\/workspaces\/[^/]+\/cluster\/consumers$/.test(
+                      target.pathname,
+                    ) ||
+                    target.pathname === "/api/operations/proposals" ||
+                    /^\/api\/operations\/proposals\/[0-9a-f]{32}\/preview$/.test(
+                      target.pathname,
+                    ) ||
+                    target.pathname === "/api/operations/proposals/draft" ||
+                    (method === "GET" &&
+                      clusterRuntime &&
+                      target.pathname.endsWith("/records"))
+                  ? 4 * 1024 * 1024
+                  : 1024 * 1024;
     try {
       while (true) {
         const { value, done } = await reader.read();
@@ -211,9 +236,32 @@ export async function request(path, options = {}) {
     if (!response.ok) {
       let code = "";
       let operationMayHaveCompleted;
+      let resolveOriginalKey;
+      let notDispatched;
       try {
         const payload = JSON.parse(chunks.join(""));
         const declared = payload.error;
+        // 原键核实失败不撤销原次执行；此字段只描述当前入口尝试，不能推广到其它接口。
+        if (
+          nodeConsoleResult &&
+          payload.schema_version === 1 &&
+          payload.execution_scope === "cluster" &&
+          [
+            "node_console_invalid",
+            "node_console_denied",
+            "node_console_unavailable",
+            "node_console_capacity",
+            "node_console_expired",
+            "node_console_outcome_unknown",
+            "node_console_authority_changed",
+          ].includes(payload.code) &&
+          typeof payload.resolve_original_key === "boolean" &&
+          typeof payload.not_dispatched === "boolean"
+        ) {
+          code = payload.code;
+          resolveOriginalKey = payload.resolve_original_key;
+          notDispatched = payload.not_dispatched;
+        }
         if (
           [
             "invalid_proposal",
@@ -243,6 +291,7 @@ export async function request(path, options = {}) {
             "runtime_action_outcome_unknown",
             "runtime_action_rejected",
             "runtime_action_unavailable",
+            "runtime_action_expired",
           ].includes(declared)
         ) {
           code = declared;
@@ -267,6 +316,28 @@ export async function request(path, options = {}) {
         ) {
           operationMayHaveCompleted = payload.operation_may_have_completed;
         }
+        // 只有当前集群动作的封闭合同能声明提交前拒绝，代理HTML或其它入口的同名字段不构成未提交证明。
+        if (
+          method === "POST" &&
+          (target.pathname === "/api/cluster/runtime-actions" ||
+            /^\/api\/cluster\/runtime-actions\/[0-9a-f]{32}\/(?:cancel|recheck)$/.test(
+              target.pathname,
+            )) &&
+          payload.execution_scope === "cluster" &&
+          [
+            "invalid_runtime_action",
+            "runtime_action_condition_changed",
+            "runtime_action_capacity",
+            "not_found",
+            "forbidden",
+            "runtime_action_expired",
+            "runtime_action_unavailable",
+            "runtime_action_outcome_unknown",
+          ].includes(code) &&
+          typeof payload.resolve_original_key === "boolean"
+        ) {
+          resolveOriginalKey = payload.resolve_original_key;
+        }
       } catch {
         // 错误正文不可信；只交付固定错误身份，不把代理HTML或秘密带入页面。
       }
@@ -282,6 +353,8 @@ export async function request(path, options = {}) {
       failure.status = response.status;
       failure.code = code;
       failure.operationMayHaveCompleted = operationMayHaveCompleted;
+      failure.resolveOriginalKey = resolveOriginalKey;
+      failure.notDispatched = notDispatched;
       throw failure;
     }
     const text = chunks.join("");

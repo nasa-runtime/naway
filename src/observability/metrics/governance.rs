@@ -24,9 +24,7 @@ const ADMISSION_LABELS: [(&str, &str); 8] = [
     ("adaptive", "limit_increased"),
     ("adaptive", "limit_decreased"),
 ];
-static ADMISSION: [AtomicU64; 8] = [const {
-    AtomicU64::new(0)
-}; 8];
+static ADMISSION: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 const PHASES: [&str; 11] = [
     "published",
     "canary_published",
@@ -40,15 +38,9 @@ const PHASES: [&str; 11] = [
     "cleanup_failed",
     "other",
 ];
-static ROLLOUT: [AtomicU64; 11] = [const {
-    AtomicU64::new(0)
-}; 11];
+static ROLLOUT: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 const RESULTS: [&str; 5] = ["completed", "dependency", "protocol", "input", "cancelled"];
-static EXT_PROC: [[AtomicU64; 5]; 2] = [const {
-    [const {
-        AtomicU64::new(0)
-    }; 5]
-}; 2];
+static EXT_PROC: [[AtomicU64; 5]; 2] = [const { [const { AtomicU64::new(0) }; 5] }; 2];
 
 pub(crate) static DESCRIPTORS: [MetricDescriptor; 3] = [
     MetricDescriptor {

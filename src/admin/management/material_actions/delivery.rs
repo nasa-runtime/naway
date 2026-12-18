@@ -129,12 +129,16 @@ impl Manager {
         let (sender, reply) = oneshot::channel();
         *offer.reply.lock() = Some(sender);
         let offer = Arc::new(offer);
-        // 两类安装始终先取配置槽锁，再取材料槽锁，互斥检查与插入必须原子完成。
+        // 固定顺序先取配置、材料、运行态，再核对控制台；互斥检查与插入必须原子完成。
         let actions = self.action_deliveries.lock();
         let mut slots = self.material_action_deliveries.lock();
-        if actions.len() + slots.len() >= 128
+        let runtime = self.runtime_action_deliveries.lock();
+        let (console_count, console_busy) = self.console_occupancy(offer.node());
+        if actions.len() + slots.len() + runtime.len() + console_count >= 128
+            || console_busy
             || actions.contains_key(offer.node())
             || slots.contains_key(offer.node())
+            || runtime.contains_key(offer.node())
         {
             return Err(Status::resource_exhausted(
                 "material delivery capacity unavailable",

@@ -111,14 +111,25 @@ pub(super) fn classify(
             (StepPhase::Compensate, false)
         }
         (SagaStatus::WaitingResolution, Direction::Forward)
-            if step.forward_status == StepForwardStatus::Unknown
-                && step.resolution_status == StepResolutionStatus::Pending =>
+            // 原执行的迟到回执可先更新步骤事实；当前 Resolve 仍须读取原效果，由工作流决定推进或补偿。
+            if matches!(
+                step.forward_status,
+                StepForwardStatus::Unknown
+                    | StepForwardStatus::Succeeded
+                    | StepForwardStatus::Rejected
+                    | StepForwardStatus::Halted
+            ) && step.resolution_status == StepResolutionStatus::Pending =>
         {
             (StepPhase::Resolve, false)
         }
         (SagaStatus::WaitingResolution, Direction::Compensating)
-            if step.compensation_status == StepCompensationStatus::Unknown
-                && step.resolution_status == StepResolutionStatus::Pending =>
+            // 补偿也可能先交回稳定事实；这里只开放已签发的查询，不能重发补偿或提前释放目标。
+            if matches!(
+                step.compensation_status,
+                StepCompensationStatus::Unknown
+                    | StepCompensationStatus::Succeeded
+                    | StepCompensationStatus::Halted
+            ) && step.resolution_status == StepResolutionStatus::Pending =>
         {
             (StepPhase::Resolve, true)
         }

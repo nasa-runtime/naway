@@ -5057,17 +5057,18 @@ impl GatewayProxy {
         crate::ai::llm::parse_embedding(body.as_ref(), cache.embedding.max_dimensions)
     }
 
-    /// 业务作用：成功写请求后使用原快照撤销声明的目标缓存，归属切换不能让在途写入失效另一工作区。
+    /// 业务作用：成功写请求后撤销原配置声明的目标缓存，失效域绑定同一快照中的目标归属。
     ///
     /// 这里有意在返回成功 response head 前 await：否则客户端收到写成功后立刻 GET，可能仍命中旧
     /// L1/L2。Redis 失败不能把已成功的非幂等写改成 5xx（客户端重试会造成二次写），因此只记错误
     /// 并依赖原 TTL；local route 则同步清 L1。每条写 route 最多 8 个目标，构建期已有硬上限。
-    /// 参数说明：
-    /// - `snapshot`：准入本次写请求的配置和归属目录。
-    /// - `proxy`：原入口及其不可变路由计划。
-    /// - `route`：声明失效目标的写路由。
     ///
-    /// 返回：逐目标尝试失效并记录结果，已经成功的上游写入保持成功。
+    /// 参数说明：
+    /// - `snapshot`：接纳本请求的原完整快照，不从后来配置拼接目标归属。
+    /// - `proxy`：同一快照中的缓存入口。
+    /// - `route`：同一快照明确声明失效目标的业务写路由。
+    ///
+    /// 返回：逐目标记录原生结果，不将已完成的业务写改为失败或自动重放。
     async fn invalidate_caches_after_write(
         &self,
         snapshot: &GatewaySnapshot,
@@ -5086,7 +5087,6 @@ impl GatewayProxy {
                 self.metrics.inc_http_cache_invalidation_error();
                 continue;
             };
-            // 目标归属随原快照冻结，不能从写入路由或后来发布的配置推断。
             let namespace = snapshot
                 .ownership
                 .route_owner(&proxy.id, target_id)
@@ -8897,6 +8897,10 @@ async fn lookup_route_cache(
         .lookup(digest, parts, proxy_id, route.id.as_str(), runtime, metrics)
         .await
     {
+        CacheLookup::Bypass => {
+            metrics.inc_http_cache_miss();
+            None
+        }
         CacheLookup::Hit(response) => {
             metrics.inc_http_cache_hit();
             Some(response)
