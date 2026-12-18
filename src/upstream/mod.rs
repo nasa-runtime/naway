@@ -654,42 +654,14 @@ impl UpstreamDirectory {
         let svc = self.services.get(service)?;
         let instances = self.instances_for(service, svc);
         let slice = instances.as_slice();
-        if slice.is_empty() {
-            return None;
-        }
-        // 候选谓词与常规 LB 完全同源:亲和/哈希命中后仍要过健康、排除、backup 分层
-        // 与 locality rank,不允许任何一级绕过可用性事实。
-        let layer = CandidateLayer::resolve(slice, svc.locality.as_ref(), &is_excluded)?;
-        let accept = |inst: &UpstreamInstance| layer.accepts(inst, &is_excluded);
-
-        // ① 会话亲和:客户端带回令牌且对应实例仍可选时优先复用,保证同会话落同实例。
-        if let Some(token) = hints.affinity {
-            if svc.session_affinity.is_some() {
-                if let Some(found) = slice.iter().find(|inst| {
-                    crate::upstream::hash::stable_hash(inst.uri.as_bytes()) == token.endpoint_hash
-                        && accept(inst.as_ref())
-                }) {
-                    return Some(found.clone());
-                }
-            }
-        }
-
-        // ② 一致性哈希:仅在服务声明了 ring_hash/maglev 且本次请求算出键时生效。
-        if svc.lb_policy.requires_hash_key() {
-            if let (Some(hash), Some(policy)) = (hints.hash, svc.hash.as_ref()) {
-                if let Some(owned) = instances.as_arc(svc) {
-                    if let Some(table) = self.hash_table_for(service, svc.lb_policy, policy, &owned)
-                    {
-                        if let Some(found) = table.select(hash, |inst| accept(inst)) {
-                            return Some(found);
-                        }
-                    }
-                }
-            }
-            // 无键、无表或探测预算耗尽:退回加权轮转保证可用性,不因缺键拒绝服务。
+        let affinity = hints.affinity.filter(|_| svc.session_affinity.is_some());
+        let hash = hints.hash.filter(|_| svc.lb_policy.requires_hash_key());
+        // 单实例不存在分流选择；没有可用提示时也只需走一次常规分层。两条路径仍校验健康、
+        // locality、重试排除和完整的 TLS 身份，不能因地址唯一就绕过这些限制。
+        if slice.len() <= 1 || (affinity.is_none() && hash.is_none()) {
             return select_instance_from_slice(
                 slice,
-                LbPolicy::RoundRobin,
+                svc.lb_policy,
                 svc.locality.as_ref(),
                 is_excluded,
                 load,
@@ -697,15 +669,29 @@ impl UpstreamDirectory {
             );
         }
 
-        // ③ 常规 LB。
-        select_instance_from_slice(
-            slice,
-            svc.lb_policy,
-            svc.locality.as_ref(),
-            is_excluded,
-            load,
-            rr,
-        )
+        // 亲和、哈希与回退必须共享本次选出的主备层和地域，避免命中已被隔离的目标。
+        let layer = CandidateLayer::resolve(slice, svc.locality.as_ref(), &is_excluded)?;
+        if let Some(token) = affinity {
+            if let Some(found) = slice.iter().find(|inst| {
+                crate::upstream::hash::stable_hash(inst.uri.as_bytes()) == token.endpoint_hash
+                    && layer.accepts(inst, &is_excluded)
+            }) {
+                return Some(found.clone());
+            }
+        }
+        if let (Some(hash), Some(policy)) = (hash, svc.hash.as_ref()) {
+            if let Some(owned) = instances.as_arc(svc) {
+                if let Some(table) = self.hash_table_for(service, svc.lb_policy, policy, &owned) {
+                    if let Some(found) =
+                        table.select(hash, |inst| layer.accepts(inst, &is_excluded))
+                    {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        // 失效的亲和令牌、缺失的哈希表或探测预算耗尽只改变选择方式，不扩大候选范围。
+        select_in_layer(slice, svc.lb_policy, layer, is_excluded, load, rr)
     }
 
     /// 业务作用：查询服务级 `proxy_next_upstream` 策略。
@@ -2750,53 +2736,65 @@ fn build_session_affinity(
     }
 }
 
-/// 一次选择所固定的候选层:primary/backup 分层结果与被选中的最优 locality rank。
-///
-/// 抽出来是为了让「会话亲和」「一致性哈希」「常规 LB」三条路径共用**同一套**候选判定,
-/// 不出现某条路径绕过健康、排除或 locality 事实的可能。
-struct CandidateLayer {
+/// 一次选择共用的主备层和最优地域。策略从同一份服务快照借用，避免逐请求增减策略引用计数。
+struct CandidateLayer<'a> {
     use_backup: bool,
     locality_rank: usize,
-    locality: Option<UpstreamLocalityPolicy>,
+    locality: Option<&'a UpstreamLocalityPolicy>,
 }
 
-impl CandidateLayer {
-    /// 业务作用：在给定实例切片上确定本次选择的候选层。
+impl<'a> CandidateLayer<'a> {
+    /// 业务作用：按主备优先、同层地域次优先的顺序选出可用层。
     ///
     /// 参数说明：
-    /// - `instances`：是实例切片
-    /// - `locality`：是可选 zone 策略
-    /// - `is_excluded`：是排除谓词。
+    /// - `instances`：本次选择固定的实例切片。
+    /// - `locality`：服务允许的地域及其优先级。
+    /// - `is_excluded`：按回源地址和完整身份排除不可用实例。
     ///
-    /// 返回：存在任何可用候选时返回候选层,否则返回 `None`。
+    /// 返回：借用本次服务策略的最佳层，无符合条件的实例时返回 `None`。
     fn resolve<E: Fn(&str) -> bool>(
         instances: &[Arc<UpstreamInstance>],
-        locality: Option<&UpstreamLocalityPolicy>,
+        locality: Option<&'a UpstreamLocalityPolicy>,
         is_excluded: &E,
     ) -> Option<Self> {
-        let base = |inst: &UpstreamInstance, backup: bool| {
-            inst.is_selectable()
-                && inst.backup == backup
-                && !is_excluded(inst.uri.as_ref())
-                && (inst.health_key.as_ref() == inst.uri.as_ref()
-                    || !is_excluded(inst.health_key.as_ref()))
-        };
-        let rank =
-            |inst: &UpstreamInstance| locality.map(|policy| policy.rank(inst)).unwrap_or(Some(0));
-        // primary 存在时绝不把流量泄漏给 backup;不在允许 locality 的 primary 不能阻塞可用 backup。
-        let use_backup = !instances
-            .iter()
-            .any(|inst| base(inst.as_ref(), false) && rank(inst.as_ref()).is_some());
-        let locality_rank = instances
-            .iter()
-            .filter(|inst| base(inst.as_ref(), use_backup))
-            .filter_map(|inst| rank(inst.as_ref()))
-            .min()?;
+        let mut best = None;
+        for inst in instances {
+            // 只有通过健康、身份和地域限制的主实例才能阻止向备用层切换。
+            if !Self::available(inst, is_excluded) {
+                continue;
+            }
+            let Some(rank) = locality.map_or(Some(0), |policy| policy.rank(inst)) else {
+                continue;
+            };
+            let key = (inst.backup, rank);
+            if best.is_none_or(|current| key < current) {
+                best = Some(key);
+            }
+            // 此处只确定候选层。后续负载选择仍遍历同层实例，首个最优实例不独占流量。
+            if key == (false, 0) {
+                break;
+            }
+        }
+        let (use_backup, locality_rank) = best?;
         Some(Self {
             use_backup,
             locality_rank,
-            locality: locality.cloned(),
+            locality,
         })
+    }
+
+    /// 业务作用：在候选分层和实际分派时使用同一身份排除规则。
+    ///
+    /// 参数说明：
+    /// - `inst`：待判定的实例。
+    /// - `is_excluded`：本次请求的重试及健康排除谓词。
+    ///
+    /// 返回：实例可接收请求且地址和独立健康身份均未被排除时为真。
+    fn available<E: Fn(&str) -> bool>(inst: &UpstreamInstance, is_excluded: &E) -> bool {
+        // TLS 配置可使同一地址对应不同健康身份；二者相同才允许复用地址判定。
+        inst.is_selectable()
+            && !is_excluded(&inst.uri)
+            && (inst.health_key == inst.uri || !is_excluded(&inst.health_key))
     }
 
     /// 业务作用：判断一个实例是否属于本次候选层。
@@ -2807,44 +2805,65 @@ impl CandidateLayer {
     ///
     /// 返回：健康、分层与 locality 全部满足时返回 `true`。
     fn accepts<E: Fn(&str) -> bool>(&self, inst: &UpstreamInstance, is_excluded: &E) -> bool {
-        if !inst.is_selectable() || inst.backup != self.use_backup {
-            return false;
-        }
-        if is_excluded(inst.uri.as_ref()) {
-            return false;
-        }
-        if inst.health_key.as_ref() != inst.uri.as_ref() && is_excluded(inst.health_key.as_ref()) {
-            return false;
-        }
-        self.locality
-            .as_ref()
-            .map(|policy| policy.rank(inst))
-            .unwrap_or(Some(0))
-            == Some(self.locality_rank)
+        // 不在选定层的实例不能因负载较低而重新进入候选集。
+        inst.backup == self.use_backup
+            && Self::available(inst, is_excluded)
+            && self.locality.map_or(Some(0), |policy| policy.rank(inst)) == Some(self.locality_rank)
     }
 }
 
-/// 业务作用：把健康、排除身份、primary/backup 与最优 locality rank 收敛成唯一候选层，
-/// 再按负载选择实例；本区仍有可用候选时不向跨区泄漏流量，权重不能旁路准入。
-///
-/// 流程与不变式：
-/// 1. 存在可用 primary 时，backup 不参与。
-/// 2. `first`/`least_conn` 单次扫描，WRR 两次扫描总权重和目标位置，不建立候选 `Vec`。
-/// 3. 只 clone 选中实例的 `Arc`，不深拷贝 URI、TLS profile 与 metadata。
+/// 业务作用：按可用性与 locality 确定常规分派范围，单实例不读取负载或移动游标。
 ///
 /// 参数说明：
-/// - `instances`：当前快照或发现版本的不可变实例切片。
-/// - `policy`：服务级 LB 策略。
-/// - `locality`：可选本区优先与有序跨区 failover 策略。
-/// - `is_excluded`：按 URI 或完整身份键判断本次请求不可选择的实例。
-/// - `load`：`least_conn` 的在途计数读取器。
-/// - `rr`：轮询与随机分散游标，只有确需抽样或轮转时调用一次。
+/// - `instances`：当前快照或发现代际固定的实例切片。
+/// - `policy`：服务选择策略。
+/// - `locality`：本区优先及有序跨区策略。
+/// - `is_excluded`：按地址和完整健康身份判断本次请求不能访问的实例。
+/// - `load`：同代负载或在途计数的读取器。
+/// - `rr`：轮询与抽样使用的游标。
 ///
-/// 返回：选中的共享实例；没有可用 primary/backup 时返回 `None`。
+/// 返回：选中的共享实例，所有实例均不可用或不在允许地域时返回 `None`。
 fn select_instance_from_slice<E, F, R>(
     instances: &[Arc<UpstreamInstance>],
     policy: LbPolicy,
     locality: Option<&UpstreamLocalityPolicy>,
+    is_excluded: E,
+    load: F,
+    rr: R,
+) -> Option<Arc<UpstreamInstance>>
+where
+    E: Fn(&str) -> bool,
+    F: FnMut(&UpstreamInstance) -> u64,
+    R: FnOnce() -> u64,
+{
+    if let [inst] = instances {
+        // 独立的备用节点在没有主节点时也可用，但仍受下线、身份和地域约束。
+        if !CandidateLayer::available(inst, &is_excluded)
+            || locality.is_some_and(|policy| policy.rank(inst).is_none())
+        {
+            return None;
+        }
+        return Some(inst.clone());
+    }
+    let layer = CandidateLayer::resolve(instances, locality, &is_excluded)?;
+    select_in_layer(instances, policy, layer, is_excluded, load, rr)
+}
+
+/// 业务作用：在已选主备和地域层内进行负载分配，哈希回退沿用同一层。
+///
+/// 参数说明：
+/// - `instances`：用于选层的原始实例切片。
+/// - `policy`：服务负载策略，哈希策略未命中时按权重轮转。
+/// - `layer`：固定的主备和地域限制。
+/// - `is_excluded`：当前请求不可选择的地址或健康身份判定。
+/// - `load`：选择时读取实例负载的函数。
+/// - `rr`：轮转或抽样时至多调用一次的游标。
+///
+/// 返回：符合选定层和分配策略的实例，复查无可用实例时返回 `None`。
+fn select_in_layer<E, F, R>(
+    instances: &[Arc<UpstreamInstance>],
+    policy: LbPolicy,
+    layer: CandidateLayer<'_>,
     is_excluded: E,
     mut load: F,
     rr: R,
@@ -2854,52 +2873,9 @@ where
     F: FnMut(&UpstreamInstance) -> u64,
     R: FnOnce() -> u64,
 {
-    // 单实例是静态配置和多数 sidecar 场景的绝对热路径。此时 primary/backup 分层、WRR
-    // 权重和 least_conn 排序都不可能改变结果；直接校验唯一候选，避免先为 `use_backup`
-    // 预扫描、再按策略扫描第二遍。实例仍必须通过 healthy/down 与全部摘除事实，不能把
-    // 性能快路径变成健康检查旁路。返回只增加选中实例 Arc 的引用计数，不复制 URI/TLS。
-    if let [inst] = instances {
-        let inst = inst.as_ref();
-        if !inst.is_selectable()
-            || locality.is_some_and(|policy| policy.rank(inst).is_none())
-            || is_excluded(inst.uri.as_ref())
-        {
-            return None;
-        }
-        // 无 TLS 时 health_key 与 URI 是同一个逻辑身份，重复调用排除谓词只会再次扫描
-        // retry/passive 列表并哈希主动健康表；带 TLS profile 时二者不同，仍须分别检查。
-        if inst.health_key.as_ref() != inst.uri.as_ref() && is_excluded(inst.health_key.as_ref()) {
-            return None;
-        }
-        return Some(instances[0].clone());
-    }
-    let is_base_candidate = |inst: &UpstreamInstance, backup: bool| {
-        inst.is_selectable()
-            && inst.backup == backup
-            && !is_excluded(inst.uri.as_ref())
-            && (inst.health_key.as_ref() == inst.uri.as_ref()
-                || !is_excluded(inst.health_key.as_ref()))
-    };
-    let locality_rank =
-        |inst: &UpstreamInstance| locality.map(|policy| policy.rank(inst)).unwrap_or(Some(0));
-    // primary 存在时绝不把流量泄漏给 backup；不在允许 locality 集合的 primary
-    // 不能阻塞可用 backup，否则 fail-closed locality 会被错误解释为整服务不可用。
-    let use_backup = !instances.iter().any(|inst| {
-        is_base_candidate(inst.as_ref(), false) && locality_rank(inst.as_ref()).is_some()
-    });
-    let selected_locality_rank = instances
-        .iter()
-        .filter(|inst| is_base_candidate(inst.as_ref(), use_backup))
-        .filter_map(|inst| locality_rank(inst.as_ref()))
-        .min()?;
-    let is_candidate = |inst: &UpstreamInstance, backup: bool| {
-        is_base_candidate(inst, backup) && locality_rank(inst) == Some(selected_locality_rank)
-    };
-    let first = || {
-        instances
-            .iter()
-            .find(|inst| is_candidate(inst.as_ref(), use_backup))
-    };
+    let locality = layer.locality;
+    let is_candidate = |inst: &UpstreamInstance| layer.accepts(inst, &is_excluded);
+    let first = || instances.iter().find(|inst| is_candidate(inst));
     // 份额 = 实例有效权重(含 slow-start) × zone 倍率(含 weighted zone 与劣化折扣)。
     // 三个因子相乘,使「容量、健康实例数与显式权重共同决定份额」成为实际算式:
     // 实例数通过候选个数体现,权重与 zone 倍率通过本函数体现。
@@ -2914,26 +2890,27 @@ where
         };
         u64::from(weight) * zone_multiplier.max(1)
     };
-    // 份额按最大公约数归一。zone 倍率被放大 100 倍以表达百分比,若不归一,
-    // 权重总和会从个位数涨到上千。约分让常见份额维持短周期；
-    // 大互质权重无法靠约分缩短，后续选择另用分散游标避免长期停留在前几个槽位。
-    let share_divisor = {
-        let mut divisor = 0u64;
-        for inst in instances
-            .iter()
-            .filter(|inst| is_candidate(inst.as_ref(), use_backup))
-        {
-            divisor = gcd(divisor, raw_share(inst.as_ref()));
-        }
-        divisor.max(1)
+    // 只在策略确实需要比较份额时归一权重。首选实例和仅剩一个候选的轮转无需
+    // 读取预热时钟；一旦公约数为一，后续权重就不可能再缩短轮转周期。
+    let share_divisor = std::cell::OnceCell::new();
+    let share_of = |inst: &UpstreamInstance| -> u64 {
+        let divisor = share_divisor.get_or_init(|| {
+            let mut divisor = 0;
+            for candidate in instances.iter().filter(|inst| is_candidate(inst)) {
+                divisor = gcd(divisor, raw_share(candidate));
+                if divisor == 1 {
+                    break;
+                }
+            }
+            divisor.max(1)
+        });
+        (raw_share(inst) / *divisor).max(1)
     };
-    let share_of = |inst: &UpstreamInstance| -> u64 { (raw_share(inst) / share_divisor).max(1) };
+
     match policy {
         LbPolicy::First => first().cloned(),
         LbPolicy::LeastConn => {
-            let mut candidates = instances
-                .iter()
-                .filter(|inst| is_candidate(inst.as_ref(), use_backup));
+            let mut candidates = instances.iter().filter(|inst| is_candidate(inst));
             let first = candidates.next()?;
             let Some(second) = candidates.next() else {
                 // 单候选结果恒定，不读取 DashMap/in-flight atomic。
@@ -2980,10 +2957,9 @@ where
             }
             Some(best.clone())
         }
-        LbPolicy::RoundRobin => {
-            let mut candidates = instances
-                .iter()
-                .filter(|inst| is_candidate(inst.as_ref(), use_backup));
+        // 哈希未命中时直接在当前层内按权重轮转，避免重新选层。
+        LbPolicy::RoundRobin | LbPolicy::RingHash | LbPolicy::Maglev => {
+            let mut candidates = instances.iter().filter(|inst| is_candidate(inst));
             let only = candidates.next()?;
             if candidates.next().is_none() {
                 // 一个候选时 RR/权重结果恒定，不能为形式上的轮转争用全局 AtomicU64，
@@ -2992,7 +2968,7 @@ where
             }
             let total_weight = instances
                 .iter()
-                .filter(|inst| is_candidate(inst.as_ref(), use_backup))
+                .filter(|inst| is_candidate(inst))
                 .map(|inst| u128::from(share_of(inst.as_ref())))
                 .sum::<u128>();
             if total_weight == 0 {
@@ -3005,10 +2981,7 @@ where
             } else {
                 weighted_fraction_slot(total_weight, cursor.reverse_bits())
             };
-            for inst in instances
-                .iter()
-                .filter(|inst| is_candidate(inst.as_ref(), use_backup))
-            {
+            for inst in instances.iter().filter(|inst| is_candidate(inst)) {
                 let weight = u128::from(share_of(inst.as_ref()));
                 if slot < weight {
                     return Some(inst.clone());
@@ -3021,7 +2994,7 @@ where
         LbPolicy::Random => {
             let total_weight = instances
                 .iter()
-                .filter(|inst| is_candidate(inst.as_ref(), use_backup))
+                .filter(|inst| is_candidate(inst))
                 .map(|inst| u128::from(share_of(inst.as_ref())))
                 .sum::<u128>();
             if total_weight == 0 {
@@ -3030,10 +3003,7 @@ where
             // 熵来自单调游标经雪崩混合:不引入 RNG 依赖、无锁、无全局状态,
             // 且相邻请求不会像裸计数那样退化成严格轮转。
             let mut slot = weighted_fraction_slot(total_weight, mix64(rr()));
-            for inst in instances
-                .iter()
-                .filter(|inst| is_candidate(inst.as_ref(), use_backup))
-            {
+            for inst in instances.iter().filter(|inst| is_candidate(inst)) {
                 let weight = u128::from(share_of(inst.as_ref()));
                 if slot < weight {
                     return Some(inst.clone());
@@ -3045,10 +3015,7 @@ where
         LbPolicy::WeightedLeastRequest => {
             // power-of-two-choices:只读两个候选的在途计数,避免全候选扫描,
             // 也避免所有 worker 同时涌向当前最空的那一个实例。
-            let count = instances
-                .iter()
-                .filter(|inst| is_candidate(inst.as_ref(), use_backup))
-                .count();
+            let count = instances.iter().filter(|inst| is_candidate(inst)).count();
             if count == 0 {
                 return None;
             }
@@ -3060,7 +3027,7 @@ where
                 let target = (offset % count as u64) as usize;
                 instances
                     .iter()
-                    .filter(|inst| is_candidate(inst.as_ref(), use_backup))
+                    .filter(|inst| is_candidate(inst))
                     .nth(target)
             };
             let first_pick = pick(entropy)?;
@@ -3077,16 +3044,6 @@ where
                 second_pick.clone()
             })
         }
-        // 一致性哈希在 `select_instance_hinted` 中已优先处理;能走到这里说明本次请求
-        // 没有可用哈希键或表,按加权轮转保证可用性。
-        LbPolicy::RingHash | LbPolicy::Maglev => select_instance_from_slice(
-            instances,
-            LbPolicy::RoundRobin,
-            locality,
-            is_excluded,
-            load,
-            rr,
-        ),
     }
 }
 

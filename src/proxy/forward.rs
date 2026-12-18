@@ -6832,28 +6832,20 @@ impl super::GatewayProxy {
             let active_facts = self.active_health.unhealthy_set();
             let active_unhealthy =
                 active_facts.service(service, snap.upstreams.active_health_identity(service));
-            // 反馈基线与 panic 判定每请求算一次:选择内部的比较闭包必须看到一致口径,
-            // 中途切换会让同一次 P2C 的两个候选用不同量纲比较。
+            // 关闭反馈时无需克隆订阅策略或读取时钟。启用时基线和候选比较共用同一时刻，
+            // 防止相邻候选因样本刚好过期而使用不同量纲。
             let load_policy = snap
                 .upstreams
                 .load_feedback(service)
-                .cloned()
-                .unwrap_or_else(crate::upstream::load::LoadFeedbackPolicy::disabled);
-            let load_now_ms = crate::upstream::load::monotonic_ms();
-            let load_baseline = load_policy
-                .enabled()
-                .then(|| {
-                    snap.upstreams
-                        .load_feedback_baseline_observed(service, |instance| {
-                            self.upstream_load_score(
-                                instance,
-                                snap.version,
-                                &load_policy,
-                                load_now_ms,
-                            )
-                        })
-                })
-                .flatten();
+                .filter(|policy| policy.enabled());
+            let load_baseline = load_policy.and_then(|policy| {
+                let now_ms = crate::upstream::load::monotonic_ms();
+                snap.upstreams
+                    .load_feedback_baseline_observed(service, |instance| {
+                        self.upstream_load_score(instance, snap.version, policy, now_ms)
+                    })
+                    .map(|baseline| (policy, now_ms, baseline))
+            });
             let has_attempted = !excluded.is_empty();
             let has_passive_excluded = !passive_excluded.is_empty();
             let has_active_unhealthy = !active_unhealthy.is_empty();
@@ -6888,14 +6880,9 @@ impl super::GatewayProxy {
                         // 反馈可用时整服务统一用反馈分数比较;不可用(未配置/样本不足/
                         // 过期/低于 panic 阈值)时统一回退在途请求数。两种口径**绝不混用**,
                         // 否则「微秒」与「计数」会被当成同一量纲比较,得出完全错误的择优。
-                        if let Some(baseline) = load_baseline {
+                        if let Some((policy, now_ms, baseline)) = load_baseline {
                             return self
-                                .upstream_load_score(
-                                    instance,
-                                    snap.version,
-                                    &load_policy,
-                                    load_now_ms,
-                                )
+                                .upstream_load_score(instance, snap.version, policy, now_ms)
                                 .unwrap_or(baseline);
                         }
                         self.upstream_inflight
@@ -6922,16 +6909,14 @@ impl super::GatewayProxy {
             let tls_profile = inst.tls_profile.clone();
             // 反馈句柄必须在目录仍权威时固定。响应阶段按 key 重新查询会让旧代迟到响应
             // 在对账删除后重新创建同名条目，破坏目录换代隔离。
-            let feedback = load_policy
-                .enabled()
-                .then(|| self.upstream_load_entry(&inst, snap.version))
-                .flatten()
-                .map(|entry| {
-                    crate::upstream::load::observation::Observation::new(entry, load_policy)
-                });
-            // 只有 least_conn 会读取 in-flight；RR/first 为每请求维护一份永不读取的计数既增加
-            // DashMap 查找，也让所有响应 body 在同一 atomic 上增减。单候选 least_conn 在选择时
-            // 虽不读 load，仍维护计数，以便热更加入第二个实例后立即获得真实基线。
+            // 即使样本不足以指导这次分派，仍需采集结果，否则低样本服务始终无法启用反馈。
+            let feedback = load_policy.and_then(|policy| {
+                self.upstream_load_entry(&inst, snap.version).map(|entry| {
+                    crate::upstream::load::observation::Observation::new(entry, policy.clone())
+                })
+            });
+            // least_conn 与双选策略依赖在途数。即使当前只剩一个实例，仍需保留真实负载，
+            // 使热更新加入第二个实例时能立即比较。
             let counter = snap.upstreams.uses_least_conn(service).then(|| {
                 self.upstream_inflight
                     .get(health_key.as_ref())
