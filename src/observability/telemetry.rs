@@ -1155,6 +1155,17 @@ fn remove_legacy_b3_headers(headers: &mut HeaderMap) {
 /// 返回：完整清除 B3 多头。关闭 B3 兼容时一并清除原有单头。
 #[inline]
 fn prepare_b3_headers(headers: &mut HeaderMap, b3_compat: bool) {
+    // HeaderName 已规范为小写。只有确认没有待清理字段时才能跳过删除，单头兼容模式仍由调用方覆盖 b3。
+    // 限制按名称遍历的工作量，较大的头表直接按固定字段删除，重复值也由 HeaderMap 一次移除。
+    const SCAN_LIMIT: usize = 16;
+    if headers.keys_len() <= SCAN_LIMIT
+        && !headers.keys().any(|name| {
+            let key = name.as_str();
+            key.starts_with("x-b3-") || (!b3_compat && key == "b3")
+        })
+    {
+        return;
+    }
     remove_legacy_b3_headers(headers);
     if !b3_compat {
         headers.remove(B3);

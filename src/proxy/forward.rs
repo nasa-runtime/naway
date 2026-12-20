@@ -2837,8 +2837,9 @@ impl super::GatewayProxy {
             .as_ref()
             .map(|_| std::time::Instant::now());
         let outlier = reservation.outlier.take();
-        // 将实际 I/O 的所有权移入固定位置。各层期限只搬运句柄，撤销尝试仍会先销毁 I/O。
-        let fut = Box::pin(async {
+        // 在构造协议任务前取得固定存储，避免先在栈上组装再复制。各层期限只持有句柄，撤销仍释放本次 I/O。
+        let storage = Box::new_uninit();
+        let fut = Box::into_pin(Box::write(storage, async {
             #[cfg(any(feature = "fastcgi", feature = "uwsgi", feature = "scgi"))]
             if let Some(input) = cgi {
                 return crate::protocols::cgi::send(
@@ -2868,7 +2869,7 @@ impl super::GatewayProxy {
             } else {
                 client.expect("non-h2c client prepared").request(ureq).await
             }
-        });
+        }));
         let operation = with_absolute_deadline(backend_deadline, request_pacing.as_ref(), async {
             let result = fut.await;
             // 上传可能由独立任务推进，协议层只把连接关闭或流重置交给响应等待方。
@@ -8468,13 +8469,14 @@ fn sanitize_hop_headers(parts: &mut Parts, keep_upgrade: bool, upstream_version:
         parts.headers.remove(name);
     }
 
-    for name in [
+    const HOP_HEADERS: [HeaderName; 5] = [
         HeaderName::from_static("keep-alive"),
         HeaderName::from_static("proxy-connection"),
         TRANSFER_ENCODING,
         PROXY_AUTHENTICATE,
         PROXY_AUTHORIZATION,
-    ] {
+    ];
+    for name in HOP_HEADERS {
         parts.headers.remove(name);
     }
     if keep_upgrade {
