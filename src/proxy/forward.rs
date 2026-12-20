@@ -55,7 +55,54 @@ use crate::upstream::{HttpOrigin, NextUpstreamPolicy, PassiveHealthPolicy, Upstr
 use crate::{full_body, BoxBody, BoxError};
 
 type RawUpstreamHttpClient =
-    Client<BudgetedConnector<FixedDestinationConnector<HttpsConnector<HttpConnector>>>, BoxBody>;
+    Client<BudgetedConnector<FixedDestinationConnector<PooledConnector>>, BoxBody>;
+
+/// 连接池按固定实例的协议选择拨号器。物理预算和实例地址在两条路径外统一约束。
+#[derive(Clone)]
+enum PooledConnector {
+    Http(HttpConnector),
+    Https(HttpsConnector<HttpConnector>),
+}
+
+impl Service<http::Uri> for PooledConnector {
+    type Response = hyper_rustls::MaybeHttpsStream<TokioIo<tokio::net::TcpStream>>;
+    type Error = BoxError;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    /// 业务作用：向连接池传递实际拨号器的背压，避免另建等待队列。
+    ///
+    /// 参数说明：
+    /// - `cx`：当前拨号任务的唤醒上下文。
+    ///
+    /// 返回：所选拨号器就绪、仍需等待或无法受理连接。
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        match self {
+            Self::Http(connector) => connector.poll_ready(cx).map_err(Into::into),
+            Self::Https(connector) => connector.poll_ready(cx),
+        }
+    }
+
+    /// 业务作用：连接已选实例，保持两种传输的连接元数据和底层错误。
+    ///
+    /// 参数说明：
+    /// - `uri`：已恢复为实例协议、主机和端口的实际拨号地址。
+    ///
+    /// 返回：成功时交付流，协议不符、建连或握手失败时向连接池报告错误。
+    fn call(&mut self, uri: http::Uri) -> Self::Future {
+        match self {
+            Self::Http(connector) => {
+                // 保留 HttpConnector 的明文协议检查，禁止把 HTTPS 地址按明文发送。
+                let opening = connector.call(uri);
+                Box::pin(async move {
+                    let io = opening.await?;
+                    Ok(hyper_rustls::MaybeHttpsStream::Http(io))
+                })
+            }
+            Self::Https(connector) => connector.call(uri),
+        }
+    }
+}
+
 /// 两种拨号都必须持有同一实例的物理名额。明文路径仅允许事先声明的 h2c。
 #[derive(Clone)]
 enum DirectH2Connector {
@@ -7258,9 +7305,7 @@ impl super::GatewayProxy {
     }
 }
 
-/// 业务作用：构建普通 HTTP(S) 上游 client，并把 TLS 身份、连接池和物理 socket 预算固化到
-/// 同一个 generation client；最小容器没有 native roots 时回退内置 WebPKI 公共根，避免明文
-/// HTTP 请求因初始化未使用的 TLS 分支而 panic。
+/// 业务作用：按实际实例的协议构建上游连接池，将 TLS 身份和物理连接预算固定到当前代。
 ///
 /// 参数说明：
 /// - `profile`：是可选 HTTP 上游 TLS profile
@@ -7271,9 +7316,8 @@ impl super::GatewayProxy {
 /// - `h2_request`：是否要求上游按 HTTP/2 发送。
 /// - `connect_timeout_ms`：只限制拨号。
 ///
-/// 返回：要求 HTTPS 上的 HTTP/2 时使用独立分片发送端，其余请求沿用 Hyper 连接池。显式 TLS
-/// profile 无效已在 Snapshot 构建期拒绝；无 profile 时优先 native roots，仅在环境完全无可用根
-/// 时使用编译锁定的 WebPKI roots，并留下告警而不是中止 worker。
+/// 返回：HTTPS 上的显式 HTTP/2 使用独立分片发送端，其余请求使用 Hyper 连接池。
+/// 没有 TLS 配置的明文实例在建池时不访问系统证书库。
 fn build_upstream_http_client(
     profile: Option<&UpstreamTlsProfile>,
     destination: &str,
@@ -7283,13 +7327,86 @@ fn build_upstream_http_client(
     h2_request: bool,
     connect_timeout_ms: u64,
 ) -> super::UpstreamHttpClient {
+    // 只以固定回源地址决定传输协议。请求的 Host 和下游协议都不能触发降级，
+    // 显式 TLS 身份始终交给对应的配置分支处理。
+    let connector = if profile.is_none()
+        && destination
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        // 默认连接沿用 Hyper 的 TCP 选项，带拨号时限的实例保留其独立的超时设置。
+        PooledConnector::Http(if connect_timeout_ms == 0 {
+            HttpConnector::new()
+        } else {
+            configured_http_connector(connect_timeout_ms)
+        })
+    } else {
+        let https = upstream_https_connector(profile, connect_timeout_ms);
+        if h2_request
+            && destination
+                .get(..8)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        {
+            // 共享发送端可同时承载多条流。按最后一次借出时间回收会提前撤下仍有上传或响应的连接。
+            return UpstreamHttpClient {
+                inner: UpstreamHttpTransport::Direct(DirectH2Client::new(
+                    DirectH2Connector::Tls(BudgetedConnector::new(
+                        FixedDestinationConnector::new(https, destination),
+                        physical_budget,
+                    )),
+                    policy,
+                    idle_slots,
+                )),
+                h2_gate: None,
+                reject_non_http: false,
+                retirement: None,
+            };
+        }
+        PooledConnector::Https(https)
+    };
+    let connector = BudgetedConnector::new(
+        FixedDestinationConnector::new(connector, destination),
+        physical_budget,
+    );
+    let mut builder = Client::builder(TokioExecutor::new());
+    builder
+        // 与下游 server 使用同一份显式资源预算；不启用 adaptive window，避免运行时越过
+        // 配置上界。该设置只影响协商为 h2 的 transport，HTTP/1 池语义不变。
+        .http2_initial_stream_window_size(Some(policy.h2_initial_stream_window_bytes))
+        .http2_initial_connection_window_size(Some(policy.h2_initial_connection_window_bytes))
+        .pool_max_idle_per_host(policy.max_idle_per_upstream)
+        .pool_idle_timeout(
+            (policy.idle_timeout_ms > 0).then(|| Duration::from_millis(policy.idle_timeout_ms)),
+        )
+        .pool_timer(TokioTimer::new());
+    UpstreamHttpClient {
+        inner: UpstreamHttpTransport::Pooled(Arc::new(builder.build(connector))),
+        // protocol=auto 的 H1 与 H2 cache key 已分离；只有明确按 H2 建立的 generation 才需
+        // 冷启动单飞。H1 保持 Hyper 原生的多连接并发拨号能力。
+        h2_gate: h2_request.then(H2ColdStartGate::new),
+        retirement: None,
+        reject_non_http: false,
+    }
+}
+
+/// 业务作用：将已验证的上游身份与拨号时限绑定，供连接池和直连 HTTP/2 使用。
+///
+/// 参数说明：
+/// - `profile`：显式配置的信任根、客户端身份和服务端名称，缺省时使用公共信任根。
+/// - `connect_timeout_ms`：实例的 TCP 拨号时限，零表示不附加时限。
+///
+/// 返回：按实例配置校验 TLS 身份的拨号器。只有默认身份且无额外时限时共用进程级配置。
+fn upstream_https_connector(
+    profile: Option<&UpstreamTlsProfile>,
+    connect_timeout_ms: u64,
+) -> HttpsConnector<HttpConnector> {
     let mut tcp_connector = configured_http_connector(connect_timeout_ms);
     // `HttpsConnector` 会先判 scheme、再把同一 URI 交给底层 TCP connector。自定义
     // connector 不像 builder 的默认 connector 那样自动解除 `http` 单 scheme 门；若不在
     // 包装前关闭该底层检查，合法 `https://` 会在 TLS/SNI/mTLS 发生前被误拒为坏 URL。
-    // 这里只用于 HTTPS-capable client；direct h2c connector 继续保留其明文 scheme 门禁。
+    // 仅在 HTTPS 包装层内解除限制，独立明文拨号器仍保留协议检查。
     tcp_connector.enforce_http(false);
-    let connector = match profile {
+    match profile {
         Some(profile) => {
             let mut config = profile.client_config.as_ref().clone();
             config.alpn_protocols.clear();
@@ -7313,52 +7430,10 @@ fn build_upstream_http_client(
         }
         None if connect_timeout_ms == 0 => default_upstream_https_connector().clone(),
         None => default_upstream_https_connector_with(tcp_connector),
-    };
-    let connector = BudgetedConnector::new(
-        FixedDestinationConnector::new(connector, destination),
-        physical_budget,
-    );
-    if h2_request
-        && destination
-            .get(..8)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
-    {
-        // 共享发送端可同时承载多条流。按最后一次借出时间回收会提前撤下仍有上传或响应的连接。
-        return UpstreamHttpClient {
-            inner: UpstreamHttpTransport::Direct(DirectH2Client::new(
-                DirectH2Connector::Tls(connector),
-                policy,
-                idle_slots,
-            )),
-            h2_gate: None,
-            reject_non_http: false,
-            retirement: None,
-        };
-    }
-    let mut builder = Client::builder(TokioExecutor::new());
-    builder
-        // 与下游 server 使用同一份显式资源预算；不启用 adaptive window，避免运行时越过
-        // 配置上界。该设置只影响协商为 h2 的 transport，HTTP/1 池语义不变。
-        .http2_initial_stream_window_size(Some(policy.h2_initial_stream_window_bytes))
-        .http2_initial_connection_window_size(Some(policy.h2_initial_connection_window_bytes))
-        .pool_max_idle_per_host(policy.max_idle_per_upstream)
-        .pool_idle_timeout(
-            (policy.idle_timeout_ms > 0).then(|| Duration::from_millis(policy.idle_timeout_ms)),
-        )
-        .pool_timer(TokioTimer::new());
-    UpstreamHttpClient {
-        inner: UpstreamHttpTransport::Pooled(Arc::new(builder.build(connector))),
-        // protocol=auto 的 H1 与 H2 cache key 已分离；只有明确按 H2 建立的 generation 才需
-        // 冷启动单飞。H1 保持 Hyper 原生的多连接并发拨号能力。
-        h2_gate: h2_request.then(H2ColdStartGate::new),
-        retirement: None,
-        reject_non_http: false,
     }
 }
 
-/// 业务作用：进程级构建并缓存默认 HTTP(S) connector，使系统根扫描、最小容器 WebPKI 回退
-/// 和告警只发生一次；upstream client generation 后续只 clone 不可变 TLS 配置，避免冷连接
-/// 风暴把文件扫描/日志开销放大到请求延迟。
+/// 业务作用：缓存无额外拨号时限的公共根连接器，避免多代连接池反复扫描系统证书库。
 ///
 /// 参数说明: 无。
 ///
@@ -7369,8 +7444,7 @@ fn default_upstream_https_connector() -> &'static HttpsConnector<HttpConnector> 
         let builder = match hyper_rustls::HttpsConnectorBuilder::new().with_native_roots() {
             Ok(builder) => builder,
             Err(error) => {
-                // 明文上游同样复用 HTTPS-capable connector；native root 缺失不能让一个未走
-                // TLS 的请求 panic。内置公共根保持 HTTPS fail-closed，私有 CA 仍必须显式配置。
+                // 系统根不可用时仍严格校验证书链，私有 CA 必须显式配置。
                 tracing::warn!(
                     error = %error,
                     "native TLS roots unavailable; falling back to bundled WebPKI roots"
@@ -7413,8 +7487,7 @@ fn default_upstream_https_connector_with(
     let builder = match hyper_rustls::HttpsConnectorBuilder::new().with_native_roots() {
         Ok(builder) => builder,
         Err(error) => {
-            // 明文上游同样复用 HTTPS-capable connector；native root 缺失不能让一个未走
-            // TLS 的请求 panic。内置公共根保持 HTTPS fail-closed，私有 CA 仍必须显式配置。
+            // 系统根不可用时仍严格校验证书链，私有 CA 必须显式配置。
             tracing::warn!(
                 error = %error,
                 "native TLS roots unavailable; falling back to bundled WebPKI roots"
