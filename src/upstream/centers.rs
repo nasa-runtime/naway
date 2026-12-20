@@ -1,48 +1,33 @@
 //! 中心观测只记录既有后台读取的结果和年龄，不把任务存活、声明开关或旧实例当作持续连接证明。
 
-#[cfg(any(
-    test,
-    all(
-        feature = "admin-grpc",
-        any(feature = "config-providers", feature = "telemetry-otlp")
-    )
+#[cfg(all(
+    feature = "admin-grpc",
+    any(feature = "config-providers", feature = "telemetry-otlp")
 ))]
 use super::{ServiceSource, UpstreamDirectory};
 use crate::config::model::NacosConfigSourceCfg;
-#[cfg(any(
-    test,
-    all(
-        feature = "admin-grpc",
-        any(feature = "config-providers", feature = "telemetry-otlp")
-    )
+#[cfg(all(
+    feature = "admin-grpc",
+    any(feature = "config-providers", feature = "telemetry-otlp")
 ))]
 use crate::config::GatewaySnapshot;
-#[cfg(any(
-    test,
-    all(
-        feature = "admin-grpc",
-        any(feature = "config-providers", feature = "telemetry-otlp")
-    )
+#[cfg(all(
+    feature = "admin-grpc",
+    any(feature = "config-providers", feature = "telemetry-otlp")
 ))]
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Mutex;
-#[cfg(any(
-    test,
-    all(
-        feature = "admin-grpc",
-        any(feature = "config-providers", feature = "telemetry-otlp")
-    )
+#[cfg(all(
+    feature = "admin-grpc",
+    any(feature = "config-providers", feature = "telemetry-otlp")
 ))]
 use std::time::Duration;
 use std::time::Instant;
 
-#[cfg(any(
-    test,
-    all(
-        feature = "admin-grpc",
-        any(feature = "config-providers", feature = "telemetry-otlp")
-    )
+#[cfg(all(
+    feature = "admin-grpc",
+    any(feature = "config-providers", feature = "telemetry-otlp")
 ))]
 const MAX_AGE_MS: u64 = 86_400_000;
 
@@ -99,12 +84,9 @@ impl Configuration {
     }
 }
 
-#[cfg(any(
-    test,
-    all(
-        feature = "admin-grpc",
-        any(feature = "config-providers", feature = "telemetry-otlp")
-    )
+#[cfg(all(
+    feature = "admin-grpc",
+    any(feature = "config-providers", feature = "telemetry-otlp")
 ))]
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -117,12 +99,9 @@ pub(crate) enum Backend {
     NacosConfiguration,
 }
 
-#[cfg(any(
-    test,
-    all(
-        feature = "admin-grpc",
-        any(feature = "config-providers", feature = "telemetry-otlp")
-    )
+#[cfg(all(
+    feature = "admin-grpc",
+    any(feature = "config-providers", feature = "telemetry-otlp")
 ))]
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -138,12 +117,9 @@ pub(crate) struct Center {
     pub oldest_query_age_ms: Option<u64>,
 }
 
-#[cfg(any(
-    test,
-    all(
-        feature = "admin-grpc",
-        any(feature = "config-providers", feature = "telemetry-otlp")
-    )
+#[cfg(all(
+    feature = "admin-grpc",
+    any(feature = "config-providers", feature = "telemetry-otlp")
 ))]
 impl Center {
     /// 业务作用：为一个固定后端建立无成功推断的完整观测分母。
@@ -194,12 +170,9 @@ impl Center {
     }
 }
 
-#[cfg(any(
-    test,
-    all(
-        feature = "admin-grpc",
-        any(feature = "config-providers", feature = "telemetry-otlp")
-    )
+#[cfg(all(
+    feature = "admin-grpc",
+    any(feature = "config-providers", feature = "telemetry-otlp")
 ))]
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -208,12 +181,9 @@ pub(crate) struct Overview {
     pub centers: [Center; 6],
 }
 
-#[cfg(any(
-    test,
-    all(
-        feature = "admin-grpc",
-        any(feature = "config-providers", feature = "telemetry-otlp")
-    )
+#[cfg(all(
+    feature = "admin-grpc",
+    any(feature = "config-providers", feature = "telemetry-otlp")
 ))]
 impl Overview {
     /// 业务作用：拒绝畸形跨节点观测，不让矛盾分母、缺少年龄或关闭态成功进入控制台。
@@ -272,12 +242,9 @@ impl Overview {
 /// 参数说明: 无。
 ///
 /// 返回：注册中心五后端和独立Nacos配置中心。
-#[cfg(any(
-    test,
-    all(
-        feature = "admin-grpc",
-        any(feature = "config-providers", feature = "telemetry-otlp")
-    )
+#[cfg(all(
+    feature = "admin-grpc",
+    any(feature = "config-providers", feature = "telemetry-otlp")
 ))]
 fn backends() -> [Backend; 6] {
     [
@@ -350,12 +317,9 @@ fn configuration_identity(cfg: &NacosConfigSourceCfg, private: bool) -> [u8; 32]
     ])
 }
 
-#[cfg(any(
-    test,
-    all(
-        feature = "admin-grpc",
-        any(feature = "config-providers", feature = "telemetry-otlp")
-    )
+#[cfg(all(
+    feature = "admin-grpc",
+    any(feature = "config-providers", feature = "telemetry-otlp")
 ))]
 impl UpstreamDirectory {
     /// 业务作用：从当前实际服务绑定收集中心查询证据，不创建客户端、不续期或复制业务实例。

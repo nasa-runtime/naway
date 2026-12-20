@@ -15,13 +15,13 @@ use std::time::Duration;
 use dashmap::DashMap;
 use futures::task::AtomicWaker;
 use parking_lot::Mutex;
-#[cfg(any(feature = "node-actions", test))]
+#[cfg(feature = "node-actions")]
 use parking_lot::RwLock;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
 /// 本次动作冻结的连接选择范围；截止序号由同一注册表提供，不能来自客户端自报。
-#[cfg(any(feature = "node-actions", test))]
+#[cfg(feature = "node-actions")]
 pub(crate) enum CohortSelector<'a> {
     Route(&'a str),
     Ip(IpAddr),
@@ -30,7 +30,7 @@ pub(crate) enum CohortSelector<'a> {
 }
 
 /// 注册表中的当前观察；关闭信号不代表客户端已经接收或完成关闭。
-#[cfg(any(feature = "node-actions", test))]
+#[cfg(feature = "node-actions")]
 pub(crate) struct CloseObservation {
     pub(crate) matched: u64,
     pub(crate) signalled: u64,
@@ -96,7 +96,7 @@ pub struct ConnectionRegistry {
     conns: DashMap<u64, Arc<ConnEntry>>,
     next_id: AtomicU64,
     /// 登记并行持有共享许可，冻结原集合时以独占许可等待已经取得序号的登记完成。
-    #[cfg(any(feature = "node-actions", test))]
+    #[cfg(feature = "node-actions")]
     registration: RwLock<()>,
     /// 与数据面共用的稳定缓存；登记完成后复验，避免迟到握手错过已经结束的封禁扫描。
     blacklist: Option<Arc<crate::security::blacklist::BlacklistCache>>,
@@ -137,7 +137,7 @@ impl ConnectionRegistry {
         Arc::new(Self {
             conns: DashMap::new(),
             next_id: AtomicU64::new(1),
-            #[cfg(any(feature = "node-actions", test))]
+            #[cfg(feature = "node-actions")]
             registration: RwLock::new(()),
             blacklist,
             stale_drain_schedule: Mutex::new(None),
@@ -175,7 +175,7 @@ impl ConnectionRegistry {
             ws_close_code: AtomicU16::new(0),
         });
         // 冻结方必须等已取得序号的连接进入目录，避免原范围包含当时无法关闭的连接。
-        #[cfg(any(feature = "node-actions", test))]
+        #[cfg(feature = "node-actions")]
         let registration = self.registration.read();
         let conn_id = self
             .next_id
@@ -189,7 +189,7 @@ impl ConnectionRegistry {
             // 序号耗尽的连接不能进入目录，立即关闭以免回绕后落入旧动作范围。
             entry.ws_close_code.store(1001, Ordering::Relaxed);
         }
-        #[cfg(any(feature = "node-actions", test))]
+        #[cfg(feature = "node-actions")]
         drop(registration);
         // 先登记再复验：先到的封禁扫描可能没有看见本连接；后到的扫描则能命中已登记项。
         // 首个关闭原因仍由 CAS 决定，不能覆盖已经并发到达的 drain 或其它策略信号。
@@ -216,7 +216,7 @@ impl ConnectionRegistry {
     /// 参数说明: 无。
     ///
     /// 返回：尚未分配的首个序号；调用方必须同时绑定原进程启动身份，跨重启不能复用。
-    #[cfg(any(feature = "node-actions", test))]
+    #[cfg(feature = "node-actions")]
     pub(crate) fn cohort_boundary(&self) -> u64 {
         // 已取号但尚未插入的登记必须先完成，随后才允许新连接取得截止序号之后的身份。
         let _registration = self.registration.write();
@@ -230,7 +230,7 @@ impl ConnectionRegistry {
     /// - `selector`：已经完成权限及工作区约束验证的精确选择范围。
     ///
     /// 返回：本轮匹配数、首次信号数与随后仍登记的数量；非法截止拒绝，剩余数不代表对端确认。
-    #[cfg(any(feature = "node-actions", test))]
+    #[cfg(feature = "node-actions")]
     pub(crate) fn close_cohort(
         &self,
         before: u64,
