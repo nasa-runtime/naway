@@ -16,6 +16,7 @@ use bytes::{Buf, Bytes};
 use http::{Request, Response, Version};
 use http_body_util::BodyExt;
 use hyper::body::{Body, Frame, SizeHint};
+use tokio_util::task::AbortOnDropHandle;
 
 use super::forward::{PhysicalConnectionBudget, PhysicalConnectionSlot};
 use crate::observability::metrics::Metrics;
@@ -138,7 +139,8 @@ impl UpstreamH3Client {
     /// 参数说明：
     /// - `request`：已由唯一 forward 管线完成 URI/header/版本改写。
     ///
-    /// 返回：成功时响应 body 继续逐帧读取 H3 DATA/trailers；DNS/TLS/QUIC/H3/上传失败返回错误。
+    /// 返回：响应头通过校验后继续流式读取 DATA 和尾部。对端单独停止上传时仍接收响应，
+    /// 解析、连接、请求正文或响应失败时返回错误并撤销在途上传。
     pub(super) async fn request(
         &self,
         request: Request<BoxBody>,
@@ -167,7 +169,14 @@ impl UpstreamH3Client {
             return Err(Box::new(last_error.expect("two H3 open attempts recorded")) as BoxError);
         };
         let (send, mut recv) = stream.split();
-        let mut upload = tokio::spawn(upload_request_body(send, body));
+        // 首包超时、请求被取消或响应头读取失败时尚未创建响应正文。
+        // 在交接前由请求持有取消责任，避免遗留的上传继续读取下游或占用 QUIC 流。
+        // 在任务交给调度器之前接管发送半流。即使首次轮询前就取消，也不能把空上传提交为成功。
+        let sending = PendingUpload {
+            stream: send,
+            reset_on_drop: Some(h3::error::Code::H3_REQUEST_CANCELLED),
+        };
+        let mut upload = AbortOnDropHandle::new(tokio::spawn(upload_request_body(sending, body)));
         let mut upload_done = false;
         let response = loop {
             if upload_done {
@@ -197,7 +206,8 @@ impl UpstreamH3Client {
             UpstreamH3Body {
                 _connection: connection,
                 recv,
-                upload: (!upload_done).then_some(upload),
+                // 只有已接收响应头的正文可以接管未结束的上传，后续取消由其析构路径处理。
+                upload: (!upload_done).then(|| upload.detach()),
                 data_done: false,
                 trailers_done: false,
                 failed: false,
@@ -364,42 +374,73 @@ impl UpstreamH3Client {
     }
 }
 
-/// 把统一请求 body 逐帧写入 H3 send half。
-///
-/// 业务作用：DATA/trailers 保持原顺序与 QUIC 背压；下游取消时 task 被 response body Drop abort，
-/// send half 随之释放并让上游观察 request cancellation。
-///
-/// 参数说明：
-/// - `send`：是单 request 独占发送半边
-/// - `body`：是过滤器处理后的统一流式 body。
-///
-/// 返回：FIN 写完时成功；body 或 H3 send 错误会 reset 当前 stream 并返回错误。
-async fn upload_request_body(mut send: H3SendStream, mut body: BoxBody) -> Result<(), BoxError> {
-    while let Some(frame) = body.frame().await {
-        let frame = match frame {
-            Ok(frame) => frame,
-            Err(error) => {
-                send.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
-                return Err(error);
-            }
-        };
-        match frame.into_data() {
-            Ok(data) => send
-                .send_data(data)
-                .await
-                .map_err(|error| Box::new(error) as BoxError)?,
-            Err(frame) => {
-                if let Ok(trailers) = frame.into_trailers() {
-                    send.send_trailers(trailers)
-                        .await
-                        .map_err(|error| Box::new(error) as BoxError)?;
-                }
-            }
+/// 发送半流的终止责任随上传任务移动，正文和尾部完整提交后解除。
+struct PendingUpload {
+    stream: H3SendStream,
+    reset_on_drop: Option<h3::error::Code>,
+}
+
+impl Drop for PendingUpload {
+    /// 业务作用：在任务提前退出时明确告知上游请求未完成。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：任务被撤销或正文失败时仅重置发送方向。正常结束或对端已停止接收时不干预。
+    fn drop(&mut self) {
+        if let Some(code) = self.reset_on_drop {
+            // Quinn 默认在析构时提交 FIN。没有 Content-Length 的分段上传不能让上游把前缀当作完整正文。
+            self.stream.stop_stream(code);
         }
     }
-    send.finish()
-        .await
-        .map_err(|error| Box::new(error) as BoxError)
+}
+
+/// 业务作用：在上游 QUIC 流的发送方向逐帧上传，保持背压并独立处理对端停止接收的信号。
+///
+/// 参数说明：
+/// - `send`：本次请求独占的发送半流与未完成时的重置责任。
+/// - `body`：完成过滤的下游请求正文。
+///
+/// 返回：提交 FIN 或对端已要求停止上传时结束发送。正文读取失败、连接或本地发送失败时返回错误。
+async fn upload_request_body(mut send: PendingUpload, mut body: BoxBody) -> Result<(), BoxError> {
+    let result = loop {
+        let frame = match body.frame().await {
+            Some(Ok(frame)) => frame,
+            Some(Err(error)) => {
+                // 下游正文破损与上游主动停止接收是两种终态，不能允许截断的请求正常结束。
+                send.reset_on_drop = Some(h3::error::Code::H3_INTERNAL_ERROR);
+                return Err(error);
+            }
+            None => break send.stream.finish().await,
+        };
+        let sent = match frame.into_data() {
+            Ok(data) => send.stream.send_data(data).await,
+            Err(frame) => {
+                let Ok(trailers) = frame.into_trailers() else {
+                    continue;
+                };
+                send.stream.send_trailers(trailers).await
+            }
+        };
+        if sent.is_err() {
+            break sent;
+        }
+    };
+    // STOP_SENDING 只终止请求方向。上游可在读完整个上传前给出有效响应，
+    // 仍由独立接收路径校验响应和终帧，响应重置或超时也不会被视为成功。
+    match result {
+        Ok(())
+        | Err(h3::error::StreamError::RemoteTerminate {
+            ..
+        }) => {
+            // 正常 FIN 已提交或发送方向已由对端终止，不再覆盖传输层的终态。
+            send.reset_on_drop = None;
+            Ok(())
+        }
+        Err(error) => {
+            send.reset_on_drop = Some(h3::error::Code::H3_INTERNAL_ERROR);
+            Err(Box::new(error))
+        }
+    }
 }
 
 /// H3 response receive half 与仍在进行的 request upload task。
@@ -445,7 +486,7 @@ impl Body for UpstreamH3Body {
     type Data = Bytes;
     type Error = BoxError;
 
-    /// 业务作用：优先解码已接收的 H3 响应，上传与响应任一方向失败时终止另一方向。
+    /// 业务作用：先检查上传任务是否异常，再解码响应。上游仅要求停止上传时保留响应接收能力。
     ///
     /// 参数说明：
     /// - `cx`：是当前下游消费者的唤醒上下文。

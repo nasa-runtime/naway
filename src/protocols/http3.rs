@@ -22,7 +22,7 @@ use http_body_util::BodyExt;
 use hyper::body::{Body, Frame, SizeHint};
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
 use crate::config::{Http3RuntimeCfg, TlsRuntimeCfg};
@@ -460,7 +460,7 @@ pub async fn serve_connection(
 /// - `extensions`：支持 DATAGRAM 等能力的连接扩展。
 /// - `shutdown`：入口换代或停机的撤销信号。
 ///
-/// 返回：完整写完 response HEADERS/body/trailers 后成功；请求解析、治理 body 或发送失败时返回错误。
+/// 返回：写完响应后允许未消费正文的请求有界结束。解析、治理正文或发送响应失败时返回错误。
 async fn serve_resolved_request(
     mut request: Request<()>,
     mut stream: h3::server::RequestStream<
@@ -514,7 +514,8 @@ async fn serve_resolved_request(
     let request_method = request.method().clone();
     let (send, recv) = stream.split();
     let (parts, ()) = request.into_parts();
-    let request = Request::from_parts(parts, H3RequestBody::new(recv).boxed());
+    let (body, unused) = H3RequestBody::with_handoff(recv);
+    let request = Request::from_parts(parts, body.boxed());
     let response = match proxy
         .handle_boxed(request, ConnInfo::plain(initial_peer), "https", proxy_id)
         .await
@@ -522,7 +523,11 @@ async fn serve_resolved_request(
         Ok(response) => response,
         Err(never) => match never {},
     };
-    send_response(send, response, &request_method).await
+    send_response(send, response, &request_method).await?;
+    // 收到请求头即可回包的路径可能从未读取请求体。先提交响应 FIN，再处理迟到的
+    // GREASE 和请求 FIN，避免 QUIC 接收半流析构时向仍在正常收尾的客户端发送 STOP_SENDING。
+    finish_unused_request(unused, shutdown).await;
+    Ok(())
 }
 
 /// 业务作用：把 H3 authority 与可信连接身份一次性映射到统一路由输入。
@@ -1874,30 +1879,88 @@ fn strip_forbidden_headers(headers: &mut HeaderMap) {
     }
 }
 
-/// 把 H3 receive half 暴露为 `http_body::Body`，按需交付分片，不聚合请求正文。
+type H3Receive = h3::server::RequestStream<crate::protocols::h3_quinn_tracked::RecvStream, Bytes>;
+
+/// 业务作用：在完整响应之后允许客户端结束未发送实体的请求，不持续读取被忽略的上传。
+///
+/// 参数说明：
+/// - `unused`：请求正文释放时交还的未消费接收半流，已开始消费时通道关闭。
+/// - `shutdown`：当前入口的排空信号。
+///
+/// 返回：收到正常流结束或对端已经终止时退出。出现实体、等待到期或入口关闭时停止接收。
+async fn finish_unused_request(
+    unused: oneshot::Receiver<H3Receive>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    // 响应与上游驱动可以并发退出，交接和接收 FIN 共用一个短期限。
+    // 已经开始消费正文时发送端会关闭，不接管在途上传，也不另建后台任务。
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    let Ok(Ok(mut stream)) = tokio::time::timeout_at(deadline, unused).await else {
+        return;
+    };
+    // 只等接收方向的结束信号。发现实体立即停止，控制帧不能延长等待期限。
+    let finished = if *shutdown.borrow() {
+        false
+    } else {
+        tokio::select! {
+            _ = shutdown.changed() => false,
+            _ = tokio::time::sleep_until(deadline) => false,
+            done = async {
+                let data = std::future::poll_fn(|cx| {
+                    crate::protocols::h3_quinn_tracked::poll_body_data(|| stream.poll_recv_data(cx))
+                }).await;
+                match data {
+                    Ok(None) => stream.recv_trailers().await.is_ok(),
+                    Ok(Some(_)) => false,
+                    Err(_) => true,
+                }
+            } => done,
+        }
+    };
+    if !finished {
+        // 响应已经完整送出，仅停止不再需要的请求方向，不重置响应方向。
+        stream.stop_sending(Code::H3_NO_ERROR);
+    }
+}
+
+/// 请求正文独占接收半流，首个实体或结束信号之后按正常上传的取消语义释放。
 struct H3RequestBody {
-    stream: h3::server::RequestStream<crate::protocols::h3_quinn_tracked::RecvStream, Bytes>,
+    stream: Option<H3Receive>,
+    unused: Option<oneshot::Sender<H3Receive>>,
     data_done: bool,
     trailers_done: bool,
 }
 
 impl H3RequestBody {
-    /// 创建一个按 DATA→trailers 顺序消费的 H3 请求体。
-    ///
-    /// 业务作用：把 request stream 的唯一所有权绑定到 Body 生命周期；下游取消时 Drop 会停止
-    /// 继续读取，从而把背压和取消传播给 QUIC。
+    /// 业务作用：以流式正文承接 H3 请求，并为完全未被消费的接收半流保留交还路径。
     ///
     /// 参数说明：
-    /// - `stream`：是单个 H3 请求独占的 receive half。
+    /// - `stream`：单个 H3 请求独占的接收半流。
     ///
-    /// 返回：尚未读取任何 frame 的流式 Body。
-    fn new(
-        stream: h3::server::RequestStream<crate::protocols::h3_quinn_tracked::RecvStream, Bytes>,
-    ) -> Self {
-        Self {
-            stream,
+    /// 返回：请求正文和一次性交接的接收端。开始消费实体后不再转交控制权。
+    fn with_handoff(stream: H3Receive) -> (Self, oneshot::Receiver<H3Receive>) {
+        let (sender, receiver) = oneshot::channel();
+        let body = Self {
+            stream: Some(stream),
+            unused: Some(sender),
             data_done: false,
             trailers_done: false,
+        };
+        (body, receiver)
+    }
+}
+
+impl Drop for H3RequestBody {
+    /// 业务作用：让未读取正文的响应可以在客户端交付请求 FIN 前结束。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：未消费时移交接收半流，响应已取消或正文已经开始消费时立即释放原流。
+    fn drop(&mut self) {
+        if let Some(sender) = self.unused.take() {
+            if let Some(stream) = self.stream.take() {
+                let _ = sender.send(stream);
+            }
         }
     }
 }
@@ -1917,9 +1980,17 @@ impl Body for H3RequestBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         if !self.data_done {
-            match crate::protocols::h3_quinn_tracked::poll_body_data(|| {
-                self.stream.poll_recv_data(cx)
-            }) {
+            let stream = self
+                .stream
+                .as_mut()
+                .expect("H3 receive half owned until drop");
+            let read =
+                crate::protocols::h3_quinn_tracked::poll_body_data(|| stream.poll_recv_data(cx));
+            if read.is_ready() {
+                // 一旦向管线交付实体、结束或读取错误，后续取消必须直接传播到原半流。
+                self.unused = None;
+            }
+            match read {
                 Poll::Ready(Ok(Some(mut data))) => {
                     // h3 API 隐藏具体 Buf 类型，接收适配器提供 Bytes，copy_to_bytes 因而只做
                     // 引用计数切片，不复制 payload，同时把适配层输出稳定为统一 Bytes 类型。
@@ -1936,7 +2007,11 @@ impl Body for H3RequestBody {
             }
         }
         if !self.trailers_done {
-            match self.stream.poll_recv_trailers(cx) {
+            let stream = self
+                .stream
+                .as_mut()
+                .expect("H3 receive half owned until drop");
+            match stream.poll_recv_trailers(cx) {
                 Poll::Ready(Ok(Some(trailers))) => {
                     self.trailers_done = true;
                     return Poll::Ready(Some(Ok(Frame::trailers(trailers))));
