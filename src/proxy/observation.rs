@@ -73,6 +73,24 @@ pub(super) struct Ingress<'a> {
 }
 
 impl GatewayProxy {
+    /// 业务作用：在堆上构造单次分派任务，让日志作用域只接管指针，避免每条流复制完整的异步状态。
+    ///
+    /// 参数说明：
+    /// - `req`：已安装原始正文观察器的下游请求。
+    /// - `ingress`：本次请求选定的快照、接入事实与独占的响应观察器。
+    ///
+    /// 返回：尚未轮询的分派任务。取消时随调用方释放，不脱离请求单独执行。
+    #[inline(never)]
+    fn dispatch_request<'a>(
+        self: &'a Arc<Self>,
+        req: Request<BoxBody>,
+        ingress: Ingress<'a>,
+    ) -> impl std::future::Future<Output = Result<Response<BoxBody>, Infallible>> + 'a {
+        // 先取得最终存储，再交付请求所有权。分配期间由调用栈保管正文，无须提前构造整个分派任务。
+        let storage = Box::new_uninit();
+        Box::into_pin(Box::write(storage, self.handle_inner(req, ingress)))
+    }
+
     /// 业务作用：把请求原始正文和最终响应包在同一生命周期内，所有短路与取消分支都保留真实终态。
     ///
     /// 参数说明：
@@ -131,8 +149,7 @@ impl GatewayProxy {
         );
         let mut response = crate::observability::logging::scoped::route(
             output.clone(),
-            // 内层请求状态跨多次轮询，固定后切换日志作用域只需移动指针。
-            Box::pin(self.handle_inner(
+            self.dispatch_request(
                 req,
                 Ingress {
                     conn,
@@ -142,7 +159,7 @@ impl GatewayProxy {
                     snapshot,
                     observation: &mut tracker,
                 },
-            )),
+            ),
         )
         .await?;
         // HTTP/1 分块编码器仅发送 Trailer 声明过的字段。即使编码器把带引号参数中的

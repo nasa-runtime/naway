@@ -12,8 +12,9 @@ mod remote_settlement;
 mod usage;
 pub(super) use identity::{api_key_identity, consumer_identity, freeze_identity};
 
-/// 与准入策略同代的持久关联入口，不从 HTTP 字段恢复来源。
-pub(super) struct EventContext<'a> {
+/// 同一请求快照内匹配的流量策略和事件来源，不从回源后的 HTTP 字段恢复身份。
+pub(super) struct AdmissionContext<'a> {
+    pub(super) policy: &'a crate::routing::TrafficLimitPolicy,
     pub(super) listener: &'a str,
     pub(super) generation: u64,
     pub(super) request_id: &'a str,
@@ -195,7 +196,7 @@ impl GatewayProxy {
     /// - `client_ip`: 经可信代理链与连接元数据判定的真实客户端 IP。
     /// - `forward_body`: 待转发的请求体;命中请求方向带宽策略时就地包上整形器。
     /// - `response`: 接收本次准入判定、响应整形器和事实成本结算凭据。
-    /// - `event`：持久关联的入口、快照代际与网关生成请求标识。
+    /// - `admission`：本次路由的流量策略、入口、快照代际与网关生成的请求标识。
     ///
     /// 返回：成本证据缺失返回 400，超额或等待资源不足返回 429，关闭模式下状态不可用返回 503；
     /// 放行返回 `None`，已经取得的带宽约束不会因另一计数项降级而被跳过。
@@ -206,11 +207,11 @@ impl GatewayProxy {
         client_ip: IpAddr,
         forward_body: &mut Option<BoxBody>,
         response: &mut ResponseState,
-        event: EventContext<'_>,
+        admission: AdmissionContext<'_>,
     ) -> Option<Response<BoxBody>> {
         use crate::runtime::traffic_limit::{FrameShaper, OverflowAction, QuotaFailMode};
 
-        let policy = route.traffic_limit.as_ref()?;
+        let policy = admission.policy;
         if matches!(
             policy.cost_source,
             crate::runtime::traffic_limit::CostSource::GraphqlCost
@@ -266,13 +267,13 @@ impl GatewayProxy {
                     .extensions
                     .get::<crate::control::ownership::Owner>()
                     .map_or_else(|| "platform".to_owned(), |owner| owner.namespace()),
-                listener: event.listener.to_owned(),
+                listener: admission.listener.to_owned(),
                 route: route.id.to_string(),
                 scope: scope.quota.to_string(),
                 dimension_sha256: nasa::crypto::sha256_cased(dimension.as_ref(), false),
                 policy: policy.state_key,
-                config_generation: event.generation,
-                gateway_request_id: event.request_id.to_owned(),
+                config_generation: admission.generation,
+                gateway_request_id: admission.request_id.to_owned(),
                 source: policy.cost_source.label(),
             };
             match self
@@ -285,7 +286,7 @@ impl GatewayProxy {
             }
             response.events = Some(facts);
             // 持久确认跨过配置发布时必须重新取得路由权威，旧代事件不授予已撤销入口业务权限。
-            if self.snap.load().version != event.generation {
+            if self.snap.load().version != admission.generation {
                 return Some(text_status(409, "traffic event authority changed"));
             }
         }

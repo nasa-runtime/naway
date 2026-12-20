@@ -1466,8 +1466,8 @@ impl GatewayProxy {
         let mut internal_reroute_parts = None;
         let mut long_connection_consumer = None;
         let mut limit_conn_guards = Vec::new();
-        // 共享桶与成本凭据在准入期冻结，响应阶段不得从已改写的头重新推导账本身份。
-        let mut traffic_response = traffic::ResponseState::default();
+        // 仅进入流量准入的请求持有整形和结算状态，普通转发无需为这些凭据预留整块空间。
+        let mut traffic_response = None;
         let mut request_meter: Option<crate::portal::meter::RequestMeter> = None;
         let mut workspace_permit = None;
         let mut circuit_permits = Vec::new();
@@ -2160,23 +2160,33 @@ impl GatewayProxy {
             {
                 break 'dispatch resp;
             }
-            if let Some(resp) = self
-                .enforce_traffic_limit(
-                    &mut parts,
-                    &route,
-                    client_ip,
-                    &mut forward_body,
-                    &mut traffic_response,
-                    traffic::EventContext {
-                        listener: proxy_runtime.id.as_str(),
-                        generation: snap.version,
-                        request_id: &request_id,
-                    },
-                )
-                .await
-            {
-                break 'dispatch resp;
+            if let Some(policy) = route.traffic_limit.as_deref() {
+                // 在首次等待前交给请求持有，准入拒绝、提前取消也必须由同一账本收尾。
+                let state = traffic_response.insert(Box::<traffic::ResponseState>::default());
+                if let Some(resp) = self
+                    .enforce_traffic_limit(
+                        &mut parts,
+                        &route,
+                        client_ip,
+                        &mut forward_body,
+                        state,
+                        traffic::AdmissionContext {
+                            policy,
+                            listener: proxy_runtime.id.as_str(),
+                            generation: snap.version,
+                            request_id: &request_id,
+                        },
+                    )
+                    .await
+                {
+                    break 'dispatch resp;
+                }
             }
+            let no_upstream = || {
+                if let Some(state) = traffic_response.as_deref() {
+                    state.no_upstream();
+                }
+            };
             if (route.limit_req.iter().any(|policy| policy.queue.is_some())
                 || matched_sentinel
                     .rate
@@ -2185,7 +2195,7 @@ impl GatewayProxy {
                 && self.snap.load().version != snap.version
             {
                 // 队列之后仍可能有其它异步准入；终端分派前再次阻断已撤销配置的业务副作用。
-                traffic_response.no_upstream();
+                no_upstream();
                 break 'dispatch text_status(409, "queue authority changed");
             }
             if layer_execution.chain.as_ref().is_some_and(|chain| {
@@ -2197,7 +2207,7 @@ impl GatewayProxy {
                         .is_none_or(|plan| !plan.fresh(chain))
             }) {
                 // 正文检查和异步额度可能跨过父层撤权或来源到期；开始终端分派前必须再次关闭失效路径。
-                traffic_response.no_upstream();
+                no_upstream();
                 break 'dispatch text_status(409, "layer authority changed");
             }
             if webtransport_request {
@@ -2270,7 +2280,7 @@ impl GatewayProxy {
                     );
                 }
                 // 缓存响应及其后台刷新都不属于当前请求的新计费调用。
-                traffic_response.no_upstream();
+                no_upstream();
                 resp
             } else if let Some(resp) = self.enforce_circuit_breakers(
                 &parts,
@@ -2279,17 +2289,17 @@ impl GatewayProxy {
                 &mut circuit_permits,
             ) {
                 // 熔断兜底是本地响应，不能因缺少上游计费头就保留整笔预留。
-                traffic_response.no_upstream();
+                no_upstream();
                 resp
             } else if is_cors_preflight(&parts, &route) {
                 // 预检不执行业务调用，实际请求仍需独立准入。
-                traffic_response.no_upstream();
+                no_upstream();
                 cors_preflight_response(route.cors.as_ref().expect("checked cors"), &parts)
             } else if let Some(response) =
                 enforce_fault_injection(&route, &request_id, self.metrics.as_ref()).await
             {
                 // 仅本地中止能证明上游用量为零。单纯延迟后仍须等真实上游报告。
-                traffic_response.no_upstream();
+                no_upstream();
                 response
             } else if let Some(direct) = &route.direct_response {
                 direct_response(direct)
@@ -2567,7 +2577,7 @@ impl GatewayProxy {
                     }
                     LlmForwardOutcome::Local(response) => {
                         // 本地输入拒绝和缓存命中都没有产生本次模型调用，缓存内的旧用量也不能再扣。
-                        traffic_response.no_upstream();
+                        no_upstream();
                         response
                     }
                     // 本地错误无法证明前序调用的消耗为零，保留未知用量的预留。
@@ -2575,7 +2585,7 @@ impl GatewayProxy {
                 }
             } else if too_large(&parts, proxy_runtime.limits.max_body_bytes) {
                 // 声明长度已在转发前超限。流式发送后才发现的超限不能据此退回上游用量。
-                traffic_response.no_upstream();
+                no_upstream();
                 text_status(413, "request body too large")
             } else {
                 if response_cache_key.is_some() {
@@ -2619,7 +2629,9 @@ impl GatewayProxy {
                 {
                     Ok(resp) => {
                         if let (Some(facts), Some(captured)) = (
-                            traffic_response.usage.as_ref(),
+                            traffic_response
+                                .as_ref()
+                                .and_then(|state| state.usage.as_ref()),
                             resp.extensions()
                                 .get::<crate::runtime::traffic_limit::usage::Captured>(),
                         ) {
@@ -3012,7 +3024,10 @@ impl GatewayProxy {
             if let Some(policy) = route.limit_rate {
                 resp = wrap_limit_rate_response(resp, policy);
             }
-            resp = traffic_response.wrap(resp).await;
+            // 错误页或内部重路由可能已切换响应路由。只按原请求取得的结算凭据包装最终响应。
+            if let Some(state) = traffic_response.as_deref_mut() {
+                resp = state.wrap(resp).await;
+            }
         }
         if let Some(state) = request_decompression.as_ref() {
             // 响应插件和错误页不能覆盖已确认的坏上传；迟到失败交由响应流观察器中断。
