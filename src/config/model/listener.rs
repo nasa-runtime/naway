@@ -168,6 +168,8 @@ pub struct ServerLimitsCfg {
     pub pool_max_connections_per_upstream: usize,
     /// 一个上游 client/pool generation 最多承载的请求数。达到上限后新请求切到新 generation，
     /// 旧 generation 只 drain 已在途请求；0 表示不按请求数轮换。
+    /// HTTP 池轮换且物理名额刚好用尽时，最后一个响应的结束交付可等待驱动归还名额，
+    /// 协作期限为 20 毫秒，不延长已有的请求期限。新拨号满载仍立即拒绝，不排队。
     #[serde(default = "default_keepalive_requests")]
     pub keepalive_requests: u64,
     /// 上游 idle 连接保留时间(ms)。0 表示不设 idle 超时。

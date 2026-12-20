@@ -2,6 +2,8 @@
 
 #[cfg(feature = "upstream-orca")]
 mod orca;
+mod retirement;
+use retirement::Retirement;
 
 use std::borrow::Cow;
 use std::fmt;
@@ -192,9 +194,29 @@ pub(crate) struct UpstreamHttpClient {
     h2_gate: Option<Arc<H2ColdStartGate>>,
     /// 非 HTTP 服务即使被扩展误引用，也不得发出 HTTP 字节。
     reject_non_http: bool,
+    retirement: Option<Box<Retirement>>,
 }
 
 impl UpstreamHttpClient {
+    /// 业务作用：分派本次HTTP请求，并在用尽连接池请求额度后移交最后一个响应。
+    ///
+    /// 参数说明：
+    /// - `request`：已按目标协议准备的请求和流式正文。
+    ///
+    /// 返回：上游响应或原始发送错误，不重发已交付的请求。
+    async fn dispatch(
+        mut self,
+        request: Request<BoxBody>,
+    ) -> Result<Response<UpstreamResponseBody>, BoxError> {
+        let response = self.request(request).await?;
+        let Some(retirement) = self.retirement.take() else {
+            return Ok(response);
+        };
+        // 缓存已撤下本代，须放开请求本身持有的客户端才能让空闲连接关闭。
+        drop(self);
+        Ok(retirement.wrap(response))
+    }
+
     /// 业务作用：仅向 HTTP 兼容服务发起请求，并协调共享 H2 首次连接。
     ///
     /// 参数说明：
@@ -421,6 +443,7 @@ impl Body for DirectH2Body {
 /// `Incoming`，最外层 `CountedBody` 仍只做一次必要类型擦除。
 enum UpstreamResponseBody {
     Pooled(Incoming),
+    Retiring(Box<retirement::Tail>),
     DirectH2(DirectH2Body),
     #[cfg(any(feature = "fastcgi", feature = "uwsgi", feature = "scgi"))]
     Cgi(crate::protocols::cgi::CgiBody),
@@ -443,6 +466,7 @@ impl Body for UpstreamResponseBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         match &mut *self {
+            Self::Retiring(body) => Pin::new(body.as_mut()).poll_frame(cx),
             Self::Pooled(body) => Pin::new(body)
                 .poll_frame(cx)
                 .map(|frame| frame.map(|frame| frame.map_err(|error| Box::new(error) as BoxError))),
@@ -462,6 +486,7 @@ impl Body for UpstreamResponseBody {
     fn is_end_stream(&self) -> bool {
         match self {
             Self::Pooled(body) => body.is_end_stream(),
+            Self::Retiring(body) => body.is_end_stream(),
             Self::DirectH2(body) => body.is_end_stream(),
             #[cfg(any(feature = "fastcgi", feature = "uwsgi", feature = "scgi"))]
             Self::Cgi(body) => body.is_end_stream(),
@@ -478,6 +503,7 @@ impl Body for UpstreamResponseBody {
     fn size_hint(&self) -> SizeHint {
         match self {
             Self::Pooled(body) => body.size_hint(),
+            Self::Retiring(body) => body.size_hint(),
             Self::DirectH2(body) => body.size_hint(),
             #[cfg(any(feature = "fastcgi", feature = "uwsgi", feature = "scgi"))]
             Self::Cgi(body) => body.size_hint(),
@@ -798,9 +824,29 @@ async fn wait_for_direct_h2_idle(activity: Arc<H2ConnectionActivity>, idle_timeo
 #[derive(Clone)]
 pub(crate) struct DirectH2Client {
     state: Arc<DirectH2State>,
+    retirement: Option<Box<Retirement>>,
 }
 
 impl DirectH2Client {
+    /// 业务作用：分派本次明文 HTTP/2请求，并在用尽连接池请求额度后移交最后一个响应。
+    ///
+    /// 参数说明：
+    /// - `request`：已按目标协议准备的请求和流式正文。
+    ///
+    /// 返回：上游响应或原始发送错误，不重发已交付的请求。
+    async fn dispatch(
+        mut self,
+        request: Request<BoxBody>,
+    ) -> Result<Response<UpstreamResponseBody>, BoxError> {
+        let response = self.request(request).await?;
+        let Some(retirement) = self.retirement.take() else {
+            return Ok(response);
+        };
+        // 缓存已撤下本代，须放开请求本身持有的客户端才能让空闲连接关闭。
+        drop(self);
+        Ok(retirement.wrap(response))
+    }
+
     /// 业务作用：为一条可复用的上游 HTTP/2 连接建立独立分片，只有首个请求负责启动握手。
     ///
     /// 参数说明：
@@ -815,6 +861,7 @@ impl DirectH2Client {
         idle_slots: Option<Arc<tokio::sync::Semaphore>>,
     ) -> Self {
         Self {
+            retirement: None,
             state: Arc::new(DirectH2State {
                 current: ArcSwapOption::empty(),
                 connecting: tokio::sync::Mutex::new(()),
@@ -954,6 +1001,8 @@ pub(crate) struct PhysicalConnectionBudget {
     active: AtomicU64,
     /// 当前配置上限；0 表示不限制但仍记账，便于热调小后收敛。
     limit: AtomicU64,
+    /// 只在请求次数轮换需要协调时创建，归还信号不能代替实际的拨号准入。
+    released: OnceLock<tokio::sync::watch::Sender<()>>,
 }
 
 impl PhysicalConnectionBudget {
@@ -961,10 +1010,13 @@ impl PhysicalConnectionBudget {
     ///
     /// 参数说明：
     /// - `limit`: 物理 socket 上限；0 表示不限制。
+    ///
+    /// 返回：同一上游身份跨代共享的计数器，归还通知仅在按请求数轮换时按需创建。
     fn new(limit: usize) -> Arc<Self> {
         Arc::new(Self {
             active: AtomicU64::new(0),
             limit: AtomicU64::new(limit.min(u64::MAX as usize) as u64),
+            released: OnceLock::new(),
         })
     }
 
@@ -1132,8 +1184,16 @@ where
 
 impl Drop for PhysicalConnectionSlot {
     /// 业务作用：归还物理连接预算，使失败连接与正常关闭具有相同的容量结算。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：释放本次物理占位，并唤醒同一上游已订阅的响应末帧。
     fn drop(&mut self) {
         self.budget.active.fetch_sub(1, Ordering::AcqRel);
+        // transport 已先于凭证析构。必须在真实计数归还后才可唤醒等待交付末帧的响应。
+        if let Some(released) = self.budget.released.get() {
+            let _ = released.send(());
+        }
     }
 }
 
@@ -2865,9 +2925,15 @@ impl super::GatewayProxy {
                     .map(|response| response.map(UpstreamResponseBody::Http3));
             }
             if use_h2c {
-                h2c_client.expect("h2c client prepared").request(ureq).await
+                h2c_client
+                    .expect("h2c client prepared")
+                    .dispatch(ureq)
+                    .await
             } else {
-                client.expect("non-h2c client prepared").request(ureq).await
+                client
+                    .expect("non-h2c client prepared")
+                    .dispatch(ureq)
+                    .await
             }
         }));
         let operation = with_absolute_deadline(backend_deadline, request_pacing.as_ref(), async {
@@ -2937,6 +3003,17 @@ impl super::GatewayProxy {
         // 保留原始 Incoming 到最终 wrapper：若先归一成 BoxBody，计数/drain 再 boxed 会形成
         // 两次堆分配和两层动态分发。wrap_body 在最外层统一把 Error 擦除，全程不 collect 帧。
         let mut resp = resp;
+        if let UpstreamResponseBody::Retiring(tail) = resp.body_mut() {
+            if let Some(retirement) = tail.finish_empty() {
+                // 先确认真实首包再协调空响应交付，避免把连接驱动的退出时间计为上游首包延迟。
+                // 协调关闭也占用当前尝试剩余时间，不能延长路由规定的完整上游期限。
+                with_absolute_deadline(backend_deadline, request_pacing.as_ref(), async {
+                    Box::pin(retirement.settle()).await;
+                    Ok(())
+                })
+                .await?;
+            }
+        }
         if let Some(capture) = usage_capture {
             // 每个 attempt 只携带独立事实；等最终选择响应后再移交，落选 hedge 不污染账本。
             let captured = capture.headers(resp.headers());
@@ -3483,12 +3560,12 @@ impl super::GatewayProxy {
             if use_h2c {
                 h2c_client
                     .expect("h2c ext_authz client prepared")
-                    .request(request)
+                    .dispatch(request)
                     .await
             } else {
                 client
                     .expect("non-h2c ext_authz client prepared")
-                    .request(request)
+                    .dispatch(request)
                     .await
             }
         };
@@ -3623,12 +3700,12 @@ impl super::GatewayProxy {
             if use_h2c {
                 h2c_client
                     .expect("h2c OPA client prepared")
-                    .request(request)
+                    .dispatch(request)
                     .await
             } else {
                 client
                     .expect("non-h2c OPA client prepared")
-                    .request(request)
+                    .dispatch(request)
                     .await
             }
         };
@@ -3758,12 +3835,12 @@ impl super::GatewayProxy {
             if use_h2c {
                 h2c_client
                     .expect("h2c external plugin client prepared")
-                    .request(request)
+                    .dispatch(request)
                     .await
             } else {
                 client
                     .expect("non-h2c external plugin client prepared")
-                    .request(request)
+                    .dispatch(request)
                     .await
             }
         };
@@ -3886,12 +3963,12 @@ impl super::GatewayProxy {
                     let response = if use_h2c {
                         h2c_client
                             .expect("h2c ext_proc client prepared")
-                            .request(request)
+                            .dispatch(request)
                             .await
                     } else {
                         client
                             .expect("TLS ext_proc client prepared")
-                            .request(request)
+                            .dispatch(request)
                             .await
                     };
                     response.map_err(|error| map_client_error("ext_proc request", error))
@@ -4476,7 +4553,7 @@ impl super::GatewayProxy {
             // 升级前仍是上游HTTP尝试，预算到期必须取消握手并进入同一健康分类。
             with_absolute_deadline(backend_deadline, pacing.as_ref(), async {
                 client
-                    .request(ureq)
+                    .dispatch(ureq)
                     .await
                     .map_err(|error| map_client_error("ws handshake", error))
             }),
@@ -4891,12 +4968,12 @@ async fn send_mirror_request(
         if use_h2c {
             h2c_client
                 .expect("h2c mirror client prepared")
-                .request(request)
+                .dispatch(request)
                 .await
         } else {
             client
                 .expect("http mirror client prepared")
-                .request(request)
+                .dispatch(request)
                 .await
         }
     };
@@ -6352,7 +6429,7 @@ impl super::GatewayProxy {
                     .expect("build validated h2c prewarm request");
                 async move {
                     matches!(
-                        tokio::time::timeout(timeout, client.request(request)).await,
+                        tokio::time::timeout(timeout, client.dispatch(request)).await,
                         Ok(Ok(_))
                     )
                 }
@@ -6378,7 +6455,7 @@ impl super::GatewayProxy {
                     .expect("build validated upstream prewarm request");
                 async move {
                     matches!(
-                        tokio::time::timeout(timeout, client.request(request)).await,
+                        tokio::time::timeout(timeout, client.dispatch(request)).await,
                         Ok(Ok(_))
                     )
                 }
@@ -6462,10 +6539,11 @@ impl super::GatewayProxy {
             ) {
                 record_pool_use(&entry.last_used_ms, now_ms);
                 let shard = client_shard_index(request_no, entry.clients.len());
-                let client = entry.clients[shard].clone();
+                let mut client = entry.clients[shard].clone();
                 if pool.keepalive_requests != 0 && request_no + 1 == pool.keepalive_requests {
                     // 最后一次分配后立即放开缓存持有的连接。已分配请求仍持有自己的句柄，
                     // 等下一代拨号时才撤下会让已经排空的旧池占住最后一个物理名额。
+                    client.retirement = Retirement::observe(&physical_budget);
                     clients.remove(&cache_key);
                 }
                 return client;
@@ -6512,8 +6590,10 @@ impl super::GatewayProxy {
                 client
             })
             .collect::<Vec<_>>();
-        let client = client_shards[0].clone();
+        let mut client = client_shards[0].clone();
         if pool.keepalive_requests == 1 {
+            // 单次使用的池不进入缓存，直接让这次请求观察连接退出。
+            client.retirement = Retirement::observe(&physical_budget);
             return client;
         }
         let entry = Arc::new(super::CachedUpstreamHttpClient {
@@ -6667,7 +6747,8 @@ impl super::GatewayProxy {
         let physical_budget = self.physical_connection_budget_for(reservation);
         let mut clients = self.h2c_clients.write();
         if let Some(entry) = clients.get(&cache_key) {
-            if let Some(client) = entry.reserve_shard(shard_hint, now_ms, PoolAccess::Exclusive) {
+            if let Some(mut client) = entry.reserve_shard(shard_hint, now_ms, PoolAccess::Exclusive)
+            {
                 if pool.keepalive_requests != 0
                     && entry.requests_served.load(Ordering::Relaxed) == pool.keepalive_requests
                 {
@@ -6680,6 +6761,7 @@ impl super::GatewayProxy {
                     {
                         self.h2c_client_hot.store(None);
                     }
+                    client.retirement = Retirement::observe(&physical_budget);
                     clients.remove(&cache_key);
                 } else {
                     self.h2c_client_hot.store(Some(entry.clone()));
@@ -6705,13 +6787,16 @@ impl super::GatewayProxy {
         let shards = pool.shards;
         if pool.keepalive_requests == 1 {
             // 唯一的请求已经用尽本代名额，不向主表或热缓存发布它的发送端。
-            return build_h2c_client(
+            let retirement = Retirement::observe(&physical_budget);
+            let mut client = build_h2c_client(
                 reservation.pool_policy,
                 physical_budget,
                 reservation.pool_policy.h2_idle_slots(1),
                 reservation.connect_timeout_ms,
                 reservation.base.as_ref(),
             );
+            client.retirement = retirement;
+            return client;
         }
         let idle_slots = reservation.pool_policy.h2_idle_slots(shards);
         let client_shards = (0..shards)
@@ -7247,6 +7332,7 @@ fn build_upstream_http_client(
             )),
             h2_gate: None,
             reject_non_http: false,
+            retirement: None,
         };
     }
     let mut builder = Client::builder(TokioExecutor::new());
@@ -7265,6 +7351,7 @@ fn build_upstream_http_client(
         // protocol=auto 的 H1 与 H2 cache key 已分离；只有明确按 H2 建立的 generation 才需
         // 冷启动单飞。H1 保持 Hyper 原生的多连接并发拨号能力。
         h2_gate: h2_request.then(H2ColdStartGate::new),
+        retirement: None,
         reject_non_http: false,
     }
 }
