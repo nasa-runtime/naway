@@ -1,4 +1,4 @@
-//! 连接池按请求数轮换时，协调最后一个响应与旧连接驱动归还的物理名额。
+//! 连接池按请求数轮换时，协调实际排空的响应与旧连接驱动归还的物理名额。
 use super::{
     Arc, Body, BoxError, Bytes, Context, Duration, Frame, Future, Ordering,
     PhysicalConnectionBudget, Pin, Poll, Response, SizeHint, StatusCode, UpstreamResponseBody,
@@ -8,7 +8,7 @@ use tokio::sync::watch;
 /// 连接关闭的协作期限只覆盖末帧交付，不给满载下的新请求增加排队时间。
 const RELEASE_GRACE: Duration = Duration::from_millis(20);
 
-/// 只在分配完当前池的最后一次请求时登记，普通发送和不限次数的连接不订阅。
+/// 分配完当前池的最后一次请求时订阅，直连 HTTP/2 在同一连接的活动方向之间移交。
 #[derive(Clone)]
 pub(super) struct Retirement {
     budget: Arc<PhysicalConnectionBudget>,
@@ -69,15 +69,11 @@ impl Retirement {
         if response.status() == StatusCode::SWITCHING_PROTOCOLS {
             return response;
         }
-        if let UpstreamResponseBody::DirectH2(body) = response.body() {
-            // 同一物理连接仍服务其它流或上传时，当前响应结束也不能让驱动退出。
-            // 不让这些独立工作拖慢当前响应，后续拨号仍由真实的连接占位决定。
-            if body
-                .active
-                .connection
-                .as_ref()
-                .is_some_and(|connection| connection.activity.usage.lock().active_parts > 1)
-            {
+        if let UpstreamResponseBody::RotatingH2(body) = response.body() {
+            if let Some(connection) = &body.active.connection {
+                // 分配顺序不代表响应结束顺序。登记到连接后，即使早先的流已经开始发送正文，
+                // 它也能在最后排空时取得交接。仍有上传或其它流的响应无需等待驱动。
+                connection.activity.usage.lock().retirement = Some(self);
                 return response;
             }
         }
@@ -87,6 +83,26 @@ impl Retirement {
                 retirement: self,
             }))
         })
+    }
+}
+
+impl UpstreamResponseBody {
+    /// 业务作用：在转发空响应头前执行与有正文响应相同的轮换交接。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：已经排空且需要等待物理名额时移交观察句柄，普通响应仍沿用原有轮询方式。
+    pub(super) fn finish_empty(&mut self) -> Option<Box<Retirement>> {
+        match self {
+            Self::Retiring(tail) => tail.finish_empty(),
+            Self::RotatingH2(body) if body.is_end_stream() => {
+                // 空响应可能从不被轮询，必须在这里释放本方向且只由最后一条流接手。
+                let retirement = body.active.finish_rotating()?;
+                *self = Self::Retiring(Box::new(Tail::Done));
+                Some(retirement)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -104,6 +120,20 @@ pub(super) enum Tail {
 }
 
 impl Tail {
+    /// 业务作用：把已经排空的响应末帧保存到物理连接交接结束。
+    ///
+    /// 参数说明：
+    /// - `frame`：最后的数据帧或尾部字段，为空表示只需交付结束信号。
+    /// - `retirement`：唯一接管当前轮换的观察句柄。
+    ///
+    /// 返回：只等待驱动归还名额或到达协作时限的状态，不再持有原始响应。
+    pub(super) fn closing(frame: Option<Frame<Bytes>>, retirement: Box<Retirement>) -> Self {
+        Self::Closing {
+            frame,
+            settled: Box::pin(retirement.settle()),
+        }
+    }
+
     /// 业务作用：在上游首包计时结束后分离不会再被轮询的空响应。
     ///
     /// 参数说明: 无。
@@ -111,7 +141,7 @@ impl Tail {
     /// 返回：确定没有后续数据或尾帧时，先释放正文再交给调用方协调退出。其余响应保留原状态。
     pub(super) fn finish_empty(&mut self) -> Option<Box<Retirement>> {
         if matches!(self, Self::Streaming { body, .. } if body.is_end_stream()) {
-            // 空响应可能从不被轮询，不能等到下游结束后才放开 H2 发送引用。
+            // 空响应可能从不被轮询，必须在返回响应头前释放连接池持有的正文。
             let Self::Streaming {
                 retirement,
                 ..
@@ -165,10 +195,7 @@ impl Body for Tail {
                         unreachable!()
                     };
                     drop(body);
-                    *self = Self::Closing {
-                        frame,
-                        settled: Box::pin(retirement.settle()),
-                    };
+                    *self = Self::closing(frame, retirement);
                 }
                 Self::Closing {
                     frame,

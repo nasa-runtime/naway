@@ -245,7 +245,7 @@ pub(crate) struct UpstreamHttpClient {
 }
 
 impl UpstreamHttpClient {
-    /// 业务作用：分派本次HTTP请求，并在用尽连接池请求额度后移交最后一个响应。
+    /// 业务作用：分派本次 HTTP 请求，在用尽请求额度后将轮换交给实际排空的响应。
     ///
     /// 参数说明：
     /// - `request`：已按目标协议准备的请求和流式正文。
@@ -344,6 +344,8 @@ struct H2ConnectionActivity {
 struct H2ConnectionUsage {
     // 每条流保留一个响应占位。有独立上传任务时另计一个方向，避免响应先结束造成假空闲。
     active_parts: u64,
+    // 本代最后取得额度的请求可以先结束。由同一物理连接上最后排空的方向取走观察句柄。
+    retirement: Option<Box<Retirement>>,
     idle_since: std::time::Instant,
     // 仅当空闲上限小于分片数时，共享本代连接的空闲名额。忙碌连接不占该额度。
     idle_slots: Option<Arc<tokio::sync::Semaphore>>,
@@ -361,6 +363,7 @@ impl H2ConnectionActivity {
         Arc::new(Self {
             usage: parking_lot::Mutex::new(H2ConnectionUsage {
                 active_parts: 0,
+                retirement: None,
                 idle_since: std::time::Instant::now(),
                 idle_slots,
                 idle_permit: None,
@@ -396,6 +399,16 @@ impl H2ConnectionActivity {
     ///
     /// 返回：最后一个占位退出时开始新的空闲期。无空闲名额时拒绝复用并通知回收任务关流。
     fn finish_part(&self) {
+        // 取消、上传结束或普通连接退出时没有待交付的末帧，不在析构路径等待驱动。
+        drop(self.release_part());
+    }
+
+    /// 业务作用：把轮换交接与最后一个活动方向的退出放在同一个临界区内。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：仅从忙碌转为空闲的调用者可取走本次轮换的观察句柄，其余方向立即返回空。
+    fn release_part(&self) -> Option<Box<Retirement>> {
         let mut usage = self.usage.lock();
         debug_assert!(usage.active_parts > 0 && usage.active_parts != H2_ACTIVITY_CLOSING);
         usage.active_parts -= 1;
@@ -409,9 +422,13 @@ impl H2ConnectionActivity {
                     Err(_) => usage.active_parts = H2_ACTIVITY_CLOSING,
                 }
             }
+            // 同一个锁保护计数和交接，两个并发的末帧不能都把对方当作未完成的请求。
+            let retirement = usage.retirement.take();
             drop(usage);
             self.changed.notify_one();
+            return retirement;
         }
+        None
     }
 }
 
@@ -436,6 +453,16 @@ impl H2ActiveStreamGuard {
             return;
         };
         connection.activity.finish_part();
+    }
+
+    /// 业务作用：在有限请求额度的响应终点归还本流占位和发送端引用。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：若本流排空了正在轮换的物理连接，交给调用方协调末帧，否则不延迟交付。
+    fn finish_rotating(&mut self) -> Option<Box<Retirement>> {
+        let connection = self.connection.take()?;
+        connection.activity.release_part()
     }
 }
 
@@ -492,6 +519,8 @@ enum UpstreamResponseBody {
     Pooled(Incoming),
     Retiring(Box<retirement::Tail>),
     DirectH2(DirectH2Body),
+    // 同代响应都可能最后排空。仅有限请求额度的分片需要识别每条流的末帧。
+    RotatingH2(DirectH2Body),
     #[cfg(any(feature = "fastcgi", feature = "uwsgi", feature = "scgi"))]
     Cgi(crate::protocols::cgi::CgiBody),
     #[cfg(feature = "http3")]
@@ -518,6 +547,26 @@ impl Body for UpstreamResponseBody {
                 .poll_frame(cx)
                 .map(|frame| frame.map(|frame| frame.map_err(|error| Box::new(error) as BoxError))),
             Self::DirectH2(body) => Pin::new(body).poll_frame(cx),
+            Self::RotatingH2(body) => {
+                let frame = match std::task::ready!(Pin::new(&mut body.inner).poll_frame(cx)) {
+                    Some(Ok(frame)) if !frame.is_trailers() && !body.inner.is_end_stream() => {
+                        return Poll::Ready(Some(Ok(frame)));
+                    }
+                    Some(Ok(frame)) => Some(frame),
+                    Some(Err(error)) => {
+                        // 已失败的响应没有可交付的末帧，释放占位后立即传播原始错误。
+                        body.active.finish();
+                        return Poll::Ready(Some(Err(Box::new(error))));
+                    }
+                    None => None,
+                };
+                let Some(retirement) = body.active.finish_rotating() else {
+                    return Poll::Ready(frame.map(Ok));
+                };
+                // 先析构旧流再等待物理名额，不能让连接驱动反过来等待本流释放。
+                *self = Self::Retiring(Box::new(retirement::Tail::closing(frame, retirement)));
+                self.poll_frame(cx)
+            }
             #[cfg(any(feature = "fastcgi", feature = "uwsgi", feature = "scgi"))]
             Self::Cgi(body) => Pin::new(body).poll_frame(cx),
             #[cfg(feature = "http3")]
@@ -534,7 +583,7 @@ impl Body for UpstreamResponseBody {
         match self {
             Self::Pooled(body) => body.is_end_stream(),
             Self::Retiring(body) => body.is_end_stream(),
-            Self::DirectH2(body) => body.is_end_stream(),
+            Self::DirectH2(body) | Self::RotatingH2(body) => body.is_end_stream(),
             #[cfg(any(feature = "fastcgi", feature = "uwsgi", feature = "scgi"))]
             Self::Cgi(body) => body.is_end_stream(),
             #[cfg(feature = "http3")]
@@ -551,7 +600,7 @@ impl Body for UpstreamResponseBody {
         match self {
             Self::Pooled(body) => body.size_hint(),
             Self::Retiring(body) => body.size_hint(),
-            Self::DirectH2(body) => body.size_hint(),
+            Self::DirectH2(body) | Self::RotatingH2(body) => body.size_hint(),
             #[cfg(any(feature = "fastcgi", feature = "uwsgi", feature = "scgi"))]
             Self::Cgi(body) => body.size_hint(),
             #[cfg(feature = "http3")]
@@ -875,7 +924,7 @@ pub(crate) struct DirectH2Client {
 }
 
 impl DirectH2Client {
-    /// 业务作用：分派本次明文 HTTP/2请求，并在用尽连接池请求额度后移交最后一个响应。
+    /// 业务作用：分派本次 明文 HTTP/2 请求，在用尽请求额度后将轮换交给实际排空的响应。
     ///
     /// 参数说明：
     /// - `request`：已按目标协议准备的请求和流式正文。
@@ -932,8 +981,10 @@ impl DirectH2Client {
         request: Request<BoxBody>,
     ) -> Result<Response<UpstreamResponseBody>, BoxError> {
         // 在发送前登记上传。收到完整响应并不代表上游已经读完请求，两个方向可以独立结束。
-        let uploading = (self.state.policy.idle_timeout_ms != 0 || self.state.idle_slots.is_some())
-            && !request.body().is_end_stream();
+        let rotating = self.state.policy.keepalive_requests != 0;
+        let uploading =
+            (rotating || self.state.policy.idle_timeout_ms != 0 || self.state.idle_slots.is_some())
+                && !request.body().is_end_stream();
         let mut request = request.map(|inner| DirectH2RequestBody {
             inner,
             upload: None,
@@ -963,10 +1014,15 @@ impl DirectH2Client {
             let mut error = match result {
                 Ok(response) => {
                     return Ok(response.map(|inner| {
-                        UpstreamResponseBody::DirectH2(DirectH2Body {
+                        let body = DirectH2Body {
                             inner,
                             active,
-                        })
+                        };
+                        if rotating {
+                            UpstreamResponseBody::RotatingH2(body)
+                        } else {
+                            UpstreamResponseBody::DirectH2(body)
+                        }
                     }));
                 }
                 Err(error) => error,
@@ -3050,16 +3106,14 @@ impl super::GatewayProxy {
         // 保留原始 Incoming 到最终 wrapper：若先归一成 BoxBody，计数/drain 再 boxed 会形成
         // 两次堆分配和两层动态分发。wrap_body 在最外层统一把 Error 擦除，全程不 collect 帧。
         let mut resp = resp;
-        if let UpstreamResponseBody::Retiring(tail) = resp.body_mut() {
-            if let Some(retirement) = tail.finish_empty() {
-                // 先确认真实首包再协调空响应交付，避免把连接驱动的退出时间计为上游首包延迟。
-                // 协调关闭也占用当前尝试剩余时间，不能延长路由规定的完整上游期限。
-                with_absolute_deadline(backend_deadline, request_pacing.as_ref(), async {
-                    Box::pin(retirement.settle()).await;
-                    Ok(())
-                })
-                .await?;
-            }
+        if let Some(retirement) = resp.body_mut().finish_empty() {
+            // 先确认真实首包再协调空响应交付，避免把连接驱动的退出时间计为上游首包延迟。
+            // 协调关闭也占用当前尝试剩余时间，不能延长路由规定的完整上游期限。
+            with_absolute_deadline(backend_deadline, request_pacing.as_ref(), async {
+                Box::pin(retirement.settle()).await;
+                Ok(())
+            })
+            .await?;
         }
         if let Some(capture) = usage_capture {
             // 每个 attempt 只携带独立事实；等最终选择响应后再移交，落选 hedge 不污染账本。
