@@ -610,6 +610,40 @@ pub(super) fn create_udp_session(
     ));
 }
 
+/// 入口撤销时没有获得新的健康证据，只有真实到期才结算未收到首个回包的尝试。
+enum UdpSessionEnd {
+    Closed,
+    Idle,
+    Timeout,
+}
+
+/// 业务作用：限制 UDP 双向发送的可写等待，防止旧会话在截止后继续交付报文。
+///
+/// 参数说明：
+/// - `expiry`：当前空闲期限和会话总期限中先到的时刻，发送过程中不续期。
+/// - `operation`：携带原报文的上行或下行发送操作。
+///
+/// 返回：到期停止推进并撤销等待，否则保留套接字报告的实际发送结果。
+async fn send_udp_before_expiry<F>(
+    mut expiry: Pin<&mut tokio::time::Sleep>,
+    operation: F,
+) -> Option<F::Output>
+where
+    F: std::future::Future,
+{
+    use std::future::Future;
+
+    let mut operation = std::pin::pin!(operation);
+    std::future::poll_fn(|cx| {
+        // 发送分支已离开收包选择器，必须单独登记唤醒。定时轮尚未推进时也要按单调时钟拒绝发送。
+        if expiry.as_mut().poll(cx).is_ready() || tokio::time::Instant::now() >= expiry.deadline() {
+            return Poll::Ready(None);
+        }
+        operation.as_mut().poll(cx).map(Some)
+    })
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 /// 业务作用：在完整 UDP 会话生命周期内持有归属、连接和缓冲区预算并双向转发。
 ///
@@ -628,7 +662,7 @@ pub(super) fn create_udp_session(
 /// - `connection`：覆盖建连和转发的应急关闭登记，结束时自动撤销。
 /// - `state`：共享代理状态与观测依赖。
 ///
-/// 返回：首个期限内的有效回包结束探测，过期时终止会话。退出后归还工作区容量，原目录仅删除匹配的会话。
+/// 返回：只用期限内的首个有效回包结束探测。会话到期停止双向发送，退出后归还容量并仅撤下原目录中的本会话。
 pub(super) async fn run_udp_session(
     listener: Arc<UdpSocket>,
     sessions: Arc<ParkingMutex<HashMap<SocketAddr, UdpSessionHandle>>>,
@@ -657,6 +691,9 @@ pub(super) async fn run_udp_session(
     let mut outlier = reservation.outlier.take();
     let mut down = 0_u64;
     let mut up = 0_u64;
+    // 零长度报文也能完成发送和应答。不能从累计字节推断是否真正请求过上游或收到过响应。
+    let mut sent_upstream = false;
+    let mut received_upstream = false;
     let serving = async {
         let setup = async {
             let upstream_addr = tokio::net::lookup_host(reservation.addr.as_str())
@@ -683,29 +720,43 @@ pub(super) async fn run_udp_session(
             .await
             .context("UDP probe setup deadline exceeded")??;
         let mut upstream_buffer = vec![0_u8; runtime.udp.max_datagram_bytes.saturating_add(1)];
-        let idle = tokio::time::sleep(Duration::from_millis(runtime.udp.idle_timeout_ms));
-        tokio::pin!(idle);
-        let total = tokio::time::sleep(Duration::from_millis(runtime.timeout_ms.max(1)));
-        tokio::pin!(total);
+        let idle = Duration::from_millis(runtime.udp.idle_timeout_ms);
+        let opened = tokio::time::Instant::now();
+        let total =
+            (runtime.timeout_ms != 0).then(|| opened + Duration::from_millis(runtime.timeout_ms));
+        let next_expiry = |now: tokio::time::Instant| {
+            let idle_at = now + idle;
+            total.map_or(idle_at, |limit| limit.min(idle_at))
+        };
+        // 只重置较早的唤醒点。双向流量可延长空闲期限，不能延长会话总期限。
+        let expiry = tokio::time::sleep_until(next_expiry(opened));
+        tokio::pin!(expiry);
         loop {
             tokio::select! {
                 maybe = receiver.recv() => {
                     let Some(datagram) = maybe else {
-                        break
+                        // 入口撤销没有证明上游失败，未完成的尝试随会话释放。
+                        return Ok::<_, anyhow::Error>(UdpSessionEnd::Closed);
                     };
-                    // 套接字等待可写期间也可能失去探测权，恢复后不能继续发送旧会话的数据。
-                    let sent = Attempt::within_probe_deadline(outlier.as_ref(), upstream.send(&datagram.bytes))
-                        .await
+                    // 等待可写时会话和探测权各自可能失效，两项都仍有效才能发送。
+                    let sending = Attempt::within_probe_deadline(outlier.as_ref(), upstream.send(&datagram.bytes));
+                    let Some(result) = send_udp_before_expiry(expiry.as_mut(), sending).await else {
+                        break;
+                    };
+                    let sent = result
                         .context("UDP probe send deadline exceeded")?
                         .context("send UDP upstream datagram")?;
+                    sent_upstream = true;
                     if let Some(traffic) = &traffic {
                         traffic.datagram_sent(gateway::observability::stream_traffic::Direction::DownstreamToUpstream, sent);
                     }
-                    down = down.saturating_add(datagram.bytes.len() as u64);
-                    idle.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(runtime.udp.idle_timeout_ms));
+                    down = down.saturating_add(sent as u64);
                 }
                 received = Attempt::within_probe_deadline(outlier.as_ref(), upstream.recv(&mut upstream_buffer)) => {
-                    // 回包与定时器可能同时就绪，过期报文不能作为首包证据，也不能转发给下游。
+                    // 恢复调度时读事件可能先于定时器被选中，过期报文既不能解除保护也不能送给下游。
+                    if tokio::time::Instant::now() >= expiry.deadline() {
+                        break;
+                    }
                     let length = received
                         .context("UDP recovery probe response deadline exceeded")?
                         .context("receive UDP upstream datagram")?;
@@ -713,40 +764,39 @@ pub(super) async fn run_udp_session(
                         record_stream_udp_drop(&state.metrics, traffic.as_ref());
                         continue;
                     }
-                    // 首个有界上游回包才证明 UDP 可达；本地 connect 成功不能作为恢复证据。
+                    // 首个有界回包才证明 UDP 可达。提交观察后仍需独立核实下游发送期限。
+                    received_upstream = true;
                     if let Some(attempt) = outlier.take() {
                         attempt.complete(false, started.elapsed());
                     }
-                    let sent = listener.send_to(&upstream_buffer[..length], peer).await.context("send UDP downstream datagram")?;
+                    let sending = listener.send_to(&upstream_buffer[..length], peer);
+                    let Some(result) = send_udp_before_expiry(expiry.as_mut(), sending).await else {
+                        break;
+                    };
+                    let sent = result.context("send UDP downstream datagram")?;
                     if let Some(traffic) = &traffic {
                         traffic.datagram_sent(gateway::observability::stream_traffic::Direction::UpstreamToDownstream, sent);
                     }
-                    up = up.saturating_add(length as u64);
+                    up = up.saturating_add(sent as u64);
                     state.metrics.inc_stream_udp_datagram(false);
-                    idle.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(runtime.udp.idle_timeout_ms));
                 }
-                _ = &mut idle => {
-                    if down > 0 {
-                        if let Some(attempt) = outlier.take() {
-                            attempt.complete(true, started.elapsed());
-                        }
-                    }
-                    break;
-                }
-                _ = &mut total, if runtime.timeout_ms > 0 => {
-                    if let Some(observation) = &log_ctx.observation {
-                        observation.finish_from_status(504);
-                    }
-                    if down > 0 {
-                        if let Some(attempt) = outlier.take() {
-                            attempt.complete(true, started.elapsed());
-                        }
-                    }
+                _ = &mut expiry => {
                     break;
                 }
             }
+            // 已提交的报文仍按实际发送量记账，跨过旧期限的完成事件不能使会话重新存活。
+            let now = tokio::time::Instant::now();
+            if now >= expiry.deadline() {
+                break;
+            }
+            expiry.as_mut().reset(next_expiry(now));
         }
-        Ok::<_, anyhow::Error>((down, up))
+        // 长时间未获调度可能跨过两个期限，按原定的先后归因，不因唤醒顺序改变终态。
+        Ok(if Some(expiry.deadline()) == total {
+            UdpSessionEnd::Timeout
+        } else {
+            UdpSessionEnd::Idle
+        })
     };
     // 对账发布的封禁可打断等待回包的会话，不能继续把排队或上游迟到报文交付给已封禁来源。
     let result = tokio::select! {
@@ -768,10 +818,24 @@ pub(super) async fn run_udp_session(
             state.metrics.add_stream_bytes(down, up);
             log_stream_access(&state.access_log, &log_ctx, 403, down, up);
         }
-        Some(Ok((down, up))) => {
-            record_stream_upstream_success(&state, &reservation);
+        Some(Ok(end)) => {
+            if received_upstream {
+                // 只有实际回包才能清除已有失败记录，不能让空闲回收或入口撤销代替健康证据。
+                record_stream_upstream_success(&state, &reservation);
+            } else if sent_upstream && !matches!(end, UdpSessionEnd::Closed) {
+                // 先撤销实际收发，再提交到期失败，避免下一次独占探测与旧套接字重叠。
+                if let Some(attempt) = outlier.take() {
+                    attempt.complete(true, started.elapsed());
+                }
+            }
+            let status = if matches!(end, UdpSessionEnd::Timeout) {
+                state.metrics.inc_stream_error();
+                504
+            } else {
+                200
+            };
             state.metrics.add_stream_bytes(down, up);
-            log_stream_access(&state.access_log, &log_ctx, 200, down, up);
+            log_stream_access(&state.access_log, &log_ctx, status, down, up);
         }
         Some(Err(error)) => {
             if let Some(attempt) = outlier.take() {
@@ -779,7 +843,8 @@ pub(super) async fn run_udp_session(
             }
             record_stream_upstream_failure(&state, &reservation);
             state.metrics.inc_stream_error();
-            log_stream_access(&state.access_log, &log_ctx, 502, 0, 0);
+            state.metrics.add_stream_bytes(down, up);
+            log_stream_access(&state.access_log, &log_ctx, 502, down, up);
             tracing::debug!(stream = %runtime.id, %peer, %error, "UDP stream session failed");
         }
     }
@@ -1852,7 +1917,7 @@ impl Drop for StreamUpstreamReservation {
     }
 }
 
-/// 业务作用：在上游连接或 TLS 握手成功后清除 stream 被动健康失败，避免客户端后续断开误伤共享实例。
+/// 业务作用：在 TCP 建连、TLS 握手成功或 UDP 实际收到回包后清除对应实例的连续失败记录。
 ///
 /// 参数说明：
 /// - `state`：是 stream 数据面共享状态
