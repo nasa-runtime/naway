@@ -26,6 +26,7 @@ use gateway::observability::logging::scoped::Module;
 use gateway::observability::metrics::Metrics;
 use gateway::protocols::proxy_protocol::{encode_proxy_protocol_header, strip_proxy_protocol};
 use gateway::tls::SharedServerConfig;
+use gateway::upstream::passive::window::Attempt;
 use gateway::upstream::PassiveHealthPolicy;
 
 /// L4 stream 负载均衡常驻状态。
@@ -627,7 +628,7 @@ pub(super) fn create_udp_session(
 /// - `connection`：覆盖建连和转发的应急关闭登记，结束时自动撤销。
 /// - `state`：共享代理状态与观测依赖。
 ///
-/// 返回：会话正常结束或任务取消后归还工作区容量，原目录仅删除匹配的会话。
+/// 返回：首个期限内的有效回包结束探测，过期时终止会话。退出后归还工作区容量，原目录仅删除匹配的会话。
 pub(super) async fn run_udp_session(
     listener: Arc<UdpSocket>,
     sessions: Arc<ParkingMutex<HashMap<SocketAddr, UdpSessionHandle>>>,
@@ -654,7 +655,6 @@ pub(super) async fn run_udp_session(
         observation,
     };
     let mut outlier = reservation.outlier.take();
-    let probe_deadline = outlier.as_ref().and_then(|attempt| attempt.deadline());
     let mut down = 0_u64;
     let mut up = 0_u64;
     let serving = async {
@@ -678,18 +678,10 @@ pub(super) async fn run_udp_session(
                 .context("connect UDP session socket")?;
             Ok::<_, anyhow::Error>(upstream)
         };
-        let upstream = if let Some(deadline) = probe_deadline {
-            // DNS 与本地 socket 建立也属于本次探测期限，不能在进入收包循环前无限持有恢复权。
-            anyhow::ensure!(
-                deadline > std::time::Instant::now(),
-                "UDP probe authority expired before setup"
-            );
-            tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), setup)
-                .await
-                .context("UDP probe setup deadline exceeded")??
-        } else {
-            setup.await?
-        };
+        // 建立会话、每个上行包和首个有效回包共用一份探测期限，不能因切换阶段而续期。
+        let upstream = Attempt::within_probe_deadline(outlier.as_ref(), setup)
+            .await
+            .context("UDP probe setup deadline exceeded")??;
         let mut upstream_buffer = vec![0_u8; runtime.udp.max_datagram_bytes.saturating_add(1)];
         let idle = tokio::time::sleep(Duration::from_millis(runtime.udp.idle_timeout_ms));
         tokio::pin!(idle);
@@ -701,18 +693,22 @@ pub(super) async fn run_udp_session(
                     let Some(datagram) = maybe else {
                         break
                     };
-                    if outlier.is_some() && probe_deadline.is_some_and(|deadline| deadline <= std::time::Instant::now()) {
-                        anyhow::bail!("UDP probe authority expired before send");
-                    }
-                    let sent = upstream.send(&datagram.bytes).await.context("send UDP upstream datagram")?;
+                    // 套接字等待可写期间也可能失去探测权，恢复后不能继续发送旧会话的数据。
+                    let sent = Attempt::within_probe_deadline(outlier.as_ref(), upstream.send(&datagram.bytes))
+                        .await
+                        .context("UDP probe send deadline exceeded")?
+                        .context("send UDP upstream datagram")?;
                     if let Some(traffic) = &traffic {
                         traffic.datagram_sent(gateway::observability::stream_traffic::Direction::DownstreamToUpstream, sent);
                     }
                     down = down.saturating_add(datagram.bytes.len() as u64);
                     idle.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(runtime.udp.idle_timeout_ms));
                 }
-                received = upstream.recv(&mut upstream_buffer) => {
-                    let length = received.context("receive UDP upstream datagram")?;
+                received = Attempt::within_probe_deadline(outlier.as_ref(), upstream.recv(&mut upstream_buffer)) => {
+                    // 回包与定时器可能同时就绪，过期报文不能作为首包证据，也不能转发给下游。
+                    let length = received
+                        .context("UDP recovery probe response deadline exceeded")?
+                        .context("receive UDP upstream datagram")?;
                     if length > runtime.udp.max_datagram_bytes {
                         record_stream_udp_drop(&state.metrics, traffic.as_ref());
                         continue;
@@ -728,15 +724,6 @@ pub(super) async fn run_udp_session(
                     up = up.saturating_add(length as u64);
                     state.metrics.inc_stream_udp_datagram(false);
                     idle.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(runtime.udp.idle_timeout_ms));
-                }
-                _ = async {
-                    if let Some(deadline) = probe_deadline {
-                        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                }, if outlier.is_some() => {
-                    anyhow::bail!("UDP recovery probe response deadline exceeded");
                 }
                 _ = &mut idle => {
                     if down > 0 {
@@ -1339,11 +1326,9 @@ pub(super) fn spawn_stream_connection(
                         .await
                     }
                 };
-                let observed = gateway::upstream::passive::window::Attempt::observe(
-                    outlier,
-                    connect,
-                    |result| Some(!matches!(result, Ok(Ok(_)))),
-                )
+                let observed = Attempt::observe(outlier, connect, |result| {
+                    Some(!matches!(result, Ok(Ok(_))))
+                })
                 .await;
                 let upstream = match observed {
                     Ok(Ok(result)) => result,

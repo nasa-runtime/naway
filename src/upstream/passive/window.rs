@@ -233,8 +233,9 @@ impl Group {
     ///
     /// 返回：可执行时返回 RAII 尝试凭据；实例已撤销、冷却或探测占用时拒绝。
     pub fn acquire(self: &Arc<Self>, key: &Arc<str>) -> Option<Attempt> {
-        let now = Instant::now();
         let mut state = self.state.lock();
+        // 排队等待目录锁还没有取得探测权，冷却和探测预算都从锁内准入时刻判断。
+        let now = Instant::now();
         let entry = state.entries.get(key)?;
         if entry.probe.is_some() || entry.until.is_some_and(|until| until > now) {
             return None;
@@ -280,8 +281,9 @@ impl Group {
     ///
     /// 返回：仅当前代数可影响窗口；有效探测归还独占令牌并恢复或继续带上限退避。
     fn finish(&self, attempt: &Attempt, result: Option<(bool, u64)>) {
-        let now = Instant::now();
         let mut state = self.state.lock();
+        // 等待目录锁期间探测权可能到期，恢复和冷却都必须以提交时的时间为准。
+        let now = Instant::now();
         let policy = state.policy;
         let ejected = state.ejected;
         let capacity = policy.capacity(state.entries.len());
@@ -305,9 +307,11 @@ impl Group {
             return;
         }
         if attempt.probe.is_some() {
-            let recovered = result.is_some_and(|(failed, elapsed)| {
+            let healthy = result.is_some_and(|(failed, elapsed)| {
                 !failed && (policy.slow_percent == 0 || elapsed < policy.slow_ms)
-            }) && attempt.deadline.is_some_and(|deadline| now < deadline);
+            });
+            // 本地提交迟到不能解除保护，也不能把已完成的正常响应记成一次后端失败。
+            let recovered = healthy && attempt.deadline.is_some_and(|deadline| now < deadline);
             if recovered {
                 metrics::RECOVERED.fetch_add(1, Ordering::Relaxed);
                 entry.until = None;
@@ -315,7 +319,7 @@ impl Group {
                 entry.window = Window::default();
             } else {
                 // 取消不是成功证据；真实失败才增加退避阶数，取消仍保留冷却以免忙循环。
-                if result.is_some() {
+                if result.is_some() && !healthy {
                     entry.failures = entry.failures.saturating_add(1);
                     metrics::FAILED.fetch_add(1, Ordering::Relaxed);
                 } else {
@@ -477,16 +481,18 @@ impl Attempt {
                 if deadline <= started {
                     return Err(());
                 }
-                let completed = tokio::time::timeout_at(
-                    tokio::time::Instant::from_std(deadline),
+                let completed = Self::within_probe_deadline(
+                    observation.attempt.as_ref(),
                     observation.operation.as_mut().expect("pending operation"),
                 )
                 .await;
                 // 先销毁 I/O，再发布健康结果；超时与正常完成都不能提前归还仍被实际操作持有的探测权。
                 drop(observation.operation.take());
                 match completed {
-                    Ok(output) => output,
-                    Err(_) => {
+                    Some(output) if Instant::now() < deadline => output,
+                    late => {
+                        // 销毁操作本身也可能耗尽预算，先释放随结果转移的连接，再归还探测权。
+                        drop(late);
                         let attempt = observation.attempt.take().expect("observation authority");
                         // 先取消 I/O，再判断归因；本地等待不足以证明后端失败，也不能授予恢复。
                         if timeout_is_upstream() {

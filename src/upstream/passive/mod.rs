@@ -17,6 +17,37 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+impl window::Attempt {
+    /// 业务作用：在同一份独占探测期限内推进单段 I/O，避免分段等待重新获得完整预算。
+    ///
+    /// 参数说明：
+    /// - `attempt`：借用当前尝试的探测权，普通采样或未启用窗口时不额外计时。
+    /// - `operation`：本次建连、发送或接收操作。
+    ///
+    /// 返回：期限内保留操作结果，过期时停止轮询并丢弃迟到的结果。调用方仍负责提交健康观察。
+    pub async fn within_probe_deadline<F>(attempt: Option<&Self>, operation: F) -> Option<F::Output>
+    where
+        F: std::future::Future,
+    {
+        let Some(deadline) = attempt.and_then(Self::deadline) else {
+            return Some(operation.await);
+        };
+        let mut operation = std::pin::pin!(operation);
+        let guarded = std::future::poll_fn(|cx| {
+            // Tokio 可能先轮询已就绪的 I/O。每次恢复都用授予探测权时的单调时钟复验期限。
+            if Instant::now() >= deadline {
+                return std::task::Poll::Ready(None);
+            }
+            operation.as_mut().poll(cx).map(Some)
+        });
+        match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), guarded).await {
+            // 一次轮询也可能跨越期限，迟到的响应不能交付给客户端或作为恢复证据。
+            Ok(Some(output)) if Instant::now() < deadline => Some(output),
+            _ => None,
+        }
+    }
+}
+
 /// 实例身份由当前上游目录提供；反馈和摘除事实不另行发现或创建业务实例。
 #[derive(Default)]
 pub struct Registry {
