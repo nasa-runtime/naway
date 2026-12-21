@@ -89,21 +89,8 @@ pub(super) async fn with_response_head_timeout<F, B>(
 where
     F: Future<Output = Result<Response<B>, ForwardError>>,
 {
-    if timeout_ms == 0 {
-        return operation.await;
-    }
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-    let mut operation = std::pin::pin!(operation);
-    let guarded = std::future::poll_fn(|cx| {
-        // 调度恢复时 I/O 和定时器可能同时就绪。先复验期限，避免超时后继续发送请求。
-        if tokio::time::Instant::now() >= deadline {
-            return std::task::Poll::Ready(None);
-        }
-        operation.as_mut().poll(cx).map(Some)
-    });
-    match tokio::time::timeout_at(deadline, guarded).await {
-        // 一次轮询也可能跨越截止点，迟到的响应头不能作为成功或恢复探测的依据。
-        Ok(Some(result)) if tokio::time::Instant::now() < deadline => result,
-        _ => Err(ForwardError::timeout_for(pacing.as_ref())),
-    }
+    // 响应头等待与路由、单次回源共用到期判定，未配置时不增加计时器。
+    let deadline =
+        (timeout_ms != 0).then(|| tokio::time::Instant::now() + Duration::from_millis(timeout_ms));
+    super::forward::with_absolute_deadline(deadline, pacing.as_ref(), operation).await
 }

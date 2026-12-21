@@ -2050,7 +2050,7 @@ fn map_client_error(context: &'static str, error: BoxError) -> ForwardError {
 /// - `operation`：仍持有本次上游资源、尚未向下游发布结果的操作。
 ///
 /// 返回：期限内完成时沿用原结果；过期时丢弃操作及迟到结果并返回已分类超时。
-async fn with_absolute_deadline<F, T>(
+pub(super) async fn with_absolute_deadline<F, T>(
     deadline: Option<TokioInstant>,
     pacing: Option<&crate::runtime::traffic_limit::pacing::RequestPacing>,
     operation: F,
@@ -2061,18 +2061,19 @@ where
     let Some(deadline) = deadline else {
         return operation.await;
     };
-    // 已失去时间预算的操作不得开始 I/O；响应头与正文转换复用同一截止时刻，不重新授权。
-    if TokioInstant::now() >= deadline {
-        return Err(ForwardError::timeout_for(pacing));
+    let mut operation = std::pin::pin!(operation);
+    let guarded = std::future::poll_fn(|cx| {
+        // 定时器与上游可同时就绪。首次发送和每次唤醒都先复验期限，避免在失去预算后继续写入。
+        if TokioInstant::now() >= deadline {
+            return Poll::Ready(None);
+        }
+        operation.as_mut().poll(cx).map(Some)
+    });
+    match tokio::time::timeout_at(deadline, guarded).await {
+        // 单次轮询也可能跨过截止时刻，迟到的结果不能交给下游或用于恢复健康状态。
+        Ok(Some(result)) if TokioInstant::now() < deadline => result,
+        _ => Err(ForwardError::timeout_for(pacing)),
     }
-    let result = tokio::time::timeout_at(deadline, operation)
-        .await
-        .map_err(|_| ForwardError::timeout_for(pacing))?;
-    // runtime 延迟轮询时，future 可能与 timer 同时就绪；迟到结果不能延长已声明期限。
-    if TokioInstant::now() >= deadline {
-        return Err(ForwardError::timeout_for(pacing));
-    }
-    result
 }
 
 impl super::GatewayProxy {
@@ -8280,7 +8281,7 @@ struct AbsoluteDeadlineBody {
     inner: Option<BoxBody>,
     /// 与 response head 共用的绝对截止时刻，不能在每个 frame 后续期。
     deadline: TokioInstant,
-    /// 单一 timer；创建响应 wrapper 时即注册，覆盖已返回 response head 后的静默 body。
+    /// 沿用响应头之前确定的截止时刻，正文首次轮询时注册唤醒，等待下一帧不会续期。
     sleep: Pin<Box<Sleep>>,
     /// EOF、上游错误或 deadline 错误后进入终止态，防重复产生错误 frame。
     done: bool,
@@ -8303,13 +8304,33 @@ impl AbsoluteDeadlineBody {
             done: false,
         }
     }
+
+    /// 业务作用：在报告超时前释放上游正文及其持有的并发名额，防止过期帧再次交付。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：本次流唯一的超时错误，后续轮询直接结束。
+    fn expire(&mut self) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        self.done = true;
+        self.inner.take();
+        let error = std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "route request deadline expired",
+        );
+        Poll::Ready(Some(Err(Box::new(error) as BoxError)))
+    }
 }
 
 impl Body for AbsoluteDeadlineBody {
     type Data = Bytes;
     type Error = BoxError;
 
-    /// 业务作用：按下游轮询推进正文流，把数据、trailers、失败和结束状态交给统一 HTTP 管线。
+    /// 业务作用：按既定期限推进剩余响应，防止过期的正文、尾部或结束信号被当作成功。
+    ///
+    /// 参数说明：
+    /// - `cx`：当前下游消费者的唤醒上下文，供上游和截止计时器共同使用。
+    ///
+    /// 返回：期限内保留原帧、等待和终态。到期时先取消上游，再交付一次超时错误。
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -8317,16 +8338,9 @@ impl Body for AbsoluteDeadlineBody {
         if self.done {
             return Poll::Ready(None);
         }
-        // 已到期后必须先取消上游；即使同一轮 inner 偶然 Ready，也不能让调度延迟
-        // 延长声明的绝对时限或继续向下游泄漏过期响应数据。
+        // 唤醒时可能已经过期，不能再向上游取帧。
         if TokioInstant::now() >= self.deadline || self.sleep.as_mut().poll(cx).is_ready() {
-            self.inner.take();
-            self.done = true;
-            let error = std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "route request deadline expired",
-            );
-            return Poll::Ready(Some(Err(Box::new(error) as BoxError)));
+            return self.expire();
         }
         let result = Pin::new(
             self.inner
@@ -8334,6 +8348,10 @@ impl Body for AbsoluteDeadlineBody {
                 .expect("deadline body remains present while active"),
         )
         .poll_frame(cx);
+        // 解码或转换一帧也可能耗尽剩余时间，此时不能用迟到的数据或 EOF 覆盖超时。
+        if TokioInstant::now() >= self.deadline {
+            return self.expire();
+        }
         match result {
             Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
             Poll::Ready(Some(Err(error))) => {
