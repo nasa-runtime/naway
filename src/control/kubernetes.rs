@@ -418,9 +418,10 @@ pub(crate) fn apply_generated_routes(
         cfg.stream.listeners.push(listener);
     }
     if !document.http_proxies.is_empty() {
+        // 生成监听通过显式目标代理取得监听预算和归属。根级 server 无法提供该模板。
         anyhow::ensure!(
             !cfg.proxies.is_empty(),
-            "multiple generated Gateway HTTP listeners require proxies[] configuration"
+            "generated Gateway HTTP/HTTPS listeners require an entry in proxies[] matching kubernetes_routes.target_proxy"
         );
         let target_index = cfg
             .proxies

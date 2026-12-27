@@ -662,7 +662,7 @@ where
 /// - `connection`：覆盖建连和转发的应急关闭登记，结束时自动撤销。
 /// - `state`：共享代理状态与观测依赖。
 ///
-/// 返回：只用期限内的首个有效回包结束探测。会话到期停止双向发送，退出后归还容量并仅撤下原目录中的本会话。
+/// 返回：只用期限内的首个有效回包结束探测。已向上游发包且始终无有效回包的到期会话记一次被动失败，随后撤下原会话并归还容量。
 pub(super) async fn run_udp_session(
     listener: Arc<UdpSocket>,
     sessions: Arc<ParkingMutex<HashMap<SocketAddr, UdpSessionHandle>>>,
@@ -805,13 +805,6 @@ pub(super) async fn run_udp_session(
         result = serving => Some(result),
     };
 
-    {
-        let mut table = sessions.lock();
-        // 只删除自己；一个刚重建的新 session 可能已占用同一 peer key。
-        if table.get(&peer).is_some_and(|current| current.id == id) {
-            table.remove(&peer);
-        }
-    }
     match result {
         None => {
             // 管理关闭不是上游健康证据，未完成的恢复探测仅随作用域撤销。
@@ -822,8 +815,9 @@ pub(super) async fn run_udp_session(
             if received_upstream {
                 // 只有实际回包才能清除已有失败记录，不能让空闲回收或入口撤销代替健康证据。
                 record_stream_upstream_success(&state, &reservation);
-            } else if sent_upstream && !matches!(end, UdpSessionEnd::Closed) {
-                // 先撤销实际收发，再提交到期失败，避免下一次独占探测与旧套接字重叠。
+            } else if sent_upstream && matches!(end, UdpSessionEnd::Idle | UdpSessionEnd::Timeout) {
+                // 实际收发已经停止。结算到期前始终无回包的尝试，使后续会话的选址看见被动摘除。
+                record_stream_upstream_failure(&state, &reservation);
                 if let Some(attempt) = outlier.take() {
                     attempt.complete(true, started.elapsed());
                 }
@@ -846,6 +840,13 @@ pub(super) async fn run_udp_session(
             state.metrics.add_stream_bytes(down, up);
             log_stream_access(&state.access_log, &log_ctx, 502, down, up);
             tracing::debug!(stream = %runtime.id, %peer, %error, "UDP stream session failed");
+        }
+    }
+    {
+        let mut table = sessions.lock();
+        // 先结算健康结果，再撤下目录中的原会话，允许同一来源重建时按已发布的健康状态选址。
+        if table.get(&peer).is_some_and(|current| current.id == id) {
+            table.remove(&peer);
         }
     }
     finish_stream_connection(state.active_connections.clone(), state.metrics.clone());

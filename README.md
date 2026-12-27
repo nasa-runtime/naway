@@ -1548,15 +1548,29 @@ RequestMirror，以及带 System/ConfigMap CA 和显式 DNS/URI SAN 的 BackendT
 HTTP/HTTPS listener 默认使用 `gateway_bind_address`。通过 `spec.addresses` 显式请求静态 IP 时，
 Gateway 只能使用 `gateway_bind_address`、`gateway_stream_bind_address` 或
 `gateway_stream_bind_addresses` 中的一个地址。Gateway 的 `Programmed` 条件等待对应的活动数据面
-配置生效后发布。TLS/TCP/UDP listener 默认使用
+配置生效后发布。
+
+生成 HTTP/HTTPS listener 时，即使 Gateway 只声明一个 listener，网关也需要在 `proxies[]` 中声明目标
+代理。`kubernetes_routes.target_proxy` 必须匹配该代理的 `id`，省略时使用 `default`。目标代理为生成入口
+提供连接预算、超时等配置。生成的明文监听在地址由目标代理覆盖且端口相同时复用该入口，目标代理须为
+明文且未声明静态 Gateway listener。使用其它地址或端口的监听由控制器按 Gateway listener 声明生成。
+沿用根级 `server` 时，网关进程可能已就绪，生成的 HTTP/HTTPS 配置仍会在合并时被拒绝，对应 Gateway
+不会进入 `Programmed=True`。
+
+TLS/TCP/UDP listener 默认使用
 `gateway_stream_bind_address`；配置非空 `gateway_stream_bind_addresses` 后，控制器按稳定 Gateway
 对象顺序为每个包含 stream listener 的 Gateway 分配一个独立地址。同一 Gateway 的 stream listener
 共享该地址，地址池耗尽的 Gateway 不进入数据面并通过 status 报告未编程，避免同端口 listener 互相
 抢占 socket。
 
 ```yaml
+proxies:
+  - id: gateway-api
+    listen: "0.0.0.0:8080"
+
 kubernetes_routes:
   enabled: true
+  target_proxy: gateway-api
   gateway_api_enabled: true
   gateway_api_version: "v1.5.1"
   gateway_api_experimental: true
