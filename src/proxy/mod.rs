@@ -519,10 +519,10 @@ pub struct GatewayProxy {
     /// Redis Stream XREAD 集群总线；与 relay/PubSub 在配置构建期严格互斥。
     #[cfg(all(feature = "grpc-edge", feature = "redis-runtime"))]
     edge_redis_stream: Arc<arc_swap::ArcSwapOption<crate::edge::redis_bus::EdgeRedisStreamBus>>,
-    /// 可选 SessionDirectory 指路条：仅 `session_registry=redis` 且编译 `redis-runtime` 时注入；
-    /// 恒空即走 broadcast-probe，push 热路径只多一次 OnceLock 原子读。
+    /// 进程级会话目录发布状态。启用目录时，先准入的订阅也能等待 Redis 接入。
     #[cfg(all(feature = "grpc-edge", feature = "redis-runtime"))]
-    edge_directory: std::sync::OnceLock<Arc<crate::edge::directory::SessionDirectory>>,
+    edge_directory:
+        tokio::sync::watch::Sender<Option<Arc<crate::edge::directory::SessionDirectory>>>,
     /// WS 活动时间的进程级粗粒度单调时钟。一个后台 tick 替代每次隧道读写的系统时钟读取；
     /// 每连接仍维护独立时间戳，管理语义不共享、不串扰。
     pub(super) ws_activity_clock: Arc<AtomicU64>,
@@ -936,7 +936,7 @@ impl GatewayProxy {
             #[cfg(all(feature = "grpc-edge", feature = "redis-runtime"))]
             edge_redis_stream: Arc::new(arc_swap::ArcSwapOption::empty()),
             #[cfg(all(feature = "grpc-edge", feature = "redis-runtime"))]
-            edge_directory: std::sync::OnceLock::new(),
+            edge_directory: tokio::sync::watch::Sender::new(None),
             ws_activity_clock: forward::start_ws_activity_clock(),
             request_ids,
             upstream_inflight: DashMap::new(),
@@ -6742,7 +6742,7 @@ impl GatewayProxy {
         None
     }
 
-    /// 业务作用：注入可选 SessionDirectory，让跨节点 push 优先使用可信在线位置。
+    /// 业务作用：发布已连接的 SessionDirectory，让等待中的订阅开始登记并为推送提供位置提示。
     ///
     /// 参数说明：
     /// - `directory`：是已连接的进程级目录句柄。
@@ -6750,7 +6750,37 @@ impl GatewayProxy {
     /// 返回：无；首次注入生效，重复调用保持原句柄。
     #[cfg(all(feature = "grpc-edge", feature = "redis-runtime"))]
     pub fn attach_edge_directory(&self, directory: Arc<crate::edge::directory::SessionDirectory>) {
-        let _ = self.edge_directory.set(directory);
+        // 先发布唯一目录句柄，再唤醒已准入的订阅；后续订阅也能读到同一状态。
+        self.edge_directory.send_if_modified(|active| {
+            if active.is_some() {
+                return false;
+            }
+            *active = Some(directory);
+            true
+        });
+    }
+
+    /// 业务作用：让启用 Redis 目录的原生订阅和 WS 桥接在准入后异步登记位置。
+    ///
+    /// 参数说明：
+    /// - `subscription`：已经通过身份和容量校验的本地订阅。
+    ///
+    /// 返回：目录已启用时随订阅持有租约，等待 Redis 期间可以立即向客户端响应。
+    #[cfg(all(feature = "grpc-edge", feature = "redis-runtime"))]
+    fn track_edge_subscription(
+        &self,
+        subscription: crate::edge::hub::EdgeSubscription,
+    ) -> crate::edge::hub::EdgeSubscription {
+        if self
+            .snap
+            .load()
+            .grpc_edge_cluster
+            .as_ref()
+            .is_some_and(|plan| plan.session_directory.is_some())
+        {
+            return subscription.with_session_directory(self.edge_directory.subscribe());
+        }
+        subscription
     }
 
     /// 业务作用：执行 WS 桥接握手与订阅登记，让浏览器复用 native edge 的身份、授权和 fencing 语义。
@@ -6870,6 +6900,8 @@ impl GatewayProxy {
                 // 预算耗尽:HTTP 语义下用 503,浏览器据此退避重连。
                 Err(err) => return text_status(503, err.reason()),
             };
+            #[cfg(feature = "redis-runtime")]
+            let subscription = self.track_edge_subscription(subscription);
             let Some(accept) = bridge::accept_key(&client_key) else {
                 return text_status(400, "edge ws bridge key is invalid");
             };
@@ -7194,7 +7226,7 @@ impl GatewayProxy {
                         Err(err) => return grpc_edge_status("8", err.reason()),
                     };
                     #[cfg(feature = "redis-runtime")]
-                    let principal_for_lease = principal.clone();
+                    let subscription = self.track_edge_subscription(subscription);
                     let guard = self.conn_registry.register(
                         route.id_shared.clone(),
                         client_ip,
@@ -7205,23 +7237,12 @@ impl GatewayProxy {
                     let idle_ms = route
                         .long_stream_idle_timeout_ms
                         .unwrap_or(proxy_runtime.timeouts.stream_idle_timeout_ms);
-                    // 先取 stream_id 再交出 subscription，确保目录租约与订阅流同生共死。
-                    #[cfg(feature = "redis-runtime")]
-                    let stream_id = subscription.stream_id();
                     let body = crate::edge::hub::EdgeSubscribeBody::new(
                         subscription,
                         guard,
                         idle_ms,
                         route.long_stream_max_lifetime_ms,
                     );
-                    #[cfg(feature = "redis-runtime")]
-                    let body =
-                        match self.edge_directory.get() {
-                            Some(directory) => body.with_directory_lease(Arc::new(
-                                directory.lease(tenant, principal_for_lease, stream_id),
-                            )),
-                            None => body,
-                        };
                     // 成功响应:200 + application/grpc,初始 HEADERS 不带 grpc-status
                     // ;后续帧与收尾 trailer 全部由 channel-backed body 产出。
                     Response::builder()
@@ -7291,10 +7312,7 @@ impl GatewayProxy {
                     ])
                 }
                 GrpcEdgeAction::Push => {
-                    // 定向单播:目标 user 的全部在线 session 各一份(multi_session,
-                    // session_registry=none 时向全部静态 peers 做一次 hop=1
-                    // broadcast-probe;各节点只查本地索引,不会再次 relay。
-                    // 配置指路条时先 locate 定向投递；脏条目回落一次全量 probe。
+                    // 目标用户的每条在线订阅各收一份。每个 peer 只查本地索引，不再 relay。
                     let user: Arc<str> = Arc::from(scope);
                     let peers = self
                         .push_across_cluster(tenant.clone(), user.clone(), frame.clone())
@@ -7333,9 +7351,12 @@ impl GatewayProxy {
 
     /// 业务作用：把一条 push 送到集群其余节点，并聚合 peer 接受、拒绝与未知结果。
     ///
-    /// 无 relay（单机）→ 全零；无指路条 → 全量 broadcast-probe；
-    /// 有指路条 → `locate` 后只打被寻址的 peer;**脏目录**(命中却零投递)再回落
-    /// 一次全量 probe——目录只省 probe,不改变投递结果(目录不是单点)。
+    /// 参数说明：
+    /// - `tenant`：业务推送所属租户。
+    /// - `user`：已验证的推送目标身份。
+    /// - `frame`：已校验的完整 gRPC 帧。
+    ///
+    /// 返回：按传输的确认语义聚合 peer 结果；relay 目录只提供优先顺序，每条链路最多发送一次。
     #[cfg(feature = "grpc-edge")]
     async fn push_across_cluster(
         &self,
@@ -7355,25 +7376,21 @@ impl GatewayProxy {
             return crate::edge::relay::PeerBroadcastSummary::default();
         };
         #[cfg(feature = "redis-runtime")]
-        if let Some(directory) = self.edge_directory.get() {
+        let directory = self.edge_directory.borrow().clone();
+        #[cfg(feature = "redis-runtime")]
+        if let Some(directory) = directory {
             if let Some(mut nodes) = directory.locate(&tenant, &user).await {
-                // 本地那份由调用方直接散出,目录里的本节点条目不该再发一条 relay。
+                // 本地由调用方直接散出。目录暂时只列出部分会话时，仍须覆盖其余 relay 节点。
                 nodes.remove(directory.node_id().as_ref());
-                if nodes.is_empty() {
-                    // 只在本地在线:完全跳过 probe(命中的最大收益)。
-                    return crate::edge::relay::PeerBroadcastSummary::default();
-                }
-                let targeted = relay
-                    .push_to_nodes(tenant.clone(), user.clone(), frame.clone(), nodes)
+                let (summary, partial) = relay
+                    .broadcast_push_preferred(tenant, user, frame, nodes)
                     .await;
-                if targeted.accepted_copies > 0 {
-                    return targeted;
+                if partial || summary.accepted_copies == 0 {
+                    directory.note_fallback();
                 }
-                // 脏条目:节点已不在线/user 已迁移。回落一次全量 probe 并计数。
-                directory.note_fallback();
-                return relay.broadcast_push(tenant, user, frame).await;
+                return summary;
             }
-            // miss/目录不可用:回落 broadcast-probe(正确性不依赖目录)。
+            // 无位置证据时按默认顺序探测全部 peer。
             directory.note_fallback();
         }
         relay.broadcast_push(tenant, user, frame).await

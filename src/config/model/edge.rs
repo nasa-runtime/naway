@@ -387,8 +387,8 @@ pub struct GrpcEdgeClusterCfg {
     /// `single_session` 必须显式配置；relay owner 以全 mesh fencing token 踢旧 session。
     #[serde(default)]
     pub session_mode: GrpcEdgeSessionModeCfg,
-    /// 定向单播指路条。`none` = broadcast-probe(默认,零外部依赖);
-    /// `redis` = 大集群可选加速,需要 `redis-runtime` feature。
+    /// 定向 push 的会话目录。`none` 按默认顺序探测 relay peer；
+    /// `redis` 优先向已登记的 peer 入队，需要 `redis-runtime`。
     #[serde(default)]
     pub session_registry: GrpcEdgeSessionRegistryCfg,
     /// `session_registry: redis` 的连接与租约参数；`none` 时整段忽略。
@@ -413,8 +413,8 @@ pub struct GrpcEdgeClusterCfg {
 
 /// SessionDirectory（Redis）连接与租约参数。
 ///
-/// 目录只做寻址加速:miss/超时/脏条目一律回落 broadcast-probe,正确性不依赖它。
-/// 因此 TTL 只需覆盖"续租任务两三个周期"的量级,不必追求与连接寿命等长。
+/// 目录只提供 peer 入队优先级。relay 始终覆盖所有已知节点，Redis 暂时不可用时仍可推送。
+/// TTL 覆盖正常的续租周期；在线订阅会在后续周期重新登记缺失位置。
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct GrpcEdgeSessionDirectoryCfg {
@@ -433,7 +433,7 @@ pub struct GrpcEdgeSessionDirectoryCfg {
     /// 租约 key TTL(ms);进程崩溃来不及 unbind 时由它兜底回收。
     #[serde(default = "default_edge_directory_ttl_ms")]
     pub ttl_ms: u64,
-    /// 单条目录命令硬超时(ms);目录慢绝不能拖慢 push 主路径。
+    /// 目录操作的时间上限（毫秒），超时后推送按 relay 默认顺序继续。
     #[serde(default = "default_edge_directory_command_timeout_ms")]
     pub command_timeout_ms: u64,
 }

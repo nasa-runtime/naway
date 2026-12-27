@@ -804,6 +804,14 @@ pub struct PeerBroadcastSummary {
     pub peers_unknown: u32,
 }
 
+/// 选择一轮中继的覆盖范围或入队顺序。
+enum RelayPeerSelection {
+    All,
+    Only(HashSet<Box<str>>),
+    #[cfg(feature = "redis-runtime")]
+    Prefer(HashSet<Box<str>>),
+}
+
 /// /metrics 渲染快照(低基数,无 per-peer label)。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RelayMetricsSnapshot {
@@ -1720,11 +1728,15 @@ impl EdgeRelay {
         self.broadcast(RelayAction::Push, tenant, user, payload, None, 0)
     }
 
-    /// 业务作用：按指路条给出的节点集**定向** push，不打扰其余 peers。
+    /// 业务作用：将 push 限定到调用方明确指定的节点。
     ///
-    /// `targets` 只是加速提示:目录脏(节点已不在线/已迁移)时本次可能零投递,
-    /// 调用方据此回落一次全量 broadcast-probe——正确性不依赖目录。
-    /// 与本地节点重合的部分由调用方直接本地散出,不进这里。
+    /// 参数说明：
+    /// - `tenant`：推送所属租户。
+    /// - `user`：已验证的目标用户身份。
+    /// - `payload`：已校验的完整 gRPC 帧。
+    /// - `targets`：调用方显式限定的远端节点集合。
+    ///
+    /// 返回：只汇总指定远端的入队回执；用于全端投递时应使用覆盖全部 peer 的入口。
     pub fn push_to_nodes(
         self: &Arc<Self>,
         tenant: Arc<str>,
@@ -1733,6 +1745,33 @@ impl EdgeRelay {
         targets: HashSet<Box<str>>,
     ) -> impl Future<Output = PeerBroadcastSummary> + Send + 'static {
         self.broadcast(RelayAction::Push, tenant, user, payload, Some(targets), 0)
+    }
+
+    /// 业务作用：优先向目录提示的 peer 入队，同时用同一事件覆盖其余节点。
+    ///
+    /// 参数说明：
+    /// - `tenant`：推送所属租户。
+    /// - `user`：已验证的目标用户身份。
+    /// - `payload`：已校验的完整 gRPC 帧。
+    /// - `preferred`：Redis 返回的位置提示，可能缺失在线节点。
+    ///
+    /// 返回：汇总全部 peer 的回执，并标记是否有 peer 缺少可用的位置提示。
+    #[cfg(feature = "redis-runtime")]
+    pub(crate) fn broadcast_push_preferred(
+        self: &Arc<Self>,
+        tenant: Arc<str>,
+        user: Arc<str>,
+        payload: Bytes,
+        preferred: HashSet<Box<str>>,
+    ) -> impl Future<Output = (PeerBroadcastSummary, bool)> + Send + 'static {
+        self.broadcast_selected(
+            RelayAction::Push,
+            tenant,
+            user,
+            payload,
+            RelayPeerSelection::Prefer(preferred),
+            0,
+        )
     }
 
     /// 业务作用：按显式 targets 或安全可用的 interest hint 选择 peer，广播 hop=1 record 并聚合 enqueue ACK。
@@ -1755,6 +1794,32 @@ impl EdgeRelay {
         targets: Option<HashSet<Box<str>>>,
         revision: u64,
     ) -> impl Future<Output = PeerBroadcastSummary> + Send + 'static {
+        let selection = targets.map_or(RelayPeerSelection::All, RelayPeerSelection::Only);
+        let broadcast =
+            self.broadcast_selected(action, tenant, scope, payload, selection, revision);
+        async move { broadcast.await.0 }
+    }
+
+    /// 业务作用：为一轮中继分配唯一事件、选择链路并在统一期限内汇总入队回执。
+    ///
+    /// 参数说明：
+    /// - `action`：业务或控制事件类型。
+    /// - `tenant`：事件所属租户。
+    /// - `scope`：目标用户或群组。
+    /// - `payload`：随事件发送的完整载荷。
+    /// - `selection`：远端覆盖范围或入队优先顺序。
+    /// - `revision`：兴趣传播或会话控制的权威版本。
+    ///
+    /// 返回：回执按实际入队状态聚合；位置提示未覆盖全部 peer 时附带缺失标志。
+    fn broadcast_selected(
+        self: &Arc<Self>,
+        action: RelayAction,
+        tenant: Arc<str>,
+        scope: Arc<str>,
+        payload: Bytes,
+        selection: RelayPeerSelection,
+        revision: u64,
+    ) -> impl Future<Output = (PeerBroadcastSummary, bool)> + Send + 'static {
         let relay = self.clone();
         async move {
             let mut summary = PeerBroadcastSummary::default();
@@ -1765,15 +1830,19 @@ impl EdgeRelay {
                 relay
                     .failed_total
                     .fetch_add(u64::from(summary.peers_total), Ordering::Relaxed);
-                return summary;
+                return (summary, false);
             }
             let encoded =
                 encode_data_with_revision(seq, action, &tenant, &scope, payload, revision);
             let interest_key = interest_key(&tenant, &scope);
             let mut filtered = 0usize;
+            let targets = match &selection {
+                RelayPeerSelection::Only(targets) => Some(targets),
+                _ => None,
+            };
             let links: Vec<Arc<PeerLink>> = {
                 let links = relay.links.lock();
-                match &targets {
+                match targets {
                     Some(targets) => links
                         .iter()
                         .filter(|(node_id, _)| targets.contains(*node_id))
@@ -1802,12 +1871,27 @@ impl EdgeRelay {
                         .collect(),
                 }
             };
-            summary.peers_total = match &targets {
+            summary.peers_total = match targets {
                 Some(targets) => targets.len() as u32,
                 None => relay
                     .peer_count
                     .load(Ordering::Acquire)
                     .saturating_sub(filtered) as u32,
+            };
+            let (links, partial) = match selection {
+                #[cfg(feature = "redis-runtime")]
+                RelayPeerSelection::Prefer(preferred) => {
+                    // 目录缺少节点可能源于注册中或 Redis 失联。只调整这批链路的顺序，
+                    // 所有链路共用一个事件编号与回执期限，避免已接纳或回执未知的 peer 再收到一份。
+                    let mut links = links;
+                    let hint_count = links
+                        .iter()
+                        .filter(|link| preferred.contains(&link.node_id))
+                        .count();
+                    links.sort_unstable_by_key(|link| !preferred.contains(&link.node_id));
+                    (links, hint_count < summary.peers_total as usize)
+                }
+                _ => (links, false),
             };
             if filtered > 0 {
                 relay
@@ -1847,7 +1931,7 @@ impl EdgeRelay {
                     }
                 }
             }
-            summary
+            (summary, partial)
         }
     }
 

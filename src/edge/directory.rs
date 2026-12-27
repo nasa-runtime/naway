@@ -1,4 +1,4 @@
-//! 可选 SessionDirectory：定向 push 的**寻址加速**，不是正确性来源。
+//! 可选 SessionDirectory：为定向 push 提供优先探测的节点。
 //!
 //! 需要同时编译 `grpc-edge` 与 `redis-runtime`;`session_registry: none`(默认)时本模块
 //! 完全不构造，push 走 broadcast-probe。
@@ -8,8 +8,8 @@
 //!   旧连接的 `on_done` 只能 `HDEL` 自己那个 field,**结构上不可能删掉重连后的新 lease**——
 //!   这就是规范要求的 "unbind_if 校验 session+generation",无需 Lua 也不存在读改写竞态。
 //! - **多端**:一个 user 的多条 session 是多个 field,`locate` 返回**节点集合**而非 `Option<Node>`。
-//! - **目录永不是单点**:miss/超时/连接失败/命中但零投递,全部回落 broadcast-probe;
-//!   脏目录最多多花一次 probe,不改变投递结果。
+//! - **覆盖范围**：Redis 回执与订阅准入异步，目录可能只登记部分节点。每次 push 仍覆盖
+//!   relay 的全部 peer，目录命中只改变入队顺序。
 //! - **TTL 兜底**:进程崩溃来不及 unbind 时,租约随 key TTL 自然过期;在线期间由续租任务刷新。
 
 use std::collections::HashSet;
@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nasa::redis::{RedisClient, RedisConfig};
+use tokio::sync::{oneshot, watch};
 
 /// 目录操作观测(低基数;/metrics 渲染用)。
 #[derive(Clone, Copy, Debug, Default)]
@@ -28,7 +29,7 @@ pub struct DirectoryMetricsSnapshot {
     pub miss_total: u64,
     /// 目录不可用(连接/命令失败或超时)次数。
     pub error_total: u64,
-    /// 因 miss/错误/脏目录零投递而回落 broadcast-probe 的次数。
+    /// 因未命中、错误、位置缺失或零投递而使用 broadcast-probe 的次数。
     pub fallback_total: u64,
     /// 当前已登记的本地 session 租约数。
     pub leases: u64,
@@ -51,13 +52,15 @@ pub struct SessionDirectory {
 }
 
 impl SessionDirectory {
-    /// 业务作用：连接 Redis 并返回目录句柄;连接失败即构建失败(启动期 fail fast,不静默降级)。
+    /// 业务作用：连接用于登记本进程订阅的 Redis 目录。
     ///
     /// 参数说明：
     /// - `cfg`: `grpc_edge_cluster.session_directory` 配置(URL/namespace/profile/前缀/TTL)。
     /// - `cluster_id`：隔离目录 key 的集群身份，禁止跨集群寻址。
     /// - `node_id`：写入目录 field 的节点身份，保证定向寻址到当前节点。
     /// - `boot_id`: 本进程代际;进 field 保证重启后的新 lease 与旧 lease 不同名。
+    ///
+    /// 返回：连接成功后可挂接目录；失败由启动任务退避重试，业务入口继续使用 relay。
     pub async fn connect(
         cfg: &crate::config::model::GrpcEdgeSessionDirectoryCfg,
         cluster_id: &str,
@@ -102,7 +105,11 @@ impl SessionDirectory {
         }
     }
 
-    /// 业务作用：记一次回落 broadcast-probe(调用方在 miss/错误/脏命中零投递时计)。
+    /// 业务作用：记录一次因目录证据不足而使用 broadcast-probe 的 push。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：只增加计数，不触发第二次发送。
     pub fn note_fallback(&self) {
         self.fallback_total.fetch_add(1, Ordering::Relaxed);
     }
@@ -123,10 +130,14 @@ impl SessionDirectory {
         format!("{}#{}#{stream_id}", self.node_id, self.boot_id)
     }
 
-    /// 业务作用：登记一条本地 session 租约(HSET + 刷新 key TTL)。
+    /// 业务作用：登记或重建本地会话的目录记录，并刷新用户键的保留期限。
     ///
-    /// 失败只记错误并返回 Err:调用方据此决定"不建租约但订阅照常"——
-    /// 目录不可用绝不能阻断订阅本身。
+    /// 参数说明：
+    /// - `tenant`：订阅所属租户。
+    /// - `user`：已验证的用户身份。
+    /// - `stream_id`：本进程内唯一的订阅身份。
+    ///
+    /// 返回：写入并刷新成功后确认登记；失败由该会话的任务在后续周期重试。
     async fn bind(&self, tenant: &str, user: &str, stream_id: u64) -> anyhow::Result<()> {
         let key = self.user_key(tenant, user);
         let field = self.session_field(stream_id);
@@ -134,17 +145,10 @@ impl SessionDirectory {
             self.client
                 .h_set(&key, &field, self.node_id.as_bytes().to_vec())
                 .await?;
-            self.client.expire(&key, self.ttl).await?;
-            Ok(())
-        })
-        .await
-    }
-
-    /// 业务作用：刷新一条租约的 key TTL(在线期间周期调用)。
-    async fn renew(&self, tenant: &str, user: &str) -> anyhow::Result<()> {
-        let key = self.user_key(tenant, user);
-        self.with_timeout(async {
-            self.client.expire(&key, self.ttl).await?;
+            anyhow::ensure!(
+                self.client.expire(&key, self.ttl).await?,
+                "edge session directory lease key disappeared during bind"
+            );
             Ok(())
         })
         .await
@@ -163,8 +167,11 @@ impl SessionDirectory {
 
     /// 业务作用：查询一个 user 当前在线的节点集合(多端 = 多 field → 去重后的 node 集)。
     ///
-    /// 返回 `None` 表示**目录不可用或未命中**,调用方必须回落 broadcast-probe;
-    /// 返回 `Some(set)` 时 set 一定非空(空集按 miss 处理)。
+    /// 参数说明：
+    /// - `tenant`：推送所属租户。
+    /// - `user`：已验证的推送目标身份。
+    ///
+    /// 返回：不可用或未命中时返回 `None`；非空节点集只提供 relay 入队优先级。
     pub async fn locate(&self, tenant: &str, user: &str) -> Option<HashSet<Box<str>>> {
         let key = self.user_key(tenant, user);
         // h_get_all 返回 field→value 映射;value 即持有该 session 的 node_id。
@@ -190,7 +197,7 @@ impl SessionDirectory {
         Some(nodes)
     }
 
-    /// 业务作用：本节点 id(调用方判断"目标只在本地"从而完全跳过 probe)。
+    /// 业务作用：提供目录所对应的本节点身份，供调用方区分本地散出和 relay。
     pub fn node_id(&self) -> &Arc<str> {
         &self.node_id
     }
@@ -217,67 +224,118 @@ impl SessionDirectory {
         }
     }
 
-    /// 业务作用：为一条订阅建立租约并启动续租任务;返回的 [`SessionLease`] Drop 即摘除。
+    /// 业务作用：为一条订阅启动目录登记和续租。
     ///
-    /// 目录不可用时返回 `None`——订阅照常进行,push 侧回落 broadcast-probe。
+    /// 参数说明：
+    /// - `tenant`：订阅所属租户。
+    /// - `user`：已验证的用户身份。
+    /// - `stream_id`：本进程内唯一的订阅身份。
+    ///
+    /// 返回：返回租约生命周期句柄；I/O 失败不影响订阅，丢弃句柄后只摘除本条记录。
     pub fn lease(
         self: &Arc<Self>,
         tenant: Arc<str>,
         user: Arc<str>,
         stream_id: u64,
     ) -> SessionLease {
-        let directory = self.clone();
-        let renew_tenant = tenant.clone();
-        let renew_user = user.clone();
-        let task = tokio::spawn(async move {
-            if let Err(error) = directory.bind(&renew_tenant, &renew_user, stream_id).await {
-                tracing::debug!(error = %error, "edge session directory bind failed; push falls back to probe");
-                return;
-            }
-            directory.leases.fetch_add(1, Ordering::Relaxed);
-            let interval = directory.renew_interval();
-            loop {
-                tokio::time::sleep(interval).await;
-                if let Err(error) = directory.renew(&renew_tenant, &renew_user).await {
-                    tracing::debug!(error = %error, "edge session directory renew failed");
-                }
-            }
-        });
-        SessionLease {
-            directory: self.clone(),
+        SessionLease::spawn(
+            std::future::ready(Some(self.clone())),
             tenant,
             user,
             stream_id,
-            task: Some(task),
-        }
+        )
     }
 }
 
-/// 一条本地 session 的目录租约。Drop 时中止续租并异步摘除自己的 field;
-/// 进程崩溃来不及摘除时由 key TTL 兜底(目录只是加速,脏条目只多一次 probe)。
+/// 本地订阅持有的目录租约；丢弃时通知后台任务停止续租并清理当前代际的记录。
 pub struct SessionLease {
-    directory: Arc<SessionDirectory>,
-    tenant: Arc<str>,
-    user: Arc<str>,
-    stream_id: u64,
-    task: Option<tokio::task::JoinHandle<()>>,
+    _lifetime: oneshot::Sender<()>,
 }
 
-impl Drop for SessionLease {
-    /// 业务作用：停止目录续租并按当前 stream_id 异步摘除登记，避免旧会话删除新会话的位置记录。
-    fn drop(&mut self) {
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
-        let directory = self.directory.clone();
-        let tenant = self.tenant.clone();
-        let user = self.user.clone();
-        let stream_id = self.stream_id;
-        // Drop 不能 await:摘除放后台任务,失败也只降级为"脏目录 + 一次多余 probe"。
+impl SessionLease {
+    /// 业务作用：让 Redis 接入前已准入的订阅在目录可用后自动登记。
+    ///
+    /// 参数说明：
+    /// - `directory`：进程级目录发布状态，接入前为空。
+    /// - `tenant`：订阅所属租户。
+    /// - `user`：已验证的用户身份。
+    /// - `stream_id`：本进程内唯一的订阅身份。
+    ///
+    /// 返回：立即返回租约句柄；等待目录期间关闭订阅时不再发起登记。
+    pub(crate) fn deferred(
+        mut directory: watch::Receiver<Option<Arc<SessionDirectory>>>,
+        tenant: Arc<str>,
+        user: Arc<str>,
+        stream_id: u64,
+    ) -> Self {
+        let ready = async move {
+            let published = directory.wait_for(Option::is_some).await.ok()?;
+            published.clone()
+        };
+        Self::spawn(ready, tenant, user, stream_id)
+    }
+
+    /// 业务作用：为同一订阅串行推进登记、续租和撤销，避免关闭先于在途登记完成。
+    ///
+    /// 参数说明：
+    /// - `ready`：等待可用目录，返回空时结束租约任务。
+    /// - `tenant`：订阅所属租户。
+    /// - `user`：已验证的用户身份。
+    /// - `stream_id`：本进程内唯一的订阅身份。
+    ///
+    /// 返回：立即返回租约句柄；句柄丢弃后，在途命令按自身时限收尾，再尝试条件摘除。
+    fn spawn(
+        ready: impl std::future::Future<Output = Option<Arc<SessionDirectory>>> + Send + 'static,
+        tenant: Arc<str>,
+        user: Arc<str>,
+        stream_id: u64,
+    ) -> Self {
+        let (lifetime, mut closed) = oneshot::channel();
         tokio::spawn(async move {
-            if directory.unbind(&tenant, &user, stream_id).await.is_ok() {
+            // 关闭与目录发布并发时优先处理关闭，已离线的订阅不能再登记。
+            let directory = tokio::select! {
+                biased;
+                _ = &mut closed => return,
+                directory = ready => directory,
+            };
+            let Some(directory) = directory else {
+                return;
+            };
+            let interval = directory.renew_interval();
+            let mut registered = false;
+            loop {
+                // 每次写回本条记录，Redis 重启或键过期后在线订阅也能重新出现。
+                let confirmed = directory.bind(&tenant, &user, stream_id).await.is_ok();
+                match (registered, confirmed) {
+                    (false, true) => {
+                        directory.leases.fetch_add(1, Ordering::Relaxed);
+                    }
+                    (true, false) => {
+                        directory.leases.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+                registered = confirmed;
+                if !confirmed {
+                    // 目录失联时按续租周期重新登记，业务推送继续覆盖 relay peers。
+                    directory.error_total.fetch_add(1, Ordering::Relaxed);
+                }
+                tokio::select! {
+                    biased;
+                    _ = &mut closed => break,
+                    _ = tokio::time::sleep(interval) => {}
+                }
+            }
+            if registered {
                 directory.leases.fetch_sub(1, Ordering::Relaxed);
             }
+            // 在同一任务撤销本代际字段；命令结果未知时也需要尝试清理已写入的记录。
+            if directory.unbind(&tenant, &user, stream_id).await.is_err() {
+                directory.error_total.fetch_add(1, Ordering::Relaxed);
+            }
         });
+        Self {
+            _lifetime: lifetime,
+        }
     }
 }

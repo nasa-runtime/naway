@@ -1199,6 +1199,8 @@ impl EdgeHub {
             ring,
             removed: AtomicBool::new(false),
             single_session_token,
+            #[cfg(feature = "redis-runtime")]
+            _directory_lease: None,
         })
     }
 
@@ -1698,9 +1700,33 @@ pub struct EdgeSubscription {
     ring: Arc<EdgeRing>,
     removed: AtomicBool,
     single_session_token: Option<u64>,
+    #[cfg(feature = "redis-runtime")]
+    _directory_lease: Option<crate::edge::directory::SessionLease>,
 }
 
 impl EdgeSubscription {
+    /// 业务作用：把目录租约绑定到已准入订阅，原生 gRPC 和 WS 桥接共用订阅生命周期。
+    ///
+    /// 参数说明：
+    /// - `directory`：可延迟接入的进程级会话目录。
+    ///
+    /// 返回：携带目录租约的订阅；关闭会话或升级失败时一并停止登记与续租。
+    #[cfg(feature = "redis-runtime")]
+    pub(crate) fn with_session_directory(
+        mut self,
+        directory: tokio::sync::watch::Receiver<
+            Option<Arc<crate::edge::directory::SessionDirectory>>,
+        >,
+    ) -> Self {
+        self._directory_lease = Some(crate::edge::directory::SessionLease::deferred(
+            directory,
+            self.user_key.tenant.clone(),
+            self.user_key.user.clone(),
+            self.stream_id,
+        ));
+        self
+    }
+
     /// 业务作用：本订阅的发送环（body 消费，fanout 生产）。
     pub fn ring(&self) -> &Arc<EdgeRing> {
         &self.ring
@@ -1739,9 +1765,7 @@ pub struct EdgeSubscribeBody {
     /// route 级帧间空闲预算;仅在曾经 Pending 后计时(惰性,同 CountedBody)。
     idle_timeout: Duration,
     idle_sleep: Option<Pin<Box<Sleep>>>,
-    /// 目录租约（不透明持有）：具体类型由 `edge_directory` 提供，Drop 即摘除
-    /// 自己那条 field。放在 body 里让"租约生命周期 == 订阅流生命周期"结构性成立;
-    /// 未编 `redis-runtime` 或 `session_registry=none` 时恒为 None,零成本。
+    /// 外部调用方附加的目录租约，与订阅响应体一同释放。
     directory_lease: Option<Arc<dyn Send + Sync>>,
     done: bool,
 }
@@ -1784,7 +1808,7 @@ impl EdgeSubscribeBody {
     fn finish(&mut self, reason: EdgeCloseReason) -> Frame<Bytes> {
         self.subscription.take();
         self.guard.take();
-        // 目录租约与订阅同生共死:摘索引的同一处也摘指路条,不留脏条目。
+        // 终止订阅时同时释放附加租约，避免关闭后继续登记位置。
         self.directory_lease.take();
         self.lifetime.take();
         self.idle_sleep.take();
