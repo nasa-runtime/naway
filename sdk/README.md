@@ -31,6 +31,38 @@ wire 契约见 [`../proto/naway/edge/v1/edge.proto`](../proto/naway/edge/v1/edge
 > 定向 push 的默认头名是 `x-naway-target-user`，不是 `x-naway-target`。
 > 手写客户端也必须使用与网关相同的头名，否则请求会因缺少目标身份而拒绝。
 
+## Redis 会话目录的 ACL
+
+在 relay 集群中，定向 Push 会覆盖目标用户在各节点的在线订阅。启用 `session_registry: redis` 后，
+已登记的位置优先入队，其余 peer 也在同一轮探测中处理。订阅在目录接入前即可建立，目录恢复后
+在线订阅会自动登记。Push 回执统计实际入队份数，失联或未在期限内确认的 peer 计入未知。
+
+会话目录需要网关启用 `grpc-edge` 和 `redis-runtime`。Redis 连通后先执行 `INFO cluster` 探测拓扑，
+再用 `SET NX` 初始化 `nasa:protocol:<namespace>`，
+或用 `GET` 校验已有标记。共享该标记的节点须使用相同的 `session_directory.profile`。目录通过
+单键 `EVAL` 执行租约操作。每条租约按 Redis 时钟独立到期，查询和续租会清除已到期的记录。
+
+以下 Redis 7.2 及以上的 ACL 示例创建专用用户 `naway_edge_directory`，对应 `session_directory.namespace: naway`、
+`session_directory.prefix: naway:edge:sess`（均为默认值）和 `grpc_edge_cluster.cluster_id: edge-prod`。
+`reset` 会清除同名用户的已有规则。将示例密码换为独立凭据，并在 `session_directory.url` 中使用该用户。
+
+```bash
+redis-cli ACL SETUSER naway_edge_directory reset on '>REPLACE_WITH_PASSWORD' \
+  +auth +hello +ping '+client|setinfo' +info \
+  '(+get +set ~nasa:protocol:naway)' \
+  '(+eval +time +zadd +zrange +zrevrange +zrem +zremrangebyscore +pexpireat ~naway:edge:sess:~leases:edge-prod:*)'
+```
+
+`GET`、`SET` 仅授权到一个协议标记键，脚本及其键操作仅授权到本集群的租约键。
+自定义 `namespace`、`prefix` 或 `cluster_id` 时同步修改相应的键规则，按 Redis glob 语法
+转义配置值中的通配字符。单机 URL 使用非零数据库时还需 `+select`。Redis Cluster 在数据库 0
+工作，需要在相关节点配置同一用户，并加上 `'+cluster|slots'` 和 `+asking`，以发现分片及处理迁移期间
+的重定向。网关须能连接拓扑返回的节点地址。权限语法见 [Redis ACL](https://redis.io/docs/latest/operate/oss_and_stack/management/security/acl/)。
+
+目录连接失败时，Push 继续按 relay 默认顺序探测。若租约查询被拒绝，仍使用 relay 探测，可通过
+`gw_edge_directory_error_total` 和 `gw_edge_directory_fallback_total` 观察。滚动升级时，新进程
+为在线订阅登记新的租约集合。如果新旧进程共用同一 Redis 用户，旧节点退出前须保留其旧目录键及命令的权限。
+
 ## Rust
 
 ```rust
@@ -56,14 +88,6 @@ let summary = client.publish("room.1", payload).await?;
 
 构建 SDK：在 `sdk/rust/naway-edge-client` 目录执行 `cargo build`。
 网关需启用 `grpc-edge`，并为精确方法路径配置对应的认证、授权与消息上限。
-
-在 relay 集群中，定向 Push 会覆盖目标用户在各节点的在线订阅。启用 Redis 会话目录后，
-已登记的位置优先入队，其余 peer 也在同一轮探测中处理。订阅在目录接入前即可建立，目录恢复后
-在线订阅会自动登记。Push 回执统计实际入队份数，失联或未在期限内确认的 peer 计入未知。
-每条租约按 Redis 时钟独立到期，查询和续租会清除已到期的记录。目录使用单键 Lua 操作，
-Redis 用户需允许 `EVAL` 以及 `TIME`、`ZADD`、`ZRANGE`、`ZREVRANGE`、`ZREM`、
-`ZREMRANGEBYSCORE` 和 `PEXPIREAT`。升级时在线订阅会写入新的租约集合，旧进程在其原有键上
-继续运行，无需迁移旧目录记录。
 
 ## Java
 

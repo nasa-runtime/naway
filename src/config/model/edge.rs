@@ -415,19 +415,20 @@ pub struct GrpcEdgeClusterCfg {
 ///
 /// 目录只提供 peer 入队优先级。relay 始终覆盖所有已知节点，Redis 暂时不可用时仍可推送。
 /// TTL 覆盖正常的续租周期；在线订阅会在后续周期重新登记缺失位置。
+/// Redis 用户须能用 `INFO cluster` 探测拓扑，访问协议标记并执行目录脚本。
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct GrpcEdgeSessionDirectoryCfg {
-    /// Redis URL,如 `redis://:password@127.0.0.1:6379`。`session_registry=redis` 时必填。
+    /// Redis URL，如 `redis://username:password@127.0.0.1:6379`。`session_registry: redis` 时必填。
     #[serde(default)]
     pub url: String,
-    /// nadis 协议命名空间。
+    /// 协议命名空间。连接用 `SET NX` 或 `GET` 初始化或校验精确键 `nasa:protocol:<namespace>`。
     #[serde(default = "default_edge_directory_namespace")]
     pub namespace: String,
-    /// nadis 兼容 profile。
+    /// Redis 兼容 profile；访问同一协议标记的节点须使用一致的 profile。
     #[serde(default = "default_edge_directory_profile")]
     pub profile: String,
-    /// Redis 目录键前缀；其后追加租约集合标记、集群和租户用户身份。
+    /// Redis 目录键前缀；租约键位于 `<prefix>:~leases:<cluster_id>:` 下。
     #[serde(default = "default_edge_directory_prefix")]
     pub prefix: String,
     /// 单条会话租约的生存时间（毫秒）；其它会话续租不会延长本会话的期限。
