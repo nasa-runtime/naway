@@ -427,10 +427,10 @@ pub struct GrpcEdgeSessionDirectoryCfg {
     /// nadis 兼容 profile。
     #[serde(default = "default_edge_directory_profile")]
     pub profile: String,
-    /// 目录 key 前缀(完整 key = `{prefix}:{cluster_id}:{tenant}:{user}`)。
+    /// Redis 目录键前缀；其后追加租约集合标记、集群和租户用户身份。
     #[serde(default = "default_edge_directory_prefix")]
     pub prefix: String,
-    /// 租约 key TTL(ms);进程崩溃来不及 unbind 时由它兜底回收。
+    /// 单条会话租约的生存时间（毫秒）；其它会话续租不会延长本会话的期限。
     #[serde(default = "default_edge_directory_ttl_ms")]
     pub ttl_ms: u64,
     /// 目录操作的时间上限（毫秒），超时后推送按 relay 默认顺序继续。

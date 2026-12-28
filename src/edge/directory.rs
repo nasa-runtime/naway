@@ -4,13 +4,12 @@
 //! 完全不构造，push 走 broadcast-probe。
 //!
 //! 目录一致性约束：
-//! - **generation-safe 删除**:key 是 `user`,field 是 `SessionKey{node_id#boot_id#stream_id}`。
-//!   旧连接的 `on_done` 只能 `HDEL` 自己那个 field,**结构上不可能删掉重连后的新 lease**——
-//!   这就是规范要求的 "unbind_if 校验 session+generation",无需 Lua 也不存在读改写竞态。
-//! - **多端**:一个 user 的多条 session 是多个 field,`locate` 返回**节点集合**而非 `Option<Node>`。
+//! - **会话代际**：每个用户的有序集合以 `node_id#boot_id#stream_id` 为成员。
+//!   关闭会话只删除精确身份匹配的成员，故障恢复后的新会话有独立记录。
+//! - **多端**：每个成员的分数是 Redis 计算的到期时间。续租只延长本会话，
+//!   查询和续租清除过期成员，最后一条租约到期后用户键自行回收。
 //! - **覆盖范围**：Redis 回执与订阅准入异步，目录可能只登记部分节点。每次 push 仍覆盖
 //!   relay 的全部 peer，目录命中只改变入队顺序。
-//! - **TTL 兜底**:进程崩溃来不及 unbind 时,租约随 key TTL 自然过期;在线期间由续租任务刷新。
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,6 +18,37 @@ use std::time::Duration;
 
 use nasa::redis::{RedisClient, RedisConfig};
 use tokio::sync::{oneshot, watch};
+
+// 在 Redis 按同一个时钟清理旧租约并确认新租约。整键期限取最晚到期时间，
+// 保住使用不同 TTL 的在线设备，也让无后续请求的用户键自动回收。
+const REFRESH_LEASE: &str = r#"
+local clock = redis.call('TIME')
+local now = clock[1] * 1000 + math.floor(clock[2] / 1000)
+local key = KEYS[1]
+redis.call('ZREMRANGEBYSCORE', key, '-inf', now)
+redis.call('ZADD', key, now + tonumber(ARGV[2]), ARGV[1])
+local latest = redis.call('ZREVRANGE', key, 0, 0, 'WITHSCORES')
+return redis.call('PEXPIREAT', key, latest[2])
+"#;
+
+// 读取与清理在同一 Redis 操作中完成，避免使用已经过期的节点提示或移除刚续租的成员。
+const LOCATE_LEASES: &str = r#"
+local clock = redis.call('TIME')
+local now = clock[1] * 1000 + math.floor(clock[2] / 1000)
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
+return redis.call('ZRANGE', KEYS[1], 0, -1)
+"#;
+
+// 关闭时缩短用户键的保留期限。若其它成员已经到期，新的整键期限会让 Redis 回收该键。
+const REMOVE_LEASE: &str = r#"
+local key = KEYS[1]
+redis.call('ZREM', key, ARGV[1])
+local latest = redis.call('ZREVRANGE', key, 0, 0, 'WITHSCORES')
+if latest[2] then
+    redis.call('PEXPIREAT', key, latest[2])
+end
+return 1
+"#;
 
 /// 目录操作观测(低基数;/metrics 渲染用)。
 #[derive(Clone, Copy, Debug, Default)]
@@ -35,7 +65,7 @@ pub struct DirectoryMetricsSnapshot {
     pub leases: u64,
 }
 
-/// Redis 指路条。所有命令都带硬超时:目录慢绝不能拖慢 push 主路径。
+/// Redis 会话目录。目录操作超时后，业务推送继续使用 relay。
 pub struct SessionDirectory {
     client: Arc<RedisClient>,
     prefix: String,
@@ -57,8 +87,8 @@ impl SessionDirectory {
     /// 参数说明：
     /// - `cfg`: `grpc_edge_cluster.session_directory` 配置(URL/namespace/profile/前缀/TTL)。
     /// - `cluster_id`：隔离目录 key 的集群身份，禁止跨集群寻址。
-    /// - `node_id`：写入目录 field 的节点身份，保证定向寻址到当前节点。
-    /// - `boot_id`: 本进程代际;进 field 保证重启后的新 lease 与旧 lease 不同名。
+    /// - `node_id`：写入目录成员的节点身份。
+    /// - `boot_id`：启动代际，保证重启后的新旧会话身份不同。
     ///
     /// 返回：连接成功后可挂接目录；失败由启动任务退避重试，业务入口继续使用 relay。
     pub async fn connect(
@@ -119,53 +149,82 @@ impl SessionDirectory {
         (self.ttl / 3).max(Duration::from_secs(1))
     }
 
-    /// 业务作用：将租户与用户身份隔离到同一目录键，避免跨租户会话寻址冲突。
+    /// 业务作用：构造集群内的用户租约键，并隔离历史哈希和不同租户。
+    ///
+    /// 参数说明：
+    /// - `tenant`：已验证的租户身份，按字节长度划分租户与用户的边界。
+    /// - `user`：已验证的用户身份。
+    ///
+    /// 返回：每个租户用户的有序集合键；相同前缀与集群下不会混用历史哈希。
     fn user_key(&self, tenant: &str, user: &str) -> String {
-        format!("{}:{}:{tenant}:{user}", self.prefix, self.cluster_id)
+        // 标记包含集群标识不允许的字符，滚动部署时不会把历史哈希读成有序集合。
+        format!(
+            "{}:~leases:{}:{}:{tenant}{user}",
+            self.prefix,
+            self.cluster_id,
+            tenant.len()
+        )
     }
 
-    /// 业务作用：session field = `node_id#boot_id#stream_id`:同时是身份与代际,
-    /// 让 unbind 天然只删自己那条( generation-safe)。
-    fn session_field(&self, stream_id: u64) -> String {
+    /// 业务作用：构造一次会话的节点和启动代际身份，避免旧连接关闭时删除新会话。
+    ///
+    /// 参数说明：
+    /// - `stream_id`：本进程内唯一的订阅身份。
+    ///
+    /// 返回：有序集合成员；同一会话续租使用相同成员。
+    fn session_member(&self, stream_id: u64) -> String {
         format!("{}#{}#{stream_id}", self.node_id, self.boot_id)
     }
 
-    /// 业务作用：登记或重建本地会话的目录记录，并刷新用户键的保留期限。
+    /// 业务作用：登记或重建本地会话的目录记录，按 Redis 时间推进本会话的到期时间。
     ///
     /// 参数说明：
     /// - `tenant`：订阅所属租户。
     /// - `user`：已验证的用户身份。
     /// - `stream_id`：本进程内唯一的订阅身份。
     ///
-    /// 返回：写入并刷新成功后确认登记；失败由该会话的任务在后续周期重试。
+    /// 返回：续租成功后确认登记，已过期会话随操作移除；失败由任务在后续周期重试。
     async fn bind(&self, tenant: &str, user: &str, stream_id: u64) -> anyhow::Result<()> {
         let key = self.user_key(tenant, user);
-        let field = self.session_field(stream_id);
+        let member = self.session_member(stream_id);
+        let ttl_ms = self.ttl.as_millis().to_string();
         self.with_timeout(async {
-            self.client
-                .h_set(&key, &field, self.node_id.as_bytes().to_vec())
+            // 在同一脚本提交会话和整键期限，避免进程退出时留下无期限的目录写入。
+            let updated: i64 = self
+                .client
+                .eval(REFRESH_LEASE, &[&key], &[&member, &ttl_ms])
                 .await?;
             anyhow::ensure!(
-                self.client.expire(&key, self.ttl).await?,
-                "edge session directory lease key disappeared during bind"
+                updated == 1,
+                "edge session directory did not confirm the lease expiration"
             );
             Ok(())
         })
         .await
     }
 
-    /// 业务作用：摘除一条本地 session 租约:只 HDEL 自己的 field。
+    /// 业务作用：撤销指定代际的本地会话租约，并按剩余会话重设整键期限。
+    ///
+    /// 参数说明：
+    /// - `tenant`：订阅所属租户。
+    /// - `user`：已验证的用户身份。
+    /// - `stream_id`：本进程内唯一的订阅身份。
+    ///
+    /// 返回：成员已删除或不存在时成功；Redis 失联时由原到期时间兜底。
     async fn unbind(&self, tenant: &str, user: &str, stream_id: u64) -> anyhow::Result<()> {
         let key = self.user_key(tenant, user);
-        let field = self.session_field(stream_id);
+        let member = self.session_member(stream_id);
         self.with_timeout(async {
-            self.client.h_del(&key, &[field.as_str()]).await?;
+            // 只移除当前代际的成员。其它设备及重连会话保留各自的到期时间。
+            self.client
+                .eval::<i64>(REMOVE_LEASE, &[&key], &[&member])
+                .await?;
             Ok(())
         })
         .await
     }
 
-    /// 业务作用：查询一个 user 当前在线的节点集合(多端 = 多 field → 去重后的 node 集)。
+    /// 业务作用：查询用户尚未到期的会话并合并为节点提示。
     ///
     /// 参数说明：
     /// - `tenant`：推送所属租户。
@@ -174,20 +233,19 @@ impl SessionDirectory {
     /// 返回：不可用或未命中时返回 `None`；非空节点集只提供 relay 入队优先级。
     pub async fn locate(&self, tenant: &str, user: &str) -> Option<HashSet<Box<str>>> {
         let key = self.user_key(tenant, user);
-        // h_get_all 返回 field→value 映射;value 即持有该 session 的 node_id。
-        let fields: std::collections::HashMap<String, String> = match self
-            .with_timeout_value(async { Ok(self.client.h_get_all(&key).await?) })
+        let members: Vec<String> = match self
+            .with_timeout(async { Ok(self.client.eval(LOCATE_LEASES, &[&key], &[]).await?) })
             .await
         {
-            Ok(fields) => fields,
+            Ok(members) => members,
             Err(_) => {
                 self.error_total.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
         };
-        let nodes: HashSet<Box<str>> = fields
-            .into_values()
-            .map(|node| Box::from(node.as_str()))
+        let nodes: HashSet<Box<str>> = members
+            .iter()
+            .filter_map(|member| member.split_once('#').map(|(node, _)| Box::from(node)))
             .collect();
         if nodes.is_empty() {
             self.miss_total.fetch_add(1, Ordering::Relaxed);
@@ -202,19 +260,13 @@ impl SessionDirectory {
         &self.node_id
     }
 
-    /// 业务作用：为目录写操作设置固定时限，避免 Redis 故障长期占用会话治理任务。
-    async fn with_timeout<F>(&self, op: F) -> anyhow::Result<()>
-    where
-        F: std::future::Future<Output = anyhow::Result<()>>,
-    {
-        match tokio::time::timeout(self.command_timeout, op).await {
-            Ok(result) => result,
-            Err(_) => anyhow::bail!("edge session directory command timed out"),
-        }
-    }
-
-    /// 业务作用：为目录读操作设置固定时限，超时不能作为有效寻址证据。
-    async fn with_timeout_value<T, F>(&self, op: F) -> anyhow::Result<T>
+    /// 业务作用：限制目录读写时间，避免外部存储延迟长时间占用续租或推送任务。
+    ///
+    /// 参数说明：
+    /// - `op`：本次目录操作，可能包含 Redis 内的原子更新。
+    ///
+    /// 返回：期限内保留 Redis 结果；超时时结果未知，推送按 relay 默认路径处理。
+    async fn with_timeout<T, F>(&self, op: F) -> anyhow::Result<T>
     where
         F: std::future::Future<Output = anyhow::Result<T>>,
     {
@@ -329,7 +381,7 @@ impl SessionLease {
             if registered {
                 directory.leases.fetch_sub(1, Ordering::Relaxed);
             }
-            // 在同一任务撤销本代际字段；命令结果未知时也需要尝试清理已写入的记录。
+            // 在同一任务撤销本代际成员；命令结果未知时也需要尝试清理已写入的记录。
             if directory.unbind(&tenant, &user, stream_id).await.is_err() {
                 directory.error_total.fetch_add(1, Ordering::Relaxed);
             }

@@ -60,6 +60,10 @@ let summary = client.publish("room.1", payload).await?;
 在 relay 集群中，定向 Push 会覆盖目标用户在各节点的在线订阅。启用 Redis 会话目录后，
 已登记的位置优先入队，其余 peer 也在同一轮探测中处理。订阅在目录接入前即可建立，目录恢复后
 在线订阅会自动登记。Push 回执统计实际入队份数，失联或未在期限内确认的 peer 计入未知。
+每条租约按 Redis 时钟独立到期，查询和续租会清除已到期的记录。目录使用单键 Lua 操作，
+Redis 用户需允许 `EVAL` 以及 `TIME`、`ZADD`、`ZRANGE`、`ZREVRANGE`、`ZREM`、
+`ZREMRANGEBYSCORE` 和 `PEXPIREAT`。升级时在线订阅会写入新的租约集合，旧进程在其原有键上
+继续运行，无需迁移旧目录记录。
 
 ## Java
 
