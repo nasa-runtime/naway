@@ -1549,8 +1549,11 @@ RequestMirror，以及带 System/ConfigMap CA 和显式 DNS/URI SAN 的 BackendT
 
 HTTP/HTTPS listener 默认使用 `gateway_bind_address`。通过 `spec.addresses` 显式请求静态 IP 时，
 Gateway 只能使用 `gateway_bind_address`、`gateway_stream_bind_address` 或
-`gateway_stream_bind_addresses` 中的一个地址。Gateway 的 `Programmed` 条件等待对应的活动数据面
-配置生效后发布。
+`gateway_stream_bind_addresses` 中的一个具体 IP。`status.addresses` 只记录分配到的具体 IP。
+通配绑定（`0.0.0.0`、`::`）可正常生成监听；仅有通配绑定时地址列表为空，客户端可使用部署方为
+网关配置的 Kubernetes Service 作为入口。若 `spec.addresses` 中包含未指定值的 `IPAddress`，
+控制器使用配置的默认 HTTP 绑定 IP；默认地址是通配地址时报告 `AddressNotAssigned`。
+Gateway 的 `Programmed` 条件等待对应的活动数据面配置生效后发布。
 
 生成 HTTP/HTTPS listener 时，即使 Gateway 只声明一个 listener，网关也需要在 `proxies[]` 中声明目标
 代理。`kubernetes_routes.target_proxy` 必须匹配该代理的 `id`，省略时使用 `default`。目标代理为生成入口

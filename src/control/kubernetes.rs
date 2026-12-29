@@ -2206,7 +2206,8 @@ fn collect_finalizer_intents<const N: usize>(
 /// - `cfg`：固定控制器身份、namespace 接管范围、绑定地址与资源预算的配置。
 /// - `diagnostics`：按对象记录接受、等待或拒绝原因的有界诊断集合。
 ///
-/// 返回：返回有界 Server-Side Apply 意图；对象结构或 listener 语义异常时拒绝本轮 status。
+/// 返回：生成有界 Server-Side Apply 意图，Gateway 地址只记录分配到的具体 IP；
+/// 对象结构或 listener 语义异常时拒绝本轮 status。
 #[allow(clippy::too_many_arguments)]
 fn build_control_status_intents_with_listener_sets(
     classes_value: &Value,
@@ -2357,6 +2358,7 @@ fn build_control_status_intents_with_listener_sets(
             .address_decisions
             .get(&(namespace.to_owned(), name.to_owned()))
             .context("selected Gateway missing address decision")?;
+        let address_unavailable = address_decision.unavailable;
         let raw_listeners = gateway
             .pointer("/spec/listeners")
             .and_then(Value::as_array)
@@ -2373,18 +2375,21 @@ fn build_control_status_intents_with_listener_sets(
                 })
                 .collect::<Vec<_>>()
         } else {
-            let mut addresses = catalog
+            // 通配绑定只表示监听范围。没有可发布的地址时显式写空列表，撤下本控制器上次发布的地址。
+            catalog
                 .listeners
                 .iter()
                 .filter(|listener| {
                     listener.gateway_namespace == namespace && listener.gateway_name == name
                 })
-                .map(|listener| listener.bind_address.clone())
-                .collect::<BTreeSet<_>>();
-            if addresses.is_empty() {
-                addresses.insert(cfg.gateway_bind_address.clone());
-            }
-            addresses
+                .filter(|listener| {
+                    listener
+                        .bind_address
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|address| !address.to_canonical().is_unspecified())
+                })
+                .map(|listener| listener.bind_address.as_str())
+                .collect::<BTreeSet<_>>()
                 .into_iter()
                 .map(|value| {
                     json!({
@@ -2425,13 +2430,13 @@ fn build_control_status_intents_with_listener_sets(
             let accepted = mode_supported
                 && address_decision.accepted
                 && frontend.is_none_or(|decision| decision.resolved)
-                && (listener_active || !address_decision.usable);
+                && (listener_active || address_unavailable.is_some());
             accepted_count += usize::from(accepted);
             let reference_condition =
                 listener_reference_condition(listener, namespace, "Gateway", secrets, &grants)?;
             let allowed_kinds = parse_allowed_kinds(listener, protocol)?;
             let programmed = accepted
-                && address_decision.usable
+                && address_unavailable.is_none()
                 && listener_active
                 && reference_condition.resolved
                 && !allowed_kinds.has_invalid;
@@ -2506,6 +2511,15 @@ fn build_control_status_intents_with_listener_sets(
                         reference_condition.message,
                     )
                 };
+            let (programmed_reason, programmed_message) = if programmed {
+                ("Programmed", "listener is present in the candidate bundle")
+            } else if let Some(failure) = address_unavailable {
+                failure
+            } else if !reference_condition.resolved {
+                (reference_condition.reason, reference_condition.message)
+            } else {
+                (reason, message)
+            };
             listener_statuses.push(json!({
                 "name": section,
                 "supportedKinds": kinds,
@@ -2515,28 +2529,8 @@ fn build_control_status_intents_with_listener_sets(
                     gateway_condition(
                         "Programmed",
                         programmed,
-                        if programmed {
-                    "Programmed"
-                } else if !address_decision.accepted {
-                    "UnsupportedAddress"
-                } else if !address_decision.usable {
-                    "AddressNotUsable"
-                } else if !reference_condition.resolved {
-                             reference_condition.reason
-                } else {
-                             reason
-                },
-                        if programmed {
-                    "listener is present in the candidate bundle"
-                } else if !address_decision.accepted {
-                    "Gateway address type is unsupported"
-                } else if !address_decision.usable {
-                    "Gateway address cannot be bound by this controller"
-                } else if !reference_condition.resolved {
-                             reference_condition.message
-                } else {
-                             message
-                },
+                        programmed_reason,
+                        programmed_message,
                         generation,
                         &transition_time
                     ),
@@ -2552,7 +2546,7 @@ fn build_control_status_intents_with_listener_sets(
             }));
         }
         let accepted = address_decision.accepted && accepted_count > 0;
-        let programmed = address_decision.usable && programmed_count > 0;
+        let programmed = address_unavailable.is_none() && programmed_count > 0;
         let attached_listener_sets = valid_listener_sets
             .iter()
             .filter(|listener_set_key| {
@@ -2574,13 +2568,8 @@ fn build_control_status_intents_with_listener_sets(
         } else {
             ("ListenersNotValid", "no listener can be accepted")
         };
-        let (programmed_reason, programmed_message) = if !address_decision.accepted {
-            ("UnsupportedAddress", "Gateway address type is unsupported")
-        } else if !address_decision.usable {
-            (
-                "AddressNotUsable",
-                "one or more requested Gateway addresses cannot be bound",
-            )
+        let (programmed_reason, programmed_message) = if let Some(failure) = address_unavailable {
+            failure
         } else if programmed {
             (
                 "Programmed",
@@ -4109,7 +4098,7 @@ struct ListenerSetDecision {
 struct GatewayAddressDecision {
     static_requested: bool,
     accepted: bool,
-    usable: bool,
+    unavailable: Option<(&'static str, &'static str)>,
     bind_address: Option<String>,
     status_addresses: Vec<GatewayAssignedAddress>,
 }
@@ -7649,14 +7638,14 @@ fn gateway_bind_address_allowed(cfg: &KubernetesRouteSourceCfg, ip: std::net::Ip
 }
 
 /// 业务作用：在创建任何 listener socket 前裁决 Gateway `spec.addresses`，只允许控制器
-/// 明确配置的 IP 被静态占用，并为空 IPAddress 请求分配默认地址。
+/// 明确配置的 IP 被静态占用，并在默认地址为具体 IP 时满足空 IPAddress 请求。
 ///
 /// 参数说明：
 /// - `gateway`：是当前 controller 接管的 Gateway
 /// - `cfg`：提供允许绑定的 HTTP 与 stream 地址集合。
 ///
-/// 返回：无静态请求时返回动态分配决策；类型不支持时 `accepted=false`，地址无法绑定或
-/// 当前实现无法同时承载多个不同地址时 `usable=false`；结构或 IP 语法异常时拒绝整轮候选。
+/// 返回：无静态请求时返回动态分配决策；类型不支持时 `accepted=false`。无法分配时记录
+/// `Programmed` 的失败条件；结构或 IP 语法异常时拒绝整轮候选。
 fn gateway_address_decision(
     gateway: &Value,
     cfg: &KubernetesRouteSourceCfg,
@@ -7665,7 +7654,7 @@ fn gateway_address_decision(
         return Ok(GatewayAddressDecision {
             static_requested: false,
             accepted: true,
-            usable: true,
+            unavailable: None,
             bind_address: None,
             status_addresses: Vec::new(),
         });
@@ -7677,7 +7666,7 @@ fn gateway_address_decision(
         return Ok(GatewayAddressDecision {
             static_requested: false,
             accepted: true,
-            usable: true,
+            unavailable: None,
             bind_address: None,
             status_addresses: Vec::new(),
         });
@@ -7688,6 +7677,7 @@ fn gateway_address_decision(
     );
 
     let mut assigned = BTreeSet::new();
+    let mut default_unassigned = false;
     for address in addresses {
         let address_type = address
             .get("type")
@@ -7699,7 +7689,7 @@ fn gateway_address_decision(
             return Ok(GatewayAddressDecision {
                 static_requested: true,
                 accepted: false,
-                usable: false,
+                unavailable: Some(("UnsupportedAddress", "Gateway address type is unsupported")),
                 bind_address: None,
                 status_addresses: Vec::new(),
             });
@@ -7715,24 +7705,34 @@ fn gateway_address_decision(
         } else {
             raw_value
         };
-        assigned.insert(
-            value
-                .parse::<std::net::IpAddr>()
-                .context("Gateway IPAddress value is invalid")?,
-        );
+        let ip = value
+            .parse::<std::net::IpAddr>()
+            .context("Gateway IPAddress value is invalid")?;
+        // 空值要求自动分配具体地址；默认只绑定通配地址时，必须明确报告没有分配结果。
+        default_unassigned |= raw_value.trim().is_empty() && ip.to_canonical().is_unspecified();
+        assigned.insert(ip);
     }
 
     let usable = assigned.len() == 1
-        && assigned
-            .iter()
-            .all(|address| gateway_bind_address_allowed(cfg, *address));
+        && assigned.iter().all(|address| {
+            !address.to_canonical().is_unspecified() && gateway_bind_address_allowed(cfg, *address)
+        });
     if !usable {
-        // 只有完整地址集合都能原子绑定时才可发布任何 listener；部分成功会让 status 地址与
-        // 实际入口不一致，并在重启或节点差异下形成半完成数据面。
+        // 静态请求须分配可作为目标的具体 IP。通配绑定或只满足部分请求会使实际入口与分配结果不一致。
         return Ok(GatewayAddressDecision {
             static_requested: true,
             accepted: true,
-            usable: false,
+            unavailable: Some(if default_unassigned {
+                (
+                    "AddressNotAssigned",
+                    "no concrete default Gateway address is configured",
+                )
+            } else {
+                (
+                    "AddressNotUsable",
+                    "one or more requested Gateway addresses cannot be bound",
+                )
+            }),
             bind_address: None,
             status_addresses: Vec::new(),
         });
@@ -7745,7 +7745,7 @@ fn gateway_address_decision(
     Ok(GatewayAddressDecision {
         static_requested: true,
         accepted: true,
-        usable: true,
+        unavailable: None,
         bind_address: Some(bind_address.clone()),
         status_addresses: vec![GatewayAssignedAddress {
             address_type: "IPAddress".to_owned(),
@@ -7815,7 +7815,7 @@ fn build_gateway_catalog_with_listener_sets(
         let gateway_key = (namespace.to_owned(), name.to_owned());
         gateways.insert(gateway_key.clone());
         let address_decision = gateway_address_decision(gateway, cfg)?;
-        let address_ready = address_decision.accepted && address_decision.usable;
+        let address_ready = address_decision.unavailable.is_none();
         let static_bind_address = address_decision
             .static_requested
             .then(|| address_decision.bind_address.clone())
@@ -8083,7 +8083,7 @@ fn build_gateway_catalog_with_listener_sets(
             decision
                 .listener_reasons
                 .insert(section_name.to_owned(), reason);
-            if reason.is_some() || !address_decision.accepted || !address_decision.usable {
+            if reason.is_some() || address_decision.unavailable.is_some() {
                 // 冲突或 parent 地址未就绪时必须先停止 listener 发布，防止低优先级
                 // ListenerSet 抢占 Gateway socket 或在状态失败时残留可达路由。
                 continue;

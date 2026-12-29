@@ -277,11 +277,12 @@ pub struct KubernetesRouteSourceCfg {
     #[serde(default = "default_kubernetes_gateway_api_version")]
     pub gateway_api_version: String,
     /// Gateway API HTTP/HTTPS listener 物化为数据面 socket 时使用的本地绑定地址。
+    /// 通配地址只决定监听范围，不进入 Gateway `status.addresses`。
     #[serde(default = "default_kubernetes_gateway_bind_address")]
     pub gateway_bind_address: String,
     /// Gateway API TLS/TCP/UDP listener 物化为 stream socket 时使用的本地绑定地址。
     /// 默认与 `gateway_bind_address` 相同；同一端口同时承载 TLS 终止和 TLS passthrough
-    /// 时必须显式隔离地址，避免两个 listener 竞争同一 socket。
+    /// 时必须显式隔离地址，避免两个 listener 竞争同一 socket。通配地址只决定监听范围。
     #[serde(default = "default_kubernetes_gateway_stream_bind_address")]
     pub gateway_stream_bind_address: String,
     /// 可选的逐 Gateway stream 地址池；非空时按稳定对象顺序为每个含 TLS/TCP/UDP listener
