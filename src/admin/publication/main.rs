@@ -1,7 +1,7 @@
 //! 单主文档的原文候选与文件发布。
 
 use super::observation::{await_publish_outcome, publication_still_owned, PublishOutcome};
-use crate::admin::{candidate, config_etag, json, plain, AdminState, BoxBody};
+use crate::admin::{config_etag, json, plain, AdminState, BoxBody};
 use bytes::Bytes;
 use hyper::{Response, StatusCode};
 use std::sync::Arc;
@@ -12,19 +12,25 @@ use std::sync::Arc;
 /// - `state`：提供当前配置与历史
 /// - `candidate_body`：是有界候选原文
 /// - `baseline_fingerprint`：是 If-Match 验证的基线。
+/// - `candidate`：与原文字节一致并已复验插件变更权限的候选快照。
 ///
 /// 返回：确认生效、仍待观察或本候选拒绝；只有仍占有候选文件和旧快照时才补偿。
 pub(in crate::admin) async fn publish_validated_config(
     state: &Arc<AdminState>,
     candidate_body: Bytes,
     baseline_fingerprint: u64,
+    candidate: crate::config::GatewaySnapshot,
 ) -> Response<BoxBody> {
-    let candidate = match candidate::build_main(state, candidate_body.clone()).await {
-        Ok(candidate) => candidate,
-        Err(error) => return error.response(),
-    };
     // 候选构建之后基线可能已改变；统一文件写事务在替换前重新比较完整指纹。
     let current = state.snap.load_full();
+    if current.config_fingerprint != Some(baseline_fingerprint)
+        || current.version.checked_add(1) != Some(candidate.version)
+    {
+        return plain(
+            StatusCode::PRECONDITION_FAILED,
+            "configuration generation changed\n",
+        );
+    }
     let observed_before = current.version;
     let next_version = candidate.version;
     let event_before = state

@@ -1,6 +1,7 @@
 import { authenticate, request, secureOrigin } from "./http.js";
 import { element } from "./dom.js";
 import { mount as approvals } from "../views/approvals.js";
+import { mount as plugins } from "../views/plugins.js";
 import { mount as monitor } from "../views/monitor.js";
 import { mount as nodes } from "../views/nodes.js";
 import { mount as catalog } from "../views/catalog.js";
@@ -56,9 +57,10 @@ function materialsAvailable() {
  * 参数说明：
  * - `name`：导航中的固定页面标识。
  * - `service`：从当前集群目录选中的逻辑服务，其他页面忽略。
+ * - `focus`：路由或本机实例跳转时传递的显示范围，不携带授权。
  * 返回：页面只在授权后读取业务数据。
  */
-function navigate(name, service = "") {
+function navigate(name, service = "", focus = {}) {
   dispose?.();
   dispose = null;
   root.replaceChildren();
@@ -102,11 +104,17 @@ function navigate(name, service = "") {
       session,
       name === "sentinel-proposals" ? "sentinel" : "gateway",
     );
+  } else if (name === "plugins" && allowed("plugins")) {
+    document.getElementById("title").textContent = "插件中心";
+    document.getElementById("subtitle").textContent =
+      "本机签名制品、安装实例、路由执行顺序与独立复核";
+    dispose = plugins(root, session, () => navigate("approvals"), focus);
   } else if (
     name === "approvals" &&
-    ["config", "sentinel", "consumers", "certs"].some((resource) =>
-      allowed(resource, "write"),
-    )
+    (allowed("plugin-reviews") ||
+      ["config", "sentinel", "consumers", "certs", "plugins"].some((resource) =>
+        allowed(resource, "write"),
+      ))
   ) {
     document.getElementById("title").textContent = "配置审批队列";
     document.getElementById("subtitle").textContent =
@@ -216,7 +224,11 @@ function navigate(name, service = "") {
     document.getElementById("title").textContent = "集群节点";
     document.getElementById("subtitle").textContent =
       "当前成员、部署角色、配置与就绪状态";
-    dispose = nodes(root);
+    dispose = nodes(
+      root,
+      session.plugin_boot_id,
+      (boot) => navigate("plugins", "", { boot, installations: true }),
+    );
   } else if (
     name === "catalog" &&
     allowed("cluster") &&
@@ -225,8 +237,11 @@ function navigate(name, service = "") {
     document.getElementById("title").textContent = "路由与入口";
     document.getElementById("subtitle").textContent =
       "集群对象分布 · 每个节点的实际配置目录";
-    dispose = catalog(root, session.permissions, (id) =>
-      navigate("services", id),
+    dispose = catalog(
+      root,
+      session.permissions,
+      (id) => navigate("services", id),
+      (target) => navigate("plugins", "", target),
     );
   } else if (name === "monitor" && allowed("cluster")) {
     document.getElementById("title").textContent = "实时监控";
@@ -350,6 +365,9 @@ async function login(event) {
     document.getElementById("proxy-configuration-nav").disabled =
       !allowed("config");
     for (const button of document.querySelectorAll("[data-view]")) {
+      if (button.dataset.view === "plugins") {
+        button.disabled = !allowed("plugins");
+      }
       if (Object.hasOwn(configurationPages, button.dataset.view)) {
         button.disabled = !allowed(
           configurationPages[button.dataset.view].resource,
@@ -369,9 +387,11 @@ async function login(event) {
           );
       }
       if (button.dataset.view === "approvals") {
-        button.disabled = !["config", "sentinel", "consumers", "certs"].some(
-          (resource) => allowed(resource, "write"),
-        );
+        button.disabled =
+          !allowed("plugin-reviews") &&
+          !["config", "sentinel", "consumers", "certs", "plugins"].some(
+            (resource) => allowed(resource, "write"),
+          );
       }
     }
     document.getElementById("runtime-actions-nav").disabled = !(

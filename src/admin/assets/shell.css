@@ -752,3 +752,99 @@ td:not(:first-child) {
 .node-console-center {
   overflow-wrap: anywhere;
 }
+
+.plugin-list summary {
+  cursor: pointer;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+.plugin-list .panel {
+  margin-bottom: 10px;
+}
+.plugin-list .panel[open] {
+  border-left: 3px solid var(--accent);
+}
+.plugin-detail,
+.plugin-preview,
+.plugin-editor {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.plugin-detail {
+  padding-top: 14px;
+}
+.plugin-detail code,
+.plugin-detail pre,
+.plugin-preview {
+  color: var(--muted);
+  font-size: 13px;
+}
+.plugin-detail code {
+  display: block;
+  margin-bottom: 14px;
+}
+.plugin-detail pre {
+  max-height: 360px;
+  overflow: auto;
+  background: var(--bg);
+  border-radius: 6px;
+  padding: 12px;
+}
+.plugin-detail .monitor-toolbar,
+.plugin-editor .monitor-toolbar {
+  margin: 10px 0;
+}
+.plugin-detail button,
+.plugin-form button,
+.plugin-editor li button {
+  margin: 4px 8px 4px 0;
+}
+.plugin-list .plugin-steps {
+  padding-inline-start: 24px;
+}
+.plugin-list .plugin-steps li {
+  padding-block: 8px;
+  border-top: 1px solid var(--line);
+}
+.plugin-list .plugin-steps li::marker {
+  color: var(--accent);
+}
+.plugin-list .plugin-steps p {
+  margin: 4px 0;
+}
+.plugin-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
+  gap: 12px;
+  align-items: end;
+}
+.plugin-form h3,
+.plugin-form .plugin-parameter {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+.plugin-form label,
+.plugin-detail .monitor-toolbar label {
+  margin: 0;
+  min-width: 0;
+}
+.plugin-form select {
+  width: 100%;
+}
+.plugin-form input[type="checkbox"] {
+  justify-self: start;
+  width: 18px;
+  height: 18px;
+}
+.plugin-parameter {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr));
+  gap: 10px;
+  background: var(--panel-raised);
+  border-radius: 6px;
+  padding: 12px;
+}
+.monitor-toolbar button[aria-pressed="true"] {
+  color: var(--accent);
+  border-color: var(--accent);
+}

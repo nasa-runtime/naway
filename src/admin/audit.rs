@@ -595,6 +595,11 @@ pub(super) const fn resource_name(resource: AdminResource) -> &'static str {
         AdminResource::Audit => "audit",
         AdminResource::Diagnostics => "diagnostics",
         AdminResource::CertificateProposals => "certificate-proposals",
+        AdminResource::Plugins => "plugins",
+        AdminResource::PluginArtifacts => "plugin-artifacts",
+        AdminResource::PluginGrants => "plugin-grants",
+        AdminResource::PluginReviews => "plugin-reviews",
+        AdminResource::PluginRecovery => "plugin-recovery",
     }
 }
 

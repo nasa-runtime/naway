@@ -23,6 +23,7 @@ pub(super) fn asset(path: &str, state: &AdminState) -> Option<Response<BoxBody>>
         "/monitor"
         | "/cluster"
         | "/catalog"
+        | "/plugins"
         | "/configuration"
         | "/bootstrap-configuration"
         | "/observability-configuration"
@@ -81,6 +82,10 @@ pub(super) fn asset(path: &str, state: &AdminState) -> Option<Response<BoxBody>>
         "/ui/views/approvals.js" => (
             "application/javascript; charset=utf-8",
             include_bytes!("assets/views/approvals.js"),
+        ),
+        "/ui/views/plugins.js" => (
+            "application/javascript; charset=utf-8",
+            include_bytes!("assets/views/plugins.js"),
         ),
         "/ui/views/configuration.js" => (
             "application/javascript; charset=utf-8",

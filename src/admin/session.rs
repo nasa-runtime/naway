@@ -29,6 +29,11 @@ pub(super) fn read(state: &AdminState, identity: &AdminIdentity) -> Response<Box
         ("audit", AdminResource::Audit),
         ("diagnostics", AdminResource::Diagnostics),
         ("certificate-proposals", AdminResource::CertificateProposals),
+        ("plugins", AdminResource::Plugins),
+        ("plugin-artifacts", AdminResource::PluginArtifacts),
+        ("plugin-grants", AdminResource::PluginGrants),
+        ("plugin-reviews", AdminResource::PluginReviews),
+        ("plugin-recovery", AdminResource::PluginRecovery),
     ];
     let actions = [
         ("read", AdminAction::Read),
@@ -123,6 +128,7 @@ pub(super) fn read(state: &AdminState, identity: &AdminIdentity) -> Response<Box
         serde_json::json!({
             "schema_version": 1,
             "principal": identity.principal_id.as_ref(),
+            "plugin_boot_id": identity.allows(AdminResource::Plugins, AdminAction::Read).then(|| state.monitor.boot_id()),
             "mode": super::admin_mode_name(state.mode),
             "permissions": permissions,
             "ownership_enabled": snapshot.ownership.enabled(),

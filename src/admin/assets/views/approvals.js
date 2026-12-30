@@ -67,6 +67,16 @@ export function mount(root, session) {
       if (row.reason) {
         item.append(element("p", String(row.reason).slice(0, 512)));
       }
+      if (row.resource === "plugins" && Array.isArray(row.plugin_changes)) {
+        const changes = element("ul");
+        for (const entry of row.plugin_changes) {
+          const name = [entry.workspace, entry.proxy, entry.id]
+            .filter(Boolean)
+            .join("/");
+          changes.append(element("li", `${entry.change} · ${entry.kind} · ${name}`));
+        }
+        item.append(element("code", row.candidate_etag), changes);
+      }
       if (unknown.has(row.id)) {
         item.append(
           element(
@@ -87,7 +97,9 @@ export function mount(root, session) {
           button.disabled =
             locked ||
             unknown.has(row.id) ||
-            !session.permissions?.[row.resource]?.includes("write") ||
+            !session.permissions?.[
+              row.resource === "plugins" ? "plugin-reviews" : row.resource
+            ]?.includes("write") ||
             (action === "approve" && row.initiator === session.principal);
           button.addEventListener("click", () => review(row, action));
           buttons.append(button);
@@ -199,7 +211,9 @@ export function mount(root, session) {
       row.status !== "pending" ||
       unknown.has(row.id) ||
       !["approve", "reject"].includes(action) ||
-      !session.permissions?.[row.resource]?.includes("write") ||
+      !session.permissions?.[
+        row.resource === "plugins" ? "plugin-reviews" : row.resource
+      ]?.includes("write") ||
       (action === "approve" && row.initiator === session.principal) ||
       !/^[A-Za-z0-9_-]{1,128}$/.test(row.id) ||
       !/^"sha256-[0-9a-f]{64}"$/.test(row.candidate_etag)

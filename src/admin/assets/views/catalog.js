@@ -76,9 +76,10 @@ function capabilities(entry) {
  * - `root`：当前页面容器。
  * - `permissions`：后端返回的当前主体领域权限。
  * - `openService`：进入同一授权会话中的集群服务实时状态。
+ * - `openPlugins`：按同一工作区和代理定位本机执行链。
  * 返回：取消读取并清空目录的退出函数，不保留历史或浏览器凭据。
  */
-export function mount(root, permissions, openService) {
+export function mount(root, permissions, openService, openPlugins) {
   let current = null;
   let etag = null;
   let offset = 0;
@@ -285,6 +286,18 @@ export function mount(root, permissions, openService) {
           ),
         );
         if (entry.kind === "route") {
+          if (openPlugins && permissions?.plugins?.includes("read")) {
+            const inspect = element("button", "查看本机插件执行链");
+            inspect.type = "button";
+            inspect.addEventListener("click", () =>
+              openPlugins({
+                workspace: entry.workspace,
+                proxy: object.parent,
+                route: object.id,
+              }),
+            );
+            section.append(inspect);
+          }
           section.append(
             element(
               "p",

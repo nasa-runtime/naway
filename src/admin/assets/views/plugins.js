@@ -1,0 +1,1269 @@
+import { element, card, number } from "../core/dom.js";
+import { request } from "../core/http.js";
+
+const phases = {
+  request_headers: "请求头",
+  response_headers: "响应头",
+  authenticate: "身份认证",
+  authorize: "访问授权",
+  admit: "准入",
+  sign_attempt: "发送签名",
+};
+const reasons = {
+  skip_method: "请求方法不匹配，跳过",
+  skip_status: "响应状态不匹配，跳过",
+  needs_response_status: "等待实际响应状态",
+  needs_execution: "条件满足，结果取决于实际调用",
+  deny_revoked: "授权已撤销，拒绝",
+  deny_required_method: "必需步骤无法覆盖该方法，拒绝",
+  unreachable: "前序步骤拒绝，无法到达",
+};
+
+/**
+ * 业务作用：构造只能由明确点击触发的操作按钮，避免表单回车直接登记提案。
+ * 参数说明:
+ * - `label`：按钮动作名称。
+ * - `invoke`：视图当前允许的动作。
+ * 返回：不会触发表单默认提交的按钮。
+ */
+function button(label, invoke) {
+  const node = element("button", label);
+  node.type = "button";
+  node.addEventListener("click", invoke);
+  return node;
+}
+
+/**
+ * 业务作用：为插件字段绑定可读名称，字段和标签都不能解释为 HTML。
+ * 参数说明:
+ * - `parent`：字段所属的表单区域。
+ * - `name`：业务字段名或固定页内标签。
+ * - `node`：由宿主创建的控件。
+ * 返回：挂载后的控件，供明确的操作收集值。
+ */
+function field(parent, name, node) {
+  const label = element("label", name);
+  node.setAttribute("aria-label", name);
+  label.append(node);
+  parent.append(label);
+  return node;
+}
+
+/**
+ * 业务作用：使用后端给出的有限选项，不允许页面自行拼接不受支持的枚举或目标。
+ * 参数说明:
+ * - `rows`：由值和可见名称构成的数组。
+ * 返回：具有确定初始选项的下拉框。
+ */
+function choose(rows) {
+  const select = element("select");
+  for (const [value, title] of rows) {
+    const item = element("option", title);
+    item.value = value;
+    select.append(item);
+  }
+  return select;
+}
+
+/**
+ * 业务作用：将已验证的封闭参数约束递归映射为平台自己的控件，不加载发布方脚本。
+ * 参数说明:
+ * - `parent`：当前参数所属表单。
+ * - `schema`：已签名且由宿主验证的参数类型。
+ * - `paths`：绑定覆盖允许的字段路径，安装级填写时不限制。
+ * - `path`：当前对象的 JSON Pointer 前缀。
+ * 返回：仅收集明确选中覆盖的字段，原配置敏感值不进入浏览器。
+ */
+function parameters(parent, schema, paths = null, path = "") {
+  const readers = [];
+  for (const [name, definition] of Object.entries(schema?.properties ?? {})) {
+    const pointer =
+      path + "/" + name.replaceAll("~", "~0").replaceAll("/", "~1");
+    if (
+      paths &&
+      !paths.some(
+        (item) =>
+          item === pointer ||
+          item.startsWith(pointer + "/") ||
+          pointer.startsWith(item + "/"),
+      )
+    ) {
+      continue;
+    }
+    if (definition.type === "object") {
+      const collect = parameters(parent, definition, paths, pointer);
+      readers.push([
+        name,
+        () => {
+          const nested = collect();
+          return Object.keys(nested).length ? nested : undefined;
+        },
+      ]);
+      continue;
+    }
+    const wrapper = element("div", "", "plugin-parameter");
+    const mark = element("input");
+    mark.type = "checkbox";
+    field(wrapper, "设置 " + pointer, mark);
+    const choices =
+      definition.enum ??
+      (definition.type === "boolean"
+        ? [true, false]
+        : definition.type === "null"
+          ? [null]
+          : null);
+    const control = choices
+      ? choose(
+          choices.map((value, index) => [String(index), JSON.stringify(value)]),
+        )
+      : element(definition.type === "array" ? "textarea" : "input");
+    if (definition.type === "integer" || definition.type === "number") {
+      control.type = "number";
+      control.step = definition.type === "integer" ? "1" : "any";
+      if (definition.minimum !== undefined) {
+        control.min = String(definition.minimum);
+      }
+      if (definition.maximum !== undefined) {
+        control.max = String(definition.maximum);
+      }
+    }
+    if (definition.type === "string" && definition.maxLength !== undefined) {
+      control.maxLength = definition.maxLength;
+    }
+    control.disabled = true;
+    mark.addEventListener("change", () => {
+      control.disabled = !mark.checked;
+    });
+    field(
+      wrapper,
+      definition.type === "array"
+        ? pointer + " · JSON 数组"
+        : pointer + " · " + definition.type,
+      control,
+    );
+    parent.append(wrapper);
+    readers.push([
+      name,
+      () => {
+        if (!mark.checked) {
+          return undefined;
+        }
+        if (choices) {
+          return choices[Number(control.value)];
+        }
+        if (definition.type === "string") {
+          return control.value;
+        }
+        const value = JSON.parse(control.value);
+        if (definition.type === "integer" && !Number.isSafeInteger(value)) {
+          throw new Error("请输入可精确表示的整数。");
+        }
+        return value;
+      },
+    ]);
+  }
+  return () => {
+    const config = Object.create(null);
+    for (const [name, reader] of readers) {
+      const value = reader();
+      if (value !== undefined) {
+        config[name] = value;
+      }
+    }
+    return config;
+  };
+}
+
+/**
+ * 业务作用：建立明确作用域的本机插件视图，配置只通过预检和独立审批进入发布。
+ * 参数说明:
+ * - `root`：当前控制台视图容器。
+ * - `session`：认证主体和后端实际权限。
+ * - `openReviews`：进入独立复核队列的导航动作。
+ * - `focus`：可选的本机节点或路由定位信息。
+ * 返回：离开页面时取消读取、清除参数和过期草稿的清理函数。
+ */
+export function mount(root, session, openReviews, focus = {}) {
+  const header = element("section", "", "panel");
+  const toolbar = element("div", "", "monitor-toolbar");
+  const refresh = button("刷新本机状态", load);
+  const scope = element("select");
+  scope.setAttribute("aria-label", "工作区");
+  const query = element("input");
+  query.type = "search";
+  query.placeholder = "查找插件、绑定或路由";
+  query.maxLength = 128;
+  query.value = focus.route ?? "";
+  query.setAttribute("aria-label", "查找插件、绑定或路由");
+  const status = element("p", "正在读取本机执行计划。", "subtle");
+  status.setAttribute("role", "status");
+  const info = element("div", "", "metric-grid");
+  const tabs = element("div", "", "monitor-toolbar");
+  const list = element("div", "", "plugin-list");
+  const work = element("section", "", "panel plugin-editor");
+  const preview = element("div", "", "plugin-preview");
+  const controls = element("div", "", "monitor-toolbar");
+  const form = element("div", "", "plugin-form");
+  const queue = element("ol");
+  const preflight = button("完整预检", () => inspect(false));
+  const propose = button("提交独立复核", () => inspect(true));
+  const clear = button("清空草稿", clearDraft);
+  const receipt = element("div");
+  const heading = element("h2", "变更草稿");
+  const note = element(
+    "p",
+    "仅改动选中的对象。预检不会写入配置文件。审批后主文档按两空格重新编码，原注释不保留。",
+    "subtle",
+  );
+  controls.append(preflight, propose, clear);
+  work.append(heading, note, form, queue, controls, preview);
+  work.hidden = true;
+  toolbar.append(refresh, scope, query);
+  if (
+    session.permissions?.["plugin-reviews"]?.includes("read") ||
+    session.permissions?.plugins?.includes("write")
+  ) {
+    toolbar.append(button("查看审批队列", openReviews));
+  }
+  header.append(toolbar, status, receipt);
+  root.append(header, info, work, tabs, list);
+  let active = null;
+  let alive = true;
+  let epoch = 0;
+  let report = null;
+  let context = null;
+  let stack = [];
+  let approvedPreview = null;
+  let unresolved = false;
+  let tab = focus.installations ? "installations" : "routes";
+
+  /**
+   * 业务作用：按页面代和预检结果控制操作资格，迟到响应不能重新开放旧提案。
+   * 参数说明: 无。
+   * 返回：在途请求、失效上下文或未确认提交期间关闭对应动作。
+   */
+  function lock() {
+    const pending = Boolean(active) || !alive || document.hidden;
+    refresh.disabled = pending;
+    scope.disabled = pending || !report;
+    query.disabled = pending || !report;
+    tabs.inert = pending;
+    list.inert = pending;
+    form.inert = pending;
+    queue.inert = pending;
+    preflight.disabled = pending || unresolved || !stack.length;
+    propose.disabled = pending || unresolved || !approvedPreview?.can_submit;
+    clear.disabled = pending || unresolved;
+  }
+
+  /**
+   * 业务作用：撤销草稿的提交权并清空所有表单值，不保留原文或会话外数据。
+   * 参数说明: 无。
+   * 返回：当前预检和作用域作废，已经登记的提案保持不变。
+   */
+  function clearDraft() {
+    stack = [];
+    approvedPreview = null;
+    context = null;
+    queue.replaceChildren();
+    preview.replaceChildren();
+    form.replaceChildren();
+    work.hidden = true;
+    lock();
+  }
+
+  /**
+   * 业务作用：退出或隐藏页面时终止旧请求并撤下所有私有数据。
+   * 参数说明: 无。
+   * 返回：已发送的操作仅由服务端收据确认，页面不自动重发。
+   */
+  function retire() {
+    epoch += 1;
+    active?.abort();
+    active = null;
+    report = null;
+    query.value = "";
+    scope.replaceChildren();
+    info.replaceChildren();
+    list.replaceChildren();
+    tabs.replaceChildren();
+    receipt.replaceChildren();
+    clearDraft();
+    status.textContent = "当前视图已清空。请重新读取本机状态。";
+  }
+
+  /**
+   * 业务作用：串行化本页所有管理调用，换代或权限丢失立即清除上一份投影。
+   * 参数说明:
+   * - `action`：使用取消信号及受代次保护的请求函数执行的操作。
+   * 返回：只允许当前可见页面渲染同代结果，失败时保留必要的人工核对提示。
+   */
+  async function run(action) {
+    if (!alive || document.hidden || active) {
+      return;
+    }
+    const generation = epoch;
+    const controller = new AbortController();
+    active = controller;
+    lock();
+    try {
+      await action(async (path, options = {}) => {
+        const { data } = await request(path, {
+          ...options,
+          signal: controller.signal,
+        });
+        if (!alive || generation !== epoch || document.hidden) {
+          throw new DOMException("已离开页面", "AbortError");
+        }
+        return data;
+      });
+    } catch (error) {
+      if (alive && generation === epoch) {
+        if ([401, 403, 412].includes(error.status)) {
+          retire();
+        }
+        status.textContent = unresolved
+          ? "提交结果尚未确认，请先在审批队列核对原记录。"
+          : error.message;
+      }
+    } finally {
+      if (generation === epoch && alive) {
+        active = null;
+        lock();
+      }
+    }
+  }
+
+  /**
+   * 业务作用：以当前本机权限加载目录和实时计数，跨节点跳转时核对进程启动身份。
+   * 参数说明: 无。
+   * 返回：重建作用域和只读视图，既有草稿失去提交资格。
+   */
+  function load() {
+    const previous = scope.value || focus.workspace;
+    clearDraft();
+    return run(async (fetchData) => {
+      const data = await fetchData("/api/plugins");
+      if (
+        data.scope !== "local" ||
+        (focus.boot && data.boot_id !== focus.boot)
+      ) {
+        retire();
+        status.textContent = "该节点与本机启动身份不同，未展示其他节点的实例。";
+        return;
+      }
+      report = data;
+      const workspaces = new Set(["platform"]);
+      for (const field of ["installations", "bindings", "grants", "routes"]) {
+        for (const item of report[field] ?? []) {
+          workspaces.add(item.workspace);
+        }
+      }
+      scope.replaceChildren();
+      for (const name of [...workspaces].sort()) {
+        const item = element("option", name);
+        item.value = name;
+        scope.append(item);
+      }
+      if (workspaces.has(previous)) {
+        scope.value = previous;
+      }
+      if (!data.unified) {
+        status.textContent =
+          "当前配置尚未使用 schema_version 5，统一插件不可编辑。";
+      } else {
+        status.textContent = `本机配置代 ${data.generation} · Lua 进程${data.capabilities.lua ? "可用" : "未编译"} · ${data.capabilities.reviewed_writes ? "单机双人复核" : "当前仅查看"}`;
+      }
+      if (unresolved) {
+        status.textContent += " · 上次提案回执待核实，请查看审批队列。";
+      }
+      render();
+    });
+  }
+
+  /**
+   * 业务作用：显示待修改对象的顺序，改变任何意图立即撤销原预检。
+   * 参数说明: 无。
+   * 返回：本地待办清单只显示动作和业务标识。
+   */
+  function draftList() {
+    work.hidden = false;
+    approvedPreview = null;
+    context = null;
+    preview.replaceChildren();
+    queue.replaceChildren();
+    stack.forEach(({ label }, index) => {
+      const row = element("li", label + " ");
+      row.append(
+        button("移除", () => {
+          stack.splice(index, 1);
+          draftList();
+        }),
+      );
+      queue.append(row);
+    });
+    lock();
+  }
+
+  /**
+   * 业务作用：把明确选定的用户意图加入本地草稿，分开编辑、预检和提交。
+   * 参数说明:
+   * - `label`：动作和目标对象的显示名称。
+   * - `make`：只读取平台表单选中的字段。
+   * 返回：加入成功后清空编辑框，格式错误时保留待改输入。
+   */
+  function enqueue(label, make) {
+    if (active || unresolved || !report?.capabilities.reviewed_writes) {
+      return;
+    }
+    try {
+      if (stack.length >= 64) {
+        throw new Error("一次最多提交 64 项操作。");
+      }
+      stack.push({ label, action: make() });
+      form.replaceChildren();
+      draftList();
+      work.scrollIntoView?.({ block: "nearest" });
+    } catch (error) {
+      status.textContent = error.message;
+    }
+  }
+
+  /**
+   * 业务作用：由服务器重放同一组意图和原文基线，确认后只创建待复核记录。
+   * 参数说明:
+   * - `commit`：仅显式提交按钮可传入真。
+   * 返回：预检显示实际变化，受理显示唯一提案 ID，未知结果不自动重发。
+   */
+  function inspect(commit) {
+    if (
+      !stack.length ||
+      unresolved ||
+      !report ||
+      (commit && !approvedPreview?.can_submit)
+    ) {
+      return;
+    }
+    return run(async (fetchData) => {
+      if (!commit) {
+        approvedPreview = null;
+        preview.replaceChildren();
+        context = await fetchData("/api/plugins/drafts/context");
+      }
+      if (
+        context.generation !== report.generation ||
+        context.etag !== report.etag ||
+        Date.now() >= context.expires_at_ms
+      ) {
+        clearDraft();
+        throw new Error("当前配置代或预检上下文已过期，请刷新后重新选择。");
+      }
+      const body = {
+        context_id: context.context_id,
+        workspace: scope.value,
+        actions: stack.map((item) => item.action),
+      };
+      const headers = {
+        "Content-Type": "application/json",
+        "If-Match": context.etag,
+      };
+      if (commit) {
+        headers["Idempotency-Key"] = crypto.randomUUID();
+        body.preview_digest = approvedPreview.preview_digest;
+        unresolved = true;
+      }
+      const data = await fetchData(
+        commit ? "/api/plugins/drafts" : "/api/plugins/preflight",
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body),
+        },
+      );
+      if (commit) {
+        if (
+          data.status !== "awaiting_approval" ||
+          !data.change_id ||
+          data.applied !== false
+        ) {
+          throw new Error("提案回执不完整。");
+        }
+        unresolved = false;
+        clearDraft();
+        receipt.replaceChildren(
+          element(
+            "p",
+            `提案 ${data.change_id} 等待独立复核，当前配置尚未改变。`,
+          ),
+          element("code", data.candidate_etag),
+        );
+        return;
+      }
+      if (
+        data.scope !== "local" ||
+        data.applied !== false ||
+        !data.preview_digest ||
+        data.generation !== context.generation
+      ) {
+        throw new Error("预检与原配置代不一致。");
+      }
+      approvedPreview = data;
+      const entries = element("ul");
+      for (const item of data.changes) {
+        const path = [item.workspace, item.proxy, item.id]
+          .filter(Boolean)
+          .join("/");
+        const version = [item.previous_plugin, item.next_plugin]
+          .filter(Boolean)
+          .join(" → ");
+        entries.append(
+          element("li", `${item.change} · ${item.kind} · ${path} ${version}`),
+        );
+      }
+      preview.replaceChildren(
+        element("h3", "本机预检通过"),
+        entries,
+        element(
+          "p",
+          data.can_submit
+            ? "请核对差异后提交。需另一名授权人员复核。"
+            : "当前身份不具备全部变更权限。",
+          "subtle",
+        ),
+      );
+      if (data.binding_ids?.length) {
+        preview.append(
+          element("p", "新绑定 ID · " + data.binding_ids.join("、")),
+        );
+      }
+    });
+  }
+
+  /**
+   * 业务作用：按工作区关联目录对象，避免同名实例、绑定或授权互相覆盖。
+   * 参数说明:
+   * - `section`：后端返回的声明分类。
+   * 返回：当前归属下的可见记录，未授权目录保持空列表。
+   */
+  function rows(section) {
+    return (report[section] ?? []).filter(
+      (item) => section === "artifacts" || item.workspace === scope.value,
+    );
+  }
+
+  /**
+   * 业务作用：在当前视图上打开单个对象的编辑区，未加入草稿的输入不参与预检。
+   * 参数说明:
+   * - `title`：当前编辑意图和对象。
+   * - `build`：创建受限字段并提供意图收集函数。
+   * 返回：可加入本地草稿的表单。
+   */
+  function edit(title, build) {
+    form.replaceChildren(element("h3", title));
+    const make = build(form);
+    form.append(button("加入草稿", () => enqueue(title, make)));
+    work.hidden = false;
+    work.scrollIntoView?.({ block: "nearest" });
+  }
+
+  /**
+   * 业务作用：对已登记包选择安装参数和同一版本的授权，不接受文件路径。
+   * 参数说明:
+   * - `version`：已验签的完整制品锁和字段约束。
+   * 返回：只加入安装声明，不产生路由引用或流量。
+   */
+  function install(version) {
+    edit("安装 " + version.plugin, (container) => {
+      const id = field(container, "实例 ID", element("input"));
+      id.maxLength = 128;
+      const checks = [];
+      for (const grant of rows("grants").filter(
+        (item) => item.artifact === version.artifact && !item.revoked,
+      )) {
+        const checkbox = element("input");
+        checkbox.type = "checkbox";
+        field(
+          container,
+          `${grant.id} · ${grant.phase} / ${grant.entry}`,
+          checkbox,
+        );
+        checks.push([grant.id, checkbox]);
+      }
+      const collect = parameters(container, version.schema);
+      return () => ({
+        operation: "install",
+        id: id.value.trim(),
+        artifact: version.artifact,
+        grants: checks.filter(([, box]) => box.checked).map(([name]) => name),
+        config: collect(),
+      });
+    });
+  }
+
+  /**
+   * 业务作用：限定同名插件与发布方的版本切换，每个旧授权都需显式指定目标版本的许可。
+   * 参数说明:
+   * - `item`：当前版本的安装实例。
+   * - `version`：选中的不可变目标版本。
+   * - `operation`：用户选择的升级或回滚。
+   * 返回：收集完整授权映射，不修改其他实例。
+   */
+  function changeVersion(item, version, operation) {
+    edit(
+      `${operation === "rollback" ? "回滚" : "换版"} ${item.id} → ${version.plugin}`,
+      (container) => {
+        const map = [];
+        for (const id of item.grants) {
+          const old = rows("grants").find((row) => row.id === id);
+          const options = rows("grants")
+            .filter(
+              (grant) =>
+                !grant.revoked &&
+                grant.artifact === version.artifact &&
+                grant.phase === old?.phase &&
+                grant.entry === old?.entry,
+            )
+            .map((grant) => [grant.id, grant.id]);
+          const select = field(
+            container,
+            id + " 的目标授权",
+            choose([["", "请选择授权"], ...options]),
+          );
+          map.push([id, select]);
+        }
+        return () => ({
+          operation,
+          installation: item.id,
+          artifact: version.artifact,
+          grants: Object.fromEntries(
+            map.map(([id, choice]) => [id, choice.value]),
+          ),
+        });
+      },
+    );
+  }
+
+  /**
+   * 业务作用：从批准的入口和目标生成绑定，依赖只允许选择已声明的同合同输出。
+   * 参数说明:
+   * - `item`：当前安装实例。
+   * - `grant`：该实例明确选用的授权。
+   * - `artifact`：签名制品的入口和参数约束。
+   * 返回：可新建独立定义或同时挂到一条批准路由，默认不启用。
+   */
+  function define(item, grant, artifact) {
+    edit(`新增绑定 ${item.id} / ${grant.entry}`, (container) => {
+      const id = field(container, "绑定 ID，可留空自动分配", element("input"));
+      const target = field(
+        container,
+        "挂载目标",
+        choose([
+          ["", "仅创建定义"],
+          ...grant.scope.routes.map((name) => [
+            name,
+            grant.scope.proxy + " / " + name,
+          ]),
+        ]),
+      );
+      const enabled = field(container, "挂载后启用", element("input"));
+      enabled.type = "checkbox";
+      const order = field(container, "同阶段顺序", element("input"));
+      order.type = "number";
+      order.value = "100";
+      const timeout = field(container, "调用期限（毫秒）", element("input"));
+      timeout.type = "number";
+      timeout.min = "1";
+      timeout.max = String(grant.limits.timeout_ms);
+      timeout.value = timeout.max;
+      const failure = field(
+        container,
+        "执行故障处置",
+        choose([
+          ["closed", "拒绝请求"],
+          ["open", "跳过可选步骤"],
+        ]),
+      );
+      const hook = artifact.hooks.find(
+        (entry) => entry.phase === grant.phase && entry.entry === grant.entry,
+      );
+      const inputs = [];
+      for (const [name, contract] of Object.entries(hook?.inputs ?? {})) {
+        const sources = [];
+        for (const binding of rows("bindings")) {
+          const installed = rows("installations").find(
+            (row) => row.id === binding.installation,
+          );
+          const version = rows("artifacts").find(
+            (row) => row.artifact === installed?.artifact,
+          );
+          const producer = version?.hooks.find(
+            (entry) =>
+              entry.phase === binding.phase && entry.entry === binding.entry,
+          );
+          for (const [output, kind] of Object.entries(
+            producer?.outputs ?? {},
+          )) {
+            if (kind === contract && !binding.revoked) {
+              sources.push({
+                installation: binding.installation,
+                binding: binding.id,
+                entry: binding.entry,
+                output,
+              });
+            }
+          }
+        }
+        const choice = field(
+          container,
+          "输入 " + name + " · " + contract,
+          choose(
+            sources.map((row, index) => [
+              String(index),
+              row.binding + " / " + row.output,
+            ]),
+          ),
+        );
+        inputs.push([name, () => sources[Number(choice.value)]]);
+      }
+      const collect = parameters(
+        container,
+        artifact.schema,
+        grant.overridable_paths,
+      );
+      return () => {
+        const binding = {
+          installation: item.id,
+          grant: grant.id,
+          entry: grant.entry,
+          phase: grant.phase,
+          order: Number(order.value),
+          timeout_ms: Number(timeout.value),
+          failure_mode: failure.value,
+          config: collect(),
+          inputs: Object.fromEntries(
+            inputs.map(([name, get]) => [name, get()]),
+          ),
+        };
+        if (id.value.trim()) {
+          binding.id = id.value.trim();
+        }
+        if (!target.value) {
+          return { operation: "define_binding", binding };
+        }
+        return {
+          operation: "bind",
+          binding,
+          target: { proxy: grant.scope.proxy, route: target.value },
+          enabled: enabled.checked,
+        };
+      };
+    });
+  }
+
+  /**
+   * 业务作用：查明一个可复用绑定的实际使用位置，单独改变引用的状态。
+   * 参数说明:
+   * - `container`：绑定详情或路由执行链的显示区。
+   * - `binding`：具有稳定 ID 的定义。
+   * - `route`：同一工作区的实际路由。
+   * - `reference`：当前引用及其启用状态，未引用时为空。
+   * 返回：只为当前主体可提交的路由动作显示草稿入口。
+   */
+  function referenceControls(container, binding, route, reference) {
+    if (
+      !report.capabilities.reviewed_writes ||
+      !session.permissions.routes?.includes("write")
+    ) {
+      return;
+    }
+    const target = { proxy: route.proxy, route: route.route };
+    const options = reference
+      ? [
+          [
+            reference.enabled ? "disable" : "enable",
+            reference.enabled ? "停用" : "启用",
+          ],
+          ["unbind", "解除引用"],
+        ]
+      : [["bind", "挂载并保持关闭"]];
+    for (const [operation, label] of options) {
+      const name =
+        label + " " + binding.id + " · " + target.proxy + "/" + target.route;
+      const action = { operation, target, binding_id: binding.id };
+      if (operation === "bind") {
+        action.enabled = false;
+      }
+      container.append(button(label, () => enqueue(name, () => action)));
+    }
+  }
+
+  /**
+   * 业务作用：把路由实装次序、开关、保护要求和执行计数分开展示。
+   * 参数说明:
+   * - `box`：当前路由详情。
+   * - `item`：同代计划与运行计数。
+   * 返回：可按模拟方法和状态解释条件，不产生插件调用。
+   */
+  function routeInfo(box, item) {
+    box.append(element("code", item.plan_digest));
+    const steps = element("ol", "", "plugin-steps");
+    for (const step of item.steps) {
+      const row = element("li");
+      const definition = rows("bindings").find(
+        (binding) => binding.id === step.binding,
+      );
+      row.append(
+        element(
+          "strong",
+          `${phases[step.phase] ?? step.phase} · ${step.binding} · ${step.plugin}`,
+        ),
+        element(
+          "p",
+          `${step.installation} / ${step.entry} · ${step.methods.join("、")} · ${step.required ? "必需" : "可选"} · ${step.revoked ? "已撤权" : "已启用"}`,
+        ),
+        element(
+          "p",
+          `调用 ${step.calls} · 继续 ${step.continued} · 跳过 ${step.skipped} · 拒绝 ${step.denied} · 故障 ${step.errors} · 日志 ${step.logs} · 日志丢弃 ${step.dropped_logs}`,
+          "subtle",
+        ),
+      );
+      if (definition) {
+        row.append(
+          element(
+            "p",
+            `期限 ${definition.timeout_ms} ms · ${definition.failure_mode} · ${definition.when ? JSON.stringify(definition.when) : "无状态条件"}`,
+            "subtle",
+          ),
+        );
+      }
+      const reference = item.references.find(
+        (ref) => ref.binding === step.binding,
+      );
+      referenceControls(row, { id: step.binding }, item, reference);
+      steps.append(row);
+    }
+    box.append(steps);
+    for (const ref of item.references.filter((ref) => !ref.enabled)) {
+      const row = element("div", "", "monitor-toolbar");
+      row.append(element("span", ref.binding + " · 已关闭", "status-pill"));
+      referenceControls(row, { id: ref.binding }, item, ref);
+      box.append(row);
+    }
+    if (report.capabilities.explain) {
+      const bar = element("div", "", "monitor-toolbar");
+      const method = field(bar, "请求方法", element("input"));
+      method.value = "GET";
+      const code = field(bar, "响应状态，可留空", element("input"));
+      code.type = "number";
+      code.min = "100";
+      code.max = "599";
+      const output = element("ol");
+      const explain = button("解释条件", () =>
+        run(async (fetchData) => {
+          const body = {
+            workspace: item.workspace,
+            proxy: item.proxy,
+            route: item.route,
+            method: method.value,
+          };
+          if (code.value) {
+            body.status = Number(code.value);
+          }
+          const data = await fetchData("/api/plugins/explain", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          });
+          output.replaceChildren();
+          if (
+            data.generation !== report.generation ||
+            data.simulation.plan_digest !== item.plan_digest
+          ) {
+            throw new Error("该路由的实际计划已变更，请刷新。");
+          }
+          for (const step of data.simulation.steps) {
+            output.append(
+              element(
+                "li",
+                step.binding + " · " + (reasons[step.result] ?? "未知"),
+              ),
+            );
+          }
+        }),
+      );
+      bar.append(explain);
+      box.append(bar, output);
+    }
+  }
+
+  /**
+   * 业务作用：把安装、可复用绑定、授权和签名版本分别展示，并从对应事实建立草稿。
+   * 参数说明:
+   * - `parent`：单项详情区域。
+   * - `item`：当前标签页的已获准记录。
+   * 返回：无权限时隐藏操作，不推断未授予的制品或许可详情。
+   */
+  function detail(parent, item) {
+    const canEdit = report.capabilities.reviewed_writes && !unresolved;
+    const actions = element("div", "", "monitor-toolbar");
+    if (tab === "routes") {
+      routeInfo(parent, item);
+      return;
+    }
+    if (tab === "artifacts") {
+      parent.append(
+        element(
+          "p",
+          `${item.runtime.kind} · ${item.runtime.protocol} · 已验签`,
+        ),
+        element("code", item.artifact),
+      );
+      for (const hook of item.hooks) {
+        parent.append(
+          element(
+            "p",
+            `${hook.entry} · ${hook.phase} · ${hook.requires.join("、")}`,
+          ),
+        );
+      }
+      const schema = element("details");
+      schema.append(
+        element("summary", "参数约束与允许覆盖的字段"),
+        element(
+          "pre",
+          JSON.stringify(
+            { schema: item.schema, overridable_paths: item.overridable_paths },
+            null,
+            2,
+          ),
+        ),
+      );
+      parent.append(schema);
+      if (canEdit) {
+        actions.append(button("安装", () => install(item)));
+      }
+    } else if (tab === "grants") {
+      parent.append(
+        element(
+          "p",
+          `${item.phase} / ${item.entry} · ${item.revoked ? "已撤权" : "授权有效"}`,
+        ),
+        element(
+          "p",
+          `${item.scope.proxy} · ${item.scope.routes.join("、")} · ${item.scope.methods.join("、")}`,
+        ),
+        element("p", "许可能力 · " + item.capabilities.join("、")),
+        element(
+          "p",
+          `并发 ${item.limits.max_in_flight} · 期限 ${item.limits.timeout_ms} ms · 输入 / 输出 ${item.limits.max_input_bytes} / ${item.limits.max_output_bytes} 字节`,
+        ),
+        element(
+          "p",
+          item.log_templates.length
+            ? "主动日志模板 · " + item.log_templates.join("、")
+            : "仅宿主自动诊断",
+        ),
+        element(
+          "pre",
+          JSON.stringify(
+            {
+              read_headers: item.read_headers,
+              write_headers: item.write_headers,
+              config_read: item.config_read,
+              inputs: item.inputs,
+              outputs: item.outputs,
+            },
+            null,
+            2,
+          ),
+        ),
+      );
+      if (
+        canEdit &&
+        !item.revoked &&
+        session.permissions["plugin-grants"]?.includes("write")
+      ) {
+        actions.append(
+          button("申请撤权", () =>
+            enqueue("撤权 " + item.id, () => ({
+              operation: "revoke",
+              grant: item.id,
+            })),
+          ),
+        );
+      }
+    } else if (tab === "bindings") {
+      const grant = rows("grants").find((entry) => entry.id === item.grant);
+      const artifact = rows("artifacts").find(
+        (entry) => entry.artifact === grant?.artifact,
+      );
+      parent.append(
+        element(
+          "p",
+          `${item.installation} · ${item.phase} / ${item.entry} · ${item.grant}`,
+        ),
+        element(
+          "p",
+          `顺序 ${item.order} · 期限 ${item.timeout_ms} ms · ${item.failure_mode} · ${item.warn_on_err ? "故障警告开启" : "故障警告关闭"}`,
+        ),
+        element(
+          "p",
+          "参数覆盖字段 · " + (item.config_fields?.join("、") || "无"),
+        ),
+        element(
+          "pre",
+          JSON.stringify({ inputs: item.inputs, when: item.when }, null, 2),
+        ),
+      );
+      if (grant) {
+        for (const name of grant.scope.routes) {
+          const route = { proxy: grant.scope.proxy, route: name };
+          const ref = rows("routes")
+            .find((row) => row.proxy === route.proxy && row.route === name)
+            ?.references.find((ref) => ref.binding === item.id);
+          const line = element("div", "", "monitor-toolbar");
+          line.append(
+            element(
+              "span",
+              `${route.proxy} / ${name} · ${ref ? (ref.enabled ? "已启用" : "已关闭") : "未引用"}`,
+            ),
+          );
+          referenceControls(line, item, route, ref);
+          parent.append(line);
+        }
+      }
+      if (canEdit) {
+        if (grant?.overridable_paths?.length && artifact) {
+          actions.append(
+            button("修改路由参数", () =>
+              edit("修改绑定 " + item.id, (container) => {
+                const collect = parameters(
+                  container,
+                  artifact.schema,
+                  grant.overridable_paths,
+                );
+                return () => ({
+                  operation: "configure_binding",
+                  binding_id: item.id,
+                  config: collect(),
+                });
+              }),
+            ),
+          );
+        }
+        actions.append(
+          button("移除定义", () =>
+            enqueue("移除定义 " + item.id, () => ({
+              operation: "remove_binding",
+              binding_id: item.id,
+            })),
+          ),
+        );
+      }
+    } else if (tab === "installations") {
+      const artifact = rows("artifacts").find(
+        (entry) => entry.artifact === item.artifact,
+      );
+      const bindings = rows("bindings").filter(
+        (binding) => binding.installation === item.id,
+      );
+      const steps = rows("routes").flatMap((route) =>
+        route.steps.filter((step) => step.installation === item.id),
+      );
+      parent.append(
+        element(
+          "p",
+          `${item.namespace} / ${item.plugin} · ${bindings.length} 个绑定定义 · ${steps.length} 个启用步骤 · 调用 ${steps.reduce((sum, step) => sum + step.calls, 0)} 次`,
+        ),
+        element("code", item.artifact),
+        element(
+          "p",
+          "实例参数字段 · " + (item.config_fields?.join("、") || "无"),
+        ),
+        element("p", "授权引用 · " + (item.grants.join("、") || "无")),
+      );
+      if (canEdit && artifact) {
+        if (Object.keys(artifact.schema?.properties ?? {}).length) {
+          actions.append(
+            button("修改参数", () =>
+              edit("修改实例 " + item.id, (container) => {
+                const collect = parameters(container, artifact.schema);
+                return () => ({
+                  operation: "configure",
+                  installation: item.id,
+                  config: collect(),
+                });
+              }),
+            ),
+          );
+        }
+        for (const grant of rows("grants").filter(
+          (entry) => item.grants.includes(entry.id) && !entry.revoked,
+        )) {
+          actions.append(
+            button("新增绑定 · " + grant.id, () =>
+              define(item, grant, artifact),
+            ),
+          );
+        }
+        for (const version of rows("artifacts").filter(
+          (row) =>
+            row.namespace === item.namespace &&
+            row.plugin.split("@")[0] === item.plugin.split("@")[0] &&
+            row.artifact !== item.artifact,
+        )) {
+          actions.append(
+            button("换版至 " + version.plugin, () =>
+              changeVersion(item, version, "upgrade"),
+            ),
+          );
+          if (session.permissions.plugins.includes("rollback")) {
+            actions.append(
+              button("申请回滚至 " + version.plugin, () =>
+                changeVersion(item, version, "rollback"),
+              ),
+            );
+          }
+        }
+      }
+      if (canEdit) {
+        actions.append(
+          button("卸载", () =>
+            enqueue("卸载 " + item.id, () => ({
+              operation: "uninstall",
+              installation: item.id,
+            })),
+          ),
+        );
+      }
+    }
+    parent.append(actions);
+  }
+
+  /**
+   * 业务作用：分开显示已登记、已安装、引用和命中业务的计数，缺少权限的分母显示未知。
+   * 参数说明: 无。
+   * 返回：仅保留当前工作区与搜索条件命中的页面条目。
+   */
+  function render() {
+    if (!report) {
+      return;
+    }
+    const steps = rows("routes").flatMap((route) => route.steps);
+    info.replaceChildren(
+      card("已验签制品", number(report.artifacts?.length, 0), "本机登记版本"),
+      card("已安装实例", number(rows("installations").length, 0), scope.value),
+      card(
+        "已启用步骤",
+        number(steps.length, 0),
+        rows("routes").length + " 条含引用的路由",
+      ),
+      card(
+        "本代业务调用",
+        number(
+          steps.reduce((sum, step) => sum + step.calls, 0),
+          0,
+        ),
+        "故障 " + steps.reduce((sum, step) => sum + step.errors, 0) + " 次",
+      ),
+    );
+    tabs.replaceChildren();
+    for (const [key, title] of [
+      ["routes", "路由执行链"],
+      ["installations", "已安装"],
+      ["bindings", "绑定定义"],
+      ["artifacts", "插件库"],
+      ["grants", "权限与范围"],
+    ]) {
+      const choice = button(title, () => {
+        tab = key;
+        query.value = "";
+        form.replaceChildren();
+        render();
+      });
+      choice.disabled = report[key] === null;
+      choice.setAttribute("aria-pressed", String(tab === key));
+      tabs.append(choice);
+    }
+    list.replaceChildren();
+    const needle = query.value.trim().toLowerCase();
+    const matching = rows(tab).filter((item) => {
+      const names = [
+        item.id,
+        item.route,
+        item.proxy,
+        item.namespace,
+        item.plugin,
+        item.installation,
+        item.artifact,
+        item.grant,
+        ...(item.steps ?? []).flatMap((step) => [
+          step.binding,
+          step.plugin,
+          step.installation,
+        ]),
+      ];
+      return (
+        !needle || names.some((name) => name?.toLowerCase().includes(needle))
+      );
+    });
+    if (!matching.length) {
+      list.append(element("p", "当前范围内没有匹配的记录。", "subtle"));
+    }
+    for (const item of matching) {
+      const box = element("details", "", "panel");
+      const name =
+        tab === "routes"
+          ? item.proxy + " / " + item.route
+          : tab === "artifacts"
+            ? item.namespace + " / " + item.plugin
+            : item.id;
+      const title = element("summary", name);
+      if (tab === "routes") {
+        title.append(
+          element("small", " · " + item.steps.length + " 步", "subtle"),
+        );
+      }
+      box.append(title);
+      const content = element("div", "", "plugin-detail");
+      box.append(content);
+      let displayed = false;
+      const expand = () => {
+        if (box.open && !displayed && box.isConnected) {
+          displayed = true;
+          detail(content, item);
+        }
+      };
+      box.addEventListener("toggle", expand);
+      list.append(box);
+      if (
+        matching.length === 1 ||
+        (tab === "routes" &&
+          item.proxy === focus.proxy &&
+          item.route === focus.route)
+      ) {
+        box.open = true;
+        expand();
+      }
+    }
+  }
+
+  scope.addEventListener("change", () => {
+    clearDraft();
+    query.value = "";
+    render();
+  });
+  query.addEventListener("input", render);
+  const visibility = () => {
+    if (document.hidden) {
+      retire();
+    }
+  };
+  document.addEventListener("visibilitychange", visibility);
+  load();
+  return () => {
+    alive = false;
+    document.removeEventListener("visibilitychange", visibility);
+    retire();
+  };
+}

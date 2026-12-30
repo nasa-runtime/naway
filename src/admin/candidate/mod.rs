@@ -277,6 +277,11 @@ fn validate_named_transition(
     history: &crate::control::history::ConfigHistory,
 ) -> Result<()> {
     history.validate_candidate(built)?;
+    // 具名模块的独立写权不包含插件复核，应对合并后的有效声明做整组比较。
+    anyhow::ensure!(
+        crate::admin::plugins::approval::unchanged(active, built),
+        "named plugin changes require dedicated approval"
+    );
     if let Some(field) = crate::config::centers::restart_field(active, built) {
         anyhow::bail!("{field} change requires restart");
     }

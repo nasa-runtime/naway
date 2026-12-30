@@ -32,6 +32,7 @@ mod monitor;
 mod node_console;
 #[cfg(feature = "admin-operations-pgsql")]
 pub mod operations;
+mod plugins;
 mod portal;
 mod publication;
 use publication::{publish_document_set, publish_scoped_document_set, publish_validated_config};
@@ -691,6 +692,9 @@ async fn dispatch_request(req: AdminRequest, state: Arc<AdminState>) -> Response
             return admin_ui_asset(content_type, Bytes::from_static(body));
         }
     }
+    if req.uri().path() == "/api/plugins" || req.uri().path().starts_with("/api/plugins/") {
+        return Box::pin(plugins::serve(req, state)).await;
+    }
     if req.uri().path() == "/api/workspaces" || req.uri().path().starts_with("/api/workspaces/") {
         return workspaces::handle(req, state).await;
     }
@@ -877,10 +881,6 @@ async fn dispatch_request(req: AdminRequest, state: Arc<AdminState>) -> Response
             monitor::ingress::read(&state, &request, &state.snap.load_full(), None)
         }
         (&Method::GET, "/api/cluster/catalog") => catalog::read(&state, &request).await,
-        (&Method::GET, "/api/plugins") => {
-            let snap = state.snap.load_full();
-            json(StatusCode::OK, snap.plugins.describe(snap.version))
-        }
         (&Method::GET, "/api/cluster/consumers") => {
             consumers::read::platform(&state, &request).await
         }
@@ -1114,11 +1114,14 @@ impl AdminIdentity {
     /// 参数说明：
     /// - `resource`: 端点所属资源域。
     /// - `action`: 端点风险动作。
+    ///
+    /// 返回：动作已定义且当前请求明确获授时为真，兼容管理员仅可使用有定义的动作。
     fn allows(&self, resource: AdminResource, action: AdminAction) -> bool {
-        self.permissions.is_none_or(|permissions| {
-            let bit = 1_u128 << (resource.index() * AdminAction::COUNT + action.index());
-            permissions & bit != 0
-        })
+        resource.supports(action)
+            && self.permissions.is_none_or(|permissions| {
+                let bit = 1_u128 << (resource.index() * AdminAction::COUNT + action.index());
+                permissions & bit != 0
+            })
     }
 }
 
@@ -1135,7 +1138,6 @@ fn admin_permission(method: &Method, path: &str) -> Option<(AdminResource, Admin
             Some((AdminResource::Cluster, AdminAction::Read))
         }
         (&Method::GET, "/admin/config/status") => Some((AdminResource::Config, AdminAction::Read)),
-        (&Method::GET, "/api/plugins") => Some((AdminResource::Config, AdminAction::Read)),
         #[cfg(feature = "xds-client")]
         (&Method::GET, "/admin/xds/status") => Some((AdminResource::Cluster, AdminAction::Read)),
         #[cfg(feature = "xds-server")]
@@ -1706,6 +1708,13 @@ async fn rollback_config(
     };
     // 归档属于过去的配置事实，不能绕过当前永久节点、来源和启动边界直接覆盖文件。
     let targets = match build_cluster_candidate_snapshot(state, &documents).await {
+        Ok(candidate) if !plugins::approval::unchanged(&active, &candidate) => {
+            // 旧归档里的授权可能已经撤销，历史配置回滚不能充当新一轮插件复核。
+            return plain(
+                StatusCode::CONFLICT,
+                "plugin rollback requires a new review\n",
+            );
+        }
         Ok(candidate) => candidate.document_paths,
         Err(error) => return error.response(),
     };
@@ -1829,6 +1838,19 @@ async fn rollback_config_nacos(state: &AdminState, target_version: u64) -> Respo
             )
         }
     };
+    // 归档只能证明曾经发布，不能恢复已失效的插件许可或本机信任根。
+    match build_cluster_candidate_snapshot(state, &target).await {
+        Ok(candidate)
+            if plugins::approval::unchanged(&state.snap.load(), &candidate)
+                && state.snap.load().version == current_version => {}
+        Ok(_) => {
+            return plain(
+                StatusCode::CONFLICT,
+                "cluster rollback needs fresh authority\n",
+            )
+        }
+        Err(error) => return error.response(),
+    }
     // Nacos I/O 卸载到专用线程执行(nacos-sdk future 非 Send),仅回送 Send 的判定结果。
     let outcome =
         run_nacos_rollback_offloaded(nacos, target_version, target, baseline, false).await;
@@ -4196,6 +4218,7 @@ fn request_content_type(parts: &AdminRequestParts, expected: &str) -> bool {
 
 /// 待审批高危变更的不可序列化执行载荷；配置与私钥只保留在有界进程内队列。
 enum ApprovalPayload {
+    Plugins(plugins::approval::Review),
     WorkspaceDocuments {
         binding: crate::control::ownership::Binding,
         target: crate::control::history::ArchivedDocs,
@@ -4217,6 +4240,8 @@ enum ApprovalPayload {
 
 /// 单条 maker-checker 状态；API 只输出元信息，不输出 payload 或其可逆内容。
 struct ApprovalRecord {
+    plugin_key: Option<String>,
+    plugin_changes: Option<Arc<[crate::extensions::platform::Difference]>>,
     workspace: Option<crate::control::ownership::Binding>,
     id: String,
     resource: AdminResource,
@@ -4288,6 +4313,20 @@ impl ApprovalRegistry {
         let now = approval_now_ms();
         let mut inner = self.inner.lock();
         expire_approval_records(&mut inner, now);
+        let (plugin_key, plugin_changes) = if let ApprovalPayload::Plugins(review) = &payload {
+            // 与容量分配共用一把锁，重复取得同一意图时不能排入两份可独立执行的候选。
+            if let Some(existing) = inner.iter().find(|item| {
+                item.plugin_key.as_ref() == Some(&review.key) && item.initiator == initiator
+            }) {
+                if existing.digest != digest || existing.status != "pending" {
+                    return Err("plugin idempotency conflict".to_owned());
+                }
+                return Ok((existing.id.clone(), existing.digest.clone()));
+            }
+            (Some(review.key.clone()), Some(review.difference.clone()))
+        } else {
+            (None, None)
+        };
         let workspace = match &payload {
             ApprovalPayload::WorkspaceDocuments {
                 binding,
@@ -4333,6 +4372,8 @@ impl ApprovalRegistry {
             self.next_id.fetch_add(1, Ordering::Relaxed)
         );
         inner.push_back(ApprovalRecord {
+            plugin_key,
+            plugin_changes,
             workspace,
             id: id.clone(),
             resource,
@@ -4363,7 +4404,15 @@ impl ApprovalRegistry {
         inner
             .iter()
             .filter(|record| {
-                record.workspace.is_none() && identity.allows(record.resource, AdminAction::Write)
+                record.workspace.is_none()
+                    && if record.resource == AdminResource::Plugins {
+                        identity.allows(AdminResource::PluginReviews, AdminAction::Read)
+                            || (record.initiator == identity.principal_id.as_ref()
+                                && identity.allows(AdminResource::Plugins, AdminAction::Read)
+                                && identity.allows(AdminResource::Plugins, AdminAction::Write))
+                    } else {
+                        identity.allows(record.resource, AdminAction::Write)
+                    }
             })
             .map(approval_record_json)
             .collect()
@@ -4559,6 +4608,7 @@ fn approval_now_ms() -> u128 {
 fn approval_record_json(record: &ApprovalRecord) -> serde_json::Value {
     serde_json::json!({
         "id": record.id,
+        "plugin_changes": record.plugin_changes.as_deref(),
         "workspace":record.workspace,
         "resource": admin_resource_name(record.resource),
         "initiator": record.initiator,
@@ -4596,6 +4646,11 @@ fn admin_resource_name(resource: AdminResource) -> &'static str {
         AdminResource::Audit => "audit",
         AdminResource::Diagnostics => "diagnostics",
         AdminResource::CertificateProposals => "certificate-proposals",
+        AdminResource::Plugins => "plugins",
+        AdminResource::PluginArtifacts => "plugin-artifacts",
+        AdminResource::PluginGrants => "plugin-grants",
+        AdminResource::PluginReviews => "plugin-reviews",
+        AdminResource::PluginRecovery => "plugin-recovery",
     }
 }
 
@@ -6794,6 +6849,7 @@ fn approval_payload_digest(payload: &ApprovalPayload) -> String {
         hasher.update(bytes);
     };
     match payload {
+        ApprovalPayload::Plugins(review) => return plugins::approval::seal(review),
         ApprovalPayload::WorkspaceDocuments {
             binding,
             target,
@@ -6928,7 +6984,13 @@ async fn review_pending_change(req: AdminRequest, state: Arc<AdminState>) -> Res
                 crate::control::ownership::config::Action::Review,
             )
     } else {
-        requested_workspace.is_none() && identity.allows(resource, AdminAction::Write)
+        requested_workspace.is_none()
+            && if resource == AdminResource::Plugins {
+                identity.allows(AdminResource::PluginReviews, AdminAction::Read)
+                    && identity.allows(AdminResource::PluginReviews, AdminAction::Write)
+            } else {
+                identity.allows(resource, AdminAction::Write)
+            }
     };
     if !authorized {
         return json(
@@ -7042,6 +7104,10 @@ async fn review_pending_change(req: AdminRequest, state: Arc<AdminState>) -> Res
                     )
                 } else {
                     let response = match change.payload {
+                        ApprovalPayload::Plugins(review) => {
+                            plugins::approval::execute(&state, review, &change.initiator, &identity)
+                                .await
+                        }
                         ApprovalPayload::WorkspaceDocuments {
                             binding,
                             target,
@@ -8285,7 +8351,7 @@ async fn publish_current_config(req: AdminRequest, state: Arc<AdminState>) -> Re
             .await
         }
     } else {
-        publish_validated_config(&state, candidate_body, current_fingerprint).await
+        plugins::approval::submit_main(&state, &parts, &identity, candidate_body, baseline).await
     };
     audit_publish(&state, &identity, &parts, response.status()).await;
     response
@@ -8396,6 +8462,13 @@ async fn publish_scoped_cluster_documents(
         Ok(candidate) => candidate,
         Err(error) => return error.response(),
     };
+    // 普通集群发布没有针对插件授权与逐节点预检的独立复核证据。
+    if !plugins::approval::unchanged(&state.snap.load(), &candidate) {
+        return plain(
+            StatusCode::CONFLICT,
+            "cluster plugin change requires dedicated approval\n",
+        );
+    }
     let candidate_authority = workspace
         .as_ref()
         .and_then(|scope| candidate.ownership.binding(&scope.binding.owner.workspace));
@@ -8811,7 +8884,18 @@ async fn dry_run_submitted_config(req: AdminRequest, state: Arc<AdminState>) -> 
         Err(response) => return *response,
     };
     match candidate::build_main(&state, candidate_body).await {
-        Ok(candidate) => dry_run_snapshot_response(&state, candidate),
+        Ok(candidate) => {
+            let active = state.snap.load_full();
+            if !active.plugins.same_inventory(&candidate.plugins)
+                && !identity.allows(AdminResource::Plugins, AdminAction::DryRun)
+            {
+                return plain(
+                    StatusCode::FORBIDDEN,
+                    "plugin dry-run permission required\n",
+                );
+            }
+            dry_run_snapshot_response(&state, candidate)
+        }
         Err(error) => error.response(),
     }
 }

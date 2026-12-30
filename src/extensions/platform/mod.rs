@@ -2,6 +2,7 @@
 
 mod compile;
 mod execute;
+mod inventory;
 pub mod model;
 #[cfg(feature = "lua-scripts")]
 mod worker;
@@ -10,6 +11,7 @@ use super::condition::ResponseCondition;
 use anyhow::{ensure, Result};
 pub(crate) use compile::compile;
 pub(crate) use execute::Call;
+pub(crate) use inventory::{Difference, Kind};
 use model::{Binding, Grant};
 use naway_plugin::headers::Contract;
 use serde_json::{json, Value};
@@ -23,6 +25,8 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 /// 管理目录只持有脱敏展示材料、计数和运行关系，原包与服务凭据不进入响应。
 #[derive(Default)]
 pub(crate) struct Catalog {
+    inventory: inventory::Inventory,
+    unified: bool,
     artifacts: Vec<Value>,
     installations: Vec<Value>,
     grants: Vec<Value>,
@@ -108,6 +112,74 @@ impl Plan {
 }
 
 impl Catalog {
+    /// 业务作用：向管理面提供当前配置合同，避免将旧配置显示为可编辑的统一安装目录。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：已使用统一配置并完成构建时为真，旧配置保持原有路径。
+    pub(crate) fn unified(&self) -> bool {
+        self.unified
+    }
+
+    /// 业务作用：按真实编译顺序演算过滤条件，既不执行插件也不冒充实际运行结论。
+    ///
+    /// 参数说明:
+    /// - `workspace`：路由已登记的实际归属。
+    /// - `proxy`：已选中的代理。
+    /// - `route`：已选中的路由。
+    /// - `method`：模拟的业务请求方法。
+    /// - `status`：可选的最终响应状态，缺失时条件保持未知。
+    ///
+    /// 返回：按步骤列出可证明的跳过、拒绝和运行时依赖，无对应计划时为空。
+    pub(crate) fn explain(
+        &self,
+        workspace: &str,
+        proxy: &str,
+        route: &str,
+        method: &http::Method,
+        status: Option<http::StatusCode>,
+    ) -> Option<Value> {
+        let record = self.routes.iter().find(|item| {
+            item.workspace == workspace && item.proxy == proxy && item.route == route
+        })?;
+        let mut blocked = false;
+        let steps = record
+            .plan
+            .steps
+            .iter()
+            .map(|step| {
+                let entry = &step.binding;
+                let result = if blocked {
+                    "unreachable"
+                } else if !entry.methods.contains(method.as_str()) {
+                    if record.plan.required.contains(&entry.binding.id) {
+                        blocked = true;
+                        "deny_required_method"
+                    } else {
+                        "skip_method"
+                    }
+                } else if let Some(condition) = &entry.when {
+                    match status {
+                        None => "needs_response_status",
+                        Some(code) if !condition.matches(code) => "skip_status",
+                        Some(_) if entry.revoked => {
+                            blocked = true;
+                            "deny_revoked"
+                        }
+                        Some(_) => "needs_execution",
+                    }
+                } else if entry.revoked {
+                    blocked = true;
+                    "deny_revoked"
+                } else {
+                    "needs_execution"
+                };
+                json!({"binding":entry.binding.id,"phase":entry.binding.phase,"result":result})
+            })
+            .collect::<Vec<_>>();
+        Some(json!({"executed":false,"plan_digest":record.plan.digest,"steps":steps}))
+    }
+
     /// 业务作用：按实际工作区和路由展示同代计划、调用统计与未执行的声明，禁止返回参数原文。
     ///
     /// 参数说明:
@@ -159,6 +231,7 @@ impl Catalog {
         json!({
             "generation":generation,
             "scope":"local",
+            "unified":self.unified,
             "capabilities":{"lua":cfg!(feature="lua-scripts")},
             "artifacts":self.artifacts,
             "installations":self.installations,

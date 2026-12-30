@@ -1564,6 +1564,13 @@ pub(crate) fn remote_bootstrap_change(
     if current.admin_auth != candidate.admin_auth {
         return Some("admin.auth");
     }
+    // 普通远程配置与节点命令没有承载插件审批证据，不能直接改变本机的插件信任关系和活动计划。
+    if current.plugins.unified() != candidate.plugins.unified()
+        || !current.plugins.same_inventory(&candidate.plugins)
+        || (current.plugins.unified() && current.admin_approval != candidate.admin_approval)
+    {
+        return Some("plugins");
+    }
     if current.admin_operations != candidate.admin_operations {
         // 配置中心不能恢复本地关闭的写入口，也不能切换持久操作权威。
         return Some("admin.operations");

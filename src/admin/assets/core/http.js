@@ -109,6 +109,7 @@ export async function request(path, options = {}) {
   const timer = setTimeout(
     cancel,
     writesModule || restoresModules ? 50000 : nodeConsoleResult ||
+      (method === "POST" && target.pathname.startsWith("/api/plugins/")) ||
       materialWrite ||
       (method === "GET" && (impact || execution)) ||
       (clusterRuntime && method === "POST")
@@ -196,6 +197,7 @@ export async function request(path, options = {}) {
                         target.pathname,
                       )) ||
                     target.pathname === "/api/cluster/catalog" ||
+                    target.pathname === "/api/plugins" ||
                     target.pathname === "/api/cluster/consumers" ||
                     target.pathname === "/api/cluster/certificates" ||
                     /^\/api\/workspaces\/[^/]+\/cluster\/certificates$/.test(

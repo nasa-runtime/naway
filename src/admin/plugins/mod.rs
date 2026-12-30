@@ -1,0 +1,210 @@
+//! 插件中心只使用本机已发布事实和同一套配置事务。所有响应均禁止缓存。
+
+pub(super) mod approval;
+mod drafts;
+mod edit;
+
+use super::{
+    authenticate_admin_request, collect_bounded_admin_body, config_etag, json, plain,
+    reject_untrusted_admin_browser_origin, request_content_type, AdminAction, AdminIdentity,
+    AdminRequest, AdminRequestParts, AdminResource, AdminState, BoxBody, GatewaySnapshot,
+};
+use hyper::{Method, Response, StatusCode};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Simulation {
+    workspace: String,
+    proxy: String,
+    route: String,
+    method: String,
+    #[serde(default)]
+    status: Option<u16>,
+}
+
+/// 业务作用：规范本机操作键，使另一个操作者或另一动作不能借同名键取走原收据。
+///
+/// 参数说明:
+/// - `parts`：请求路径及明确的一次操作键。
+/// - `identity`：会话中实际认证的主体。
+///
+/// 返回：合法的单值键返回作用域摘要，缺失、重复和超出限制的输入均为空。
+fn request_key(parts: &AdminRequestParts, identity: &AdminIdentity) -> Option<String> {
+    let mut values = parts.headers.get_all("idempotency-key").iter();
+    let key = values.next()?.to_str().ok()?;
+    if values.next().is_some()
+        || !(8..=128).contains(&key.len())
+        || !key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+    {
+        return None;
+    }
+    Some(naway_plugin::digest(
+        &serde_json::to_vec(&(identity.principal_id.as_ref(), parts.uri.path(), key)).ok()?,
+    ))
+}
+
+/// 业务作用：对插件读面与模拟接口统一执行管理身份、来源、部署角色和动作检查。
+///
+/// 参数说明:
+/// - `request`：插件管理请求。
+/// - `state`：冻结身份、当前运行计划和候选容量。
+///
+/// 返回：只交付已授权的本机事实，敏感内容和错误响应均不得缓存。
+pub(super) async fn serve(request: AdminRequest, state: Arc<AdminState>) -> Response<BoxBody> {
+    let mut response = handle(request, state).await;
+    response.headers_mut().insert(
+        http::header::CACHE_CONTROL,
+        http::HeaderValue::from_static("private, no-store"),
+    );
+    response
+}
+
+/// 业务作用：精确分派插件中心读请求和有界模拟，拒绝未知路径或未生效的查询条件。
+///
+/// 参数说明:
+/// - `request`：已经匹配插件路径前缀的请求。
+/// - `state`：管理运行态。
+///
+/// 返回：本地事实、无副作用的模拟结果或明确拒绝。
+async fn handle(request: AdminRequest, state: Arc<AdminState>) -> Response<BoxBody> {
+    if request.method() == Method::POST
+        && matches!(
+            request.uri().path(),
+            "/api/plugins/preflight" | "/api/plugins/drafts"
+        )
+    {
+        return drafts::handle(request, state).await;
+    }
+    let (parts, body) = request.into_parts();
+    let identity = match authenticate_admin_request(&parts, &state) {
+        Ok(identity) => identity,
+        Err(response) => return *response,
+    };
+    if let Some(response) = reject_untrusted_admin_browser_origin(&parts, &state) {
+        return response;
+    }
+    if !state.mode.full_control_plane() {
+        return plain(StatusCode::NOT_FOUND, "not found\n");
+    }
+    let path = parts.uri.path();
+    let permission = match path {
+        "/api/plugins/artifacts" => AdminResource::PluginArtifacts,
+        "/api/plugins/grants" => AdminResource::PluginGrants,
+        _ => AdminResource::Plugins,
+    };
+    if !identity.allows(permission, AdminAction::Read) {
+        return plain(StatusCode::FORBIDDEN, "forbidden\n");
+    }
+    if parts.uri.query().is_some() {
+        return plain(StatusCode::BAD_REQUEST, "unsupported plugin query\n");
+    }
+    let snapshot = state.snap.load_full();
+    if parts.method == Method::GET {
+        return read(&snapshot, &identity, path, state.monitor.boot_id());
+    }
+    if parts.method != Method::POST || path != "/api/plugins/explain" {
+        return plain(StatusCode::NOT_FOUND, "not found\n");
+    }
+    if !identity.allows(AdminResource::Plugins, AdminAction::DryRun) {
+        return plain(StatusCode::FORBIDDEN, "forbidden\n");
+    }
+    if !request_content_type(&parts, "application/json") {
+        return plain(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "expected application/json\n",
+        );
+    }
+    let bytes = match collect_bounded_admin_body(&parts, body, 8192).await {
+        Ok(bytes) => bytes,
+        Err(response) => return *response,
+    };
+    let Ok(input) = serde_json::from_slice::<Simulation>(&bytes) else {
+        return plain(StatusCode::BAD_REQUEST, "invalid simulation\n");
+    };
+    let Ok(method) = input.method.parse::<Method>() else {
+        return plain(StatusCode::BAD_REQUEST, "invalid HTTP method\n");
+    };
+    let status = match input.status {
+        None => None,
+        Some(code @ 100..=599) => StatusCode::from_u16(code).ok(),
+        Some(_) => return plain(StatusCode::BAD_REQUEST, "invalid response status\n"),
+    };
+    // 请求正文可能跨越撤权或热更，不能在新身份权限下交付旧计划。
+    if state.snap.load().version != snapshot.version {
+        return plain(StatusCode::CONFLICT, "plugin generation changed\n");
+    }
+    match snapshot.plugins.explain(
+        &input.workspace,
+        &input.proxy,
+        &input.route,
+        &method,
+        status,
+    ) {
+        Some(result) => json(
+            StatusCode::OK,
+            json!({
+                "scope":"local","generation":snapshot.version,"simulation":result
+            }),
+        ),
+        None => plain(StatusCode::NOT_FOUND, "plan not found\n"),
+    }
+}
+
+/// 业务作用：按独立职责裁剪制品与授权信息，区分节点具备能力、配置登记和实际业务调用。
+///
+/// 参数说明:
+/// - `active`：本次读取固定的节点快照。
+/// - `identity`：当前请求的资源动作位。
+/// - `path`：管理入口固定路径。
+/// - `boot`：本进程启动身份，供从节点详情跳转时复验。
+///
+/// 返回：只读安装清单或相应分项，所有内容都来自同一配置代。
+fn read(
+    active: &GatewaySnapshot,
+    identity: &AdminIdentity,
+    path: &str,
+    boot: &str,
+) -> Response<BoxBody> {
+    if path == "/api/plugins/drafts/context" {
+        return drafts::context(active, identity);
+    }
+    let mut report = active.plugins.describe(active.version);
+    report["boot_id"] = json!(boot);
+    let can_edit = approval::available(active)
+        && identity.allows(AdminResource::Config, AdminAction::Write)
+        && identity.allows(AdminResource::Plugins, AdminAction::DryRun)
+        && identity.allows(AdminResource::Plugins, AdminAction::Write);
+    report["capabilities"]["reviewed_writes"] = Value::Bool(can_edit);
+    report["capabilities"]["explain"] =
+        Value::Bool(identity.allows(AdminResource::Plugins, AdminAction::DryRun));
+    report["etag"] = json!(active.config_fingerprint.map(config_etag));
+    // 未分配目录或许可读取职责时仅保留当前实例与计划的引用，禁止交付完整字段范围和包 Schema。
+    if !identity.allows(AdminResource::PluginArtifacts, AdminAction::Read) {
+        report["artifacts"] = Value::Null;
+    }
+    if !identity.allows(AdminResource::PluginGrants, AdminAction::Read) {
+        report["grants"] = Value::Null;
+    }
+    let section = match path {
+        "/api/plugins" => return json(StatusCode::OK, report),
+        "/api/plugins/capabilities" => "capabilities",
+        "/api/plugins/artifacts" => "artifacts",
+        "/api/plugins/grants" => "grants",
+        "/api/plugins/installations" => "installations",
+        "/api/plugins/bindings" => "bindings",
+        "/api/plugins/plans" => "routes",
+        _ => return plain(StatusCode::NOT_FOUND, "not found\n"),
+    };
+    json(
+        StatusCode::OK,
+        json!({
+            "scope":"local","generation":active.version,"unified":active.plugins.unified(),
+            (section):report[section].take()
+        }),
+    )
+}

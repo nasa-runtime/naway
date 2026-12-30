@@ -100,7 +100,7 @@ pub struct AdminApprovalCfg {
     /// 是否把指定资源的写操作先登记为待审批候选。
     #[serde(default)]
     pub enabled: bool,
-    /// 需要复核的资源域；仅允许 Sentinel、Consumers 与 Certs。
+    /// 需要复核的资源域；插件变更由独立的 PluginReviews 职责复核。
     #[serde(default = "default_admin_approval_resources")]
     pub resources: Vec<AdminResource>,
     /// 待审批候选有效期，过期候选永不执行。
@@ -286,7 +286,7 @@ pub enum AdminRole {
     Operator,
     /// 接口守卫/ACL/黑名单及 emergency-kill。
     SecuritySre,
-    /// 全部资源与动作。
+    /// 常规资源的全部动作。插件相关权限须按资源显式授予。
     Admin,
 }
 
@@ -324,11 +324,21 @@ pub enum AdminResource {
     Diagnostics,
     /// 跨节点保存和审阅加密证书材料提案。
     CertificateProposals,
+    /// 插件安装、配置、绑定与路由执行计划。
+    Plugins,
+    /// 签名制品目录与版本登记。
+    PluginArtifacts,
+    /// 插件许可、保护要求与应急撤权。
+    PluginGrants,
+    /// 针对插件变更摘要的独立复核。
+    PluginReviews,
+    /// 插件发布的恢复证据与限定处置。
+    PluginRecovery,
 }
 
 impl AdminResource {
     /// 固定资源域全集；用于内置角色构建，不依赖用户输入产生动态 label。
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 20] = [
         Self::Config,
         Self::Routes,
         Self::InterfaceGuard,
@@ -344,7 +354,48 @@ impl AdminResource {
         Self::Audit,
         Self::Diagnostics,
         Self::CertificateProposals,
+        Self::Plugins,
+        Self::PluginArtifacts,
+        Self::PluginGrants,
+        Self::PluginReviews,
+        Self::PluginRecovery,
     ];
+
+    /// 业务作用：隔离新增插件职责，避免内置角色随资源枚举扩展而自动获得授权。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：需要显式声明插件权限的资源返回真。
+    pub const fn plugin_resource(self) -> bool {
+        matches!(
+            self,
+            Self::Plugins
+                | Self::PluginArtifacts
+                | Self::PluginGrants
+                | Self::PluginReviews
+                | Self::PluginRecovery
+        )
+    }
+
+    /// 业务作用：限制固定权限槽的业务含义，使配置、鉴权和会话回显使用同一动作表。
+    ///
+    /// 参数说明:
+    /// - `action`：调用方申请执行的管理动作。
+    ///
+    /// 返回：资源具备该动作时为真，未定义的插件动作始终拒绝。
+    pub const fn supports(self, action: AdminAction) -> bool {
+        match self {
+            Self::Plugins => !matches!(action, AdminAction::EmergencyKill),
+            Self::PluginGrants => matches!(
+                action,
+                AdminAction::Read | AdminAction::Write | AdminAction::EmergencyKill
+            ),
+            Self::PluginArtifacts | Self::PluginReviews | Self::PluginRecovery => {
+                matches!(action, AdminAction::Read | AdminAction::Write)
+            }
+            _ => true,
+        }
+    }
 
     /// 业务作用：转换为权限位图中的稳定资源序号。
     pub const fn index(self) -> u32 {

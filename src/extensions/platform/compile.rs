@@ -118,6 +118,8 @@ pub(crate) fn compile(
         registry.requirements.is_empty(),
         "protected plugin route missing from candidate"
     );
+    registry.catalog.unified = true;
+    registry.catalog.inventory.collect(spec)?;
     // 所有路由结构和依赖边通过后才为可接流入口准备资源。未启用安装永远不收到业务调用。
     #[cfg(feature = "lua-scripts")]
     registry.start_workers()?;
@@ -247,7 +249,10 @@ impl<'a> Registry<'a> {
             self.catalog.grants.push(json!({
                 "workspace":grant.workspace,"id":grant.id,"artifact":grant.artifact,
                 "entry":grant.entry,"phase":grant.phase,"scope":grant.scope,"limits":grant.limits,
-                "capabilities":grant.capabilities,"revoked":self.revoked.contains(key)
+                "capabilities":grant.capabilities,"revoked":self.revoked.contains(key),
+                "read_headers":grant.read_headers,"write_headers":grant.write_headers,
+                "config_read":grant.config_read,"overridable_paths":grant.overridable_paths,
+                "inputs":grant.inputs,"outputs":grant.outputs,"log_templates":grant.log_templates
             }));
         }
         let mut ids = BTreeSet::new();
@@ -439,6 +444,14 @@ impl<'a> Registry<'a> {
                 self.catalog.routes.len() < 4096,
                 "plugin route limit exceeded"
             );
+            // 同名路由扩大匹配范围会改变获准流量，须与该路由的引用开关和制品锁一同复核。
+            self.catalog.inventory.record(
+                super::Kind::Route,
+                workspace,
+                proxy,
+                &route.id,
+                &(&route.predicates, &plan.digest),
+            )?;
             self.catalog.routes.push(RouteRecord {
                 proxy: proxy.to_owned(),
                 route: route.id.clone(),

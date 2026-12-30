@@ -89,4 +89,46 @@ Lua 入口使用独立工作进程，准备时检查脚本工厂，调用时重�
 
 阶段内先暂存变更，完整成功才提交。输入非法、撤权或必需入口失败返回 503。可选入口显式使用 `failure_mode: open` 时，执行故障丢弃该入口结果并继续。配置内的 `extensions.revocations` 接受 `{workspace: platform, grant: allow-label}`，生效后该入口拒绝执行。制品文件变动触发重新验签，不能替换已经冻结的内容。
 
-具备配置读取权限的管理员可使用 `GET /api/plugins` 查看本节点当前配置代、版本锁、授权、安装、引用、计划顺序以及调用、跳过、拒绝和故障计数。计数属于当前计划。主动诊断需在清单申请 `log.emit`，并在 Grant 的 `log_templates` 中批准模板 ID。`extensions.diagnostics.warn_on_err` 设定默认故障日志开关，安装和绑定可分别覆盖。日志受宿主输出范围和级别约束。
+在管理台的「代理配置 → 插件中心」查看本节点当前配置代、安装、引用、计划顺序以及调用、跳过、拒绝和故障计数。计数属于当前计划。主动诊断需在清单申请 `log.emit`，并在 Grant 的 `log_templates` 中批准模板 ID。`extensions.diagnostics.warn_on_err` 设定默认故障日志开关，安装和绑定可分别覆盖。日志受宿主输出范围和级别约束。
+
+## 在单机管理台安装和换版
+
+在部署目录登记签名包、发布方和授权。管理台会按已验签的 Schema 创建表单。选择工作区和版本，填写实例 ID，选择本版本的许可和需要填写的参数，加入草稿。实例可单独安装，已有绑定可逐路由挂载、启用或关闭。待修改的参数只在当前页面内存里存在，未选中的字段保持原值。
+
+每次预检只针对接入的本机。确认实际变化后提交到审批队列，由另一名有权复核的主体批准。批准时再次构建主文档并校验权限、基线和变化，再以文件事务替换原文并观察热加载。表单重新编码 YAML 时不保留原注释。未通过预检、未批准、已过期或版本漂移的候选不写文件。队列有容量和时限，待审记录只存在本次进程内。重启后从已提交的文件恢复，未执行的提案需重新提交。回执不明时先查看原审批记录和当前配置代。
+
+启用写入需要单机文件来源、Admin 身份认证、RBAC、审计和含 `plugins` 的 `admin.approval.resources`。浏览器所在源需列入 `admin.auth.allowed_origins`。在各主体的 `grants` 列表显式授予下列动作，内置角色不自动获得插件职责。旧式单管理员模式可查看本机状态，无法发起插件审批。
+
+| 职责 | 资源及动作 |
+| --- | --- |
+| 查看安装和执行链 | `plugins` 的 `read`。模拟条件另需 `dry-run` |
+| 查看包与许可 | `plugin-artifacts` 和 `plugin-grants` 分别授予 `read`。未授权的清单返回空值 |
+| 修改安装和绑定 | `config` 的 `write` 与 `plugins` 的 `read, dry-run, write`。影响实际路由另需 `routes` 的 `write` |
+| 版本回退 | 在变更权限上增加 `plugins` 的 `rollback`。目标包应有独立有效的许可 |
+| 登记制品或修改许可 | 在变更权限上分别增加 `plugin-artifacts` 或 `plugin-grants` 的 `write` |
+| 独立复核 | 另一主体的 `plugin-reviews` 需要 `read, write` |
+
+### 本机管理接口
+
+- `GET /api/plugins` 返回本机总览。可分别读取 `/api/plugins/capabilities`、`/api/plugins/artifacts`、`/api/plugins/installations`、`/api/plugins/grants`、`/api/plugins/bindings` 和 `/api/plugins/plans`。
+- 向 `POST /api/plugins/explain` 提交工作区、代理、路由、方法和可选状态码。例如 `{"workspace":"platform","proxy":"public","route":"guide","method":"GET","status":200}`。只推演条件与撤权，不执行回调，也不会模拟未发生的裁决。
+- 先取 `GET /api/plugins/drafts/context`，再用该响应中的强 ETag 作为 `If-Match`，向 `POST /api/plugins/preflight` 提交以下格式的 JSON。上下文有效五分钟，每次最多 64 个动作，128 KiB 的请求最多产生 512 项有效变化。
+
+```json
+{
+  "context_id": "<context_id>",
+  "workspace": "platform",
+  "actions": [
+    {
+      "operation": "disable",
+      "binding_id": "guide-label",
+      "target": { "proxy": "public", "route": "guide" }
+    }
+  ]
+}
+```
+
+- 将预检返回的 `preview_digest` 填入同一对象的顶层，保持原 `If-Match`，带上本次唯一的 `Idempotency-Key`，提交到 `POST /api/plugins/drafts`。同一主体在原基线下重复提交同键同候选会取回原待审 ID。冲突时先核对原记录。支持 `install`、`configure`、`define_binding`、`configure_binding`、`bind`、`unbind`、`enable`、`disable`、`upgrade`、`rollback`、`remove_binding`、`uninstall` 和 `revoke`。
+- `GET /api/changes` 按当前身份返回审批摘要。复核使用记录的 `candidate_etag` 作为 `If-Match`，向 `POST /api/changes/{id}/approve` 或 `POST /api/changes/{id}/reject` 发送明确决定。审批和实际业务命中分别观察。
+
+手写原文走 `PUT /api/config/current`，插件变化同样需要幂等键和独立复核。与其他业务变更分开提交。发布方信任根、审批及认证边界由本机部署方维护。具名模块、普通远程配置与整份历史归档不能通过这些通道改写插件执行计划。

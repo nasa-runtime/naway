@@ -1,0 +1,387 @@
+//! 单机主配置发布沿用有界双人复核。实际差异、原文、操作人和整组基线同时冻结。
+
+use super::super::{
+    approval_payload_digest, candidate, config_etag, json, plain, publish_validated_config,
+    AdminIdentity, AdminRequestParts, AdminState, ApprovalPayload, BoxBody,
+};
+use crate::config::model::{AdminAction, AdminResource};
+use crate::config::GatewaySnapshot;
+use crate::extensions::platform::{Difference, Kind};
+use bytes::Bytes;
+use hyper::{Response, StatusCode};
+use serde_json::json;
+use std::sync::Arc;
+
+pub(in crate::admin) struct Review {
+    pub(super) body: Bytes,
+    pub(in crate::admin) difference: Arc<[Difference]>,
+    pub(in crate::admin) key: String,
+    pub(super) version: u64,
+    pub(super) fingerprint: u64,
+}
+
+/// 业务作用：计算原文及解析后差异的共同摘要，阻止相同文本在依赖变化后复用旧批准。
+///
+/// 参数说明:
+/// - `review`：已冻结的本机候选、基线、幂等键摘要与实际变化。
+///
+/// 返回：长度分隔的内部摘要，任何一项替换都会使旧复核失效。
+pub(in crate::admin) fn seal(review: &Review) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hash = Sha256::new();
+    hash.update(b"naway.local.plugin.approval");
+    hash.update(review.version.to_be_bytes());
+    hash.update(review.fingerprint.to_be_bytes());
+    hash.update(review.key.as_bytes());
+    for item in review.difference.iter() {
+        let bytes = serde_json::to_vec(&(item, &item.before, &item.after))
+            .expect("serializable plugin difference");
+        hash.update((bytes.len() as u64).to_be_bytes());
+        hash.update(bytes);
+    }
+    hash.update(&review.body);
+    format!("{:x}", hash.finalize())
+}
+
+/// 业务作用：以活动配置中的职责检查每个实际变化，配置写权不自动获得插件或路由写权。
+///
+/// 参数说明:
+/// - `identity`：当前授权快照解析出的主体。
+/// - `difference`：候选完整构建后的双向差异。
+///
+/// 返回：全部职责都具备且没有改动本机发布信任根时为真。
+pub(super) fn can_propose(identity: &AdminIdentity, difference: &[Difference]) -> bool {
+    identity.permissions.is_some()
+        && identity.allows(AdminResource::Config, AdminAction::Write)
+        && identity.allows(AdminResource::Plugins, AdminAction::Read)
+        && identity.allows(AdminResource::Plugins, AdminAction::Write)
+        && difference.iter().all(|item| {
+            if item.change == "rollback"
+                && !identity.allows(AdminResource::Plugins, AdminAction::Rollback)
+            {
+                return false;
+            }
+            let resource = match item.object.kind {
+                Kind::Publisher => return false,
+                Kind::Artifact => AdminResource::PluginArtifacts,
+                Kind::Grant | Kind::Requirement | Kind::Revocation => AdminResource::PluginGrants,
+                Kind::Route => AdminResource::Routes,
+                Kind::Binding | Kind::Installation | Kind::Diagnostics => AdminResource::Plugins,
+            };
+            identity.allows(resource, AdminAction::Write)
+        })
+}
+
+/// 业务作用：限制双人复核为单机单文档，未接入的来源不能直接将本机批准当作集群发布证明。
+///
+/// 参数说明:
+/// - `active`：提交前固定的活动快照。
+///
+/// 返回：单机已启用认证、审计与插件审批且存在统一插件配置时为真。
+pub(super) fn available(active: &GatewaySnapshot) -> bool {
+    active.plugins.unified()
+        && !active.named_configuration
+        && !active.config_source.nacos.enabled
+        && active.admin_auth.rbac_enabled
+        && active.admin_approval.enabled
+        && active
+            .admin_approval
+            .resources
+            .contains(&AdminResource::Plugins)
+}
+
+/// 业务作用：校验管理候选的本机信任边界，阻止通过改写管理角色或审批配置取得额外权限。
+///
+/// 参数说明:
+/// - `active`：当前可信配置。
+/// - `next`：准备写入的完整目标。
+///
+/// 返回：未启用统一模型时沿用原有路径，已启用时要求管理权威与配置合同保持不变。
+pub(in crate::admin) fn authority_unchanged(
+    active: &GatewaySnapshot,
+    next: &GatewaySnapshot,
+) -> bool {
+    if !active.plugins.unified() && !next.plugins.unified() {
+        return true;
+    }
+    active.plugins.unified() == next.plugins.unified()
+        && active.admin_auth == next.admin_auth
+        && active.admin_approval == next.admin_approval
+        && active.admin_audit.same_bootstrap(&next.admin_audit)
+}
+
+/// 业务作用：在未承载独立插件复核记录的旧写入路径上拦截跨域变更。
+///
+/// 参数说明:
+/// - `active`：CAS 所属的完整活动代。
+/// - `next`：已物化并解析来源的候选。
+///
+/// 返回：插件声明、执行计划与管理权威均保持时为真。
+pub(in crate::admin) fn unchanged(active: &GatewaySnapshot, next: &GatewaySnapshot) -> bool {
+    authority_unchanged(active, next) && active.plugins.same_inventory(&next.plugins)
+}
+
+/// 业务作用：剥离允许单独复核的安装声明和逐路由引用，其余配置必须与原文基线完全等价。
+///
+/// 参数说明:
+/// - `source`：尚未应用导入、占位符或环境覆盖的主文档。
+/// - `limit`：活动代允许的最大编辑字节数。
+///
+/// 返回：可做原始语义比较的非插件配置，无法证明范围时拒绝。
+fn outside_plugins(source: &[u8], limit: usize) -> anyhow::Result<serde_json::Value> {
+    let mut document = crate::config::document::parse(source, limit)?;
+    let root = document
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("gateway must be a mapping"))?;
+    root.remove("extensions");
+    for route in root
+        .get_mut("routes")
+        .and_then(serde_json::Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_object_mut)
+    {
+        route.remove("plugins");
+    }
+    for route in root
+        .get_mut("proxies")
+        .and_then(serde_json::Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(|proxy| proxy.get_mut("routes")?.as_array_mut())
+        .flatten()
+        .filter_map(serde_json::Value::as_object_mut)
+    {
+        route.remove("plugins");
+    }
+    Ok(document)
+}
+
+/// 业务作用：构建单机主配置后分流，插件变更一律冻结为待复核对象，普通变更沿用文件事务。
+///
+/// 参数说明:
+/// - `state`：本机配置权威、候选额度和复核登记表。
+/// - `parts`：经过认证与基线校验的请求头。
+/// - `identity`：发起变更的当前主体。
+/// - `body`：只读且有界的主配置原文。
+/// - `active`：与请求强条件一致的活动代。
+///
+/// 返回：普通变更的真实发布结果，或独立插件审批收据；候选失效不写文件。
+pub(in crate::admin) async fn submit_main(
+    state: &Arc<AdminState>,
+    parts: &AdminRequestParts,
+    identity: &AdminIdentity,
+    body: Bytes,
+    active: Arc<GatewaySnapshot>,
+) -> Response<BoxBody> {
+    let next = match candidate::build_main(state, body.clone()).await {
+        Ok(next) => next,
+        Err(error) => return error.response(),
+    };
+    if state.snap.load().version != active.version {
+        return plain(
+            StatusCode::PRECONDITION_FAILED,
+            "configuration changed during validation\n",
+        );
+    }
+    // 禁止把配置权威与受其约束的插件变更混在一次审批中。
+    if !authority_unchanged(&active, &next) {
+        return plain(
+            StatusCode::FORBIDDEN,
+            "plugin authority requires local deployment\n",
+        );
+    }
+    let changes = active.plugins.differences(&next.plugins);
+    if changes.is_empty() {
+        let Some(fingerprint) = active.config_fingerprint else {
+            return plain(
+                StatusCode::CONFLICT,
+                "configuration fingerprint unavailable\n",
+            );
+        };
+        return publish_validated_config(state, body, fingerprint, next).await;
+    }
+    // 原文发布不允许夹带改变监听、上游、归属或其他业务行为的未展示字段。
+    let history = state.config_history.clone();
+    let version = active.version;
+    let limit = active.admin_max_config_body_bytes;
+    let proposed = body.clone();
+    let scope = tokio::task::spawn_blocking(move || {
+        let original = history.read_archived(version)?;
+        Ok::<_, anyhow::Error>(
+            outside_plugins(original.gateway.as_bytes(), limit)?
+                == outside_plugins(&proposed, limit)?,
+        )
+    })
+    .await;
+    if !matches!(scope, Ok(Ok(true))) {
+        return json(
+            StatusCode::CONFLICT,
+            json!({"ok":false,"error":"submit plugin changes separately"}),
+        );
+    }
+    if super::super::record_admin_audit(
+        state,
+        identity,
+        parts,
+        AdminResource::Plugins,
+        AdminAction::Write,
+        "attempt",
+        None,
+    )
+    .await
+    .is_err()
+    {
+        return json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"ok":false,"error":"plugin audit unavailable"}),
+        );
+    }
+    let response = submit(state, parts, identity, body, &active, changes);
+    super::super::finish_config_write(state, identity, parts, AdminResource::Plugins, response)
+        .await
+}
+
+/// 业务作用：只保存通过预检和逐项验权的插件提案，不向磁盘或数据面发布。
+///
+/// 参数说明:
+/// - `state`：有界审批表及其配置权威。
+/// - `parts`：含幂等键的已认证请求。
+/// - `identity`：原始提交主体。
+/// - `body`：预检对应的精确主配置字节。
+/// - `active`：基线所属活动快照。
+/// - `changes`：完整编译得出的实际变化。
+///
+/// 返回：登记成功时返回待复核收据，不支持的部署、越权、冲突或过载均不保存新提案。
+pub(super) fn submit(
+    state: &AdminState,
+    parts: &AdminRequestParts,
+    identity: &AdminIdentity,
+    body: Bytes,
+    active: &GatewaySnapshot,
+    changes: Vec<Difference>,
+) -> Response<BoxBody> {
+    if !can_propose(identity, &changes) {
+        return plain(
+            StatusCode::FORBIDDEN,
+            "plugin proposal permissions required\n",
+        );
+    }
+    if !available(active) || changes.is_empty() || changes.len() > 512 {
+        return plain(
+            StatusCode::CONFLICT,
+            "requires local plugin approval and 1 to 512 changes\n",
+        );
+    }
+    let Some(fingerprint) = active.config_fingerprint else {
+        return plain(
+            StatusCode::CONFLICT,
+            "configuration fingerprint unavailable\n",
+        );
+    };
+    let Some(key) = super::request_key(parts, identity) else {
+        return plain(StatusCode::BAD_REQUEST, "valid Idempotency-Key required\n");
+    };
+    let payload = ApprovalPayload::Plugins(Review {
+        body,
+        difference: changes.into(),
+        key,
+        version: active.version,
+        fingerprint,
+    });
+    let digest = approval_payload_digest(&payload);
+    let policy = &active.admin_approval;
+    if state.snap.load().version != active.version {
+        return plain(StatusCode::PRECONDITION_FAILED, "plugin baseline changed\n");
+    }
+    match state.approvals.submit(
+        policy,
+        AdminResource::Plugins,
+        &identity.principal_id,
+        active.version,
+        fingerprint,
+        digest,
+        payload,
+        active.ownership.approval_capacity(None, policy.max_pending),
+    ) {
+        Ok((id, digest)) => json(
+            StatusCode::ACCEPTED,
+            json!({
+                "ok":true,"applied":false,"scope":"local","change_id":id,"status":"awaiting_approval",
+                "candidate_etag":format!("\"sha256-{digest}\""),"source_etag":config_etag(fingerprint),
+                "expires_in_seconds":policy.ttl_seconds
+            }),
+        ),
+        Err(error) => {
+            let status = if error == "plugin idempotency conflict" {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::TOO_MANY_REQUESTS
+            };
+            json(status, json!({"ok":false,"error":error}))
+        }
+    }
+}
+
+/// 业务作用：在双人审批取得唯一执行权后重新构建候选，按当前权限和冻结差异复验后交给文件事务。
+///
+/// 参数说明:
+/// - `state`：配置与审计权威。
+/// - `review`：通过审批的精确原文与预检记录。
+/// - `creator`：原提案发起人。
+/// - `reviewer`：复核请求中认证的独立主体。
+///
+/// 返回：真实文件事务与热加载结果，任何权威或依赖变化都在写入前停止。
+pub(in crate::admin) async fn execute(
+    state: &Arc<AdminState>,
+    review: Review,
+    creator: &str,
+    reviewer: &AdminIdentity,
+) -> Response<BoxBody> {
+    let next = match candidate::build_main(state, review.body.clone()).await {
+        Ok(next) => next,
+        Err(error) => return error.response(),
+    };
+    let current = state.snap.load_full();
+    // 审批不能跨越换代、撤权或外部依赖变化，即便配置原文字节相同也要重新核对有效计划。
+    if !available(&current)
+        || current.version != review.version
+        || current.config_fingerprint != Some(review.fingerprint)
+        || !authority_unchanged(&current, &next)
+        || current.plugins.differences(&next.plugins).as_slice() != review.difference.as_ref()
+    {
+        return plain(
+            StatusCode::PRECONDITION_FAILED,
+            "plugin review baseline changed\n",
+        );
+    }
+    let maker = current
+        .admin_auth
+        .principals
+        .iter()
+        .find(|item| item.id.as_ref() == creator);
+    let checker = current
+        .admin_auth
+        .principals
+        .iter()
+        .find(|item| item.id == reviewer.principal_id);
+    if !maker.is_some_and(|user| {
+        let identity = AdminIdentity {
+            principal_id: user.id.clone(),
+            permissions: Some(user.permission_bits()),
+        };
+        can_propose(&identity, &review.difference)
+    }) || !checker.is_some_and(|user| {
+        user.id.as_ref() != creator
+            && user.allows(AdminResource::PluginReviews, AdminAction::Read)
+            && user.allows(AdminResource::PluginReviews, AdminAction::Write)
+            && Some(user.permission_bits()) == reviewer.permissions
+    }) {
+        return plain(
+            StatusCode::FORBIDDEN,
+            "plugin review authority unavailable\n",
+        );
+    }
+    publish_validated_config(state, review.body, review.fingerprint, next).await
+}

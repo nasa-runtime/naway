@@ -60,6 +60,13 @@ pub(in crate::admin) async fn publish_scoped_document_set(
             .await;
     }
     let target_paths = match build_cluster_candidate_snapshot(state, &target).await {
+        Ok(candidate) if !crate::admin::plugins::approval::unchanged(&active, &candidate) => {
+            // 其他资源的审批只覆盖原有领域，不能附带修改插件授权或执行计划。
+            return plain(
+                StatusCode::CONFLICT,
+                "plugin change requires a dedicated review\n",
+            );
+        }
         Ok(candidate) => candidate.document_paths,
         Err(error) => return error.response(),
     };

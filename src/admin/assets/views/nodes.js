@@ -38,9 +38,11 @@ const states = {
  * 业务作用：展示授权集群中各节点的当前部署事实，单节点失败保留在覆盖范围内。
  * 参数说明：
  * - `root`：当前主体的页面容器。
+ * - `pluginBoot`：获准查看的本机插件目录启动身份。
+ * - `openPlugins`：进入同一启动代插件实例目录。
  * 返回：退出时取消读取并清空事实的清理函数，不保留历史记录。
  */
-export function mount(root) {
+export function mount(root, pluginBoot, openPlugins) {
   let current = null;
   let receivedAt = 0;
   let receivedAge = 0;
@@ -207,6 +209,13 @@ export function mount(root) {
       );
       const fields = [["管理地址", node.address]];
       if (facts) {
+        // 只有本机启动身份完全匹配时才可跳转，尚未取得的远端清单不能用本机目录替代。
+        if (pluginBoot && openPlugins && facts.boot_id === pluginBoot) {
+          const plugins = element("button", "查看本机插件实例");
+          plugins.type = "button";
+          plugins.addEventListener("click", () => openPlugins(pluginBoot));
+          details.append(plugins);
+        }
         fields.push(
           ["节点声明身份", facts.node_id ?? "未声明"],
           ["进程启动身份", facts.boot_id],

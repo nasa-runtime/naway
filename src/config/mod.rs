@@ -2531,7 +2531,7 @@ fn validate_admin_rollout(
 /// - `audit`：是持久审计事实
 /// - `workspace_approvals`：表示有独立角色与容量约束的工作区审批域。
 ///
-/// 返回：策略可安全执行时成功；资源越界、重复、预算非法或任一资源不足两名写主体时拒绝候选。
+/// 返回：资源、容量与独立复核职责均满足时成功。插件要求提交和复核角色分立，其余域要求两名写主体。
 fn validate_admin_approval(
     cfg: &AdminApprovalCfg,
     auth: &AdminAuthRuntimeCfg,
@@ -2551,9 +2551,12 @@ fn validate_admin_approval(
         anyhow::ensure!(
             matches!(
                 resource,
-                AdminResource::Sentinel | AdminResource::Consumers | AdminResource::Certs
+                AdminResource::Sentinel
+                    | AdminResource::Consumers
+                    | AdminResource::Certs
+                    | AdminResource::Plugins
             ),
-            "admin.approval.resources only supports sentinel, consumers and certs"
+            "admin.approval.resources only supports sentinel, consumers, certs and plugins"
         );
         anyhow::ensure!(
             !seen.contains(resource),
@@ -2575,6 +2578,25 @@ fn validate_admin_approval(
             "admin.approval.enabled requires admin.audit.enabled=true"
         );
         for resource in &cfg.resources {
+            if *resource == AdminResource::Plugins {
+                // 申请和复核可由两个不重叠的角色完成，不能要求复核人同时具有修改插件的权限。
+                anyhow::ensure!(
+                    auth.principals.iter().any(|maker| {
+                        maker.allows(AdminResource::Plugins, AdminAction::Write)
+                            && maker.allows(AdminResource::Plugins, AdminAction::Read)
+                            && maker.allows(AdminResource::Config, AdminAction::Write)
+                            && auth.principals.iter().any(|reviewer| {
+                                reviewer.id != maker.id
+                                    && reviewer
+                                        .allows(AdminResource::PluginReviews, AdminAction::Read)
+                                    && reviewer
+                                        .allows(AdminResource::PluginReviews, AdminAction::Write)
+                            })
+                    }),
+                    "plugin approval requires distinct plugin writer and reviewer"
+                );
+                continue;
+            }
             let writers = auth
                 .principals
                 .iter()
@@ -2594,6 +2616,8 @@ fn validate_admin_approval(
 /// 参数说明：
 /// - `cfg`: 完整 admin 配置；同时用于检测 RBAC 是否启用。
 /// - `config_dir`: SecretSource 相对路径基准。
+///
+/// 返回：凭据和权限均合法时创建主体表，重复身份、未定义权限或无效认证材料会阻止整代启用。
 fn build_admin_principals(
     cfg: &AdminCfg,
     config_dir: &Path,
@@ -2682,6 +2706,12 @@ fn build_admin_principals(
                 );
             }
             for action in &grant.actions {
+                // 未定义的槽不能预先授予，否则未来开放动作时旧主体可能直接获得权限。
+                anyhow::ensure!(
+                    grant.resource.supports(*action),
+                    "unsupported admin action {action:?} for {:?}",
+                    grant.resource
+                );
                 permissions |= permission_bit(grant.resource, *action);
             }
         }
@@ -2705,15 +2735,20 @@ fn build_admin_principals(
     Ok(principals.into())
 }
 
-/// 业务作用：编译内置管理职责，流量诊断与加密材料提案不随普通角色隐式授权。
+/// 业务作用：编译内置管理职责，保证插件管理不随角色范围变化而隐式授权。
 ///
 /// 参数说明：
 /// - `permissions`：是权限位图
 /// - `role`：是固定角色模板。
 ///
-/// 返回：追加该平台职责允许的权限；非 admin 平台角色须显式声明诊断及材料提案 grant，工作区角色不获得平台权限。
+/// 返回：仅追加既有平台职责权限，工作区角色不获得平台权限，所有角色的插件动作均需显式授予。
 fn add_role_permissions(permissions: &mut u128, role: AdminRole) {
-    let mut allow = |resource, action| *permissions |= permission_bit(resource, action);
+    let mut allow = |resource: AdminResource, action| {
+        // 兼容全部既有角色的位图，同时隔离制品、授权、复核和恢复等相互独立的职责。
+        if !resource.plugin_resource() {
+            *permissions |= permission_bit(resource, action);
+        }
+    };
     match role {
         AdminRole::Workspace => {}
         AdminRole::Viewer => {
@@ -2780,7 +2815,7 @@ fn add_role_permissions(permissions: &mut u128, role: AdminRole) {
 /// - `resource`：是已解析枚举。
 /// - `action`：是已解析枚举。
 ///
-/// 返回：u128 中唯一授权位，当前十五个资源各占五位。
+/// 返回：u128 中唯一授权位，每个资源固定占五位。
 const fn permission_bit(resource: AdminResource, action: AdminAction) -> u128 {
     1_u128 << (resource.index() * AdminAction::COUNT + action.index())
 }
