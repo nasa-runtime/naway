@@ -96,6 +96,7 @@ pub(super) fn run(operation: Operation) -> Result<Value> {
         .build()?
         .block_on(async {
             let mut worker = Process::start(plan, ()).await?;
+            let (limits, _) = worker.negotiated();
             receipt["handshake"] = json!({
                 "profile":native::PROFILE,"runner":native::RUNNER,
                 "entry":args.entry,"diagnostics":limits.diagnostics,

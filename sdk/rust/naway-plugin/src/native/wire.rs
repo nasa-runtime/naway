@@ -3,7 +3,7 @@
 use super::{Limits, DESCRIBE_LIMIT};
 use anyhow::{ensure, Context, Result};
 
-pub(super) const SETUP: usize = 63;
+pub(super) const SETUP: usize = 192;
 pub(super) const HEADER: usize = 32;
 
 pub(super) struct Setup {
@@ -12,6 +12,7 @@ pub(super) struct Setup {
     pub limits: Limits,
     pub size: usize,
     pub hash: [u8; 32],
+    pub entry: String,
 }
 
 #[derive(Clone, Copy)]
@@ -41,7 +42,10 @@ impl Setup {
         bytes[19..23].copy_from_slice(&(self.limits.input as u32).to_be_bytes());
         bytes[23..27].copy_from_slice(&(self.limits.output as u32).to_be_bytes());
         bytes[27..31].copy_from_slice(&(self.size as u32).to_be_bytes());
-        bytes[31..].copy_from_slice(&self.hash);
+        bytes[31..63].copy_from_slice(&self.hash);
+        crate::identifier(&self.entry)?;
+        bytes[63] = self.entry.len() as u8;
+        bytes[64..64 + self.entry.len()].copy_from_slice(self.entry.as_bytes());
         Ok(bytes)
     }
 
@@ -62,10 +66,35 @@ impl Setup {
                 output: u32::from_be_bytes(bytes[23..27].try_into()?) as usize,
             },
             size: u32::from_be_bytes(bytes[27..31].try_into()?) as usize,
-            hash: bytes[31..].try_into()?,
+            hash: bytes[31..63].try_into()?,
+            entry: std::str::from_utf8(
+                bytes
+                    .get(64..64 + bytes[63] as usize)
+                    .context("native entry limit")?,
+            )?
+            .to_owned(),
         };
         ensure!(&setup.header()? == bytes, "invalid native setup");
         Ok(setup)
+    }
+
+    /// 业务作用：握手后双端独立按同一入口收窄容量，禁止套用其他入口更宽的声明。
+    ///
+    /// 参数说明:
+    /// - `reply`：本进程的实际握手消息。
+    ///
+    /// 返回：将双向预算收紧到授权与库声明的交集，入口缺失、重复或基本字段无法容纳时失败。
+    pub fn negotiate(&mut self, reply: &naway_processor::v1::DescribeReply) -> Result<()> {
+        let mut entries = reply.entries.iter().filter(|item| item.name == self.entry);
+        let entry = entries.next().context("missing native operation")?;
+        ensure!(entries.next().is_none(), "ambiguous native operation");
+        self.limits.input = self.limits.input.min(entry.max_input_bytes as usize);
+        self.limits.output = self.limits.output.min(entry.max_output_bytes as usize);
+        ensure!(
+            self.limits.input >= 64 && self.limits.output >= 64,
+            "insufficient native limits"
+        );
+        Ok(())
     }
 
     /// 业务作用：每个新进程第一帧只能握手，后续操作与安装批准的信封保持一致。

@@ -36,7 +36,7 @@ pub(super) fn serve() -> Result<()> {
     channel.write_all(&[1])?;
     let mut header = [0; SETUP];
     channel.read_exact(&mut header)?;
-    let setup = Setup::parse(&header)?;
+    let mut setup = Setup::parse(&header)?;
     let mut bytes = vec![0; setup.size];
     channel.read_exact(&mut bytes)?;
     ensure!(
@@ -69,7 +69,7 @@ pub(super) fn serve() -> Result<()> {
     drop(file);
     channel.write_all(&[1])?;
     for sequence in 1..u64::MAX {
-        dispatch(&mut channel, &setup, sequence, entry)?;
+        dispatch(&mut channel, &mut setup, sequence, entry)?;
     }
     Ok(())
 }
@@ -78,12 +78,17 @@ pub(super) fn serve() -> Result<()> {
 ///
 /// 参数说明:
 /// - `channel`：仅父进程拥有对端的连接。
-/// - `setup`：进程启动后不可切换的调用限制。
+/// - `setup`：进程启动后只允许在握手时收紧的调用限制。
 /// - `sequence`：本次唯一可接受的请求序号。
 /// - `entry`：从批准符号解析得到的同步 C 入口。
 ///
 /// 返回：仅在结果长度、状态和回复发送均一致时继续服务，不为获取长度再次调用业务代码。
-fn dispatch(channel: &mut UnixStream, setup: &Setup, sequence: u64, entry: Entry) -> Result<()> {
+fn dispatch(
+    channel: &mut UnixStream,
+    setup: &mut Setup,
+    sequence: u64,
+    entry: Entry,
+) -> Result<()> {
     let frame = setup.frame(sequence)?;
     let mut header = [0; HEADER];
     channel.read_exact(&mut header[..4])?;
@@ -126,6 +131,10 @@ fn dispatch(channel: &mut UnixStream, setup: &Setup, sequence: u64, entry: Entry
         )
     };
     let header = frame.header(true, written as usize, setup.limits.output, 0, status)?;
+    // 启动器在首帧之后同步收紧原生缓冲区，不能只依赖父进程丢弃过大的结果。
+    if status == 0 && frame.operation == 1 {
+        setup.negotiate(&decode(&output[..written as usize])?)?;
+    }
     channel.write_all(&header)?;
     channel.write_all(&output[..written as usize])?;
     ensure!(status == 0, "native execution stopped");

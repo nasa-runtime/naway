@@ -51,7 +51,7 @@ Unix 上用 `cargo install --path . --locked --features native` 构建带原生�
 * `naway.native/v2` 只导出 [naway_plugin_v2](include/naway_plugin_v2.h)。申请 `log.emit` 时必须协商 `diagnostics.batch.v1` 并使用操作 3 的 [诊断信封](../naway-processor/proto/processor-diagnostics-v1.proto)。双向上限都覆盖完整信封，回复为裁决预留 512 字节，另预留 8 字节信封开销。诊断最多 8 个事件、8192 字节，受本次 `max_batch_bytes` 进一步约束。诊断超限独立丢弃，完整裁决仍受调用标识和代号校验。
 * 仅在当前调用期间借用缓冲区，禁止保留地址、释放调用方内存或跨边界展开异常。成功写入一份非空的完整回复时返回 `NW_OK`，允许和拒绝都走此路径。其余状态要求 `written = 0`，当前进程退役，调用不自动重放。库内部异常应在导出入口捕获并返回 `NW_INTERNAL`。
 
-以下命令各自验签。第一条只解析二进制，第二条启动一次性进程并握手，第三条另起进程执行脱敏的原始 `InvokeRequest` 文件。样本需指定正的 `generation`、唯一的 `call_id`、`request_id`、`binding`、`plugin`、`entry`、1 至 5000 的 `remaining_ms` 及已投影的 `authorize` 输入。使用 `--max-input-bytes` 和 `--max-output-bytes` 覆盖默认 8192 和 4096，不能超过入口声明。主动日志入口需逐项指定 `--log-template`。
+以下命令各自验签。第一条只解析二进制，第二条启动一次性进程并握手，第三条另起进程执行脱敏的原始 `InvokeRequest` 文件。样本需指定正的 `generation`、唯一的 `call_id`、`request_id`、`binding`、`plugin`、`entry`、1 至 5000 的 `remaining_ms` 及已投影的 `authorize` 输入。使用 `--max-input-bytes` 和 `--max-output-bytes` 覆盖默认 8192 和 4096，进程与宿主按指定值和入口声明的较小值收紧收发上限，无法容纳必需字段时中止准备。主动日志入口需逐项指定 `--log-template`。
 
 ```sh
 naway-plugin native inspect catalog.nwp --namespace team --public-key "$PUBLIC_KEY"

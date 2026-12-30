@@ -74,7 +74,7 @@ impl Plan {
         ensure!(supported(), "isolation_unavailable");
         limits.operation(image.version)?;
         let (diagnostics, _) = image.entries.get(entry).context("unknown native entry")?;
-        crate::unique(&templates, 32)?;
+        crate::unique(&templates, 64)?;
         ensure!(
             limits.diagnostics == *diagnostics
                 && *diagnostics != templates.is_empty()
@@ -173,13 +173,6 @@ impl Plan {
                     && seen.insert(item.name.clone()),
                 "native entry mismatch"
             );
-            if item.name == self.entry {
-                ensure!(
-                    self.limits.input <= item.max_input_bytes as usize
-                        && self.limits.output <= item.max_output_bytes as usize,
-                    "native limits exceed entry capability"
-                );
-            }
         }
         ensure!(
             seen.len() == self.image.entries.len(),
@@ -210,6 +203,7 @@ impl Process {
             limits: plan.limits,
             size: plan.image.bytes.len(),
             hash: plan.image.hash,
+            entry: plan.entry.clone(),
         };
         let exited = Arc::new(AtomicBool::new(false));
         let (notify, reaped) = tokio::sync::oneshot::channel();
@@ -276,9 +270,33 @@ impl Process {
         let reply = live
             .exchange(&self.setup, 1, &request.encode_to_vec(), 2000)
             .await?;
-        self.plan.validate(decode(&reply)?)?;
+        let reply = decode(&reply)?;
+        self.setup.negotiate(&reply)?;
+        self.plan.validate(reply)?;
+        // 真实上限可能比授权更小，必须按新额度重新预留诊断与裁决空间。
+        if self.setup.limits != self.plan.limits {
+            self.plan = Plan::new(
+                self.plan.image.clone(),
+                &self.plan.entry,
+                self.setup.limits,
+                self.plan.templates.clone(),
+            )?;
+        }
+        ensure!(
+            self.plan.input_limit() >= 64,
+            "insufficient native request space"
+        );
         self.sequence = 2;
         Ok(())
+    }
+
+    /// 业务作用：提供本进程的实际预算，重建时必须与已接流的同池合同相同。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：完整信封双向上限和扣除诊断字段后的业务输入上限。
+    pub fn negotiated(&self) -> (Limits, usize) {
+        (self.setup.limits, self.plan.input_limit())
     }
 
     /// 业务作用：向监督器提供独立观察到的退出状态，不能用插件返回码假冒进程退出。
