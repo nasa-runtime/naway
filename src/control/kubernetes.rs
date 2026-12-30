@@ -2206,8 +2206,8 @@ fn collect_finalizer_intents<const N: usize>(
 /// - `cfg`：固定控制器身份、namespace 接管范围、绑定地址与资源预算的配置。
 /// - `diagnostics`：按对象记录接受、等待或拒绝原因的有界诊断集合。
 ///
-/// 返回：生成有界 Server-Side Apply 意图，Gateway 地址只记录分配到的具体 IP；
-/// 对象结构或 listener 语义异常时拒绝本轮 status。
+/// 返回：生成有界 Server-Side Apply 意图。Gateway 分别报告地址分配与监听器配置结果，
+/// 地址只记录分配到的具体 IP；对象结构或 listener 语义异常时拒绝本轮 status。
 #[allow(clippy::too_many_arguments)]
 fn build_control_status_intents_with_listener_sets(
     classes_value: &Value,
@@ -2576,7 +2576,11 @@ fn build_control_status_intents_with_listener_sets(
                 "accepted listeners are present in the candidate bundle",
             )
         } else {
-            ("AddressNotAssigned", "no listener is programmed")
+            // 地址已经裁决，监听器配置失败应引导使用者检查该 listener 的条件。
+            (
+                "Invalid",
+                "no listener can be programmed. Check the listener conditions",
+            )
         };
         let backend_client_reference =
             gateway_backend_client_reference_condition(gateway, namespace, secrets, &grants)?;
