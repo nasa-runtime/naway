@@ -1,0 +1,190 @@
+//! 安装声明、执行许可与路由引用独立建模。反序列化不实例化运行时或触发外呼。
+
+use naway_plugin::{empty_object, Projection};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Extensions {
+    /// 按发布命名空间固定的 Ed25519 公钥，与包文件分开管理。
+    pub publishers: BTreeMap<String, String>,
+    pub artifacts: Vec<Artifact>,
+    pub installations: Vec<Installation>,
+    pub grants: Vec<Grant>,
+    pub bindings: Vec<Binding>,
+    pub route_requirements: Vec<RouteRequirement>,
+    pub revocations: Vec<Revocation>,
+    pub diagnostics: Diagnostics,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Diagnostics {
+    pub warn_on_err: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Artifact {
+    pub namespace: String,
+    pub plugin: String,
+    pub artifact: String,
+    pub file: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Installation {
+    pub id: String,
+    pub workspace: String,
+    pub namespace: String,
+    pub plugin: String,
+    pub artifact: String,
+    pub grants: Vec<String>,
+    #[serde(default = "empty_object")]
+    pub config: Value,
+    #[serde(default)]
+    pub service_ref: Option<String>,
+    #[serde(default)]
+    pub warn_on_err: Option<bool>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Grant {
+    pub id: String,
+    pub workspace: String,
+    pub artifact: String,
+    pub phase: String,
+    pub entry: String,
+    pub scope: Scope,
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub read_headers: Vec<String>,
+    #[serde(default)]
+    pub write_headers: Vec<String>,
+    #[serde(default)]
+    pub config_read: Option<Projection>,
+    #[serde(default)]
+    pub overridable_paths: Vec<String>,
+    #[serde(default)]
+    pub inputs: Vec<String>,
+    #[serde(default)]
+    pub outputs: Vec<String>,
+    #[serde(default)]
+    pub log_templates: Vec<String>,
+    pub limits: Limits,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Scope {
+    pub proxy: String,
+    pub routes: Vec<String>,
+    pub methods: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    pub timeout_ms: u64,
+    pub max_in_flight: usize,
+    pub max_input_bytes: usize,
+    pub max_output_bytes: usize,
+    #[serde(default)]
+    pub max_memory_bytes: Option<usize>,
+    #[serde(default)]
+    pub max_instructions: Option<u32>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Binding {
+    pub id: String,
+    pub workspace: String,
+    pub installation: String,
+    pub grant: String,
+    #[serde(default)]
+    pub methods: Vec<String>,
+    pub phase: String,
+    pub entry: String,
+    #[serde(default)]
+    pub order: i32,
+    pub failure_mode: FailureMode,
+    pub timeout_ms: u64,
+    #[serde(default = "empty_object")]
+    pub config: Value,
+    #[serde(default)]
+    pub inputs: BTreeMap<String, Input>,
+    #[serde(
+        default,
+        deserialize_with = "crate::config::model::deserialize_plugin_when"
+    )]
+    pub when: Option<Value>,
+    #[serde(default)]
+    pub warn_on_err: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureMode {
+    Closed,
+    Open,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Input {
+    pub installation: String,
+    pub entry: String,
+    pub output: String,
+    #[serde(default)]
+    pub binding: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reference {
+    pub binding: String,
+    pub enabled: bool,
+}
+
+pub type References = BTreeMap<String, Vec<Reference>>;
+
+/// 路由保护由独立记录持有，删除路由上的引用不能静默释放保护要求。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteRequirement {
+    pub id: String,
+    pub workspace: String,
+    pub target: Target,
+    pub required_bindings: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Target {
+    pub proxy: String,
+    pub route: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Revocation {
+    pub workspace: String,
+    pub grant: String,
+}
+
+/// 业务作用：区分未配置的入口与显式空值，防止错误的声明悄然移除执行计划。
+///
+/// 参数说明:
+/// - `deserializer`：实际出现在原文中的扩展节点。
+///
+/// 返回：明确的对象或类型错误，省略字段由外层默认规则处理。
+pub(crate) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}

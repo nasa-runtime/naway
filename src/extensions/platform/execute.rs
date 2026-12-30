@@ -1,0 +1,289 @@
+//! 请求独占的属性与阶段提交。每个入口只收到已授权的视图，业务正文始终保留在网关。
+
+use super::model::FailureMode;
+use super::{Plan, Step, MAX_HEADER_BYTES};
+use anyhow::{ensure, Context, Result};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use naway_plugin::headers::{Action, Reply, View};
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// 仅在路由有启用入口时创建，跨同一请求的上游重试保留输出，不进连接或共享缓存。
+pub(crate) struct Call {
+    plan: Arc<Plan>,
+    method: Method,
+    outputs: Vec<BTreeMap<String, String>>,
+}
+
+impl Call {
+    /// 业务作用：固定路由与方法，先完成请求阶段，再把同一组属性留给最终响应。
+    ///
+    /// 参数说明:
+    /// - `plan`：与本次请求快照同代的执行计划。
+    /// - `method`：命中路由的实际 HTTP 方法。
+    /// - `headers`：业务请求头，整阶段成功后才采用修改。
+    ///
+    /// 返回：请求专属上下文；必需入口或输入检查失败时不允许转发。
+    pub(crate) async fn begin(
+        plan: &Arc<Plan>,
+        method: &Method,
+        headers: &mut HeaderMap,
+    ) -> Result<Self> {
+        let mut call = Self {
+            plan: plan.clone(),
+            method: method.clone(),
+            outputs: vec![BTreeMap::new(); plan.steps.len()],
+        };
+        call.phase(None, headers).await?;
+        Ok(call)
+    }
+
+    /// 业务作用：只在最终响应进入发送流程之前执行一次响应阶段，使用同次请求产生的输出。
+    ///
+    /// 参数说明:
+    /// - `status`：完成业务转发与本地处理后的状态。
+    /// - `headers`：交给客户端前的响应头。
+    ///
+    /// 返回：所有必需入口完成时采用整组变更，失败时由调用方结束原响应。
+    pub(crate) async fn finish(
+        mut self,
+        status: StatusCode,
+        headers: &mut HeaderMap,
+    ) -> Result<()> {
+        self.phase(Some(status), headers).await
+    }
+
+    /// 业务作用：按顺序投影、调用和校验每一步，只允许已通过的暂存结果提供给同阶段后续入口。
+    ///
+    /// 参数说明:
+    /// - `status`：仅响应阶段存在的实际状态。
+    /// - `headers`：业务字段的阶段提交目标。
+    ///
+    /// 返回：整阶段成功才发布暂存头；任何拒绝都不会把部分修改交给上游或客户端。
+    async fn phase(&mut self, status: Option<StatusCode>, headers: &mut HeaderMap) -> Result<()> {
+        let response = status.is_some();
+        let mut staged: Option<HeaderMap> = None;
+        for (position, step) in self.plan.steps.iter().enumerate() {
+            let entry = &step.binding;
+            if (entry.binding.phase == "response_headers") != response {
+                continue;
+            }
+            // 条件未命中时不读取头、不序列化也不占用执行器。必需步骤不能被配置为有条件。
+            if !entry.methods.contains(self.method.as_str())
+                || entry
+                    .when
+                    .as_ref()
+                    .is_some_and(|condition| !status.is_some_and(|code| condition.matches(code)))
+            {
+                step.metrics.skipped.fetch_add(1, Ordering::Relaxed);
+                ensure!(
+                    !self.plan.required.contains(&entry.binding.id),
+                    "required method not covered"
+                );
+                continue;
+            }
+            // 撤权先于任何数据投影，失败开放也无权把数据交给已撤销的入口。
+            if entry.revoked {
+                step.metrics.denied.fetch_add(1, Ordering::Relaxed);
+                anyhow::bail!("plugin grant revoked");
+            }
+            let input = step
+                .encode(status, staged.as_ref().unwrap_or(headers), &self.outputs)
+                .inspect_err(|_| {
+                    step.metrics.denied.fetch_add(1, Ordering::Relaxed);
+                })?;
+            step.metrics.calls.fetch_add(1, Ordering::Relaxed);
+            let outcome = tokio::time::timeout(
+                Duration::from_millis(entry.binding.timeout_ms),
+                step.invoke(&input),
+            )
+            .await
+            .context("plugin timeout")
+            .and_then(|value| value);
+            let reply = match outcome {
+                Ok(reply) => reply,
+                Err(error) => {
+                    step.metrics.errors.fetch_add(1, Ordering::Relaxed);
+                    if entry.warn_on_err && step.log_slot() {
+                        tracing::warn!(workspace=%entry.binding.workspace,binding=%entry.binding.id,phase=%entry.binding.phase,"plugin invocation failed");
+                    }
+                    // 仅显式可选、不会为其他入口提供必需输入的步骤可以在依赖故障后继续。
+                    if entry.binding.failure_mode == FailureMode::Open {
+                        continue;
+                    }
+                    return Err(error);
+                }
+            };
+            step.diagnostics(&reply);
+            let Action {
+                set_headers,
+                outputs,
+            } = reply.action;
+            if !set_headers.is_empty() {
+                let target = staged.get_or_insert_with(|| headers.clone());
+                for (name, value) in set_headers {
+                    target.try_insert(
+                        HeaderName::from_bytes(name.as_bytes())?,
+                        HeaderValue::from_str(&value)?,
+                    )?;
+                }
+                ensure!(
+                    target
+                        .iter()
+                        .map(|(key, value)| key.as_str().len() + value.as_bytes().len() + 4)
+                        .sum::<usize>()
+                        <= MAX_HEADER_BYTES,
+                    "plugin header capacity"
+                );
+            }
+            self.outputs[position] = outputs;
+            step.metrics.continued.fetch_add(1, Ordering::Relaxed);
+        }
+        // 所有入口已完整通过，此前的头部变更不会在中途错误时泄漏。
+        if let Some(staged) = staged {
+            *headers = staged;
+        }
+        Ok(())
+    }
+}
+
+impl Step {
+    /// 业务作用：按编译期已批准的字段与依赖构造视图，既不暴露未选中的头，也不回退到客户端字段。
+    ///
+    /// 参数说明:
+    /// - `status`：本次响应状态，必须获得单独读取许可。
+    /// - `headers`：本阶段当前的已验证字段。
+    /// - `outputs`：前驱在本请求内提交的具名结果。
+    ///
+    /// 返回：按入口预算编码的完整视图；头部非法、输入缺失或超限均在外呼前拒绝。
+    fn encode(
+        &self,
+        status: Option<StatusCode>,
+        headers: &HeaderMap,
+        outputs: &[BTreeMap<String, String>],
+    ) -> Result<Vec<u8>> {
+        let entry = &self.binding;
+        let max = entry.grant.limits.max_input_bytes;
+        let mut remaining = max;
+        let mut view = View {
+            status: status
+                .filter(|_| entry.contract.read_status)
+                .map(|code| code.as_u16()),
+            config: entry.config.clone(),
+            inputs: BTreeMap::new(),
+            headers: BTreeMap::new(),
+        };
+        for name in &entry.contract.read_headers {
+            let mut group = Vec::new();
+            for value in headers.get_all(name) {
+                ensure!(group.len() < 32, "too many values");
+                remaining = remaining
+                    .checked_sub(value.as_bytes().len())
+                    .context("header budget")?;
+                group.push(std::str::from_utf8(value.as_bytes())?.to_owned());
+            }
+            if !group.is_empty() {
+                view.headers.insert(name.clone(), group);
+            }
+        }
+        for (name, (index, slot)) in &self.inputs {
+            let value = outputs
+                .get(*index)
+                .and_then(|fields| fields.get(slot))
+                .context("required input missing")?;
+            view.inputs.insert(name.clone(), value.clone());
+        }
+        entry.contract.validate_input(&view)?;
+        let bytes = serde_json::to_vec(&view)?;
+        ensure!(bytes.len() <= max, "plugin view exceeds budget");
+        Ok(bytes)
+    }
+
+    /// 业务作用：只允许准备完成的执行器接单，宿主独立验证整份动作。
+    ///
+    /// 参数说明:
+    /// - `input`：已通过当前入口数据预算与授权的调用消息。
+    ///
+    /// 返回：合法动作与单独的诊断；无执行器、通道故障或无权输出均失败。
+    async fn invoke(&self, input: &[u8]) -> Result<Reply> {
+        // 绑定专用池之外再获取共享上限，任务取消和超时均随借用自动释放。
+        let _permit = self
+            .binding
+            .capacity
+            .try_acquire()
+            .context("grant capacity exhausted")?;
+        #[cfg(feature = "lua-scripts")]
+        {
+            let entry = &self.binding;
+            let worker = entry.worker.get().context("worker not ready")?;
+            let reply = worker
+                .invoke(input, entry.grant.limits.max_output_bytes)
+                .await?;
+            entry.contract.validate_action(&reply.action)?;
+            Ok(reply)
+        }
+        #[cfg(not(feature = "lua-scripts"))]
+        {
+            let _ = input;
+            anyhow::bail!("worker unavailable");
+        }
+    }
+
+    /// 业务作用：按绑定限制日志频率，故障高峰时不无限占用日志处理能力。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：本秒首次获得记录资格时为真；其他调用只累计抑制数。
+    fn log_slot(&self) -> bool {
+        let second = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.metrics.last_log.fetch_max(second, Ordering::Relaxed) < second
+    }
+
+    /// 业务作用：逐项验证已批准的模板和受限参数，诊断不得改变已验证的业务动作。
+    ///
+    /// 参数说明:
+    /// - `reply`：已确认归属并通过动作检查的完整回包。
+    ///
+    /// 返回：按级别提交允许的事件，单独累计拒绝或受限的条数。
+    fn diagnostics(&self, reply: &Reply) {
+        let entry = &self.binding;
+        let mut dropped = u64::from(reply.dropped_events);
+        let granted = !reply.events.is_empty() && reply.events.len() <= 8 && self.log_slot();
+        for event in &reply.events {
+            let Ok(template) = entry.contract.event(event) else {
+                dropped += 1;
+                continue;
+            };
+            if !granted {
+                dropped += 1;
+                continue;
+            }
+            macro_rules! record {
+                ($level:expr) => {
+                    tracing::event!($level,workspace=%entry.binding.workspace,binding=%entry.binding.id,
+                        plugin=%entry.plugin,template=%event.template,parameters=?event.fields,message=%template.message)
+                };
+            }
+            match template.level.as_str() {
+                "trace" => record!(tracing::Level::TRACE),
+                "debug" => record!(tracing::Level::DEBUG),
+                "info" => record!(tracing::Level::INFO),
+                "warn" => record!(tracing::Level::WARN),
+                "error" => record!(tracing::Level::ERROR),
+                _ => {
+                    dropped += 1;
+                    continue;
+                }
+            }
+            self.metrics.logs.fetch_add(1, Ordering::Relaxed);
+        }
+        self.metrics
+            .dropped_logs
+            .fetch_add(dropped, Ordering::Relaxed);
+    }
+}

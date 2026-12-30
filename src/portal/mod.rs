@@ -463,6 +463,10 @@ fn build_catalog(
             let route_id = format!("portal-{}-{}-{}", cfg.id, method, &route_hash[..16]);
             let has_request_body = operation.contains_key("requestBody");
             routes.push(RouteCfg {
+                plugins: None,
+                plugin_plan: None,
+                unified_plugins: false,
+                unrecognized: Default::default(),
                 layer: None,
                 cgi: None,
                 webdav: None,

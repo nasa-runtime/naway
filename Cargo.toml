@@ -104,11 +104,12 @@ scgi = []
 # 显式 WebDAV 路由使用独立协议引擎和目录能力，不扩大普通静态服务的写权限。
 webdav = ["dep:dav-server", "dep:xattr", "dep:xmltree"]
 media-streaming = []
-lua-scripts = ["dep:mlua"]
+lua-scripts = ["dep:mlua", "naway-plugin/lua"]
 # 沙箱编译器仅进入明确启用 Proxy-Wasm 的制品，插件路由在默认制品的候选阶段拒绝。
 proxy-wasm = ["dep:wasmtime"]
 
 [dependencies]
+naway-plugin = { path = "sdk/rust/naway-plugin", default-features = false }
 # —— 数据面(hyper 反向代理)——
 anyhow = "1"
 aes-gcm = "0.10"                     # 共享 TLS session ticket key 的 AES-256-GCM 认证加密

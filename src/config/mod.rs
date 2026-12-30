@@ -127,6 +127,8 @@ pub struct GatewaySnapshot {
     pub xds_server: Option<Arc<crate::control::xds_server::Plan>>,
     /// 与已验证候选同代的对象归属、跨域引用和工作区授权图。
     pub ownership: Arc<crate::control::ownership::OwnershipCatalog>,
+    /// 与路由同代发布的安装和绑定事实，空目录不持有执行器。
+    pub(crate) plugins: Arc<crate::extensions::platform::Catalog>,
     /// 来源水位、期限与物化声明属于本快照，不能独立于路由发布。
     #[cfg(feature = "config-providers")]
     pub(crate) providers: Option<Arc<crate::control::providers::Snapshot>>,
@@ -1139,8 +1141,8 @@ impl Eq for TlsRuntimeCfg {}
 
 /// 缺省配置 schema 保持为 1，显式安全策略不能因省略兼容门而被当作已启用。
 const DEFAULT_SCHEMA_VERSION: u32 = 1;
-/// 主配置支持显式访问、来源、多信号封禁与通知策略；独立保护文档仍只接受各自的 schema 1。
-const SUPPORTED_GATEWAY_SCHEMA_VERSION: u32 = 4;
+/// 主配置同时约束显式访问、来源、多信号封禁、通知和统一插件声明，独立保护文档保留各自的版本。
+const SUPPORTED_GATEWAY_SCHEMA_VERSION: u32 = 5;
 /// reload 指纹单文件硬上限。它覆盖主配置、OpenAPI/schema、WASM 与 SecretSource 依赖；
 /// 各构建器仍执行更严格的业务上限，这里先防 watcher 因敌意大文件产生无界分配。
 const MAX_FINGERPRINT_FILE_BYTES: usize = 32 * 1024 * 1024;
@@ -1333,6 +1335,9 @@ fn build_snapshot_from_config(
         .context("build scoped policies")?;
     // 自动目录与静态策略物化后再次验证，派生对象也不能绕过配额和跨域引用图。
     let ownership = crate::control::ownership::OwnershipCatalog::build(&cfg)?;
+    // 所有来源和归属均已固定。路由计划、制品锁与管理目录须同代构建，不能跨代拼装。
+    let plugins = crate::extensions::platform::compile(&mut cfg, config_dir, &ownership)
+        .context("compile route plugin bindings")?;
     cgi::validate_services(&cfg)?;
     webdav::validate_routes(&cfg, config_dir)?;
     let usage_meter =
@@ -1691,6 +1696,7 @@ fn build_snapshot_from_config(
         #[cfg(feature = "xds-server")]
         xds_server,
         ownership,
+        plugins,
         #[cfg(feature = "config-providers")]
         providers,
         version,
@@ -5302,7 +5308,14 @@ fn load_gateway_documents(
     let mut loaded = if let Some((overlay, sources)) =
         modules::load(cfg_path, physical, &entry.value, replacements)?
     {
-        let mut loaded: LoadedYml<GatewayConfig> = loader.load_tracked_with_overlays(&[overlay])?;
+        let combined: LoadedYml<serde_json::Value> =
+            loader.load_tracked_with_overlays(&[overlay])?;
+        crate::extensions::platform::validate_tree(&combined.value)?;
+        let mut loaded = LoadedYml {
+            value: serde_json::from_value::<GatewayConfig>(combined.value)
+                .context("decode gateway modules")?,
+            sources: combined.sources,
+        };
         anyhow::ensure!(
             !loaded.value.config_source.nacos.enabled,
             "a local named configuration cannot enable legacy Nacos configuration"
@@ -5311,6 +5324,7 @@ fn load_gateway_documents(
         loaded
     } else {
         anyhow::ensure!(replacements.is_empty(), "named configuration entry changed");
+        crate::extensions::platform::validate_tree(&entry.value)?;
         LoadedYml {
             value: serde_json::from_value(entry.value).context("decode gateway config")?,
             sources: entry.sources,
@@ -5802,6 +5816,15 @@ fn config_watch_dependencies<'a>(
 /// 返回：去重前的依赖路径集合；调用方按各自需要排序去重，函数不读取文件内容。
 fn collect_secret_dependencies(cfg: &model::GatewayConfig, config_dir: &Path) -> Vec<PathBuf> {
     let mut paths = crate::security::upstream_credential::dependency_paths(cfg, config_dir);
+    // 仅安装的制品也参与同源观察，替换文件只能触发重新验签，不能改变已经冻结的字节。
+    if let Some(extensions) = &cfg.extensions {
+        paths.extend(
+            extensions
+                .artifacts
+                .iter()
+                .map(|artifact| config_dir.join(&artifact.file)),
+        );
+    }
     paths.extend(crate::security::blacklist::notification::dependencies(
         cfg.runtime_state.blacklist.notifications.as_ref(),
         config_dir,

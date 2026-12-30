@@ -302,6 +302,12 @@ pub(super) fn load(
             let number = version
                 .as_u64()
                 .context("module schema_version must be an integer")?;
+            // 插件合同必须由主入口显式选择，不能由某个导入文件抬高版本或夹带旧语义。
+            let root_version = tree.get("schema_version").and_then(Value::as_u64);
+            ensure!(
+                (number == 5) == (root_version == Some(5)),
+                "module {name} and gateway entry must agree on schema_version: 5"
+            );
             ensure!(
                 (1..=u64::from(super::SUPPORTED_GATEWAY_SCHEMA_VERSION)).contains(&number),
                 "unsupported named configuration schema version in {name}"

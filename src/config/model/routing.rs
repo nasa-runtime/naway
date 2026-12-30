@@ -100,6 +100,20 @@ pub(super) const fn default_gateway_redirect_status_code() -> u16 {
 /// 一条 HTTP 路由及其断言、过滤器、后端和资源预算。
 #[derive(Debug, Deserialize, Clone)]
 pub struct RouteCfg {
+    /// 按阶段显式启用的工作区绑定。安装和授权本身不会添加引用。
+    #[serde(
+        default,
+        deserialize_with = "crate::extensions::platform::model::present"
+    )]
+    pub plugins: Option<crate::extensions::platform::model::References>,
+    /// 在归属与全部来源物化后编译，不接受配置直接提供的运行句柄。
+    #[serde(skip)]
+    pub(crate) plugin_plan: Option<std::sync::Arc<crate::extensions::platform::Plan>>,
+    /// 要求旧的独立派发路径在解析过滤器别名后仍然关闭。
+    #[serde(skip)]
+    pub(crate) unified_plugins: bool,
+    #[serde(flatten)]
+    pub(crate) unrecognized: std::collections::BTreeMap<String, serde_json::Value>,
     /// route 唯一标识,用于日志、指标和动态规则关联。
     pub id: String,
     /// 可选路由层级；根匹配公开属性，子层只在父策略成功后参与选择。

@@ -4411,6 +4411,7 @@ dependencies = [
  "nasa",
  "nasaga-backend",
  "nasaga-runtime-core",
+ "naway-plugin",
  "notify",
  "opentelemetry",
  "opentelemetry-otlp",
@@ -4459,6 +4460,21 @@ dependencies = [
  "xattr",
  "xmltree",
  "zeroize",
+]
+
+[[package]]
+name = "naway-plugin"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "ed25519-dalek",
+ "mlua",
+ "naml",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

@@ -1,0 +1,896 @@
+//! 候选一次性验证发布者、安装、单份授权和路由依赖。所有检查通过前不向数据面发布。
+
+use super::model::{
+    Binding, Extensions, FailureMode, Grant, Installation, References, RouteRequirement,
+};
+use super::{Bound, Catalog, Plan, RouteRecord, Stats, Step, MAX_REFERENCES};
+use crate::config::model::{GatewayConfig, RouteCfg};
+use crate::control::ownership::{OwnershipCatalog, PLATFORM};
+use crate::extensions::condition::ResponseCondition;
+use anyhow::{ensure, Context, Result};
+use naway_plugin::headers::Contract;
+use naway_plugin::{
+    digest, empty_object, identifier, public_key, schema, unique, Hook, Package, Runtime,
+    MAX_PACKAGE,
+};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+use std::path::{Component, Path};
+use std::sync::Arc;
+
+type Key = (String, String);
+type Index<T> = BTreeMap<Key, T>;
+
+struct Installed<'a> {
+    spec: &'a Installation,
+    package: &'a Package,
+    effective: Value,
+}
+
+struct Registry<'a> {
+    packages: BTreeMap<String, Package>,
+    grants: Index<Arc<Grant>>,
+    revoked: BTreeSet<Key>,
+    requirements: Index<&'a RouteRequirement>,
+    bindings: Index<Arc<Bound>>,
+    catalog: Catalog,
+}
+
+/// 业务作用：对所有配置来源执行同一轮归属和制品校验，将结果随路由一起冻结。
+///
+/// 参数说明:
+/// - `cfg`：所有静态来源与生成路由已物化的候选。
+/// - `directory`：固定的受管制品路径根。
+/// - `ownership`：同代工作区和路由权威。
+///
+/// 返回：与实际执行步骤一致的只读管理目录；任何未解析引用都会中断整代构建。
+pub(crate) fn compile(
+    cfg: &mut GatewayConfig,
+    directory: &Path,
+    ownership: &OwnershipCatalog,
+) -> Result<Arc<Catalog>> {
+    if cfg.schema_version != Some(5) {
+        ensure!(
+            cfg.extensions.is_none()
+                && cfg
+                    .routes
+                    .iter()
+                    .chain(cfg.proxies.iter().flat_map(|p| &p.routes))
+                    .all(|r| r.plugins.is_none()),
+            "plugins require schema_version: 5"
+        );
+        return Ok(Arc::default());
+    }
+    // 不允许另一个来源在发布后单独替换路由，旧计划不能靠同名路由沿用。
+    ensure!(
+        !cfg.control_plane.xds.enabled,
+        "xDS routing cannot replace a unified plugin plan"
+    );
+    ensure!(
+        cfg.unrecognized
+            .keys()
+            .all(|key| matches!(key.as_str(), "yml" | "application")),
+        "unrecognized gateway fields: {:?}",
+        cfg.unrecognized.keys()
+    );
+    ensure!(
+        cfg.proxies
+            .iter()
+            .all(|proxy| proxy.unrecognized.is_empty()),
+        "unrecognized proxy field"
+    );
+    ensure!(
+        cfg.proxies.is_empty() || cfg.routes.is_empty(),
+        "ambiguous root routes and proxies"
+    );
+    let empty = Extensions::default();
+    let spec = cfg.extensions.as_ref().unwrap_or(&empty);
+    ensure!(
+        spec.publishers.len() <= 128
+            && spec.artifacts.len() <= 256
+            && spec.grants.len() <= 1024
+            && spec.installations.len() <= 512
+            && spec.bindings.len() <= 2048
+            && spec.route_requirements.len() <= 4096
+            && spec.revocations.len() <= 1024,
+        "plugin inventory exceeds budget"
+    );
+    let mut registry = Registry {
+        packages: BTreeMap::new(),
+        grants: BTreeMap::new(),
+        revoked: BTreeSet::new(),
+        requirements: BTreeMap::new(),
+        bindings: BTreeMap::new(),
+        catalog: Catalog::default(),
+    };
+    registry.load_packages(spec, directory)?;
+    registry.authorize(spec, ownership)?;
+    registry.prepare(spec, ownership)?;
+    if cfg.proxies.is_empty() {
+        registry.routes("default", &mut cfg.routes, ownership)?;
+    } else {
+        for proxy in &mut cfg.proxies {
+            registry.routes(&proxy.id, &mut proxy.routes, ownership)?;
+        }
+    }
+    ensure!(
+        registry.requirements.is_empty(),
+        "protected plugin route missing from candidate"
+    );
+    // 所有路由结构和依赖边通过后才为可接流入口准备资源。未启用安装永远不收到业务调用。
+    #[cfg(feature = "lua-scripts")]
+    registry.start_workers()?;
+    Ok(Arc::new(registry.catalog))
+}
+
+impl<'a> Registry<'a> {
+    /// 业务作用：从受控目录有界读取每个精确版本，核验内容和发布身份，禁止同名同版映射不同字节。
+    ///
+    /// 参数说明:
+    /// - `spec`：这一代的信任根与制品锁。
+    /// - `directory`：候选原始配置所在目录。
+    ///
+    /// 返回：包含未安装版本的已验证制品库；任一材料缺失或签名不符时失败。
+    fn load_packages(&mut self, spec: &Extensions, directory: &Path) -> Result<()> {
+        let mut keys = BTreeMap::new();
+        for (namespace, key) in &spec.publishers {
+            identifier(namespace)?;
+            keys.insert(namespace, public_key(key)?);
+        }
+        if spec.artifacts.is_empty() {
+            return Ok(());
+        }
+        let dir = cap_std::fs::Dir::open_ambient_dir(
+            if directory.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                directory
+            },
+            cap_std::ambient_authority(),
+        )?;
+        let mut versions = BTreeSet::new();
+        let mut remaining = 128 * 1024 * 1024_usize;
+        for artifact in &spec.artifacts {
+            ensure!(
+                versions.insert((&artifact.namespace, &artifact.plugin)),
+                "duplicate plugin version"
+            );
+            let key = keys
+                .get(&artifact.namespace)
+                .context("untrusted plugin namespace")?;
+            let path = Path::new(&artifact.file);
+            ensure!(
+                !artifact.file.is_empty()
+                    && artifact.file.len() <= 512
+                    && path
+                        .components()
+                        .all(|part| matches!(part, Component::Normal(_))),
+                "package requires a relative path under the configuration directory"
+            );
+            let max = remaining.min(MAX_PACKAGE);
+            let metadata = dir.symlink_metadata(path)?;
+            ensure!(
+                metadata.is_file() && metadata.len() <= max as u64,
+                "plugin must be a bounded regular file"
+            );
+            let mut raw = Vec::new();
+            dir.open(path)?.take(max as u64 + 1).read_to_end(&mut raw)?;
+            ensure!(raw.len() <= max, "plugin inventory byte budget");
+            remaining -= raw.len();
+            let package =
+                Package::verify(&raw, &artifact.namespace, key).context("verify signed plugin")?;
+            // 原文签名只证明发布方，版本和摘要还必须同时落在本次安装方的精确锁内。
+            ensure!(
+                package.artifact == artifact.artifact
+                    && package.manifest.plugin() == artifact.plugin,
+                "plugin artifact does not match lock"
+            );
+            self.catalog.artifacts.push(json!({
+                "namespace":artifact.namespace,"plugin":artifact.plugin,"artifact":artifact.artifact,
+                "runtime":package.manifest.runtime,"hooks":package.manifest.hooks,"schema":package.schema,
+                "overridable_paths":package.manifest.overridable_paths,
+            }));
+            ensure!(
+                self.packages
+                    .insert(package.artifact.clone(), package)
+                    .is_none(),
+                "duplicate artifact"
+            );
+        }
+        Ok(())
+    }
+
+    /// 业务作用：核定每份授权对制品、入口、路由和资源的独立上限，包含暂时未使用的授权。
+    ///
+    /// 参数说明:
+    /// - `spec`：同一权威声明的授权、保护要求和撤权记录。
+    /// - `ownership`：不可从请求中推断的工作区目录。
+    ///
+    /// 返回：完整的授权索引和需逐条消耗的保护要求；歧义或越权引用均失败。
+    fn authorize(&mut self, spec: &'a Extensions, ownership: &OwnershipCatalog) -> Result<()> {
+        for grant in &spec.grants {
+            check_owner(ownership, &grant.workspace)?;
+            identifier(&grant.id)?;
+            let package = self
+                .packages
+                .get(&grant.artifact)
+                .context("grant references missing artifact")?;
+            let entry = package
+                .manifest
+                .hooks
+                .iter()
+                .find(|hook| hook.entry == grant.entry && hook.phase == grant.phase)
+                .context("unknown grant entry or phase")?;
+            check_grant(grant, package, entry)
+                .with_context(|| format!("invalid grant {}", grant.id))?;
+            for route in &grant.scope.routes {
+                ensure!(
+                    owner(ownership, &grant.scope.proxy, route)? == grant.workspace,
+                    "grant scope crosses route owner"
+                );
+            }
+            let key = (grant.workspace.clone(), grant.id.clone());
+            ensure!(
+                self.grants.insert(key, Arc::new(grant.clone())).is_none(),
+                "duplicate grant id"
+            );
+        }
+        for revoked in &spec.revocations {
+            let key = (revoked.workspace.clone(), revoked.grant.clone());
+            ensure!(
+                self.grants.contains_key(&key) && self.revoked.insert(key),
+                "unknown or duplicate revoked grant"
+            );
+        }
+        for (key, grant) in &self.grants {
+            self.catalog.grants.push(json!({
+                "workspace":grant.workspace,"id":grant.id,"artifact":grant.artifact,
+                "entry":grant.entry,"phase":grant.phase,"scope":grant.scope,"limits":grant.limits,
+                "capabilities":grant.capabilities,"revoked":self.revoked.contains(key)
+            }));
+        }
+        let mut ids = BTreeSet::new();
+        for rule in &spec.route_requirements {
+            identifier(&rule.id)?;
+            unique(&rule.required_bindings, MAX_REFERENCES)?;
+            ensure!(
+                !rule.required_bindings.is_empty() && ids.insert((&rule.workspace, &rule.id)),
+                "empty or duplicate route requirement"
+            );
+            let target = &rule.target;
+            ensure!(
+                owner(ownership, &target.proxy, &target.route)? == rule.workspace,
+                "route requirement owner mismatch"
+            );
+            ensure!(
+                self.requirements
+                    .insert((target.proxy.clone(), target.route.clone()), rule)
+                    .is_none(),
+                "duplicate protected target"
+            );
+        }
+        Ok(())
+    }
+
+    /// 业务作用：合成安装参数，核对绑定选定的唯一授权，形成可供路由显式引用的入口。
+    ///
+    /// 参数说明:
+    /// - `spec`：全部安装及绑定定义。
+    /// - `ownership`：允许登记的工作区集合。
+    ///
+    /// 返回：有效安装和绑定逐一入索引；未绑定实例只出现在管理目录。
+    fn prepare(&mut self, spec: &Extensions, ownership: &OwnershipCatalog) -> Result<()> {
+        let mut installations = Index::new();
+        let mut capacities = Index::new();
+        for item in &spec.installations {
+            identifier(&item.id)?;
+            check_owner(ownership, &item.workspace)?;
+            let package = self
+                .packages
+                .get(&item.artifact)
+                .context("installation artifact missing")?;
+            ensure!(
+                package.namespace == item.namespace && package.manifest.plugin() == item.plugin,
+                "installation version or publisher mismatch"
+            );
+            ensure!(
+                matches!(package.manifest.runtime, Runtime::Lua { .. })
+                    && cfg!(feature = "lua-scripts"),
+                "installation requires an available isolated Lua worker (lua-scripts)"
+            );
+            ensure!(
+                item.service_ref.is_none(),
+                "Lua cannot use a remote service"
+            );
+            unique(&item.grants, 64)?;
+            for id in &item.grants {
+                let grant = self
+                    .grants
+                    .get(&(item.workspace.clone(), id.clone()))
+                    .context("unknown installation grant")?;
+                ensure!(
+                    grant.artifact == item.artifact,
+                    "grant targets a different artifact"
+                );
+            }
+            schema::validate(&package.schema, &item.config, true)?;
+            let mut effective = package.manifest.config_defaults.clone();
+            schema::merge(&mut effective, &item.config);
+            schema::validate(&package.schema, &effective, false)?;
+            let identity = (item.workspace.clone(), item.id.clone());
+            let installed = Installed {
+                spec: item,
+                package,
+                effective,
+            };
+            ensure!(
+                installations.insert(identity, installed).is_none(),
+                "duplicate installation"
+            );
+            self.catalog.installations.push(json!({
+                "id":item.id,"workspace":item.workspace,"namespace":item.namespace,
+                "plugin":item.plugin,"artifact":item.artifact,"grants":item.grants,
+                "config_fields":item.config.as_object().map(|obj|obj.keys().collect::<Vec<_>>())
+            }));
+        }
+        for binding in &spec.bindings {
+            identifier(&binding.id)?;
+            let installed = installations
+                .get(&(binding.workspace.clone(), binding.installation.clone()))
+                .context("missing installation in binding workspace")?;
+            ensure!(
+                installed.spec.grants.contains(&binding.grant),
+                "binding does not select an installation grant"
+            );
+            let key = (binding.workspace.clone(), binding.grant.clone());
+            let grant = self.grants.get(&key).context("missing binding grant")?;
+            // 多个绑定或安装共用一份授权时共享总在途额度，不能靠复制绑定放大容量。
+            let capacity = capacities.entry(key.clone()).or_insert_with(|| {
+                Arc::new(tokio::sync::Semaphore::new(grant.limits.max_in_flight))
+            });
+            let bound = bind(
+                installed,
+                grant,
+                capacity.clone(),
+                binding,
+                self.revoked.contains(&key),
+                spec.diagnostics.warn_on_err,
+            )
+            .with_context(|| format!("invalid plugin binding {}", binding.id))?;
+            self.catalog.bindings.push(json!({
+                "id":binding.id,"workspace":binding.workspace,"installation":binding.installation,
+                "grant":binding.grant,"phase":binding.phase,"entry":binding.entry,
+                "methods":bound.methods,"order":binding.order,"when":binding.when,
+                "failure_mode":binding.failure_mode,"timeout_ms":binding.timeout_ms,
+                "config_fields":binding.config.as_object().map(|obj|obj.keys().collect::<Vec<_>>()),
+                "inputs":binding.inputs,"warn_on_err":bound.warn_on_err,"revoked":bound.revoked
+            }));
+            ensure!(
+                self.bindings
+                    .insert(
+                        (binding.workspace.clone(), binding.id.clone()),
+                        Arc::new(bound)
+                    )
+                    .is_none(),
+                "duplicate binding id"
+            );
+        }
+        Ok(())
+    }
+
+    /// 业务作用：对每个实际路由重新解析启用范围，包括门户生成的路由和未启用的引用。
+    ///
+    /// 参数说明:
+    /// - `proxy`：候选固定的路由入口。
+    /// - `routes`：该入口已经物化的全部路由。
+    /// - `ownership`：同一代已构建的对象归属。
+    ///
+    /// 返回：原地写入不可变计划；无引用且无保护要求的路由不持有运行时。
+    fn routes(
+        &mut self,
+        proxy: &str,
+        routes: &mut [RouteCfg],
+        ownership: &OwnershipCatalog,
+    ) -> Result<()> {
+        for route in routes {
+            route.unified_plugins = true;
+            ensure!(
+                route.unrecognized.is_empty(),
+                "unknown fields on route {}: {:?}",
+                route.id,
+                route.unrecognized.keys()
+            );
+            // 再次检查派生路由，来源生成器不得借内部结构继续走旧回调。
+            ensure!(
+                route.wasm_plugins.is_empty()
+                    && route.script_plugins.is_empty()
+                    && route.external_plugins.is_empty()
+                    && route.ext_proc.is_none()
+                    && route.ws_frame.as_ref().is_none_or(
+                        |ws| ws.client_plugins.is_empty() && ws.server_plugins.is_empty()
+                    ),
+                "incompatible generated plugin path"
+            );
+            let required = self
+                .requirements
+                .remove(&(proxy.to_owned(), route.id.clone()));
+            let Some(references) = &route.plugins else {
+                ensure!(
+                    required.is_none(),
+                    "required plugins missing on route {}",
+                    route.id
+                );
+                continue;
+            };
+            let workspace = owner(ownership, proxy, &route.id)?;
+            let plan = Arc::new(
+                plan(
+                    &self.bindings,
+                    workspace,
+                    proxy,
+                    route,
+                    references,
+                    required,
+                )
+                .with_context(|| format!("route {proxy}/{} plugin plan", route.id))?,
+            );
+            ensure!(
+                self.catalog.routes.len() < 4096,
+                "plugin route limit exceeded"
+            );
+            self.catalog.routes.push(RouteRecord {
+                proxy: proxy.to_owned(),
+                route: route.id.clone(),
+                workspace: workspace.to_owned(),
+                plan: plan.clone(),
+            });
+            route.plugin_plan = Some(plan);
+        }
+        Ok(())
+    }
+
+    /// 业务作用：仅为实际启用的绑定准备受限进程，同一绑定在同一授权内复用池。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：工作进程全部就绪后才允许发布；已撤权入口不再执行初始化代码。
+    #[cfg(feature = "lua-scripts")]
+    fn start_workers(&self) -> Result<()> {
+        let mut capacity = 0;
+        for route in &self.catalog.routes {
+            for step in &route.plan.steps {
+                let bound = &step.binding;
+                if bound.revoked || bound.worker.get().is_some() {
+                    continue;
+                }
+                capacity += bound.grant.limits.max_in_flight;
+                ensure!(capacity <= 128, "Lua process capacity exceeded");
+                let package = &self.packages[&bound.artifact];
+                let Runtime::Lua {
+                    file,
+                    ..
+                } = &package.manifest.runtime
+                else {
+                    anyhow::bail!("unavailable plugin runtime");
+                };
+                let pool = super::worker::prepare(
+                    package.file(file)?,
+                    &bound.contract,
+                    &bound.grant.limits,
+                    bound.binding.timeout_ms,
+                )?;
+                ensure!(
+                    bound.worker.set(pool).is_ok(),
+                    "duplicate worker activation"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 业务作用：在未启用工作区目录时只允许本机平台域，不能以任意字符串伪造一个租户。
+///
+/// 参数说明:
+/// - `catalog`：当前网关归属目录。
+/// - `workspace`：安装方声明的工作区。
+///
+/// 返回：平台域或已登记的工作区有效，未知身份直接拒绝。
+fn check_owner(catalog: &OwnershipCatalog, workspace: &str) -> Result<()> {
+    ensure!(
+        workspace == PLATFORM || catalog.binding(workspace).is_some(),
+        "unknown plugin workspace"
+    );
+    Ok(())
+}
+
+/// 业务作用：按真实代理与路由解析执行归属，不采用入口声明自行指定的身份。
+///
+/// 参数说明:
+/// - `catalog`：已冻结的所有权目录。
+/// - `proxy`：路由所属代理。
+/// - `route`：固定路由名。
+///
+/// 返回：权威工作区名；开启归属管理后找不到路由即拒绝。
+fn owner<'a>(catalog: &'a OwnershipCatalog, proxy: &str, route: &str) -> Result<&'a str> {
+    if !catalog.enabled() {
+        return Ok(PLATFORM);
+    }
+    Ok(&catalog
+        .route_owner(proxy, route)
+        .context("unknown plugin route owner")?
+        .workspace)
+}
+
+/// 业务作用：按入口检查单份批准，拒绝为了满足包要求而从多个 Grant 拼凑权限。
+///
+/// 参数说明:
+/// - `grant`：安装方授予的字段、方法、路由和资源上限。
+/// - `package`：对应摘要的不可变包。
+/// - `entry`：包内唯一入口。
+///
+/// 返回：授权完整覆盖声明且不含未知字段或无界预算时成功。
+fn check_grant(grant: &Grant, package: &Package, entry: &Hook) -> Result<()> {
+    identifier(&grant.scope.proxy)?;
+    unique(&grant.scope.routes, 1024)?;
+    ensure!(!grant.scope.routes.is_empty(), "empty grant scope");
+    for route in &grant.scope.routes {
+        identifier(route)?;
+    }
+    methods(&grant.scope.methods)?;
+    for (requested, approved) in [
+        (&entry.requires, &grant.capabilities),
+        (&entry.reads.headers, &grant.read_headers),
+        (&entry.writes.headers, &grant.write_headers),
+    ] {
+        unique(approved, 32)?;
+        ensure!(
+            requested.iter().all(|key| approved.contains(key))
+                && approved.iter().all(|key| requested.contains(key)),
+            "capability or header grant mismatch"
+        );
+    }
+    for (slots, allowed) in [
+        (&entry.inputs, &grant.inputs),
+        (&entry.outputs, &grant.outputs),
+    ] {
+        unique(allowed, 16)?;
+        ensure!(
+            slots.keys().all(|key| allowed.contains(key)) && allowed.len() == slots.len(),
+            "property slots not granted"
+        );
+    }
+    if let Some(projection) = &entry.reads.config {
+        projection.covered_by(grant.config_read.as_ref())?;
+    }
+    if let Some(limit) = &grant.config_read {
+        schema::check_projection(&package.schema, limit)?;
+        ensure!(
+            entry.reads.config.is_some(),
+            "unused configuration read grant"
+        );
+    }
+    schema::non_overlapping(&grant.overridable_paths)?;
+    ensure!(
+        grant
+            .overridable_paths
+            .iter()
+            .all(|p| package.manifest.overridable_paths.contains(p)),
+        "unsupported binding override"
+    );
+    let limits = &grant.limits;
+    ensure!(
+        (1..=5000).contains(&limits.timeout_ms)
+            && (1..=16).contains(&limits.max_in_flight)
+            && (64..=128 * 1024).contains(&limits.max_input_bytes)
+            && (2..=128 * 1024).contains(&limits.max_output_bytes)
+            && limits
+                .max_memory_bytes
+                .is_none_or(|n| (256 * 1024..=16 * 1024 * 1024).contains(&n))
+            && limits
+                .max_instructions
+                .is_none_or(|n| (100..=10_000_000).contains(&n)),
+        "unsupported plugin budget"
+    );
+    Contract::compile(&package.manifest, entry, &grant.log_templates)?;
+    Ok(())
+}
+
+/// 业务作用：校验显式的 HTTP 方法集合，不进行大小写修正或空集放宽。
+///
+/// 参数说明:
+/// - `raw`：授权或绑定声明的方法列表。
+///
+/// 返回：合法、唯一的大写方法集合有效，否则拒绝。
+fn methods(raw: &[String]) -> Result<()> {
+    unique(raw, 32)?;
+    ensure!(
+        !raw.is_empty()
+            && raw.iter().all(|name| name.len() <= 32
+                && name == &name.to_ascii_uppercase()
+                && http::Method::from_bytes(name.as_bytes()).is_ok()),
+        "invalid HTTP method set"
+    );
+    Ok(())
+}
+
+/// 业务作用：将单入口绑定的有效参数、只读投影和执行条件一次性冻结。
+///
+/// 参数说明:
+/// - `installed`：已选精确版本和安装参数。
+/// - `grant`：当前入口唯一批准。
+/// - `capacity`：相同工作区和 Grant 下共用的并发许可。
+/// - `binding`：本次执行的声明。
+/// - `revoked`：是否已被工作区撤销。
+/// - `warn`：宿主默认的低敏故障日志策略。
+///
+/// 返回：可被显式引用的入口；绑定不得放宽方法、参数、字段和期限。
+fn bind(
+    installed: &Installed<'_>,
+    grant: &Arc<Grant>,
+    capacity: Arc<tokio::sync::Semaphore>,
+    binding: &Binding,
+    revoked: bool,
+    warn: bool,
+) -> Result<Bound> {
+    ensure!(
+        binding.phase == grant.phase && binding.entry == grant.entry,
+        "binding entry does not match grant"
+    );
+    let manifest = &installed.package.manifest;
+    let entry = manifest
+        .hooks
+        .iter()
+        .find(|e| e.entry == binding.entry)
+        .context("unknown entry")?;
+    ensure!(
+        binding.timeout_ms > 0 && binding.timeout_ms <= grant.limits.timeout_ms,
+        "binding exceeds grant timeout"
+    );
+    let selected = if binding.methods.is_empty() {
+        &grant.scope.methods
+    } else {
+        methods(&binding.methods)?;
+        ensure!(
+            binding
+                .methods
+                .iter()
+                .all(|name| grant.scope.methods.contains(name)),
+            "method outside grant"
+        );
+        &binding.methods
+    };
+    ensure!(
+        binding.when.is_none() || binding.phase == "response_headers",
+        "when requires the response phase"
+    );
+    let when = binding
+        .when
+        .as_ref()
+        .map(ResponseCondition::compile)
+        .transpose()?;
+    let schema = &installed.package.schema;
+    schema::validate(schema, &binding.config, true)?;
+    let effective = schema::override_fields(
+        &installed.effective,
+        &binding.config,
+        &grant.overridable_paths,
+    )?;
+    schema::validate(schema, &effective, false)?;
+    // 先验证完整参数，再冻结本入口的视图。没有读权的入口不得收到其他入口的配置。
+    let config = match &entry.reads.config {
+        Some(read) => read.project(&effective)?,
+        None => empty_object(),
+    };
+    ensure!(
+        serde_json::to_vec(&config)?.len() <= grant.limits.max_input_bytes,
+        "configuration exceeds input budget"
+    );
+    let contract = Contract::compile(manifest, entry, &grant.log_templates)?;
+    ensure!(
+        binding.inputs.keys().eq(entry.inputs.keys()),
+        "binding must connect all declared inputs"
+    );
+    for input in binding.inputs.values() {
+        identifier(&input.installation)?;
+        identifier(&input.entry)?;
+        identifier(&input.output)?;
+        if let Some(binding) = &input.binding {
+            identifier(binding)?;
+        }
+    }
+    let warn_on_err = binding
+        .warn_on_err
+        .or(installed.spec.warn_on_err)
+        .unwrap_or(warn);
+    let identity = digest(&serde_json::to_vec(&(
+        installed.spec,
+        grant,
+        binding,
+        revoked,
+        warn_on_err,
+    ))?);
+    Ok(Bound {
+        binding: binding.clone(),
+        grant: grant.clone(),
+        capacity,
+        plugin: installed.spec.plugin.clone(),
+        artifact: installed.spec.artifact.clone(),
+        methods: selected.iter().cloned().collect(),
+        when,
+        config,
+        contract,
+        input_contracts: entry.inputs.clone(),
+        output_contracts: entry.outputs.clone(),
+        warn_on_err,
+        revoked,
+        identity,
+        #[cfg(feature = "lua-scripts")]
+        worker: std::sync::OnceLock::new(),
+    })
+}
+
+/// 业务作用：将路由的显式引用解析成单一入口集合，按照阶段、数据依赖、业务顺序和稳定 ID 排列。
+///
+/// 参数说明:
+/// - `bindings`：已验证的工作区绑定索引。
+/// - `workspace`：命中路由所属工作区。
+/// - `proxy`：本路由唯一入口。
+/// - `route`：实际路由和静态方法覆盖。
+/// - `references`：路由原文的阶段引用，保留关闭关系。
+/// - `requirement`：即使移除引用也必须满足的保护要求。
+///
+/// 返回：可直接执行的有序入口；歧义、循环、越权或保护不完整均阻断整条路由。
+fn plan(
+    bindings: &Index<Arc<Bound>>,
+    workspace: &str,
+    proxy: &str,
+    route: &RouteCfg,
+    references: &References,
+    requirement: Option<&RouteRequirement>,
+) -> Result<Plan> {
+    let mut used = BTreeSet::new();
+    let mut active = BTreeMap::new();
+    let mut records = Vec::new();
+    let mut identities = Vec::new();
+    for (phase, selections) in references {
+        ensure!(
+            matches!(phase.as_str(), "request_headers" | "response_headers"),
+            "unsupported phase {phase}"
+        );
+        for selection in selections {
+            ensure!(
+                used.insert(&selection.binding) && used.len() <= MAX_REFERENCES,
+                "duplicate or excessive binding references"
+            );
+            let bound = bindings
+                .get(&(workspace.to_owned(), selection.binding.clone()))
+                .context("binding not found in route workspace")?;
+            // 停用引用仍要锁定身份和归属，否则重新启用时可能悄然指向另一项安装。
+            ensure!(
+                bound.binding.phase == *phase
+                    && bound.grant.scope.proxy == proxy
+                    && bound.grant.scope.routes.contains(&route.id),
+                "binding outside approved route or phase"
+            );
+            records.push(
+                json!({"binding":selection.binding,"enabled":selection.enabled,"phase":phase}),
+            );
+            identities.push((&bound.identity, selection.enabled));
+            if selection.enabled {
+                active.insert(selection.binding.clone(), bound.clone());
+            }
+        }
+    }
+    let required: BTreeSet<_> = requirement
+        .into_iter()
+        .flat_map(|r| r.required_bindings.iter().cloned())
+        .collect();
+    for id in &required {
+        let bound = active
+            .get(id)
+            .context("required binding is absent or disabled")?;
+        ensure!(
+            bound.binding.failure_mode == FailureMode::Closed && bound.when.is_none(),
+            "required binding cannot skip or fail open"
+        );
+        // 保护要求必须覆盖本路由的每个可能方法，缺少可证明的静态范围时拒绝。
+        let covered = route
+            .predicates
+            .iter()
+            .filter_map(|p| p.strip_prefix("Method="))
+            .any(|raw| raw.split(',').all(|m| bound.methods.contains(m.trim())));
+        ensure!(covered, "required binding does not cover route methods");
+    }
+    let mut sources = BTreeMap::new();
+    let mut writers = BTreeSet::new();
+    for (id, entry) in &active {
+        for header in &entry.contract.write_headers {
+            for method in &entry.methods {
+                ensure!(
+                    writers.insert((&entry.binding.phase, method, header)),
+                    "conflicting header writers"
+                );
+            }
+        }
+        let mut links = BTreeMap::new();
+        for (name, input) in &entry.binding.inputs {
+            let mut matching = active.values().filter(|candidate| {
+                candidate.binding.installation == input.installation
+                    && candidate.binding.entry == input.entry
+                    && input
+                        .binding
+                        .as_ref()
+                        .is_none_or(|wanted| *wanted == candidate.binding.id)
+                    && candidate.output_contracts.contains_key(&input.output)
+            });
+            let producer = matching.next().context("required output producer absent")?;
+            ensure!(matching.next().is_none(), "ambiguous output producer");
+            ensure!(
+                producer.output_contracts[&input.output] == entry.input_contracts[name]
+                    && producer.contract.outputs[&input.output] == entry.contract.inputs[name],
+                "incompatible property contract or enum"
+            );
+            // 生产者不会被跳过且覆盖所有消费路径，依赖才能作为必需输入。
+            ensure!(
+                producer.binding.failure_mode == FailureMode::Closed
+                    && producer.when.is_none()
+                    && entry.methods.is_subset(&producer.methods)
+                    && !(entry.binding.phase == "request_headers"
+                        && producer.binding.phase == "response_headers"),
+                "property producer can be skipped or runs too late"
+            );
+            links.insert(
+                name.clone(),
+                (producer.binding.id.clone(), input.output.clone()),
+            );
+        }
+        sources.insert(id.clone(), links);
+    }
+    let mut steps = Vec::new();
+    let mut scheduled = BTreeMap::new();
+    for phase in ["request_headers", "response_headers"] {
+        let count = active
+            .values()
+            .filter(|entry| entry.binding.phase == phase)
+            .count();
+        for _ in 0..count {
+            // 先满足当前阶段所有前置依赖，再使用 order 和稳定身份消除配置书写顺序差异。
+            let chosen = active
+                .values()
+                .filter(|entry| {
+                    entry.binding.phase == phase
+                        && !scheduled.contains_key(&entry.binding.id)
+                        && sources[&entry.binding.id]
+                            .values()
+                            .all(|(source, _)| scheduled.contains_key(source))
+                })
+                .min_by_key(|entry| (entry.binding.order, &entry.binding.id))
+                .context("cyclic plugin dependencies")?;
+            let inputs = sources[&chosen.binding.id]
+                .iter()
+                .map(|(name, (source, output))| (name.clone(), (scheduled[source], output.clone())))
+                .collect();
+            scheduled.insert(chosen.binding.id.clone(), steps.len());
+            steps.push(Step {
+                binding: chosen.clone(),
+                inputs,
+                metrics: Stats::default(),
+            });
+        }
+    }
+    let digest = digest(&serde_json::to_vec(&(
+        workspace,
+        proxy,
+        &route.id,
+        identities,
+        requirement,
+    ))?);
+    Ok(Plan {
+        digest,
+        references: records,
+        steps,
+        required,
+    })
+}

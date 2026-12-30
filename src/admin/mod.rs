@@ -877,6 +877,10 @@ async fn dispatch_request(req: AdminRequest, state: Arc<AdminState>) -> Response
             monitor::ingress::read(&state, &request, &state.snap.load_full(), None)
         }
         (&Method::GET, "/api/cluster/catalog") => catalog::read(&state, &request).await,
+        (&Method::GET, "/api/plugins") => {
+            let snap = state.snap.load_full();
+            json(StatusCode::OK, snap.plugins.describe(snap.version))
+        }
         (&Method::GET, "/api/cluster/consumers") => {
             consumers::read::platform(&state, &request).await
         }
@@ -1131,6 +1135,7 @@ fn admin_permission(method: &Method, path: &str) -> Option<(AdminResource, Admin
             Some((AdminResource::Cluster, AdminAction::Read))
         }
         (&Method::GET, "/admin/config/status") => Some((AdminResource::Config, AdminAction::Read)),
+        (&Method::GET, "/api/plugins") => Some((AdminResource::Config, AdminAction::Read)),
         #[cfg(feature = "xds-client")]
         (&Method::GET, "/admin/xds/status") => Some((AdminResource::Cluster, AdminAction::Read)),
         #[cfg(feature = "xds-server")]

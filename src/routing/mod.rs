@@ -239,6 +239,8 @@ pub struct Route {
     pub(crate) script_plugins: Option<Arc<crate::extensions::scripts::Chain>>,
     /// 外部 HTTP request/response header 插件链；不存在时不编码 JSON、不发子请求。
     pub(crate) external_plugins: Option<Arc<ExternalPluginChain>>,
+    /// 已由工作区和单份授权批准的不可变插件计划。
+    pub(crate) plugin_plan: Option<Arc<crate::extensions::platform::Plan>>,
     /// Envoy External Processing 双向流计划；不存在时请求路径不编码 protobuf。
     #[cfg_attr(not(feature = "ext-proc"), allow(dead_code))]
     pub(crate) ext_proc: Option<Arc<ExtProcPlan>>,
@@ -974,7 +976,14 @@ impl Router {
                         oidc_rp = Some(Arc::new(*policy));
                     }
                     ParsedFilter::EnterpriseAuth(policy) => enterprise_auth.push(policy),
-                    ParsedFilter::ExtAuthz(policy) => ext_authz.push(policy),
+                    ParsedFilter::ExtAuthz(policy) => {
+                        // 过滤器片段和别名也必须服从唯一的插件分派入口。
+                        anyhow::ensure!(
+                            !c.unified_plugins,
+                            "ext_authz and auth_request cannot be used with schema_version: 5"
+                        );
+                        ext_authz.push(policy);
+                    }
                     ParsedFilter::Satisfy(mode) => satisfy = mode,
                     ParsedFilter::ConditionalReturn(rule) => conditional_returns.push(rule),
                     ParsedFilter::LimitReq(policy) => {
@@ -1957,7 +1966,12 @@ impl Router {
                     !matches!(name.as_str(), "content-encoding" | "content-length" | "transfer-encoding" | "content-md5" | "digest" | "content-digest" | "repr-digest" | "trailer")
                 }), "request_decompression entity headers cannot be overridden by request header policies");
             }
-            if !c.script_plugins.is_empty() {
+            // 绕过统一装配的来源没有可证明的授权范围，不能将未编译的绑定降级为空计划。
+            anyhow::ensure!(
+                c.plugins.is_none() || c.plugin_plan.is_some(),
+                "route plugins require a compiled plan"
+            );
+            if !c.script_plugins.is_empty() || c.plugin_plan.is_some() {
                 // 扩展只属于普通公开代理路由；不允许绕过专用协议、层级身份、内部跳转及缓存的所有权边界。
                 anyhow::ensure!(!branch && c.layer.is_none() && !internal && !x_accel_redirect && error_pages.is_empty()
                     && c.cgi.is_none() && c.media.is_none() && c.webdav.is_none() && static_serve.is_none()
@@ -1968,7 +1982,7 @@ impl Router {
                     && mirrors.is_empty() && hedge.is_none() && http_cache.is_none() && cache_invalidations.is_empty()
                     && c.inference_pool.is_none() && ext_proc.is_none() && external_plugins.is_none()
                     && degraphql.is_none() && pass_request_body && pass_request_headers,
-                    "script_plugins require ordinary public HTTP forwarding without layered/special terminals, shared cache, alternate execution or external processors");
+                    "script_plugins and plugins require ordinary public HTTP forwarding without layered/special terminals, shared cache, alternate execution or external processors");
                 // 每个方向只允许一个运行时拥有实体；头部扩展可跨语言串联，数量与工作集仍共享硬门。
                 let request_script_body = c.script_plugins.iter().any(|p| {
                     matches!(
@@ -2195,6 +2209,7 @@ impl Router {
                     #[cfg(feature = "lua-scripts")]
                     script_plugins,
                     external_plugins,
+                    plugin_plan: c.plugin_plan.clone(),
                     ext_proc,
                     inference_pool,
                     bff_aggregation,
@@ -2607,6 +2622,10 @@ impl Route {
         #[cfg(feature = "lua-scripts")]
         push(self.script_plugins.is_some(), "lua");
         push(self.external_plugins.is_some(), "external_plugin");
+        push(
+            self.plugin_plan.as_ref().is_some_and(|plan| plan.enabled()),
+            "plugins",
+        );
         push(self.http_cache.is_some(), "http_cache");
         push(self.compression.is_some(), "compression");
         push(

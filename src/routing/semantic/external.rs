@@ -11,6 +11,8 @@ impl Route {
     /// 返回：所有外部处理声明一致时为真；不调用插件、获取并发槽或读取熔断锁。
     pub(crate) fn same_external_configuration(&self, candidate: &Self) -> bool {
         self.external_plugins == candidate.external_plugins
+            && self.plugin_plan.as_ref().map(|plan| &plan.digest)
+                == candidate.plugin_plan.as_ref().map(|plan| &plan.digest)
             && self.ext_proc == candidate.ext_proc
             && self.inference_pool == candidate.inference_pool
     }

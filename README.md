@@ -1402,7 +1402,7 @@ upstreams:
         - uri: https://10.20.0.8:8443
 ```
 
-业务团队可以用[独立插件工具](sdk/rust/naway-plugin/README.md)创建 Lua 项目、检查字段合同、签名打包并登记到本地制品库。入库不会启用路由。
+业务团队可以用[独立插件工具](sdk/rust/naway-plugin/README.md)创建、试跑和签名发布 Lua 插件。使用 `schema_version: 5` 和 `lua-scripts` 构建特性时，管理员可[安装签名包并绑定普通 HTTP 路由](docs/plugins.md)。安装后默认零路由执行。入口通过显式授权共享请求内结果，脚本在独立工作进程运行。
 
 外部 HTTP 响应头插件可以在路由上声明 `when`。例如，只让指定状态的响应进入处理器。
 

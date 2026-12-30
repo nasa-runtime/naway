@@ -1457,6 +1457,8 @@ impl GatewayProxy {
         let mut script_response_request = None;
         // 外部响应插件只快照其 request-header allowlist 并集，不 clone 整份请求 head/body。
         let mut external_response_request = None;
+        // 只为命中且启用的路由固定执行计划，普通连接与后续请求不继承业务属性。
+        let mut plugin_call = None;
         // 每个显式 ext_proc route 只建立一条双向流，request/response phase 共用同一协议状态。
         let mut ext_proc_session: Option<crate::extensions::ext_proc::SharedExtProcSession> = None;
         // EPP 子集只在处理器完成完整请求裁决后生成，并借用到同一次上游转发结束。
@@ -1980,6 +1982,23 @@ impl GatewayProxy {
             .await
             {
                 break 'dispatch resp;
+            }
+            if let Some(plan) = route.plugin_plan.as_ref().filter(|plan| plan.enabled()) {
+                // 在创建业务发送副本前提交整组请求变更。失败时原始请求不能发送到业务上游。
+                match crate::extensions::platform::Call::begin(
+                    plan,
+                    &parts.method,
+                    &mut parts.headers,
+                )
+                .await
+                {
+                    Ok(call) => {
+                        plugin_call = Some(Box::new(call));
+                    }
+                    Err(_) => {
+                        break 'dispatch text_status(503, "plugin execution unavailable");
+                    }
+                }
             }
             if let Some(resp) = {
                 #[cfg(feature = "proxy-wasm")]
@@ -2797,6 +2816,16 @@ impl GatewayProxy {
                             self.metrics.clone(),
                         );
                     }
+                }
+            }
+            if let Some(call) = plugin_call.take() {
+                // 状态筛选只观察最终响应，旧代请求必须继续使用本次请求已固定的参数和属性。
+                if call
+                    .finish(resp.status(), resp.headers_mut())
+                    .await
+                    .is_err()
+                {
+                    resp = text_status(503, "plugin execution unavailable");
                 }
             }
             if let (Some(matched), Some(request_head)) =

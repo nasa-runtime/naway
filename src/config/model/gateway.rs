@@ -33,6 +33,15 @@ pub struct GatewayConfig {
     /// 缺省(`None`)按 v1 处理并告警,详见 `load_snapshot` 的 `resolve_schema_version`。
     #[serde(default)]
     pub schema_version: Option<u32>,
+    /// 业务插件的权威声明，只有明确支持该合同的主配置可以启用。
+    #[serde(
+        default,
+        deserialize_with = "crate::extensions::platform::model::present"
+    )]
+    pub extensions: Option<crate::extensions::platform::model::Extensions>,
+    /// 保留未识别字段供主配置合同检查，避免在装配期丢失声明错误。
+    #[serde(flatten)]
+    pub(crate) unrecognized: std::collections::BTreeMap<String, serde_json::Value>,
     /// 已读取的具名业务文件及其精确观察目标，由加载器填充。
     #[serde(skip)]
     pub(in crate::config) module_sources: Option<std::sync::Arc<crate::config::modules::Sources>>,

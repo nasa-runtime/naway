@@ -99,12 +99,14 @@ pub(crate) fn load_documents(
         "named configuration requires a module-aware publication operation"
     );
     let main = super::source_identity::Document::read(documents.gateway)?;
-    let loaded: LoadedYml<GatewayConfig> = loader(cfg_path, Some(documents.gateway))
-        .preserve_unresolved_placeholders(true)
-        .load_tracked()
+    // 与启动和在线重载共用原文检查，不能在解码为空列表后丢失旧插件字段的声明事实。
+    let loaded = load_gateway_documents(cfg_path, documents.gateway, &[])
         .context("load candidate configuration")?;
-    let mut cfg = loaded.value;
-    expand_config_snippets(&mut cfg, cfg_path, documents.gateway)?;
+    let cfg = loaded.value;
+    anyhow::ensure!(
+        cfg.module_sources.is_none(),
+        "named configuration requires a module-aware publication operation"
+    );
     let identity =
         super::source_identity::Prepared::new(Paths::new(cfg_path, &cfg), documents, main)?;
     let snapshot = build_snapshot_from_config(

@@ -27,6 +27,9 @@ pub struct ServerCfg {
 /// 一个数据面入口:独立监听地址、可选 TLS、PROXY protocol、路由表和资源预算。
 #[derive(Debug, Deserialize, Clone)]
 pub struct ProxyCfg {
+    /// 在统一插件配置中拒绝未识别的代理级声明，防止把路由引用写错层级。
+    #[serde(flatten)]
+    pub(crate) unrecognized: std::collections::BTreeMap<String, serde_json::Value>,
     /// 入口唯一标识,用于日志/metrics/reload 拓扑比较。
     pub id: String,
     /// 明文数据面监听地址。

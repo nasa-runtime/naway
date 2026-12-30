@@ -297,6 +297,10 @@ pub(crate) fn proxy(proxy: &ProxyCfg, root: &Path, allow_sds: bool) -> Result<Re
 /// 返回：仅固定 HTTP 后端、受支持断言与 Host 策略时成功；未来新增字段必须在穷尽解构中显式评估。
 fn validate_route(route: &RouteCfg) -> Result<()> {
     let RouteCfg {
+        plugins,
+        plugin_plan,
+        unified_plugins: _,
+        unrecognized: _,
         id,
         layer,
         cgi,
@@ -380,6 +384,8 @@ fn validate_route(route: &RouteCfg) -> Result<()> {
             && degraphql.is_none()
             && opa_authorization.is_none()
             && casbin_authorization.is_none()
+            && plugins.is_none()
+            && plugin_plan.is_none()
             && wasm_plugins.is_empty()
             && script_plugins.is_empty()
             && external_plugins.is_empty()
