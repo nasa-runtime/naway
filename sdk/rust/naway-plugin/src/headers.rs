@@ -1,0 +1,293 @@
+//! 普通 HTTP 入口的最小投影和原子返回值。服务地址、认证、主体与宿主内部对象不进入视图。
+
+use crate::{empty_object, schema, Diagnostic, Hook, Manifest};
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct View {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub inputs: BTreeMap<String, String>,
+    #[serde(default = "empty_object")]
+    pub config: Value,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Action {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub set_headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub outputs: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Event {
+    pub template: String,
+    pub fields: BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reply {
+    pub action: Action,
+    #[serde(default)]
+    pub events: Vec<Event>,
+    #[serde(default)]
+    pub dropped_events: u32,
+}
+
+/// 固定入口的最小权能。宿主和子进程分别根据同一合同核对返回值。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Contract {
+    pub read_status: bool,
+    pub read_headers: BTreeSet<String>,
+    pub write_headers: BTreeSet<String>,
+    pub inputs: BTreeMap<String, Vec<String>>,
+    pub outputs: BTreeMap<String, Vec<String>>,
+    pub diagnostics: BTreeMap<String, Diagnostic>,
+}
+
+impl Contract {
+    /// 业务作用：从已核验清单选出一个入口的读写约束，排除未批准的状态、头名和主动诊断。
+    ///
+    /// 参数说明:
+    /// - `manifest`：包含属性契约与模板的签名清单。
+    /// - `hook`：调用目标入口。
+    /// - `enabled_logs`：当前安装方批准的模板标识集合。
+    ///
+    /// 返回：可在进程间独立复核的有限合同；不适用的阶段与受保护头被拒绝。
+    pub fn compile(manifest: &Manifest, hook: &Hook, enabled_logs: &[String]) -> Result<Self> {
+        ensure!(
+            matches!(hook.phase.as_str(), "request_headers" | "response_headers"),
+            "header phase required"
+        );
+        let has = |cap: &str| hook.requires.iter().any(|name| name == cap);
+        let status = has("response.status.read");
+        for capability in &hook.requires {
+            ensure!(
+                matches!(
+                    capability.as_str(),
+                    "response.status.read"
+                        | "config.read"
+                        | "log.emit"
+                        | "request.header.read"
+                        | "request.header.write"
+                        | "response.header.read"
+                        | "response.header.write"
+                        | "property.read"
+                        | "property.write"
+                ),
+                "unsupported header capability"
+            );
+            ensure!(
+                !(capability.starts_with("request.") && hook.phase != "request_headers"
+                    || capability.starts_with("response.") && hook.phase != "response_headers"),
+                "header capability belongs to a different phase"
+            );
+        }
+        ensure!(
+            has("property.read") != hook.inputs.is_empty()
+                && has("property.write") != hook.outputs.is_empty(),
+            "property slots and capability disagree"
+        );
+        ensure!(
+            !status || hook.phase == "response_headers",
+            "response status unavailable"
+        );
+        ensure!(
+            has("log.emit") != enabled_logs.is_empty(),
+            "log templates and capability disagree"
+        );
+        crate::unique(enabled_logs, 64)?;
+        let mut diagnostics = BTreeMap::new();
+        for name in enabled_logs {
+            let template = manifest
+                .diagnostics
+                .get(name)
+                .context("unknown diagnostic template")?;
+            diagnostics.insert(name.clone(), template.clone());
+        }
+        for name in hook.reads.headers.iter().chain(&hook.writes.headers) {
+            ensure!(!protected(name), "protected header in plugin declaration");
+        }
+        let slots = |fields: &BTreeMap<String, String>| -> Result<BTreeMap<String, Vec<String>>> {
+            fields
+                .iter()
+                .map(|(key, contract)| {
+                    let values = manifest
+                        .contracts
+                        .get(contract)
+                        .context("unknown contract")?;
+                    Ok((key.clone(), values.clone()))
+                })
+                .collect()
+        };
+        Ok(Self {
+            read_status: status,
+            read_headers: hook.reads.headers.iter().cloned().collect(),
+            write_headers: hook.writes.headers.iter().cloned().collect(),
+            inputs: slots(&hook.inputs)?,
+            outputs: slots(&hook.outputs)?,
+            diagnostics,
+        })
+    }
+
+    /// 业务作用：投递前检查头部可见性和全部必需的输入，缺失状态与未知枚举均不可猜测。
+    ///
+    /// 参数说明:
+    /// - `view`：宿主已按当前入口投影的调用视图。
+    ///
+    /// 返回：仅当视图符合声明、未夹带额外字段并且各头值有界时成功。
+    pub fn validate_input(&self, view: &View) -> Result<()> {
+        ensure!(
+            view.config.is_object() && view.status.is_some() == self.read_status,
+            "wrong view"
+        );
+        if let Some(status) = view.status {
+            ensure!((100..=599).contains(&status), "invalid HTTP status");
+        }
+        for (name, values) in &view.headers {
+            ensure!(
+                self.read_headers.contains(name) && (1..=32).contains(&values.len()),
+                "header outside read grant"
+            );
+            for value in values {
+                text(value)?;
+            }
+        }
+        slots(&self.inputs, &view.inputs)
+    }
+
+    /// 业务作用：整体检查普通头和具名输出，禁止合法字段掩盖同组中的其他非法变更。
+    ///
+    /// 参数说明:
+    /// - `action`：在提交到请求或响应之前的原子结果。
+    ///
+    /// 返回：全部动作及必需输出均通过校验时成功，任一越界则整组丢弃。
+    pub fn validate_action(&self, action: &Action) -> Result<()> {
+        for (name, value) in &action.set_headers {
+            ensure!(
+                self.write_headers.contains(name),
+                "header outside write grant"
+            );
+            text(value)?;
+        }
+        slots(&self.outputs, &action.outputs)
+    }
+
+    /// 业务作用：按模板独立复核主动诊断，避免记录自由文本、额外参数或不可信级别。
+    ///
+    /// 参数说明:
+    /// - `event`：仅含模板名和受限参数的诊断。
+    ///
+    /// 返回：通过验证的模板；无效事件单独拒绝，不改变业务动作。
+    pub fn event(&self, event: &Event) -> Result<&Diagnostic> {
+        let template = self
+            .diagnostics
+            .get(&event.template)
+            .context("unapproved log template")?;
+        ensure!(
+            template.fields.keys().eq(event.fields.keys()),
+            "log fields differ"
+        );
+        for (name, rule) in &template.fields {
+            schema::validate(rule, &event.fields[name], false)?;
+        }
+        Ok(template)
+    }
+}
+
+/// 业务作用：按声明的局部名和版本锁定的文本枚举验证输入或输出。
+///
+/// 参数说明:
+/// - `contract`：该入口允许的槽位及枚举值。
+/// - `actual`：一次调用实际交付的内容。
+///
+/// 返回：名称精确匹配且所有枚举成员均合法时成功。
+fn slots(
+    contract: &BTreeMap<String, Vec<String>>,
+    actual: &BTreeMap<String, String>,
+) -> Result<()> {
+    ensure!(
+        contract.keys().eq(actual.keys()),
+        "required plugin slots differ"
+    );
+    for (key, values) in contract {
+        ensure!(
+            values.contains(&actual[key]),
+            "value outside property contract"
+        );
+    }
+    Ok(())
+}
+
+/// 业务作用：使用 HTTP 可传输的文本子集，避免控制字符或超大值参与头部替换。
+///
+/// 参数说明:
+/// - `value`：单个头部值。
+///
+/// 返回：可作为有界 HTTP 字段值的文本通过，否则拒绝本次输入或输出。
+fn text(value: &str) -> Result<()> {
+    ensure!(
+        value.len() <= 8192 && !value.chars().any(char::is_control),
+        "invalid header value"
+    );
+    Ok(())
+}
+
+/// 业务作用：保留宿主控制的身份、分帧、传输、代理和协议策略字段。
+///
+/// 参数说明:
+/// - `name`：已按清单约束规范为小写的 HTTP 头名称。
+///
+/// 返回：属于宿主专用范围时为真，即使获准普通头读写也不得提供。
+fn protected(name: &str) -> bool {
+    [
+        "x-naway-",
+        "x-forwarded-",
+        "access-control-",
+        "grpc-",
+        "sec-websocket-",
+    ]
+    .iter()
+    .any(|p| name.starts_with(p))
+        || matches!(
+            name,
+            "authorization"
+                | "proxy-authorization"
+                | "proxy-authenticate"
+                | "www-authenticate"
+                | "cookie"
+                | "set-cookie"
+                | "x-api-key"
+                | "host"
+                | "connection"
+                | "keep-alive"
+                | "transfer-encoding"
+                | "upgrade"
+                | "trailer"
+                | "te"
+                | "content-length"
+                | "forwarded"
+                | "content-encoding"
+                | "content-range"
+                | "range"
+                | "if-range"
+                | "etag"
+                | "last-modified"
+                | "content-security-policy"
+                | "strict-transport-security"
+                | "expect"
+                | "via"
+        )
+}

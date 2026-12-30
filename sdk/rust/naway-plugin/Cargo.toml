@@ -12,7 +12,8 @@ autotests = false
 
 [features]
 default = ["cli"]
-cli = ["dep:clap", "dep:getrandom", "dep:zeroize"]
+cli = ["dep:clap", "dep:getrandom", "dep:zeroize", "lua"]
+lua = ["dep:mlua"]
 
 [[bin]]
 name = "naway-plugin"
@@ -25,6 +26,7 @@ base64 = "0.22"
 clap = { version = "4", features = ["derive"], optional = true }
 ed25519-dalek = "2.2"
 getrandom = { version = "0.3", optional = true }
+mlua = { version = "0.12.2", optional = true, default-features = false, features = ["lua54", "vendored", "error-send"] }
 naml = "2.0.3"
 semver = "1"
 serde = { version = "1", features = ["derive"] }

@@ -119,6 +119,14 @@ impl Package {
             if let Some(view) = &hook.reads.config {
                 schema::check_projection(&schema, view)?;
             }
+            if matches!(hook.phase.as_str(), "request_headers" | "response_headers") {
+                let templates = if hook.requires.iter().any(|cap| cap == "log.emit") {
+                    manifest.diagnostics.keys().cloned().collect()
+                } else {
+                    Vec::new()
+                };
+                crate::headers::Contract::compile(&manifest, hook, &templates)?;
+            }
         }
         ensure!(manifest.contracts.len() <= 64, "too many text contracts");
         for (contract, values) in &manifest.contracts {

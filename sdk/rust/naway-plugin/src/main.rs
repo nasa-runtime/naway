@@ -12,6 +12,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
+mod replay;
+
 #[derive(Parser)]
 #[command(about = "Naway 插件打包与独立联调", version)]
 struct Arguments {
@@ -30,6 +32,25 @@ enum Command {
     /// 检查清单、JSON Schema 与分发文件，不执行包内代码。
     Check {
         directory: PathBuf,
+    },
+    /// 以独立进程运行项目样本并核对声明的动作。
+    Test {
+        directory: PathBuf,
+    },
+    /// 用指定样本观察一次入口结果与诊断。
+    Run {
+        directory: PathBuf,
+        #[arg(long)]
+        sample: String,
+    },
+    /// 展示一个入口的可见字段、有效参数来源与输出合同。
+    Explain {
+        directory: PathBuf,
+    },
+    /// 使用原工程样本对照两个工程版本的实际入口输出。
+    Diff {
+        directory: PathBuf,
+        candidate: PathBuf,
     },
     /// 创建不可覆盖的本地签名密钥，标准输出仅返回公钥。
     Keygen {
@@ -72,6 +93,14 @@ enum Command {
 ///
 /// 返回：成功输出结构化收据；校验失败时输出诊断并以非零状态结束。
 fn main() -> std::process::ExitCode {
+    // 独立子进程只使用二进制帧，不能把命令行输出混入调用通道。
+    if std::env::args_os().skip(1).eq(["--lua-worker"]) {
+        return if naway_plugin::lua::serve().is_ok() {
+            std::process::ExitCode::SUCCESS
+        } else {
+            std::process::ExitCode::FAILURE
+        };
+    }
     match run(Arguments::parse().command) {
         Ok(receipt) => {
             println!("{receipt}");
@@ -102,6 +131,20 @@ fn run(command: Command) -> Result<Value> {
         Command::Check {
             directory,
         } => Ok(summary(&load(&directory, "local")?)),
+        Command::Test {
+            directory,
+        } => replay::samples(&directory, None, None),
+        Command::Run {
+            directory,
+            sample,
+        } => replay::samples(&directory, Some(&sample), None),
+        Command::Explain {
+            directory,
+        } => replay::explain(&directory),
+        Command::Diff {
+            directory,
+            candidate,
+        } => replay::samples(&directory, None, Some(&candidate)),
         Command::Keygen {
             out,
         } => {

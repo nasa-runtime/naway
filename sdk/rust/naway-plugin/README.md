@@ -9,6 +9,9 @@
 ```sh
 naway-plugin init label --name my-label
 naway-plugin check label
+naway-plugin explain label
+naway-plugin test label
+naway-plugin run label --sample success
 naway-plugin keygen --out signing.key
 naway-plugin pack label --namespace team --key signing.key --out label.nwp
 ```
@@ -23,6 +26,14 @@ naway-plugin publish label.nwp --namespace team --public-key "$PUBLIC_KEY" --reg
 ```
 
 本地制品库要求父目录已存在，受信写者独占目录管理权，文件系统支持同目录硬链接。发布位置为 `registry/team/my-label/1.0.0.nwp`。同一命名空间、包名、版本只能绑定相同的包。初次创建返回 `created: true`，相同内容重放返回 `false`。命令不配置访问控制、不修改安装或路由，也不向远程服务传输数据。部署方应限制制品目录的写权限。
+
+## 在业务仓库试跑
+
+`test` 使用 `samples.json` 逐项执行入口，核对 `expected` 中的动作。`run` 输出所选样本的实际动作与诊断。`naway-plugin diff label candidate` 使用左侧工程的同一批输入分别执行两个版本，`changed` 列出实际动作有差异的样本 ID。每个样本可以通过同级的 `config` 模拟安装参数，`input` 只放入口可见的状态、请求或响应头以及具名输入。单入口试跑不模拟线上路由、服务发现和上游重试。
+
+Lua 源码返回一个接收 `ctx` 的函数。每次调用在独立工作进程内使用新的 Lua 状态，默认不提供文件、网络和动态装载。`ctx.status` 需要 `response.status.read`，`ctx.config` 是只读来源的局部副本，`ctx.null` 表示显式空值。`ctx.values` 保存每个获准头的完整值序列，`ctx.headers` 只保留单值字段。返回 `nil` 表示无变更，也可同时返回 `set_headers` 和 `outputs`。任一变更不合法，整个动作都不生效。
+
+声明 `property.read` 或 `property.write` 后，可通过 `inputs`、`outputs` 将本地名称指向 `contracts` 中的文本枚举，如 `content/format@1`。输入从 `ctx.inputs` 读取，必需槽位逐项校验。声明 `log.emit` 与 `diagnostics` 后可以调用 `ctx.log.info("processed", {count = 1})`。第一个参数是已登记模板 ID，级别和全部字段需与模板一致。无效或超额诊断独立丢弃。
 
 ## 内容与可见范围
 
