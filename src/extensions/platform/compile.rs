@@ -123,6 +123,8 @@ pub(crate) fn compile(
     );
     registry.catalog.unified = true;
     registry.catalog.inventory.collect(spec)?;
+    #[cfg(feature = "plugin-processor")]
+    super::processor::validate_quotas(&registry.catalog, &cfg.runtime_state.rate_limiter)?;
     // 所有路由结构和依赖边通过后才为可接流入口准备资源。未启用安装永远不收到业务调用。
     #[cfg(feature = "lua-scripts")]
     registry.start_workers()?;
@@ -259,6 +261,7 @@ impl<'a> Registry<'a> {
                 "config_read":grant.config_read,"overridable_paths":grant.overridable_paths,
                 "services":grant.services,"prepare":grant.prepare,"target_fields":grant.target_fields,
                 "audiences":grant.audiences,"principal":grant.principal,"principal_read":grant.principal_read,
+                "admission":grant.admission,
                 "inputs":grant.inputs,"outputs":grant.outputs,"log_templates":grant.log_templates
             }));
         }
@@ -276,6 +279,7 @@ impl<'a> Registry<'a> {
                     || (rule.authentication.is_none()
                         && rule.upstream_identity.is_none()
                         && rule.authorization.is_none()
+                        && rule.quota.is_none()
                         && rule.resource.is_none()),
                 "identity policies require plugin-processor and authentication"
             );
@@ -503,6 +507,10 @@ impl<'a> Registry<'a> {
                 proxy: proxy.to_owned(),
                 route: route.id.clone(),
                 workspace: workspace.to_owned(),
+                principal_traffic: route
+                    .traffic_limit
+                    .as_ref()
+                    .is_some_and(|traffic| traffic.key == "principal"),
                 plan: plan.clone(),
             });
             route.plugin_plan = Some(plan);
@@ -674,6 +682,7 @@ fn check_grant(grant: &Grant, package: &Package, entry: &Hook) -> Result<()> {
                 && grant.target_fields.is_empty()
                 && grant.audiences.is_empty()
                 && grant.principal.is_none()
+                && grant.admission.is_none()
                 && grant.principal_read.is_none(),
             "unexpected processor grant on header entry"
         );
@@ -866,7 +875,7 @@ fn plan(
         ensure!(
             matches!(phase.as_str(), "request_headers" | "response_headers")
                 || cfg!(feature = "plugin-processor")
-                    && matches!(phase.as_str(), "authenticate" | "authorize"),
+                    && matches!(phase.as_str(), "authenticate" | "authorize" | "admit"),
             "unsupported phase {phase}"
         );
         for selection in selections {
@@ -975,6 +984,7 @@ fn plan(
     for phase in [
         "authenticate",
         "authorize",
+        "admit",
         "request_headers",
         "response_headers",
     ] {

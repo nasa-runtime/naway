@@ -6,6 +6,8 @@ use sha2::Digest;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
+#[cfg(feature = "plugin-processor")]
+mod admission;
 mod ledger;
 pub(crate) use ledger::Ledger;
 pub(crate) mod bandwidth;

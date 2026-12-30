@@ -274,7 +274,8 @@ pub struct TrafficLimitCfg {
     /// 账本共享边界：route、service、global 或 shared:<name>；始终受配置工作区隔离。
     #[serde(default = "default_traffic_limit_scope")]
     pub scope: String,
-    /// 限额维度键：global/ip/route/header:<n>/query:<n>；consumer/api_key 只接受冻结认证事实。
+    /// 限额维度键：global/ip/route/header:<n>/query:<n> 或可信 consumer/api_key/principal。
+    /// principal 必须具备强制处理器认证和 fail_closed，不接受请求头自报值。
     #[serde(default = "default_traffic_limit_key")]
     pub key: String,
     /// 请求方向带宽整形。

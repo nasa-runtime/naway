@@ -28,6 +28,7 @@ pub(in crate::extensions::platform) struct Protection {
     pub(super) service: String,
     pub(super) requirement: RouteRequirement,
     pub(super) header: Option<HeaderName>,
+    pub(super) usage: super::quota::Usage,
 }
 
 /// 业务作用：为裁决入口只构建已批准的诊断合同，不授予任何请求头或响应头变更能力。
@@ -115,11 +116,26 @@ pub(in crate::extensions::platform) fn check_grant(
         grant.capabilities.iter().all(|cap| match cap.as_str() {
             "config.read" | "request.target.read" | "log.emit" => true,
             "credential.bearer.read" | "principal.propose" => authenticate,
-            "principal.read" | "authorization.decide" => entry.phase == "authorize",
+            "principal.read" => matches!(entry.phase.as_str(), "authorize" | "admit"),
+            "authorization.decide" => entry.phase == "authorize",
+            "admission.propose" => entry.phase == "admit",
             _ => false,
         }),
         "capability not available for processor phase"
     );
+    ensure!(
+        (entry.phase == "admit") == grant.admission.is_some(),
+        "admission grant phase mismatch"
+    );
+    if let Some(admission) = &grant.admission {
+        identifier(&admission.policy)?;
+        ensure!(
+            admission.min_cost > 0
+                && admission.min_cost <= admission.max_cost
+                && admission.max_cost <= 1_000_000,
+            "invalid cost grant"
+        );
+    }
     if authenticate {
         ensure!(
             has("credential.bearer.read")
@@ -148,8 +164,8 @@ pub(in crate::extensions::platform) fn check_grant(
         proposal.data.covered_by(Some(&issuance.data))?;
     } else {
         ensure!(
-            entry.phase == "authorize"
-                && has("authorization.decide")
+            (entry.phase == "authorize" && has("authorization.decide")
+                || entry.phase == "admit" && has("admission.propose"))
                 && grant.principal.is_none()
                 && grant.audiences.is_empty()
                 && entry.reads.principal.is_some() == grant.principal_read.is_some(),
@@ -353,6 +369,15 @@ impl Protection {
         identifier(&auth.kind)?;
         identifier(&auth.issuer)?;
         identifier(&auth.audience)?;
+        // 两套账本不能联合提交。拒绝把分别生效的扣减误作一次全有或全无的主体准入。
+        ensure!(
+            rule.quota.is_none()
+                || route
+                    .traffic_limit
+                    .as_ref()
+                    .is_none_or(|traffic| traffic.quota.is_none()),
+            "processor quota and traffic_limit quota cannot charge the same route"
+        );
         // 身份在最终发送点写入。无法证明经过该边界的本地响应、镜像和多协议路径不可使用该策略。
         ensure!(
             route.layer.is_none()
@@ -416,7 +441,22 @@ impl Protection {
             .proposes
             .as_ref()
             .context("principal contract missing")?;
+        let mut priced = false;
         for bound in decisions {
+            if let Some(admission) = &bound.grant.admission {
+                // 每个强制策略只有一个成本来源，移除该绑定不能隐式改成固定单次成本。
+                ensure!(
+                    !priced
+                        && rule.required_bindings.contains(&bound.binding.id)
+                        && rule
+                            .quota
+                            .as_ref()
+                            .is_some_and(|quota| quota.policy == admission.policy
+                                && quota.limit >= u64::from(admission.max_cost)),
+                    "ambiguous, optional or mismatched admission provider"
+                );
+                priced = true;
+            }
             if let Some(read) = bound
                 .decision
                 .as_ref()
@@ -485,6 +525,7 @@ impl Protection {
             service,
             requirement: rule.clone(),
             header,
+            usage: Default::default(),
         }))
     }
 }

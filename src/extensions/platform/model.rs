@@ -74,6 +74,8 @@ pub struct Grant {
     #[serde(default)]
     pub principal_read: Option<Projection>,
     #[serde(default)]
+    pub admission: Option<AdmissionGrant>,
+    #[serde(default)]
     pub read_headers: Vec<String>,
     #[serde(default)]
     pub write_headers: Vec<String>,
@@ -94,6 +96,14 @@ pub struct Grant {
 #[serde(deny_unknown_fields)]
 pub struct Preparation {
     pub allow_describe: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdmissionGrant {
+    pub policy: String,
+    pub min_cost: u32,
+    pub max_cost: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -197,6 +207,8 @@ pub struct RouteRequirement {
     #[serde(default)]
     pub authorization: Option<Authorization>,
     #[serde(default)]
+    pub quota: Option<Quota>,
+    #[serde(default)]
     pub upstream_identity: Option<UpstreamIdentity>,
 }
 
@@ -223,6 +235,25 @@ pub struct Authorization {
     pub source: String,
     pub path: String,
     pub contains_all: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Quota {
+    pub policy: String,
+    pub key: String,
+    pub limit: u64,
+    pub window_ms: u64,
+    pub scope: QuotaScope,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaScope {
+    Local,
+    Cluster,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

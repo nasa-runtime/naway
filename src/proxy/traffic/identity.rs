@@ -85,5 +85,11 @@ pub(super) fn dimension<'a>(
         ))),
         Key::Consumer => consumer_identity(parts).map(std::borrow::Cow::Borrowed),
         Key::ApiCredential => api_key_identity(parts).map(std::borrow::Cow::Borrowed),
+        #[cfg(feature = "plugin-processor")]
+        Key::Principal => parts
+            .extensions
+            .get::<crate::extensions::platform::SendGuard>()
+            .and_then(|guard| guard.principal_key())
+            .map(std::borrow::Cow::Borrowed),
     }
 }

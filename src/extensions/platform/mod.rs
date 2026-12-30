@@ -45,6 +45,7 @@ struct RouteRecord {
     proxy: String,
     route: String,
     workspace: String,
+    principal_traffic: bool,
     plan: Arc<Plan>,
 }
 
@@ -242,11 +243,21 @@ impl Catalog {
                         })
                     })
                     .collect::<Vec<_>>();
+                #[cfg(feature = "plugin-processor")]
+                let quota = route
+                    .plan
+                    .protection
+                    .as_ref()
+                    .and_then(processor::Protection::quota_report);
+                #[cfg(not(feature = "plugin-processor"))]
+                let quota = Option::<Value>::None;
                 json!({
                     "workspace":route.workspace,
                     "proxy":route.proxy,
                     "route":route.route,
                     "plan_digest":route.plan.digest,
+                    "principal_traffic":route.principal_traffic,
+                    "quota":quota,
                     "references":route.plan.references,
                     "steps":steps
                 })

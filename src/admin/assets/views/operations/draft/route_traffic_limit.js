@@ -16,7 +16,7 @@ export const trafficLimitFields = [
   ],
   [
     "key",
-    "额度维度（global/ip/route/header:名称/query:名称，或可信 consumer/api_key）",
+    "额度维度（global/ip/route/header:名称/query:名称 或可信 consumer/api_key/principal，principal 须强制处理器认证和 fail_closed）",
     "string",
   ],
   [

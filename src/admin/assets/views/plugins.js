@@ -840,6 +840,28 @@ export function mount(root, session, openReviews, focus = {}) {
    */
   function routeInfo(box, item) {
     box.append(element("code", item.plan_digest));
+    if (item.principal_traffic) {
+      box.append(
+        element(
+          "p",
+          "流量账本按已验证主体隔离，身份缺失或账本不可用时拒绝准入。",
+        ),
+      );
+    }
+    if (item.quota) {
+      const quota = item.quota;
+      box.append(
+        element(
+          "p",
+          `主体额度 ${quota.policy} · ${quota.scope === "cluster" ? "集群共享" : "本机"} · 每 ${quota.window_ms} ms 上限 ${quota.limit} 单位`,
+        ),
+        element(
+          "p",
+          `本机本代准入 ${quota.accepted} 次 · 消耗 ${quota.units} 单位 · 超额 ${quota.rejected} 次 · 未确认 ${quota.unavailable} 次`,
+          "subtle",
+        ),
+      );
+    }
     const steps = element("ol", "", "plugin-steps");
     for (const step of item.steps) {
       const row = element("li");

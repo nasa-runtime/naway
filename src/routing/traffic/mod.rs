@@ -100,6 +100,8 @@ pub(crate) enum Key {
     Request(LimitReqKey),
     Consumer,
     ApiCredential,
+    #[cfg(feature = "plugin-processor")]
+    Principal,
 }
 
 impl Key {
@@ -113,6 +115,8 @@ impl Key {
         match raw {
             "consumer" => Ok(Self::Consumer),
             "api_key" => Ok(Self::ApiCredential),
+            #[cfg(feature = "plugin-processor")]
+            "principal" => Ok(Self::Principal),
             other => Ok(Self::Request(parse_limit_key(other)?)),
         }
     }
@@ -150,6 +154,15 @@ pub(crate) fn validate_scopes(
             let Some(policy) = &route.traffic_limit else {
                 continue;
             };
+            #[cfg(feature = "plugin-processor")]
+            if matches!(policy.key, Key::Principal) {
+                // 只有强制认证与账本同时可靠，才允许将流控归给插件主体。缺失时不能借匿名桶或跳过扣减。
+                ensure!(
+                    route.plugin_plan.as_ref().is_some_and(|plan| plan.protected())
+                        && matches!(policy.fail_mode, crate::runtime::traffic_limit::QuotaFailMode::FailClosed),
+                    "traffic_limit principal requires a mandatory processor identity and fail_closed"
+                );
+            }
             let owner = if ownership.enabled() {
                 ownership
                     .route_owner(&proxy.id, &route.id)

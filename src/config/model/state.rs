@@ -135,6 +135,10 @@ pub struct RateLimiterBackendCfg {
     /// Redis 连接参数。仅 `backend: redis` 时使用。
     #[serde(default)]
     pub redis: RedisRuntimeCfg,
+    /// 强制主体准入使用的 Redis 进程和复制代，格式为 run_id:master_replid。
+    /// 主库切换后须先核实额度和回执承接，再批准新的计量权威。
+    #[serde(default)]
+    pub admission_authority: Option<String>,
     /// Sentinel/limit_req 的有界本地批领；省略时每次请求仍执行共享令牌桶。
     #[serde(default)]
     pub local_preallocation: Option<RatePreallocationCfg>,
@@ -142,11 +146,16 @@ pub struct RateLimiterBackendCfg {
 
 impl Default for RateLimiterBackendCfg {
     /// 业务作用：构造 `RateLimiterBackendCfg` 的缺省配置，统一各字段的省略语义与显式默认值。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：本机限流且未授权共享主体计量的初始配置。
     fn default() -> Self {
         Self {
             backend: default_rate_limiter_backend(),
             fail_mode: default_rate_limiter_fail_mode(),
             redis: RedisRuntimeCfg::default(),
+            admission_authority: None,
             local_preallocation: None,
         }
     }

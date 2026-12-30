@@ -38,10 +38,22 @@ pub(crate) struct SendGuard {
     lease: Arc<Lease>,
     used: Arc<[bool]>,
     expires: Instant,
+    principal: Arc<str>,
     subject: Option<(HeaderName, HeaderValue)>,
 }
 
 impl SendGuard {
+    /// 业务作用：向共享账本借出已授权主体的稳定指纹，忽略所有来自头表的身份字段。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：授权与期限仍有效时提供隔离指纹，失权后不允许新建计数状态。
+    pub(crate) fn principal_key(&self) -> Option<&str> {
+        // 流控前可能存在其它异步等待，不能复用已撤销或过期的主体。
+        let _gate = self.lease.validate(&self.used).ok()?;
+        (Instant::now() < self.expires).then_some(&self.principal)
+    }
+
     /// 业务作用：每次真实发往业务节点前重验身份与授权，最后覆盖受保护头。
     ///
     /// 参数说明:
@@ -224,6 +236,7 @@ impl Principal {
 /// - `parts`：请求的头部和业务转发上下文。
 /// - `request_id`：宿主产生的关联标识。
 /// - `generation`：本次请求持有的快照编号。
+/// - `limiter`：节点的共享计数连接来源，仅集群额度使用。
 ///
 /// 返回：全部裁决通过才登记发送门禁，缺失或无效凭据返回 401，无权限返回 403，其余失败返回 503。
 pub(in crate::extensions::platform) async fn authorize(
@@ -233,6 +246,7 @@ pub(in crate::extensions::platform) async fn authorize(
     parts: &mut Parts,
     request_id: &str,
     generation: u64,
+    limiter: &dyn crate::runtime::state::RateLimiter,
 ) -> Result<(), StatusCode> {
     let policy = plan.protection.as_ref().ok_or(FAILED)?;
     if generation == 0
@@ -259,6 +273,7 @@ pub(in crate::extensions::platform) async fn authorize(
         generation,
     };
     let mut principal: Option<Principal> = None;
+    let mut pricing = None;
     for (position, step) in plan.steps.iter().enumerate() {
         let Some(entry) = &step.binding.decision else {
             continue;
@@ -289,6 +304,18 @@ pub(in crate::extensions::platform) async fn authorize(
                     Input::Authorize(v1::AuthorizeInput {
                         identity: Some(identity),
                         resource: vec![],
+                    })
+                }
+                "admit" => {
+                    let grant = step.binding.grant.admission.as_ref().ok_or(FAILED)?;
+                    let identity = principal
+                        .as_ref()
+                        .ok_or(FAILED)?
+                        .view(entry)
+                        .map_err(|_| FAILED)?;
+                    Input::Admit(v1::AdmitInput {
+                        identity: Some(identity),
+                        permitted_policy_ids: vec![grant.policy.clone()],
                     })
                 }
                 _ => return Err(FAILED),
@@ -326,7 +353,21 @@ pub(in crate::extensions::platform) async fn authorize(
                 return Err(StatusCode::UNAUTHORIZED);
             }
             ("authorize", Verdict::Allow(_)) => {}
-            ("authorize", Verdict::Deny(denial))
+            ("admit", Verdict::Admission(proposal)) => {
+                let grant = step.binding.grant.admission.as_ref().ok_or(FAILED)?;
+                let quota = policy.requirement.quota.as_ref().ok_or(FAILED)?;
+                // 收齐合法成本前不产生扣减。更严上限只作用于本次比较，不能改变分桶身份。
+                if proposal.policy_id != grant.policy
+                    || !(grant.min_cost..=grant.max_cost).contains(&proposal.cost)
+                    || proposal
+                        .tighter_limit
+                        .is_some_and(|value| value == 0 || value > quota.limit)
+                {
+                    return Err(step.processor_fault(Fault::InvalidReply));
+                }
+                pricing = Some(proposal);
+            }
+            ("authorize" | "admit", Verdict::Deny(denial))
                 if entry.hook.reason_codes.contains(&denial.reason_code) =>
             {
                 step.metrics.denied.fetch_add(1, Ordering::Relaxed);
@@ -345,6 +386,23 @@ pub(in crate::extensions::platform) async fn authorize(
         step.metrics.continued.fetch_add(1, Ordering::Relaxed);
     }
     let principal = principal.ok_or(FAILED)?;
+    let key = super::quota::principal_key(policy, &principal.subject).map_err(|_| FAILED)?;
+    if let Some(quota) = policy.requirement.quota.as_ref() {
+        // 认证授权链全部成功后按本次逻辑请求计量。共享后端超时不能回退到本地新桶或重新提交。
+        let charge = super::quota::Charge {
+            policy,
+            quota,
+            principal: &key,
+            pricing,
+            request_id,
+            expires: principal.expires,
+            budget: parts
+                .extensions
+                .get::<crate::control::ownership::state::Budget>(),
+            limiter,
+        };
+        policy.usage.charge(lease, used, charge).await?;
+    }
     // 所有授权器都已经作出肯定裁决，且原始发行期限仍然有效，才能为后续业务尝试生成发送许可。
     let _gate = lease.validate(used).map_err(|_| FAILED)?;
     if Instant::now() >= principal.expires {
@@ -354,6 +412,7 @@ pub(in crate::extensions::platform) async fn authorize(
         lease: lease.clone(),
         used: Arc::from(&*used),
         expires: principal.expires,
+        principal: Arc::from(key),
         subject: policy.header.clone().map(|name| (name, principal.subject)),
     });
     Ok(())

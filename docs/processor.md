@@ -1,6 +1,6 @@
-# 用独立 gRPC 服务认证和授权
+# 用独立 gRPC 服务认证、授权和确定准入成本
 
-通过 `plugin-processor` 构建特性，普通 HTTP 路由可把 Bearer 验证与业务授权交给独立的 gRPC 服务。网关掌握服务身份、调用范围、主体合同和实际写头权限。网关不启动处理器，处理器不会取得节点文件、网关配置或其他入口的原始输入。
+通过 `plugin-processor` 构建特性，普通 HTTP 路由可把 Bearer 验证与业务授权交给独立的 gRPC 服务。网关掌握服务身份、调用范围、主体合同和实际写头权限。授权成功后，网关可以[按可信用户计量](admission.md)，允许独立入口在指定范围内提出成本。网关不启动处理器，处理器不会取得节点文件、网关配置或其他入口的原始输入。
 
 ## 发布方声明
 
@@ -24,7 +24,7 @@ hooks:
       target: [method, route, service, matched_path]
       config: { mode: paths, paths: [/audience] }
     proposes:
-      data: { mode: paths, paths: [/permissions] }
+      data: { mode: paths, paths: [/permissions, /tier] }
       schema:
         type: object
         additionalProperties: false
@@ -34,6 +34,7 @@ hooks:
             type: array
             maxItems: 32
             items: { type: string, minLength: 1, maxLength: 64 }
+          tier: { type: string, enum: [standard, pro] }
   - phase: authorize
     entry: check
     protocols: [http]
@@ -114,7 +115,7 @@ extensions:
         issuer: accounts
         kinds: [user]
         audience_from_config: /audience
-        data: { mode: paths, paths: [/permissions] }
+        data: { mode: paths, paths: [/permissions, /tier] }
         max_age_ms: 30000
       limits: { timeout_ms: 500, max_in_flight: 128, max_input_bytes: 8192, max_output_bytes: 4096 }
     - id: check
@@ -163,6 +164,7 @@ extensions:
       required_bindings: [check]
       authentication: { mode: required, issuer: accounts, kind: user, audience: catalog }
       authorization: { source: principal, path: /permissions, contains_all: [read] }
+      quota: { policy: catalog, key: principal, limit: 30, window_ms: 60000, scope: local }
       upstream_identity: { service: books, subject_header: X-Shop-User, forward_bearer: false }
 proxies:
   - id: public
@@ -183,6 +185,7 @@ upstreams:
 
 ## 执行与失败边界
 
+- 示例在本机每个固定 60 秒窗口内允许同一主体使用 30 单位。未绑定 `admit` 时每次授权成功的请求耗用一个单位，超额返回 429。删除 `quota` 即可只做认证和授权。多节点共享相同额度须显式指定 `scope: cluster` 并配置共享账本。
 - 单纯安装不触发业务调用。准备已启用的绑定时只发无凭据的 `Describe`。每份授权必须允许准备并明确列出服务。服务声明的插件版本、部署版本、全部入口和所需特性均须匹配。网关每代最多准备 128 个远端通道，每份授权支持 1 到 256 个在途调用。
 - 受保护路由采用显式 `Method` 和单一 `PathExact`。同一代理上其余路由需要证明方法或路径不与独立范围重叠。静态目标支持 `lb://`、`http://` 和 `https://`，使用普通转发，不配置过滤器、镜像、共享缓存、协议升级或业务凭据覆盖。
 - `authenticate` 必须唯一。原始 Bearer 与客户端自报的同名身份头都不会进入业务副本。没有单份有效格式的凭据或处理器明确判定无效时返回 401 并发出 Bearer 挑战。签发的主体受类型、字段、受众和剩余寿命约束。权限集合不满足或授权器返回已登记的拒绝原因时返回 403。

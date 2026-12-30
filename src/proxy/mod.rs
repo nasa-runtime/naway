@@ -1990,6 +1990,7 @@ impl GatewayProxy {
                     &mut parts,
                     &request_id,
                     snap.version,
+                    self.rate_limiter.as_ref(),
                 )
                 .await
                 {
@@ -2007,6 +2008,9 @@ impl GatewayProxy {
                     }
                     Err(StatusCode::FORBIDDEN) => {
                         break 'dispatch text_status(403, "access denied");
+                    }
+                    Err(StatusCode::TOO_MANY_REQUESTS) => {
+                        break 'dispatch text_status(429, "principal quota exhausted");
                     }
                     Err(_) => {
                         break 'dispatch text_status(503, "plugin execution unavailable");

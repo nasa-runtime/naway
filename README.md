@@ -1406,6 +1406,8 @@ upstreams:
 
 启用 `plugin-processor` 可在同一套安装与审批流程中接入[独立 gRPC 认证和授权服务](docs/processor.md)。网关分别锁定制品与服务身份，按入口投影业务主体，在每次业务发送前复核有效期和撤权状态。[处理器 SDK](sdk/rust/naway-processor/README.md)提供可生成跨语言接口的协议与 Rust 服务端。
 
+[主体准入](docs/admission.md)按授权成功的逻辑请求计量，支持固定成本或独立的 `admit` 成本建议。重试沿用同一份准入结果。集群模式复用受管 Redis，以原子计数和操作回执处理返回途中断连。主库切换、回执无法确认或账本容量耗尽时返回 503。
+
 外部 HTTP 响应头插件可以在路由上声明 `when`。例如，只让指定状态的响应进入处理器。
 
 ```yaml
@@ -2523,6 +2525,7 @@ POST 仅在显式上限内聚合，检查后原字节与 trailers 重放；`degr
 这些头在响应变换后写入，不信任上游的同名余额。
 
 `traffic_limit.backend` 默认为 `local`，按显式作用域在进程内共享。
+使用 `traffic_limit.key: principal` 时必须由同一路由的处理器强制认证，并显式选择 `fail_mode: fail_closed`。该维度只取已验证的主体指纹，不读取客户端或转发头。路由不能同时声明 `traffic_limit.quota` 和处理器的主体准入额度。
 选择 `redis` 后，同一 namespace、归属、作用域、策略和维度的多个节点共享全部窗口、两个方向的带宽
 以及 `delay` 队列名额。需要 `redis-runtime` feature、`runtime_state.rate_limiter.backend: redis`
 和 Redis 7 及以上的脚本 ACL 预检能力；复用 NASA Redis 连接，支持该连接配置的部署方式。

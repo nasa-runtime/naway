@@ -25,6 +25,8 @@ pub(super) struct Generation {
 
 #[derive(Default)]
 struct Registry {
+    #[cfg(feature = "plugin-processor")]
+    book: Arc<super::processor::Book>,
     closed: bool,
     revoked: BTreeSet<Key>,
     active: Vec<Arc<Slot>>,
@@ -56,6 +58,8 @@ pub(super) struct Permit<'a>(&'a Authority);
 
 /// 仅持有当前请求可能用到的工作进程，空闲连接即便仍保存旧监听快照也不占用这些进程。
 pub(super) struct Lease {
+    #[cfg(feature = "plugin-processor")]
+    pub(super) book: Arc<super::processor::Book>,
     pub(super) slots: Vec<Option<Arc<Slot>>>,
     commit: Arc<RwLock<()>>,
 }
@@ -173,6 +177,8 @@ impl Generation {
             ));
         }
         Ok(Lease {
+            #[cfg(feature = "plugin-processor")]
+            book: state.book.clone(),
             slots,
             commit: state.commit.clone(),
         })
@@ -277,6 +283,11 @@ impl Catalog {
         // 旧监听可能仍被连接持有。先停止签发新租约，既有请求用自己的资源句柄完成排空。
         old.closed = true;
         new.commit = commit.clone();
+        #[cfg(feature = "plugin-processor")]
+        {
+            // 发布新制品或停用后重新挂载都不能清空仍有效的本机额度窗口。
+            new.book = old.book.clone();
+        }
         let mut retired = std::mem::take(&mut old.active);
         retired.extend(
             std::mem::take(&mut old.draining)

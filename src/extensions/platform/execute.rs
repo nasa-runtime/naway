@@ -29,6 +29,7 @@ impl Call {
     /// - `parts`：命中路由的请求头部和转发扩展，裁决失败时不得发送。
     /// - `request_id`：宿主分配的单次请求关联。
     /// - `generation`：执行计划所属的快照编号。
+    /// - `limiter`：当前网关持有的计数后端，只能使用已批准的共享连接。
     ///
     /// 返回：请求专属上下文；必需入口或输入检查失败时不允许转发。
     pub(crate) async fn begin(
@@ -36,6 +37,7 @@ impl Call {
         parts: &mut http::request::Parts,
         request_id: &str,
         generation: u64,
+        limiter: &dyn crate::runtime::state::RateLimiter,
     ) -> Result<Self, StatusCode> {
         // 在任何插件投影之前取得同代租约，防止旧连接在换代后重新占用已经回收的进程槽。
         let mut call = Self {
@@ -59,11 +61,12 @@ impl Call {
                 parts,
                 request_id,
                 generation,
+                limiter,
             )
             .await?;
         }
         #[cfg(not(feature = "plugin-processor"))]
-        let _ = (request_id, generation);
+        let _ = (request_id, generation, limiter);
         call.phase(None, &mut parts.headers)
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
