@@ -1738,6 +1738,9 @@ struct MirrorSendContext {
 
 #[derive(Debug)]
 pub(super) enum ForwardError {
+    /// 处理器许可在发送前失效，不能归因于业务节点或触发上游故障重试。
+    #[cfg(feature = "plugin-processor")]
+    PluginDecision,
     /// 下游取消正在上传的请求，转发端随之终止上游流，不代表后端失效。
     UploadCanceled,
     /// 上传的实际 DATA 总量超过本地预算，不能归咎于处理该请求的后端。
@@ -1889,6 +1892,8 @@ impl ForwardError {
             Self::CgiInput(status, _) => *status,
             Self::BrowserGrpc(error) => error.status(),
             Self::LocalTraffic => StatusCode::SERVICE_UNAVAILABLE,
+            #[cfg(feature = "plugin-processor")]
+            Self::PluginDecision => StatusCode::SERVICE_UNAVAILABLE,
             Self::BadGateway(_) => StatusCode::BAD_GATEWAY,
             Self::NoHealthyUpstream(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Overloaded(_) => StatusCode::SERVICE_UNAVAILABLE,
@@ -1910,6 +1915,8 @@ impl ForwardError {
             Self::CgiInput(_, message) => message,
             Self::BrowserGrpc(error) => error.message(),
             Self::LocalTraffic => "traffic stream resource limit reached",
+            #[cfg(feature = "plugin-processor")]
+            Self::PluginDecision => "plugin decision unavailable",
             Self::BadGateway(_) => "bad gateway",
             Self::NoHealthyUpstream(_) => "no healthy upstream",
             Self::Overloaded(_) => "upstream overloaded",
@@ -1931,6 +1938,8 @@ impl ForwardError {
             Self::CgiInput(_, _) => false,
             Self::BrowserGrpc(error) => error.is_upstream_error(),
             Self::LocalTraffic | Self::Overloaded(_) => false,
+            #[cfg(feature = "plugin-processor")]
+            Self::PluginDecision => false,
             _ => true,
         }
     }
@@ -1949,6 +1958,8 @@ impl ForwardError {
             Self::BrowserGrpc(error) if error.is_upstream_error() => "upstream_protocol_error",
             Self::BrowserGrpc(_) => "client_protocol_error",
             Self::LocalTraffic => "traffic_limited",
+            #[cfg(feature = "plugin-processor")]
+            Self::PluginDecision => "plugin_decision_unavailable",
             Self::BadGateway(_) => "upstream_error",
             Self::NoHealthyUpstream(_) => "no_healthy_upstream",
             Self::Overloaded(_) => "upstream_overloaded",
@@ -1972,6 +1983,8 @@ impl fmt::Display for ForwardError {
             Self::RequestDecompression(error) => write!(f, "{error}"),
             Self::BrowserGrpc(error) => write!(f, "browser gRPC protocol error: {error}"),
             Self::LocalTraffic => f.write_str("traffic stream resource limit reached"),
+            #[cfg(feature = "plugin-processor")]
+            Self::PluginDecision => f.write_str(self.message()),
             Self::BadGateway(e) => write!(f, "bad gateway: {e:#}"),
             Self::NoHealthyUpstream(svc) => write!(f, "no healthy upstream for `{svc}`"),
             Self::Overloaded(reason) => fmt::Display::fmt(reason, f),
@@ -2144,6 +2157,27 @@ impl super::GatewayProxy {
         &self,
         mut ctx: ForwardRequest<'_>,
     ) -> Result<Response<BoxBody>, ForwardError> {
+        #[cfg(feature = "plugin-processor")]
+        if ctx
+            .route
+            .plugin_plan
+            .as_ref()
+            .is_some_and(|plan| plan.protected())
+        {
+            // 身份只对审批时的普通业务目标有效，缺少许可、目标替换或升级均不能进入业务选址。
+            if ctx
+                .parts
+                .extensions
+                .get::<crate::extensions::platform::SendGuard>()
+                .is_none()
+                || ctx.upstream_override.is_some()
+                || ctx.path_override.is_some()
+                || ctx.downstream_upgrade.is_some()
+                || ctx.route.upstream_template.static_literal().is_none()
+            {
+                return Err(ForwardError::PluginDecision);
+            }
+        }
         #[cfg(any(feature = "fastcgi", feature = "uwsgi", feature = "scgi"))]
         if ctx.route.cgi.is_some() {
             if ctx.downstream_upgrade.is_some()
@@ -2940,6 +2974,16 @@ impl super::GatewayProxy {
             return Err(ForwardError::BadGateway(anyhow::anyhow!(
                 "upstream TLS client identity is no longer valid"
             )));
+        }
+        #[cfg(feature = "plugin-processor")]
+        if let Some(guard) = parts
+            .extensions
+            .remove::<crate::extensions::platform::SendGuard>()
+        {
+            // 每个重试副本在头部变换后单独复验，已过期或已撤销的身份不能触发新的业务发送。
+            guard
+                .apply(&mut parts.headers)
+                .map_err(|_| ForwardError::PluginDecision)?;
         }
         self.metrics.inc_upstream_attempt();
         // 在用户 request-header 规则之后创建 client span：传播头由网关最终盖章，避免 retry
@@ -6319,6 +6363,8 @@ fn should_retry_status(policy: &NextUpstreamPolicy, status: StatusCode) -> bool 
 /// 返回：仅已获策略授权的上游连接错误或超时允许重试，本地取消和拒绝立即结束。
 fn should_retry_error(policy: &NextUpstreamPolicy, err: &ForwardError) -> bool {
     match err {
+        #[cfg(feature = "plugin-processor")]
+        ForwardError::PluginDecision => false,
         ForwardError::UploadCanceled
         | ForwardError::RequestBodyTooLarge
         | ForwardError::RequestDecompression(_) => false,

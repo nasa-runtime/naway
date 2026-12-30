@@ -62,6 +62,18 @@ pub struct Grant {
     pub scope: Scope,
     pub capabilities: Vec<String>,
     #[serde(default)]
+    pub services: Vec<String>,
+    #[serde(default)]
+    pub prepare: Option<Preparation>,
+    #[serde(default)]
+    pub target_fields: Vec<String>,
+    #[serde(default)]
+    pub audiences: Vec<String>,
+    #[serde(default)]
+    pub principal: Option<Issuance>,
+    #[serde(default)]
+    pub principal_read: Option<Projection>,
+    #[serde(default)]
     pub read_headers: Vec<String>,
     #[serde(default)]
     pub write_headers: Vec<String>,
@@ -76,6 +88,22 @@ pub struct Grant {
     #[serde(default)]
     pub log_templates: Vec<String>,
     pub limits: Limits,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Preparation {
+    pub allow_describe: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Issuance {
+    pub issuer: String,
+    pub kinds: Vec<String>,
+    pub audience_from_config: String,
+    pub data: Projection,
+    pub max_age_ms: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -160,7 +188,49 @@ pub struct RouteRequirement {
     pub id: String,
     pub workspace: String,
     pub target: Target,
+    #[serde(default)]
     pub required_bindings: Vec<String>,
+    #[serde(default)]
+    pub resource: Option<Resource>,
+    #[serde(default)]
+    pub authentication: Option<Authentication>,
+    #[serde(default)]
+    pub authorization: Option<Authorization>,
+    #[serde(default)]
+    pub upstream_identity: Option<UpstreamIdentity>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Resource {
+    pub proxy: String,
+    pub methods: Vec<String>,
+    pub path_prefix: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Authentication {
+    pub mode: String,
+    pub issuer: String,
+    pub kind: String,
+    pub audience: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Authorization {
+    pub source: String,
+    pub path: String,
+    pub contains_all: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamIdentity {
+    pub service: String,
+    pub subject_header: String,
+    pub forward_bearer: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

@@ -1987,13 +1987,26 @@ impl GatewayProxy {
                 // 在创建业务发送副本前提交整组请求变更。失败时原始请求不能发送到业务上游。
                 match crate::extensions::platform::Call::begin(
                     plan,
-                    &parts.method,
-                    &mut parts.headers,
+                    &mut parts,
+                    &request_id,
+                    snap.version,
                 )
                 .await
                 {
                     Ok(call) => {
                         plugin_call = Some(Box::new(call));
+                    }
+                    Err(StatusCode::UNAUTHORIZED) => {
+                        // 仅已明确的凭据缺失或无效发起挑战，依赖不可用不能被误认为用户需要登录。
+                        let mut response = text_status(401, "authentication required");
+                        response.headers_mut().insert(
+                            http::header::WWW_AUTHENTICATE,
+                            http::HeaderValue::from_static("Bearer"),
+                        );
+                        break 'dispatch response;
+                    }
+                    Err(StatusCode::FORBIDDEN) => {
+                        break 'dispatch text_status(403, "access denied");
                     }
                     Err(_) => {
                         break 'dispatch text_status(503, "plugin execution unavailable");

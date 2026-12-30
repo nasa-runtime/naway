@@ -5,6 +5,8 @@ mod execute;
 mod inventory;
 mod lifecycle;
 pub mod model;
+#[cfg(feature = "plugin-processor")]
+mod processor;
 mod supervision;
 #[cfg(feature = "lua-scripts")]
 mod worker;
@@ -16,6 +18,8 @@ pub(crate) use execute::Call;
 pub(crate) use inventory::{Difference, Kind};
 use model::{Binding, Grant};
 use naway_plugin::headers::Contract;
+#[cfg(feature = "plugin-processor")]
+pub(crate) use processor::SendGuard;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -51,6 +55,8 @@ pub(crate) struct Plan {
     references: Vec<Value>,
     steps: Vec<Step>,
     required: BTreeSet<String>,
+    #[cfg(feature = "plugin-processor")]
+    protection: Option<processor::Protection>,
 }
 
 struct Step {
@@ -82,6 +88,8 @@ struct Bound {
     when: Option<ResponseCondition>,
     config: Value,
     contract: Contract,
+    #[cfg(feature = "plugin-processor")]
+    decision: Option<processor::Decision>,
     input_contracts: BTreeMap<String, String>,
     output_contracts: BTreeMap<String, String>,
     warn_on_err: bool,
@@ -104,6 +112,16 @@ impl std::fmt::Debug for Plan {
 }
 
 impl Plan {
+    /// 业务作用：标记实际转发必须携带本次请求裁决的路由。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：仅独立身份策略已经编译到本计划时为真，缺少发送资格必须拒绝转发。
+    #[cfg(feature = "plugin-processor")]
+    pub(crate) fn protected(&self) -> bool {
+        self.protection.is_some()
+    }
+
     /// 业务作用：区分保留关闭引用的声明与真实参与流量的执行链。
     ///
     /// 参数说明: 无。
@@ -239,7 +257,7 @@ impl Catalog {
             "scope":"local",
             "draining":self.generation.draining(),
             "unified":self.unified,
-            "capabilities":{"lua":cfg!(feature="lua-scripts")},
+            "capabilities":{"lua":cfg!(feature="lua-scripts"),"grpc":cfg!(feature="plugin-processor")},
             "artifacts":self.artifacts,
             "installations":self.installations,
             "grants":self.grants,

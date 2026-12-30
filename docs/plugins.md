@@ -2,6 +2,8 @@
 
 插件团队在自己的仓库编写和签名。部署方登记发布方、精确制品、安装和授权。每条路由用绑定 ID 显式选择执行入口。仅登记一个版本或创建安装不会改变任何请求。
 
+普通 HTTP 路由可以同时选择[远端认证与授权处理器](processor.md)和 Lua 头部入口。前者使用 `plugin-processor`，后者使用 `lua-scripts`。认证和授权全部通过后才进入一般请求头处理。
+
 ## 本地安装一个响应头入口
 
 使用 [naway-plugin](../sdk/rust/naway-plugin/README.md) 的 `init label --name my-label` 创建工程并按说明签名。把 `label.nwp` 放在网关配置目录，独立确认发布方公钥并从 `inspect` 输出取得 `artifact`。Lua 工作进程要求网关带有 `lua-scripts` 特性。

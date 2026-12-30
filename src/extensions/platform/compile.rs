@@ -26,6 +26,8 @@ struct Installed<'a> {
     spec: &'a Installation,
     package: &'a Package,
     effective: Value,
+    #[cfg(feature = "plugin-processor")]
+    deployment: Option<Arc<super::processor::Deployment>>,
 }
 
 struct Registry<'a> {
@@ -107,7 +109,7 @@ pub(crate) fn compile(
     registry.load_packages(spec, directory)?;
     registry.authorize(spec, ownership)?;
     registry.catalog.generation.revocations(&registry.revoked);
-    registry.prepare(spec, ownership)?;
+    registry.prepare(spec, ownership, directory)?;
     if cfg.proxies.is_empty() {
         registry.routes("default", &mut cfg.routes, ownership)?;
     } else {
@@ -124,6 +126,8 @@ pub(crate) fn compile(
     // 所有路由结构和依赖边通过后才为可接流入口准备资源。未启用安装永远不收到业务调用。
     #[cfg(feature = "lua-scripts")]
     registry.start_workers()?;
+    #[cfg(feature = "plugin-processor")]
+    super::processor::start(&registry.catalog)?;
     Ok(Arc::new(registry.catalog))
 }
 
@@ -253,6 +257,8 @@ impl<'a> Registry<'a> {
                 "capabilities":grant.capabilities,"revoked":self.revoked.contains(key),
                 "read_headers":grant.read_headers,"write_headers":grant.write_headers,
                 "config_read":grant.config_read,"overridable_paths":grant.overridable_paths,
+                "services":grant.services,"prepare":grant.prepare,"target_fields":grant.target_fields,
+                "audiences":grant.audiences,"principal":grant.principal,"principal_read":grant.principal_read,
                 "inputs":grant.inputs,"outputs":grant.outputs,"log_templates":grant.log_templates
             }));
         }
@@ -261,8 +267,17 @@ impl<'a> Registry<'a> {
             identifier(&rule.id)?;
             unique(&rule.required_bindings, MAX_REFERENCES)?;
             ensure!(
-                !rule.required_bindings.is_empty() && ids.insert((&rule.workspace, &rule.id)),
+                (!rule.required_bindings.is_empty() || rule.authentication.is_some())
+                    && ids.insert((&rule.workspace, &rule.id)),
                 "empty or duplicate route requirement"
+            );
+            ensure!(
+                cfg!(feature = "plugin-processor") && rule.authentication.is_some()
+                    || (rule.authentication.is_none()
+                        && rule.upstream_identity.is_none()
+                        && rule.authorization.is_none()
+                        && rule.resource.is_none()),
+                "identity policies require plugin-processor and authentication"
             );
             let target = &rule.target;
             ensure!(
@@ -284,9 +299,19 @@ impl<'a> Registry<'a> {
     /// 参数说明:
     /// - `spec`：全部安装及绑定定义。
     /// - `ownership`：允许登记的工作区集合。
+    /// - `directory`：部署方维护处理器信任记录的配置目录。
     ///
     /// 返回：有效安装和绑定逐一入索引；未绑定实例只出现在管理目录。
-    fn prepare(&mut self, spec: &Extensions, ownership: &OwnershipCatalog) -> Result<()> {
+    fn prepare(
+        &mut self,
+        spec: &Extensions,
+        ownership: &OwnershipCatalog,
+        directory: &Path,
+    ) -> Result<()> {
+        #[cfg(feature = "plugin-processor")]
+        let deployments = super::processor::Deployments::load(spec, directory)?;
+        #[cfg(not(feature = "plugin-processor"))]
+        let _ = directory;
         let mut installations = Index::new();
         for item in &spec.installations {
             identifier(&item.id)?;
@@ -299,15 +324,30 @@ impl<'a> Registry<'a> {
                 package.namespace == item.namespace && package.manifest.plugin() == item.plugin,
                 "installation version or publisher mismatch"
             );
-            ensure!(
-                matches!(package.manifest.runtime, Runtime::Lua { .. })
-                    && cfg!(feature = "lua-scripts"),
-                "installation requires an available isolated Lua worker (lua-scripts)"
-            );
-            ensure!(
-                item.service_ref.is_none(),
-                "Lua cannot use a remote service"
-            );
+            match &package.manifest.runtime {
+                Runtime::Lua {
+                    ..
+                } => {
+                    ensure!(
+                        cfg!(feature = "lua-scripts"),
+                        "installation requires an available isolated Lua worker (lua-scripts)"
+                    );
+                    ensure!(
+                        item.service_ref.is_none(),
+                        "Lua cannot use a remote service"
+                    );
+                }
+                #[cfg(feature = "plugin-processor")]
+                Runtime::Grpc {
+                    protocol,
+                    ..
+                } if protocol == "naway.extensions.v1.Processor" => {
+                    ensure!(item.service_ref.is_some(), "missing processor service");
+                }
+                _ => anyhow::bail!("installation requires an available plugin runtime"),
+            }
+            #[cfg(feature = "plugin-processor")]
+            let deployment = deployments.select(item, package)?;
             unique(&item.grants, 64)?;
             for id in &item.grants {
                 let grant = self
@@ -318,6 +358,12 @@ impl<'a> Registry<'a> {
                     grant.artifact == item.artifact,
                     "grant targets a different artifact"
                 );
+                if let Some(service) = &item.service_ref {
+                    ensure!(
+                        grant.services.contains(service),
+                        "processor service outside grant"
+                    );
+                }
             }
             schema::validate(&package.schema, &item.config, true)?;
             let mut effective = package.manifest.config_defaults.clone();
@@ -328,6 +374,8 @@ impl<'a> Registry<'a> {
                 spec: item,
                 package,
                 effective,
+                #[cfg(feature = "plugin-processor")]
+                deployment,
             };
             ensure!(
                 installations.insert(identity, installed).is_none(),
@@ -336,6 +384,7 @@ impl<'a> Registry<'a> {
             self.catalog.installations.push(json!({
                 "id":item.id,"workspace":item.workspace,"namespace":item.namespace,
                 "plugin":item.plugin,"artifact":item.artifact,"grants":item.grants,
+                "service_ref":item.service_ref,
                 "config_fields":item.config.as_object().map(|obj|obj.keys().collect::<Vec<_>>())
             }));
         }
@@ -393,6 +442,8 @@ impl<'a> Registry<'a> {
         routes: &mut [RouteCfg],
         ownership: &OwnershipCatalog,
     ) -> Result<()> {
+        #[cfg(feature = "plugin-processor")]
+        super::processor::check_resources(proxy, routes, self.requirements.values().copied())?;
         for route in routes {
             route.unified_plugins = true;
             ensure!(
@@ -473,6 +524,10 @@ impl<'a> Registry<'a> {
                 if bound.revoked || bound.slot.get().is_some() {
                     continue;
                 }
+                #[cfg(feature = "plugin-processor")]
+                if bound.decision.is_some() {
+                    continue;
+                }
                 capacity += bound.grant.limits.max_in_flight;
                 ensure!(capacity <= 128, "Lua process capacity exceeded");
                 let package = &self.packages[&bound.artifact];
@@ -489,7 +544,9 @@ impl<'a> Registry<'a> {
                     &bound.grant.limits,
                     bound.binding.timeout_ms,
                 )?;
-                self.catalog.generation.register(bound, pool)?;
+                self.catalog
+                    .generation
+                    .register(bound, super::lifecycle::Executor::Lua(pool))?;
             }
         }
         Ok(())
@@ -585,10 +642,16 @@ fn check_grant(grant: &Grant, package: &Package, entry: &Hook) -> Result<()> {
             .all(|p| package.manifest.overridable_paths.contains(p)),
         "unsupported binding override"
     );
+    let remote = matches!(package.manifest.runtime, Runtime::Grpc { .. });
     let limits = &grant.limits;
     ensure!(
         (1..=5000).contains(&limits.timeout_ms)
-            && (1..=16).contains(&limits.max_in_flight)
+            && (1..=if remote {
+                256
+            } else {
+                16
+            })
+                .contains(&limits.max_in_flight)
             && (64..=128 * 1024).contains(&limits.max_input_bytes)
             && (2..=128 * 1024).contains(&limits.max_output_bytes)
             && limits
@@ -599,7 +662,23 @@ fn check_grant(grant: &Grant, package: &Package, entry: &Hook) -> Result<()> {
                 .is_none_or(|n| (100..=10_000_000).contains(&n)),
         "unsupported plugin budget"
     );
-    Contract::compile(&package.manifest, entry, &grant.log_templates)?;
+    if remote {
+        #[cfg(feature = "plugin-processor")]
+        super::processor::check_grant(grant, package, entry)?;
+        #[cfg(not(feature = "plugin-processor"))]
+        anyhow::bail!("remote grant requires plugin-processor");
+    } else {
+        ensure!(
+            grant.services.is_empty()
+                && grant.prepare.is_none()
+                && grant.target_fields.is_empty()
+                && grant.audiences.is_empty()
+                && grant.principal.is_none()
+                && grant.principal_read.is_none(),
+            "unexpected processor grant on header entry"
+        );
+        Contract::compile(&package.manifest, entry, &grant.log_templates)?;
+    }
     Ok(())
 }
 
@@ -691,7 +770,28 @@ fn bind(
         serde_json::to_vec(&config)?.len() <= grant.limits.max_input_bytes,
         "configuration exceeds input budget"
     );
-    let contract = Contract::compile(manifest, entry, &grant.log_templates)?;
+    #[cfg(feature = "plugin-processor")]
+    let decision = installed
+        .deployment
+        .as_ref()
+        .map(|deployment| {
+            super::processor::Decision::new(
+                deployment.clone(),
+                grant,
+                manifest,
+                entry,
+                binding,
+                &config,
+            )
+        })
+        .transpose()?;
+    let contract = match &manifest.runtime {
+        #[cfg(feature = "plugin-processor")]
+        Runtime::Grpc {
+            ..
+        } => super::processor::diagnostic_contract(manifest, entry, grant)?,
+        _ => Contract::compile(manifest, entry, &grant.log_templates)?,
+    };
     ensure!(
         binding.inputs.keys().eq(entry.inputs.keys()),
         "binding must connect all declared inputs"
@@ -714,6 +814,8 @@ fn bind(
         binding,
         revoked,
         warn_on_err,
+        #[cfg(feature = "plugin-processor")]
+        installed.deployment.as_deref(),
     ))?);
     Ok(Bound {
         binding: binding.clone(),
@@ -725,6 +827,8 @@ fn bind(
         when,
         config,
         contract,
+        #[cfg(feature = "plugin-processor")]
+        decision,
         input_contracts: entry.inputs.clone(),
         output_contracts: entry.outputs.clone(),
         warn_on_err,
@@ -760,7 +864,9 @@ fn plan(
     let mut identities = Vec::new();
     for (phase, selections) in references {
         ensure!(
-            matches!(phase.as_str(), "request_headers" | "response_headers"),
+            matches!(phase.as_str(), "request_headers" | "response_headers")
+                || cfg!(feature = "plugin-processor")
+                    && matches!(phase.as_str(), "authenticate" | "authorize"),
             "unsupported phase {phase}"
         );
         for selection in selections {
@@ -791,6 +897,18 @@ fn plan(
         .into_iter()
         .flat_map(|r| r.required_bindings.iter().cloned())
         .collect();
+    #[cfg(feature = "plugin-processor")]
+    let protection = super::processor::Protection::compile(proxy, route, requirement, &active)?;
+    #[cfg(feature = "plugin-processor")]
+    let required = required
+        .into_iter()
+        .chain(
+            active
+                .iter()
+                .filter(|(_, entry)| entry.decision.is_some())
+                .map(|(id, _)| id.clone()),
+        )
+        .collect::<BTreeSet<_>>();
     for id in &required {
         let bound = active
             .get(id)
@@ -854,7 +972,12 @@ fn plan(
     }
     let mut steps = Vec::new();
     let mut scheduled = BTreeMap::new();
-    for phase in ["request_headers", "response_headers"] {
+    for phase in [
+        "authenticate",
+        "authorize",
+        "request_headers",
+        "response_headers",
+    ] {
         let count = active
             .values()
             .filter(|entry| entry.binding.phase == phase)
@@ -888,6 +1011,7 @@ fn plan(
         workspace,
         proxy,
         &route.id,
+        &route.uri,
         identities,
         requirement,
     ))?);
@@ -897,5 +1021,7 @@ fn plan(
         references: records,
         steps,
         required,
+        #[cfg(feature = "plugin-processor")]
+        protection,
     })
 }

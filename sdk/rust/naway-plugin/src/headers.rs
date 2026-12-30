@@ -251,7 +251,7 @@ fn text(value: &str) -> Result<()> {
 /// - `name`：已按清单约束规范为小写的 HTTP 头名称。
 ///
 /// 返回：属于宿主专用范围时为真，即使获准普通头读写也不得提供。
-fn protected(name: &str) -> bool {
+pub fn protected(name: &str) -> bool {
     [
         "x-naway-",
         "x-forwarded-",

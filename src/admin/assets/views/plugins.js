@@ -372,7 +372,7 @@ export function mount(root, session, openReviews, focus = {}) {
         status.textContent =
           "当前配置尚未使用 schema_version 5，统一插件不可编辑。";
       } else {
-        status.textContent = `本机配置代 ${data.generation} · Lua 进程${data.capabilities.lua ? "可用" : "未编译"} · ${data.capabilities.reviewed_writes ? "单机双人复核" : "当前仅查看"}`;
+        status.textContent = `本机配置代 ${data.generation} · Lua 进程${data.capabilities.lua ? "可用" : "未编译"} · gRPC 处理器${data.capabilities.grpc ? "可用" : "未编译"} · ${data.capabilities.reviewed_writes ? "单机双人复核" : "当前仅查看"}`;
       }
       if (unresolved) {
         status.textContent += " · 上次提案回执待核实，请查看审批队列。";
@@ -567,6 +567,34 @@ export function mount(root, session, openReviews, focus = {}) {
   }
 
   /**
+   * 业务作用：只展示目标摘要已获得授权的服务引用，不能在界面上临时输入网络地址。
+   * 参数说明:
+   * - `container`：当前版本的编辑区域。
+   * - `version`：已登记的目标制品。
+   * 返回：选中的服务控件，本地运行方式不产生远端字段。
+   */
+  function serviceChoice(container, version) {
+    if (version.runtime.kind !== "grpc") {
+      return undefined;
+    }
+    const services = new Set(
+      rows("grants")
+        .filter(
+          (grant) => !grant.revoked && grant.artifact === version.artifact,
+        )
+        .flatMap((grant) => grant.services ?? []),
+    );
+    return field(
+      container,
+      "处理器服务",
+      choose([
+        ["", "请选择已批准的服务"],
+        ...[...services].sort().map((name) => [name, name]),
+      ]),
+    );
+  }
+
+  /**
    * 业务作用：对已登记包选择安装参数和同一版本的授权，不接受文件路径。
    * 参数说明:
    * - `version`：已验签的完整制品锁和字段约束。
@@ -576,6 +604,7 @@ export function mount(root, session, openReviews, focus = {}) {
     edit("安装 " + version.plugin, (container) => {
       const id = field(container, "实例 ID", element("input"));
       id.maxLength = 128;
+      const service = serviceChoice(container, version);
       const checks = [];
       for (const grant of rows("grants").filter(
         (item) => item.artifact === version.artifact && !item.revoked,
@@ -594,6 +623,7 @@ export function mount(root, session, openReviews, focus = {}) {
         operation: "install",
         id: id.value.trim(),
         artifact: version.artifact,
+        service_ref: service?.value,
         grants: checks.filter(([, box]) => box.checked).map(([name]) => name),
         config: collect(),
       });
@@ -612,6 +642,7 @@ export function mount(root, session, openReviews, focus = {}) {
     edit(
       `${operation === "rollback" ? "回滚" : "换版"} ${item.id} → ${version.plugin}`,
       (container) => {
+        const service = serviceChoice(container, version);
         const map = [];
         for (const id of item.grants) {
           const old = rows("grants").find((row) => row.id === id);
@@ -635,6 +666,7 @@ export function mount(root, session, openReviews, focus = {}) {
           operation,
           installation: item.id,
           artifact: version.artifact,
+          service_ref: service?.value,
           grants: Object.fromEntries(
             map.map(([id, choice]) => [id, choice.value]),
           ),
@@ -680,7 +712,9 @@ export function mount(root, session, openReviews, focus = {}) {
         "执行故障处置",
         choose([
           ["closed", "拒绝请求"],
-          ["open", "跳过可选步骤"],
+          ...(artifact.runtime.kind === "lua"
+            ? [["open", "跳过可选步骤"]]
+            : []),
         ]),
       );
       const hook = artifact.hooks.find(
@@ -842,6 +876,16 @@ export function mount(root, session, openReviews, focus = {}) {
             element(
               "p",
               `已启动 ${pool.created} 个进程 · 空闲通道 ${pool.idle_channels} · 未分配 ${pool.unallocated} · 连续故障 ${pool.consecutive_failures} · 冷却 ${pool.backoff_ms} ms`,
+              "subtle",
+            ),
+          );
+        }
+        if (current.remote) {
+          const remote = current.remote;
+          row.append(
+            element(
+              "p",
+              `服务 ${remote.service_ref} · 部署 ${remote.release} · 输入 ${remote.max_input_bytes} 字节 · 输出 ${remote.max_output_bytes} 字节 · ${remote.diagnostics ? "已协商主动日志" : "仅宿主自动诊断"}`,
               "subtle",
             ),
           );
@@ -1108,6 +1152,9 @@ export function mount(root, session, openReviews, focus = {}) {
         ),
         element("p", "授权引用 · " + (item.grants.join("、") || "无")),
       );
+      if (item.service_ref) {
+        parent.append(element("p", "处理器服务 · " + item.service_ref));
+      }
       for (const old of rows("draining").filter(
         (entry) => entry.installation === item.id,
       )) {

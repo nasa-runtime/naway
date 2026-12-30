@@ -1,0 +1,547 @@
+//! 每次请求建立独立的可信主体，裁决只消费声明的字段。服务端错误文本不进入日志或响应。
+
+use super::super::{
+    lifecycle::{Lease, Slot},
+    supervision::Fault,
+};
+use super::{Decision, Plan, Protection, Remote, Step};
+use http::{request::Parts, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use naway_plugin::{
+    empty_object,
+    headers::{Event, Reply},
+    schema,
+};
+use naway_processor::{
+    decode,
+    v1::{self, invoke_reply::Result as Verdict, invoke_request::Input},
+};
+use prost::Message;
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    sync::{atomic::Ordering, Arc},
+    time::{Duration, Instant},
+};
+
+const FAILED: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+const DIAGNOSTIC_BUDGET: usize = 8192;
+
+struct Principal {
+    subject: HeaderValue,
+    data: Value,
+    expires: Instant,
+}
+
+/// 仅携带上游发送需要的最小事实，不把整个业务主体或客户端凭据放入转发副本。
+#[derive(Clone)]
+pub(crate) struct SendGuard {
+    lease: Arc<Lease>,
+    used: Arc<[bool]>,
+    expires: Instant,
+    subject: Option<(HeaderName, HeaderValue)>,
+}
+
+impl SendGuard {
+    /// 业务作用：每次真实发往业务节点前重验身份与授权，最后覆盖受保护头。
+    ///
+    /// 参数说明:
+    /// - `headers`：已经完成本次尝试所有一般字段变换的头表。
+    ///
+    /// 返回：仍具备发送资格时移除原始凭据并写入可信主体，超期或撤权时终止本次发送。
+    pub(crate) fn apply(&self, headers: &mut HeaderMap) -> anyhow::Result<()> {
+        // 重试可能晚于最初的认证结果，失权后的请求不得再使用已冻结的身份头。
+        let _gate = self.lease.validate(&self.used)?;
+        anyhow::ensure!(
+            Instant::now() < self.expires,
+            "processor identity expired before send"
+        );
+        headers.remove(http::header::AUTHORIZATION);
+        if let Some((name, value)) = &self.subject {
+            headers.try_insert(name.clone(), value.clone())?;
+        }
+        Ok(())
+    }
+}
+
+struct Request<'a> {
+    policy: &'a Protection,
+    method: &'a str,
+    path: &'a str,
+    request_id: &'a str,
+    generation: u64,
+}
+
+impl Request<'_> {
+    /// 业务作用：按当前入口声明重新创建目标视图，匹配路径永远不含查询参数。
+    ///
+    /// 参数说明:
+    /// - `step`：已证明不超出授权范围的当前入口。
+    /// - `entry`：本次获准使用的目标字段清单。
+    ///
+    /// 返回：仅填入获准的目标信息，未声明字段保留协议默认值。
+    fn target(&self, step: &Step, entry: &Decision) -> v1::Target {
+        let mut target = v1::Target::default();
+        for name in &entry.hook.reads.target {
+            match name.as_str() {
+                "workspace" => target.workspace = step.binding.binding.workspace.clone(),
+                "proxy" => target.proxy = self.policy.proxy.clone(),
+                "route" => target.route = self.policy.route.clone(),
+                "service" => target.service = self.policy.service.clone(),
+                "method" => target.method = self.method.to_owned(),
+                "matched_path" => target.matched_path = self.path.to_owned(),
+                _ => {}
+            }
+        }
+        target
+    }
+}
+
+/// 业务作用：在读单个 Bearer 前处理缺失、重复、空值与格式冲突，不把原始 Authorization 交给后续插件。
+///
+/// 参数说明:
+/// - `headers`：本次请求的原始业务头。
+///
+/// 返回：单份有效格式的令牌字节，其余均无远程调用资格并返回认证挑战。
+fn bearer(headers: &mut HeaderMap) -> Result<Vec<u8>, StatusCode> {
+    let invalid = StatusCode::UNAUTHORIZED;
+    if headers.get_all(http::header::AUTHORIZATION).iter().count() != 1 {
+        return Err(invalid);
+    }
+    let value = headers.remove(http::header::AUTHORIZATION).ok_or(invalid)?;
+    let (scheme, token) = value
+        .to_str()
+        .map_err(|_| invalid)?
+        .split_once(' ')
+        .ok_or(invalid)?;
+    let token = token.trim_start_matches(' ');
+    let core = token.trim_end_matches('=');
+    if !scheme.eq_ignore_ascii_case("bearer")
+        || core.is_empty()
+        || token.len() > 8192
+        || !core.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'-')
+        })
+    {
+        return Err(invalid);
+    }
+    Ok(token.as_bytes().to_vec())
+}
+
+impl Principal {
+    /// 业务作用：依据宿主固定的认证要求验证候选身份，调用耗时也计入可使用期限。
+    ///
+    /// 参数说明:
+    /// - `policy`：实际路由独立持有的主体与授权要求。
+    /// - `step`：唯一发行者的签名合同和批准上限。
+    /// - `entry`：当前校验使用的主体 JSON 合同。
+    /// - `proposal`：已通过调用关联核对的候选主体。
+    /// - `started`：宿主发起认证调用的单调时刻。
+    ///
+    /// 返回：可信主体及保守有效期，字段缺失、重复、越权或过期时不得发行。
+    fn accept(
+        policy: &Protection,
+        step: &Step,
+        entry: &Decision,
+        proposal: v1::PrincipalProposal,
+        started: Instant,
+    ) -> anyhow::Result<Self> {
+        use anyhow::{ensure, Context};
+        let auth = policy
+            .requirement
+            .authentication
+            .as_ref()
+            .context("missing authentication")?;
+        let grant = step
+            .binding
+            .grant
+            .principal
+            .as_ref()
+            .context("missing issuer")?;
+        ensure!(
+            proposal.kind == auth.kind
+                && (1..=256).contains(&proposal.subject.len())
+                && proposal.subject.bytes().all(|b| b.is_ascii_alphanumeric()
+                    || matches!(b, b'-' | b'.' | b'_' | b':' | b'@' | b'~')),
+            "invalid principal"
+        );
+        ensure!(
+            (1..=86400000).contains(&proposal.valid_for_ms),
+            "invalid identity lifetime"
+        );
+        let expires = started + Duration::from_millis(grant.max_age_ms.min(proposal.valid_for_ms));
+        let definition = entry
+            .hook
+            .proposes
+            .as_ref()
+            .context("missing principal contract")?;
+        let data = crate::extensions::json::decode(&proposal.principal_json)?;
+        schema::validate(&definition.schema, &data, false)?;
+        // 不能先忽略多余字段再声称整个候选合法，收到的业务对象必须恰好落在已签名的可发行集合中。
+        ensure!(
+            definition.data.project(&data)? == data && Instant::now() < expires,
+            "expired or unapproved principal"
+        );
+        Ok(Self {
+            subject: HeaderValue::from_str(&proposal.subject)?,
+            data,
+            expires,
+        })
+    }
+
+    /// 业务作用：只将后续入口获准的主体 JSON 交给授权处理器，不开放主体元数据。
+    ///
+    /// 参数说明:
+    /// - `entry`：本次消费者自己的签名读取范围。
+    ///
+    /// 返回：显式的已认证分支，无业务读取资格时仍提供空对象，过期或投影失败时拒绝。
+    fn view(&self, entry: &Decision) -> anyhow::Result<v1::IdentityView> {
+        anyhow::ensure!(Instant::now() < self.expires, "expired plugin principal");
+        let data = entry
+            .hook
+            .reads
+            .principal
+            .as_ref()
+            .map(|read| read.project(&self.data))
+            .transpose()?
+            .unwrap_or_else(empty_object);
+        Ok(v1::IdentityView {
+            identity: Some(v1::identity_view::Identity::Principal(
+                v1::VerifiedPrincipalView {
+                    principal_json: serde_json::to_vec(&data)?,
+                    ..Default::default()
+                },
+            )),
+        })
+    }
+}
+
+/// 业务作用：在进入普通请求插件前完成全部必需裁决，身份只对本请求及其获准重试有效。
+///
+/// 参数说明:
+/// - `plan`：已固定路由和授权的计划。
+/// - `lease`：本请求换代前已经持有的运行时。
+/// - `used`：当前请求实际依赖的授权位置。
+/// - `parts`：请求的头部和业务转发上下文。
+/// - `request_id`：宿主产生的关联标识。
+/// - `generation`：本次请求持有的快照编号。
+///
+/// 返回：全部裁决通过才登记发送门禁，缺失或无效凭据返回 401，无权限返回 403，其余失败返回 503。
+pub(in crate::extensions::platform) async fn authorize(
+    plan: &Arc<Plan>,
+    lease: &Arc<Lease>,
+    used: &mut [bool],
+    parts: &mut Parts,
+    request_id: &str,
+    generation: u64,
+) -> Result<(), StatusCode> {
+    let policy = plan.protection.as_ref().ok_or(FAILED)?;
+    if generation == 0
+        || request_id.is_empty()
+        || parts.method == http::Method::CONNECT
+        || parts.headers.contains_key(http::header::UPGRADE)
+        || parts
+            .headers
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.to_ascii_lowercase().starts_with("application/grpc"))
+    {
+        return Err(FAILED);
+    }
+    if let Some(name) = &policy.header {
+        // 下游自报身份不能作为后续头部投影的来源。仅在实际业务发送时才写入已验证的值。
+        parts.headers.remove(name);
+    }
+    let ctx = Request {
+        policy,
+        method: parts.method.as_str(),
+        path: parts.uri.path(),
+        request_id,
+        generation,
+    };
+    let mut principal: Option<Principal> = None;
+    for (position, step) in plan.steps.iter().enumerate() {
+        let Some(entry) = &step.binding.decision else {
+            continue;
+        };
+        used[position] = true;
+        let Some(slot) = lease.slots[position].as_ref() else {
+            step.metrics.denied.fetch_add(1, Ordering::Relaxed);
+            return Err(FAILED);
+        };
+        let input = {
+            // 验证全部先前使用的授权，已撤销的发行者不能继续为下一个入口提供身份数据。
+            let _gate = lease.validate(used).map_err(|_| FAILED)?;
+            match entry.hook.phase.as_str() {
+                "authenticate" => {
+                    let bytes = bearer(&mut parts.headers).inspect_err(|_| {
+                        step.metrics.denied.fetch_add(1, Ordering::Relaxed);
+                    })?;
+                    Input::Authenticate(v1::AuthenticateInput {
+                        credential: Some(v1::authenticate_input::Credential::Bearer(bytes)),
+                    })
+                }
+                "authorize" => {
+                    let identity = principal
+                        .as_ref()
+                        .ok_or(FAILED)?
+                        .view(entry)
+                        .map_err(|_| FAILED)?;
+                    Input::Authorize(v1::AuthorizeInput {
+                        identity: Some(identity),
+                        resource: vec![],
+                    })
+                }
+                _ => return Err(FAILED),
+            }
+        };
+        let started = Instant::now();
+        let response = ctx.call(step, slot, entry, position, input, started).await;
+        let _gate = lease.validate(used).map_err(|_| FAILED)?;
+        let (verdict, logs) = response.map_err(|fault| step.processor_fault(fault))?;
+        step.diagnostics(&logs);
+        match (entry.hook.phase.as_str(), verdict) {
+            ("authenticate", Verdict::Principal(proposal)) => {
+                let accepted = Principal::accept(policy, step, entry, proposal, started)
+                    .map_err(|_| step.processor_fault(Fault::InvalidReply))?;
+                if let Some(check) = &policy.requirement.authorization {
+                    let values = accepted
+                        .data
+                        .pointer(&check.path)
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| step.processor_fault(Fault::InvalidReply))?;
+                    if !check
+                        .contains_all
+                        .iter()
+                        .all(|item| values.iter().any(|value| value.as_str() == Some(item)))
+                    {
+                        step.metrics.denied.fetch_add(1, Ordering::Relaxed);
+                        return Err(StatusCode::FORBIDDEN);
+                    }
+                }
+                principal = Some(accepted);
+            }
+            // 凭据缺失已在本机判定。远端收到令牌后再声明缺失属于协议冲突，不得变成登录挑战。
+            ("authenticate", Verdict::Invalid(_)) => {
+                step.metrics.denied.fetch_add(1, Ordering::Relaxed);
+                return Err(StatusCode::UNAUTHORIZED);
+            }
+            ("authorize", Verdict::Allow(_)) => {}
+            ("authorize", Verdict::Deny(denial))
+                if entry.hook.reason_codes.contains(&denial.reason_code) =>
+            {
+                step.metrics.denied.fetch_add(1, Ordering::Relaxed);
+                return Err(StatusCode::FORBIDDEN);
+            }
+            (_, Verdict::Failure(failure)) => {
+                let fault = match failure.code() {
+                    v1::failure::Code::Unavailable => Fault::Unavailable,
+                    v1::failure::Code::Capacity => Fault::Capacity,
+                    _ => Fault::InvalidReply,
+                };
+                return Err(step.processor_fault(fault));
+            }
+            _ => return Err(step.processor_fault(Fault::InvalidReply)),
+        }
+        step.metrics.continued.fetch_add(1, Ordering::Relaxed);
+    }
+    let principal = principal.ok_or(FAILED)?;
+    // 所有授权器都已经作出肯定裁决，且原始发行期限仍然有效，才能为后续业务尝试生成发送许可。
+    let _gate = lease.validate(used).map_err(|_| FAILED)?;
+    if Instant::now() >= principal.expires {
+        return Err(FAILED);
+    }
+    parts.extensions.insert(SendGuard {
+        lease: lease.clone(),
+        used: Arc::from(&*used),
+        expires: principal.expires,
+        subject: policy.header.clone().map(|name| (name, principal.subject)),
+    });
+    Ok(())
+}
+
+impl Request<'_> {
+    /// 业务作用：在单次授权额度和截止时间内执行远程裁决，撤权优先于同时到达的回包。
+    ///
+    /// 参数说明:
+    /// - `step`：执行合同和调用计数。
+    /// - `slot`：当前请求已取得的远端执行槽。
+    /// - `entry`：本次入口的最小字段清单。
+    /// - `position`：请求内唯一的计划位置。
+    /// - `input`：唯一阶段输入。
+    /// - `started`：调用开始时刻。
+    ///
+    /// 返回：收到唯一且关联一致的裁决和独立诊断才成功，失权、超时和协议故障不允许重放。
+    async fn call(
+        &self,
+        step: &Step,
+        slot: &Slot,
+        entry: &Decision,
+        position: usize,
+        input: Input,
+        started: Instant,
+    ) -> Result<(Verdict, Reply), Fault> {
+        let _permit = slot.permit().map_err(|_| Fault::Capacity)?;
+        let remote = slot.remote.load_full().ok_or(Fault::Unavailable)?;
+        let binding = &step.binding;
+        let deadline = started + Duration::from_millis(binding.binding.timeout_ms);
+        let call_id = format!("{}-{}-{}", self.generation, self.request_id, position);
+        let mut request = v1::InvokeRequest {
+            call_id: call_id.clone(),
+            request_id: self.request_id.to_owned(),
+            generation: self.generation,
+            binding: binding.binding.id.clone(),
+            plugin: binding.plugin.clone(),
+            entry: binding.binding.entry.clone(),
+            target: Some(self.target(step, entry)),
+            config_json: serde_json::to_vec(&binding.config).map_err(|_| Fault::Unavailable)?,
+            input: Some(input),
+            remaining_ms: 0,
+        };
+        request.remaining_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u32;
+        if request.remaining_ms == 0 {
+            return Err(Fault::Timeout);
+        }
+        if request.encoded_len() > remote.input {
+            return Err(Fault::Capacity);
+        }
+        // 传输层按整毫秒计时，有可能比宿主的精确期限更早以取消结束。用实际发送的预算判定，
+        // 不依赖对端错误文本，也不把期限内的主动断流误报成超时。
+        let transmitted = Duration::from_millis(u64::from(request.remaining_ms));
+        let deadline = deadline.min(Instant::now() + transmitted);
+        let result = tokio::select! {
+            biased;
+            _ = slot.revoked() => return Err(Fault::Unavailable),
+            result = tokio::time::timeout_at(deadline.into(),remote.invoke(step,request)) => result.map_err(|_|Fault::Timeout)?,
+        };
+        if Instant::now() >= deadline {
+            return Err(Fault::Timeout);
+        }
+        let (reply, logs) = result?;
+        // 处理器只能完成当前调用，不能以旧代、其他入口或其他重试的答复占用当前提交点。
+        if reply.call_id != call_id || reply.generation != self.generation {
+            return Err(Fault::InvalidReply);
+        }
+        Ok((reply.result.ok_or(Fault::InvalidReply)?, logs))
+    }
+}
+
+impl Remote {
+    /// 业务作用：按已协商的方法完成单次裁决，诊断通道失败时不重复调用基础方法。
+    ///
+    /// 参数说明:
+    /// - `step`：提供允许的诊断模板和调用计数的步骤。
+    /// - `request`：已完成关联和预算校验的单次输入。
+    ///
+    /// 返回：严格解码的裁决以及相互独立的事件列表，不转发远端错误文本。
+    async fn invoke(
+        &self,
+        step: &Step,
+        request: v1::InvokeRequest,
+    ) -> Result<(v1::InvokeReply, Reply), Fault> {
+        let failure = |status: tonic::Status| match status.code() {
+            tonic::Code::DataLoss | tonic::Code::OutOfRange => Fault::InvalidReply,
+            tonic::Code::DeadlineExceeded => Fault::Timeout,
+            tonic::Code::ResourceExhausted => Fault::Capacity,
+            _ => Fault::Transport,
+        };
+        step.metrics.calls.fetch_add(1, Ordering::Relaxed);
+        if !self.diagnostics {
+            let verdict = self
+                .client
+                .invoke(request, self.input, self.output)
+                .await
+                .map_err(failure)?;
+            return Ok((verdict, diagnostics(&[])));
+        }
+        let envelope = v1::DiagnosticInvocation {
+            request: Some(request),
+            enabled_templates: step.binding.grant.log_templates.clone(),
+            max_events: 8,
+            max_batch_bytes: DIAGNOSTIC_BUDGET as u32,
+        };
+        let response = self
+            .client
+            .diagnose(
+                envelope,
+                self.input + 16384,
+                self.output + DIAGNOSTIC_BUDGET * 2,
+            )
+            .await
+            .map_err(failure)?;
+        if response.verdict.len() > self.output {
+            return Err(Fault::InvalidReply);
+        }
+        let verdict = decode(&response.verdict).map_err(|_| Fault::InvalidReply)?;
+        Ok((verdict, diagnostics(&response.batch)))
+    }
+}
+
+/// 业务作用：只接收可定位且序号正确的诊断项，诊断越界或不完整不能更改业务裁决。
+///
+/// 参数说明:
+/// - `bytes`：外层信封已经完整接收的可选诊断批次。
+///
+/// 返回：有界事件与丢弃数，模板、字段类型与值域在写日志之前继续复核。
+fn diagnostics(bytes: &[u8]) -> Reply {
+    let mut logs = Reply {
+        action: Default::default(),
+        events: Vec::new(),
+        dropped_events: 0,
+    };
+    if bytes.is_empty() {
+        return logs;
+    }
+    let batch = (bytes.len() <= DIAGNOSTIC_BUDGET)
+        .then(|| decode::<v1::DiagnosticBatch>(bytes).ok())
+        .flatten();
+    let Some(batch) = batch.filter(|batch| batch.events.len() <= 8) else {
+        logs.dropped_events = 1;
+        return logs;
+    };
+    for (index, raw) in batch.events.into_iter().enumerate() {
+        let Some(event) = decode::<v1::DiagnosticEvent>(&raw)
+            .ok()
+            .filter(|evt| evt.sequence as usize == index + 1)
+        else {
+            logs.dropped_events += 1;
+            continue;
+        };
+        let mut fields = BTreeMap::new();
+        let valid = event.arguments.into_iter().all(|arg| {
+            let value = match arg.value {
+                Some(v1::diagnostic_argument::Value::Symbol(value)) => Value::String(value),
+                Some(v1::diagnostic_argument::Value::Count(value)) => Value::from(value),
+                None => return false,
+            };
+            fields.insert(arg.name, value).is_none()
+        });
+        if valid {
+            logs.events.push(Event {
+                template: event.template_id,
+                fields,
+            });
+        } else {
+            logs.dropped_events += 1;
+        }
+    }
+    logs
+}
+
+impl Step {
+    /// 业务作用：将处理器的失败归入确定的本地观察类别，不从断流或超时推测对端崩溃。
+    ///
+    /// 参数说明:
+    /// - `fault`：本次调用的唯一故障类别。
+    ///
+    /// 返回：累加计数，按开关限频输出固定字段，并终止受保护业务。
+    fn processor_fault(&self, fault: Fault) -> StatusCode {
+        self.metrics.errors.fetch_add(1, Ordering::Relaxed);
+        self.metrics.faults.record(fault);
+        if self.binding.warn_on_err && self.log_slot() {
+            tracing::warn!(workspace=%self.binding.binding.workspace,binding=%self.binding.binding.id,phase=%self.binding.binding.phase,event=fault.name(),"processor invocation failed");
+        }
+        FAILED
+    }
+}

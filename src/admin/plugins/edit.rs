@@ -39,11 +39,15 @@ enum Action {
         installation: String,
         artifact: String,
         grants: BTreeMap<String, String>,
+        #[serde(default)]
+        service_ref: Option<String>,
     },
     Rollback {
         installation: String,
         artifact: String,
         grants: BTreeMap<String, String>,
+        #[serde(default)]
+        service_ref: Option<String>,
     },
     Uninstall {
         installation: String,
@@ -155,14 +159,23 @@ pub(super) fn apply(baseline: &str, intent: &Intent, limit: usize) -> Result<Edi
                 installation,
                 artifact,
                 grants,
+                service_ref,
             }
             | Action::Rollback {
                 installation,
                 artifact,
                 grants,
+                service_ref,
             } => {
                 rollback |= matches!(action, Action::Rollback { .. });
-                switch(ext, owner, installation, artifact, grants)?;
+                switch(
+                    ext,
+                    owner,
+                    installation,
+                    artifact,
+                    grants,
+                    service_ref.as_deref(),
+                )?;
             }
             Action::Uninstall {
                 installation,
@@ -341,6 +354,7 @@ fn package<'a>(ext: &'a Value, artifact: &str) -> Result<&'a Value> {
 /// - `id`：已安装实例的稳定标识。
 /// - `artifact`：已登记的目标包摘要。
 /// - `grants`：由旧授权到新授权的完整显式映射。
+/// - `service_ref`：目标制品获准使用的具名部署，远端版本必须重新指定。
 ///
 /// 返回：实例与本域绑定同步切换，跨插件、部分授权或重复映射由本步骤或完整预检拒绝。
 fn switch(
@@ -349,6 +363,7 @@ fn switch(
     id: &str,
     artifact: &str,
     grants: &BTreeMap<String, String>,
+    service_ref: Option<&str>,
 ) -> Result<()> {
     let target = package(ext, artifact)?.clone();
     let installed = resolve(ext, "installations", owner, id)?;
@@ -374,6 +389,13 @@ fn switch(
     }
     installed["artifact"] = json!(artifact);
     installed["plugin"] = target["plugin"].clone();
+    // 换版不能沿用上一摘要的服务。远端安装在整份预检时重新核对部署锁和服务授权。
+    if let Some(service) = service_ref {
+        identifier(service)?;
+        installed["service_ref"] = json!(service);
+    } else if let Some(object) = installed.as_object_mut() {
+        object.remove("service_ref");
+    }
     if let Some(bindings) = ext.get_mut("bindings").and_then(Value::as_array_mut) {
         for row in bindings
             .iter_mut()

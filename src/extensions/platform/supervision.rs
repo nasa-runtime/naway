@@ -16,6 +16,10 @@ pub(super) enum Fault {
     Restart,
     #[cfg(feature = "lua-scripts")]
     Backoff,
+    #[cfg(feature = "plugin-processor")]
+    Transport,
+    #[cfg(feature = "plugin-processor")]
+    InvalidReply,
     Unavailable,
 }
 
@@ -39,6 +43,10 @@ impl Fault {
             Self::Restart => "worker_start",
             #[cfg(feature = "lua-scripts")]
             Self::Backoff => "restart_backoff",
+            #[cfg(feature = "plugin-processor")]
+            Self::Transport => "remote_transport",
+            #[cfg(feature = "plugin-processor")]
+            Self::InvalidReply => "invalid_reply",
             Self::Unavailable => "unavailable",
         }
     }
@@ -67,6 +75,8 @@ pub(super) struct Counters {
     channel: AtomicU64,
     start: AtomicU64,
     backoff: AtomicU64,
+    transport: AtomicU64,
+    invalid_reply: AtomicU64,
     unavailable: AtomicU64,
 }
 
@@ -91,6 +101,10 @@ impl Counters {
             Fault::Restart => &self.start,
             #[cfg(feature = "lua-scripts")]
             Fault::Backoff => &self.backoff,
+            #[cfg(feature = "plugin-processor")]
+            Fault::Transport => &self.transport,
+            #[cfg(feature = "plugin-processor")]
+            Fault::InvalidReply => &self.invalid_reply,
             Fault::Unavailable => &self.unavailable,
         };
         field.fetch_add(1, Ordering::Relaxed);
@@ -110,6 +124,8 @@ impl Counters {
             "worker_channel":self.channel.load(Ordering::Relaxed),
             "worker_start":self.start.load(Ordering::Relaxed),
             "restart_backoff":self.backoff.load(Ordering::Relaxed),
+            "remote_transport":self.transport.load(Ordering::Relaxed),
+            "invalid_reply":self.invalid_reply.load(Ordering::Relaxed),
             "unavailable":self.unavailable.load(Ordering::Relaxed),
         })
     }

@@ -1,0 +1,490 @@
+//! 独立审阅的保护策略覆盖入口、方法与路径，不能仅凭一条绑定声明授予身份写入资格。
+
+use super::{Binding, Bound, Deployment, FailureMode, Grant, RouteRequirement};
+use crate::config::model::RouteCfg;
+use anyhow::{ensure, Context, Result};
+use http::HeaderName;
+use naway_plugin::{
+    headers::Contract, identifier, schema, unique, Hook, Manifest, Package, Runtime,
+};
+use naway_processor::v1::Phase;
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+pub(in crate::extensions::platform) struct Decision {
+    pub(super) deployment: Arc<Deployment>,
+    pub(super) entries: BTreeMap<String, Phase>,
+    pub(super) hook: Hook,
+    pub(super) minimum_input: usize,
+    audience: Option<String>,
+}
+
+pub(in crate::extensions::platform) struct Protection {
+    pub(super) proxy: String,
+    pub(super) route: String,
+    pub(super) service: String,
+    pub(super) requirement: RouteRequirement,
+    pub(super) header: Option<HeaderName>,
+}
+
+/// 业务作用：为裁决入口只构建已批准的诊断合同，不授予任何请求头或响应头变更能力。
+///
+/// 参数说明:
+/// - `manifest`：含模板的完整签名声明。
+/// - `hook`：本次选定的入口。
+/// - `grant`：专属于该入口的授权。
+///
+/// 返回：日志资格与模板逐一匹配才冻结模板，任何多余授权都被拒绝。
+pub(in crate::extensions::platform) fn diagnostic_contract(
+    manifest: &Manifest,
+    hook: &Hook,
+    grant: &Grant,
+) -> Result<Contract> {
+    unique(&grant.log_templates, 64)?;
+    ensure!(
+        hook.requires.iter().any(|name| name == "log.emit") != grant.log_templates.is_empty(),
+        "diagnostic template grant mismatch"
+    );
+    let mut diagnostics = BTreeMap::new();
+    for name in &grant.log_templates {
+        let definition = manifest
+            .diagnostics
+            .get(name)
+            .context("unknown processor diagnostic")?;
+        diagnostics.insert(name.clone(), definition.clone());
+    }
+    Ok(Contract {
+        read_status: false,
+        read_headers: BTreeSet::new(),
+        write_headers: BTreeSet::new(),
+        inputs: BTreeMap::new(),
+        outputs: BTreeMap::new(),
+        diagnostics,
+    })
+}
+
+/// 业务作用：核对每条远端授权的服务、必需能力、可见目标和候选主体合同，禁止拼接不同批准。
+///
+/// 参数说明:
+/// - `grant`：当前工作区授予的输入、输出和资源上限。
+/// - `package`：固定摘要的已验签制品。
+/// - `entry`：授权明确选中的签名入口。
+///
+/// 返回：单份授权足以执行该入口才成功，未知阶段、未协商的副作用与越界字段均拒绝。
+pub(in crate::extensions::platform) fn check_grant(
+    grant: &Grant,
+    package: &Package,
+    entry: &Hook,
+) -> Result<()> {
+    ensure!(
+        matches!(&package.manifest.runtime,Runtime::Grpc{protocol,..} if protocol=="naway.extensions.v1.Processor")
+            && entry.effects == ["read_only"]
+            && entry.inputs.is_empty()
+            && entry.outputs.is_empty()
+            && grant.read_headers.is_empty()
+            && grant.write_headers.is_empty()
+            && grant.limits.max_memory_bytes.is_none()
+            && grant.limits.max_instructions.is_none(),
+        "unsupported processor effect, field or budget"
+    );
+    unique(&grant.services, 16)?;
+    unique(&grant.target_fields, 6)?;
+    unique(&grant.audiences, 32)?;
+    for id in grant.services.iter().chain(&grant.audiences) {
+        identifier(id)?;
+    }
+    ensure!(
+        !grant.services.is_empty() && grant.prepare.as_ref().is_some_and(|p| p.allow_describe),
+        "processor service and preparation grant required"
+    );
+    ensure!(
+        entry.reads.target.len() == grant.target_fields.len()
+            && entry
+                .reads
+                .target
+                .iter()
+                .all(|name| grant.target_fields.contains(name)),
+        "target field grant mismatch"
+    );
+    let has = |cap: &str| grant.capabilities.iter().any(|s| s == cap);
+    let authenticate = entry.phase == "authenticate";
+    ensure!(
+        grant.capabilities.iter().all(|cap| match cap.as_str() {
+            "config.read" | "request.target.read" | "log.emit" => true,
+            "credential.bearer.read" | "principal.propose" => authenticate,
+            "principal.read" | "authorization.decide" => entry.phase == "authorize",
+            _ => false,
+        }),
+        "capability not available for processor phase"
+    );
+    if authenticate {
+        ensure!(
+            has("credential.bearer.read")
+                && has("principal.propose")
+                && grant.principal_read.is_none(),
+            "authentication requires a dedicated bearer and principal grant"
+        );
+        let issuance = grant
+            .principal
+            .as_ref()
+            .context("principal grant required")?;
+        identifier(&issuance.issuer)?;
+        unique(&issuance.kinds, 16)?;
+        for kind in &issuance.kinds {
+            identifier(kind)?;
+        }
+        ensure!(
+            !issuance.kinds.is_empty()
+                && (1..=86400000).contains(&issuance.max_age_ms)
+                && !grant.audiences.is_empty()
+                && schema::at(&package.schema, &issuance.audience_from_config)?["type"] == "string",
+            "invalid principal limits or audience"
+        );
+        let proposal = entry.proposes.as_ref().context("missing proposal schema")?;
+        schema::check_projection(&proposal.schema, &issuance.data)?;
+        proposal.data.covered_by(Some(&issuance.data))?;
+    } else {
+        ensure!(
+            entry.phase == "authorize"
+                && has("authorization.decide")
+                && grant.principal.is_none()
+                && grant.audiences.is_empty()
+                && entry.reads.principal.is_some() == grant.principal_read.is_some(),
+            "unsupported processor phase or identity grant"
+        );
+        if let Some(read) = &entry.reads.principal {
+            read.covered_by(grant.principal_read.as_ref())?;
+        }
+    }
+    diagnostic_contract(&package.manifest, entry, grant)?;
+    Ok(())
+}
+
+impl Decision {
+    /// 业务作用：在参数覆盖完成后锁定受众和可协商入口，阻止绑定通过参数切换到未批准受众。
+    ///
+    /// 参数说明:
+    /// - `deployment`：节点独立确认的服务身份。
+    /// - `grant`：单个入口的完整授权。
+    /// - `manifest`：包内应当由目标服务实现的入口表。
+    /// - `entry`：当前绑定唯一调用的入口。
+    /// - `binding`：安装方的生效方法和失败行为。
+    /// - `config`：通过参数合同检查的可见字段。
+    ///
+    /// 返回：冻结绑定的裁决投影与最小输入预算，条件跳过和失败开放均不能用于裁决。
+    pub(in crate::extensions::platform) fn new(
+        deployment: Arc<Deployment>,
+        grant: &Grant,
+        manifest: &Manifest,
+        entry: &Hook,
+        binding: &Binding,
+        config: &Value,
+    ) -> Result<Self> {
+        ensure!(
+            binding.failure_mode == FailureMode::Closed && binding.when.is_none(),
+            "processor decisions must fail closed"
+        );
+        let audience = if let Some(issuance) = &grant.principal {
+            let value = config
+                .pointer(&issuance.audience_from_config)
+                .and_then(Value::as_str)
+                .context("audience must be projected")?;
+            ensure!(
+                grant.audiences.iter().any(|s| s == value),
+                "unapproved authentication audience"
+            );
+            Some(value.to_owned())
+        } else {
+            None
+        };
+        let mut entries = BTreeMap::new();
+        for hook in &manifest.hooks {
+            let phase = match hook.phase.as_str() {
+                "authenticate" => Phase::Authenticate,
+                "authorize" => Phase::Authorize,
+                "admit" => Phase::Admit,
+                "sign_attempt" => Phase::SignAttempt,
+                _ => anyhow::bail!("unknown processor phase"),
+            };
+            entries.insert(hook.entry.clone(), phase);
+        }
+        let minimum_input = 64
+            + serde_json::to_vec(config)?.len()
+            + binding.id.len()
+            + binding.entry.len()
+            + manifest.plugin().len();
+        ensure!(
+            grant.limits.max_input_bytes >= minimum_input && grant.limits.max_output_bytes >= 64,
+            "processor grant cannot carry required fields"
+        );
+        Ok(Self {
+            deployment,
+            entries,
+            minimum_input,
+            hook: entry.clone(),
+            audience,
+        })
+    }
+}
+
+/// 业务作用：只用规范化后不改变路径含义的字面量证明资源范围。
+///
+/// 参数说明:
+/// - `path`：路由或保护规则中的绝对路径。
+///
+/// 返回：可逐段比较且不含编码、父级引用或空段歧义时成立。
+fn literal(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.contains("//")
+        && !path.split('/').any(|part| matches!(part, "." | ".."))
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~'))
+}
+
+/// 业务作用：将独立资源保护与同一代理下的全部路由交叉核对，避免仅按路由名覆盖同一路径。
+///
+/// 参数说明:
+/// - `proxy`：资源真正接收请求的入口。
+/// - `routes`：该入口已物化的全部路由。
+/// - `requirements`：尚待消费的工作区保护要求。
+///
+/// 返回：每个保护目标都有明确的路径与方法，其他路由无法命中同一资源时成功；不确定的重叠拒绝发布。
+pub(in crate::extensions::platform) fn check_resources<'a>(
+    proxy: &str,
+    routes: &[RouteCfg],
+    requirements: impl Iterator<Item = &'a RouteRequirement>,
+) -> Result<()> {
+    for rule in
+        requirements.filter(|rule| rule.target.proxy == proxy && rule.authentication.is_some())
+    {
+        let Some(resource) = rule.resource.as_ref() else {
+            anyhow::bail!("identity protection requires a resource range");
+        };
+        unique(&resource.methods, 32)?;
+        ensure!(
+            resource.proxy == proxy
+                && !resource.methods.is_empty()
+                && literal(&resource.path_prefix),
+            "invalid protected resource"
+        );
+        let expected = resource
+            .methods
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        for route in routes {
+            let target = route.id == rule.target.route;
+            let mut methods = route
+                .predicates
+                .iter()
+                .filter_map(|item| item.strip_prefix("Method="));
+            let selected = methods
+                .next()
+                .map(|list| list.split(',').map(str::trim).collect::<BTreeSet<_>>());
+            if !target
+                && selected
+                    .as_ref()
+                    .is_some_and(|set| set.is_disjoint(&expected))
+            {
+                continue;
+            }
+            let mut paths = route
+                .predicates
+                .iter()
+                .filter_map(|item| item.strip_prefix("PathExact="));
+            // 不能证明重写、通配或兜底路径不覆盖保护资源时，不能只信任当前的匹配优先级。
+            let path = paths
+                .next()
+                .context("cannot prove protected path disjointness")?;
+            ensure!(
+                paths.next().is_none() && literal(path),
+                "ambiguous protected resource path"
+            );
+            if target {
+                ensure!(
+                    path.starts_with(&resource.path_prefix)
+                        && selected.as_ref() == Some(&expected)
+                        && methods.next().is_none(),
+                    "protected route no longer covers declared resource"
+                );
+            } else {
+                ensure!(
+                    !path.starts_with(&resource.path_prefix),
+                    "overlapping route on protected resource"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Protection {
+    /// 业务作用：为普通业务路由冻结一个主体发行者、后续授权链和最终身份头，拒绝不可证明的分支。
+    ///
+    /// 参数说明:
+    /// - `proxy`：实际入口。
+    /// - `route`：实际业务目标与匹配声明。
+    /// - `requirement`：独立持有的保护下限。
+    /// - `active`：已显式启用的绑定。
+    ///
+    /// 返回：没有裁决时不创建保护上下文。缺少必需发行者、字段越权或业务目标不一致均导致整代拒绝。
+    pub(in crate::extensions::platform) fn compile(
+        proxy: &str,
+        route: &RouteCfg,
+        requirement: Option<&RouteRequirement>,
+        active: &BTreeMap<String, Arc<Bound>>,
+    ) -> Result<Option<Self>> {
+        let decisions = active.values().filter(|bound| bound.decision.is_some());
+        if decisions.clone().next().is_none()
+            && requirement.is_none_or(|rule| rule.authentication.is_none())
+        {
+            return Ok(None);
+        }
+        let rule = requirement.context("processor requires an independent route policy")?;
+        let auth = rule
+            .authentication
+            .as_ref()
+            .context("authentication policy missing")?;
+        ensure!(auth.mode == "required", "unsupported authentication mode");
+        identifier(&auth.kind)?;
+        identifier(&auth.issuer)?;
+        identifier(&auth.audience)?;
+        // 身份在最终发送点写入。无法证明经过该边界的本地响应、镜像和多协议路径不可使用该策略。
+        ensure!(
+            route.layer.is_none()
+                && route.serve.is_none()
+                && route.cgi.is_none()
+                && route.webdav.is_none()
+                && route.media.is_none()
+                && route.gateway_redirect.is_none()
+                && route.hedge.is_none()
+                && route.filters.is_empty()
+                && route.upstream_credentials.is_empty()
+                && route.inference_pool.is_none()
+                && route.bff_aggregation.is_none()
+                && route.dubbo.is_none()
+                && route.mock_response.is_none()
+                && route.forward_proxy.is_none()
+                && route.ws_frame.is_none()
+                && route.webtransport.is_none()
+                && route.agent.is_none()
+                && route.grpc_edge.is_none()
+                && route.grpc_transcoding.is_none()
+                && route.llm.is_none()
+                && route.degraphql.is_none(),
+            "processor requires a direct HTTP route"
+        );
+        let uri = route.uri.parse::<http::Uri>()?;
+        ensure!(
+            matches!(uri.scheme_str(), Some("http" | "https" | "lb"))
+                && uri.query().is_none()
+                && matches!(uri.path(), "" | "/"),
+            "processor must target a stable HTTP service"
+        );
+        let service = uri
+            .authority()
+            .context("processor route service missing")?
+            .as_str()
+            .to_owned();
+        ensure!(!service.contains('@'), "invalid processor route service");
+        let mut issuers = decisions
+            .clone()
+            .filter(|bound| bound.binding.phase == "authenticate");
+        let issuer = issuers.next().context("required authentication missing")?;
+        ensure!(
+            issuers.next().is_none(),
+            "multiple plugin principal issuers"
+        );
+        let grant = issuer
+            .grant
+            .principal
+            .as_ref()
+            .context("issuer grant missing")?;
+        let decision = issuer.decision.as_ref().context("issuer runtime missing")?;
+        ensure!(
+            grant.issuer == auth.issuer
+                && grant.kinds.contains(&auth.kind)
+                && decision.audience.as_deref() == Some(&auth.audience),
+            "authentication does not meet route policy"
+        );
+        let proposal = decision
+            .hook
+            .proposes
+            .as_ref()
+            .context("principal contract missing")?;
+        for bound in decisions {
+            if let Some(read) = bound
+                .decision
+                .as_ref()
+                .and_then(|entry| entry.hook.reads.principal.as_ref())
+            {
+                schema::check_projection(&proposal.schema, read)?;
+                read.covered_by(Some(&proposal.data))?;
+                if let Some(limit) = &bound.grant.principal_read {
+                    schema::check_projection(&proposal.schema, limit)?;
+                }
+            }
+        }
+        if let Some(check) = &rule.authorization {
+            unique(&check.contains_all, 64)?;
+            let definition = schema::at(&proposal.schema, &check.path)?;
+            ensure!(
+                check.source == "principal"
+                    && !check.contains_all.is_empty()
+                    && check
+                        .contains_all
+                        .iter()
+                        .all(|value| !value.is_empty() && value.len() <= 256)
+                    && definition["type"] == "array"
+                    && definition["items"]["type"] == "string",
+                "permission check requires a declared string list"
+            );
+            naway_plugin::Projection {
+                mode: "paths".into(),
+                paths: vec![check.path.clone()],
+                subtrees: Vec::new(),
+            }
+            .covered_by(Some(&proposal.data))?;
+        }
+        let header = if let Some(output) = &rule.upstream_identity {
+            let name = HeaderName::from_bytes(output.subject_header.as_bytes())?;
+            ensure!(
+                output.service == service
+                    && !output.forward_bearer
+                    && name.as_str().starts_with("x-")
+                    && !naway_plugin::headers::protected(name.as_str())
+                    && !matches!(
+                        name.as_str(),
+                        "x-real-ip"
+                            | "x-request-id"
+                            | "x-client-ip"
+                            | "x-original-uri"
+                            | "x-http-method-override"
+                    ),
+                "invalid identity header or target"
+            );
+            ensure!(
+                active
+                    .values()
+                    .all(|bound| bound.binding.phase != "request_headers"
+                        || (!bound.contract.write_headers.contains(name.as_str())
+                            && !bound.contract.read_headers.contains(name.as_str()))),
+                "reserved identity header cannot be a plugin field"
+            );
+            Some(name)
+        } else {
+            None
+        };
+        Ok(Some(Self {
+            proxy: proxy.to_owned(),
+            route: route.id.clone(),
+            service,
+            requirement: rule.clone(),
+            header,
+        }))
+    }
+}

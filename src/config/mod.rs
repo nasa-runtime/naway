@@ -5859,6 +5859,14 @@ fn collect_secret_dependencies(cfg: &model::GatewayConfig, config_dir: &Path) ->
                 .iter()
                 .map(|artifact| config_dir.join(&artifact.file)),
         );
+        // 部署锁独立于制品。信任锚或节点变化后重新协商，不能默默改变在途调用的服务身份。
+        if extensions
+            .installations
+            .iter()
+            .any(|item| item.service_ref.is_some())
+        {
+            paths.push(config_dir.join("naway-processors.json"));
+        }
     }
     paths.extend(crate::security::blacklist::notification::dependencies(
         cfg.runtime_state.blacklist.notifications.as_ref(),

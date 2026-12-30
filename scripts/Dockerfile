@@ -9,6 +9,9 @@ COPY Cargo.toml Cargo.lock README.md LICENSE-APACHE LICENSE-MIT build.rs ./
 COPY src ./src
 COPY sdk/rust/naway-plugin/Cargo.toml sdk/rust/naway-plugin/README.md ./sdk/rust/naway-plugin/
 COPY sdk/rust/naway-plugin/src ./sdk/rust/naway-plugin/src
+COPY sdk/rust/naway-processor/Cargo.toml sdk/rust/naway-processor/build.rs sdk/rust/naway-processor/README.md ./sdk/rust/naway-processor/
+COPY sdk/rust/naway-processor/src ./sdk/rust/naway-processor/src
+COPY sdk/rust/naway-processor/proto ./sdk/rust/naway-processor/proto
 COPY proto ./proto
 COPY zcf ./zcf
 # 源码 COPY 会让这一层的普通 layer cache 失效；registry/git/target 改用 BuildKit 持久 cache，

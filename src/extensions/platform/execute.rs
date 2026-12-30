@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// 仅在路由有启用入口时创建，跨同一请求的上游重试保留输出，不进连接或共享缓存。
 pub(crate) struct Call {
     plan: Arc<Plan>,
-    lease: Lease,
+    lease: Arc<Lease>,
     used: Vec<bool>,
     method: Method,
     outputs: Vec<BTreeMap<String, String>>,
@@ -26,24 +26,47 @@ impl Call {
     ///
     /// 参数说明:
     /// - `plan`：与本次请求快照同代的执行计划。
-    /// - `method`：命中路由的实际 HTTP 方法。
-    /// - `headers`：业务请求头，整阶段成功后才采用修改。
+    /// - `parts`：命中路由的请求头部和转发扩展，裁决失败时不得发送。
+    /// - `request_id`：宿主分配的单次请求关联。
+    /// - `generation`：执行计划所属的快照编号。
     ///
     /// 返回：请求专属上下文；必需入口或输入检查失败时不允许转发。
     pub(crate) async fn begin(
         plan: &Arc<Plan>,
-        method: &Method,
-        headers: &mut HeaderMap,
-    ) -> Result<Self> {
+        parts: &mut http::request::Parts,
+        request_id: &str,
+        generation: u64,
+    ) -> Result<Self, StatusCode> {
         // 在任何插件投影之前取得同代租约，防止旧连接在换代后重新占用已经回收的进程槽。
         let mut call = Self {
             plan: plan.clone(),
-            lease: plan.generation.acquire(plan, method)?,
+            lease: Arc::new(
+                plan.generation
+                    .acquire(plan, &parts.method)
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+            ),
             used: vec![false; plan.steps.len()],
-            method: method.clone(),
+            method: parts.method.clone(),
             outputs: vec![BTreeMap::new(); plan.steps.len()],
         };
-        call.phase(None, headers).await?;
+        #[cfg(feature = "plugin-processor")]
+        if plan.protection.is_some() {
+            // 决策先于普通头投影，原始凭据与客户端自报的身份不能流入后续步骤。
+            super::processor::authorize(
+                plan,
+                &call.lease,
+                &mut call.used,
+                parts,
+                request_id,
+                generation,
+            )
+            .await?;
+        }
+        #[cfg(not(feature = "plugin-processor"))]
+        let _ = (request_id, generation);
+        call.phase(None, &mut parts.headers)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         Ok(call)
     }
 
@@ -74,7 +97,13 @@ impl Call {
         let mut staged: Option<HeaderMap> = None;
         for (position, step) in self.plan.steps.iter().enumerate() {
             let entry = &step.binding;
-            if (entry.binding.phase == "response_headers") != response {
+            if entry.binding.phase
+                != if response {
+                    "response_headers"
+                } else {
+                    "request_headers"
+                }
+            {
                 continue;
             }
             // 条件未命中时不读取头、不序列化也不占用执行器。必需步骤不能被配置为有条件。
@@ -260,7 +289,7 @@ impl Step {
     /// 参数说明: 无。
     ///
     /// 返回：本秒首次获得记录资格时为真；其他调用只累计抑制数。
-    fn log_slot(&self) -> bool {
+    pub(super) fn log_slot(&self) -> bool {
         let second = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -274,7 +303,7 @@ impl Step {
     /// - `reply`：已确认归属并通过动作检查的完整回包。
     ///
     /// 返回：按级别提交允许的事件，单独累计拒绝或受限的条数。
-    fn diagnostics(&self, reply: &Reply) {
+    pub(super) fn diagnostics(&self, reply: &Reply) {
         let entry = &self.binding;
         let mut dropped = u64::from(reply.dropped_events);
         let granted = !reply.events.is_empty() && reply.events.len() <= 8 && self.log_slot();

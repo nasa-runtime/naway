@@ -10,6 +10,14 @@ use tokio_util::sync::CancellationToken;
 
 type Key = (String, String);
 
+#[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
+pub(super) enum Executor {
+    #[cfg(feature = "lua-scripts")]
+    Lua(super::worker::Pool),
+    #[cfg(feature = "plugin-processor")]
+    Remote(super::processor::Remote),
+}
+
 #[derive(Default)]
 pub(super) struct Generation {
     registry: RwLock<Registry>,
@@ -34,6 +42,8 @@ pub(super) struct Slot {
     authority: Arc<Authority>,
     #[cfg(feature = "lua-scripts")]
     pub(super) worker: arc_swap::ArcSwapOption<super::worker::Pool>,
+    #[cfg(feature = "plugin-processor")]
+    pub(super) remote: arc_swap::ArcSwapOption<super::processor::Remote>,
 }
 
 struct Authority {
@@ -64,10 +74,15 @@ impl Generation {
         let pool = slot.worker.load_full().map(|pool| pool.describe());
         #[cfg(not(feature = "lua-scripts"))]
         let pool = Option::<serde_json::Value>::None;
+        #[cfg(feature = "plugin-processor")]
+        let remote = slot.remote.load_full().map(|remote| remote.describe());
+        #[cfg(not(feature = "plugin-processor"))]
+        let remote = Option::<serde_json::Value>::None;
         Some(serde_json::json!({
             "in_flight":slot.authority.used.load(Ordering::Acquire),
             "limit":slot.authority.limit.load(Ordering::Acquire),
             "pool":pool,
+            "remote":remote,
         }))
     }
     /// 业务作用：独立保存撤权集合，未挂载的旧授权也必须传递到仍在排空的代。
@@ -84,11 +99,11 @@ impl Generation {
     ///
     /// 参数说明:
     /// - `bound`：已校验且未撤权的绑定。
-    /// - `pool`：当前绑定独占的工作进程池。
+    /// - `executor`：该绑定已通过准备检查的本地池或远端通道。
     ///
     /// 返回：计划取得稳定下标，重复登记或已停止接流时拒绝。
-    #[cfg(feature = "lua-scripts")]
-    pub(super) fn register(&self, bound: &Bound, pool: super::worker::Pool) -> Result<()> {
+    #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
+    pub(super) fn register(&self, bound: &Bound, executor: Executor) -> Result<()> {
         let mut state = self.registry.write();
         ensure!(!state.closed && !bound.revoked, "plugin generation closed");
         let key = (bound.grant.workspace.clone(), bound.grant.id.clone());
@@ -109,15 +124,25 @@ impl Generation {
             bound.slot.set(state.active.len()).is_ok(),
             "duplicate plugin slot"
         );
-        state.active.push(Arc::new(Slot {
+        let slot = Slot {
             grant: key,
             installation: bound.binding.installation.clone(),
             binding: bound.binding.id.clone(),
             artifact: bound.artifact.clone(),
             limit,
             authority,
-            worker: arc_swap::ArcSwapOption::from(Some(Arc::new(pool))),
-        }));
+            #[cfg(feature = "lua-scripts")]
+            worker: arc_swap::ArcSwapOption::empty(),
+            #[cfg(feature = "plugin-processor")]
+            remote: arc_swap::ArcSwapOption::empty(),
+        };
+        match executor {
+            #[cfg(feature = "lua-scripts")]
+            Executor::Lua(pool) => slot.worker.store(Some(Arc::new(pool))),
+            #[cfg(feature = "plugin-processor")]
+            Executor::Remote(remote) => slot.remote.store(Some(Arc::new(remote))),
+        }
+        state.active.push(Arc::new(slot));
         Ok(())
     }
 
@@ -265,6 +290,8 @@ impl Catalog {
             if new.revoked.contains(&slot.grant) {
                 // 明确撤权同时作用于更早的排空代，迟到的结果不能再取得提交资格。
                 slot.authority.stop.cancel();
+                #[cfg(feature = "plugin-processor")]
+                slot.remote.store(None);
                 #[cfg(feature = "lua-scripts")]
                 if let Some(pool) = slot.worker.swap(None) {
                     quarantined.push(pool);

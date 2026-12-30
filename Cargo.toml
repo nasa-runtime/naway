@@ -105,11 +105,14 @@ scgi = []
 webdav = ["dep:dav-server", "dep:xattr", "dep:xmltree"]
 media-streaming = []
 lua-scripts = ["dep:mlua", "naway-plugin/lua"]
+# 独立的 gRPC 处理器只使用指定的 TLS 身份和阶段契约。
+plugin-processor = ["dep:naway-processor", "dep:prost", "dep:tonic"]
 # 沙箱编译器仅进入明确启用 Proxy-Wasm 的制品，插件路由在默认制品的候选阶段拒绝。
 proxy-wasm = ["dep:wasmtime"]
 
 [dependencies]
 naway-plugin = { path = "sdk/rust/naway-plugin", default-features = false }
+naway-processor = { path = "sdk/rust/naway-processor", optional = true, default-features = false, features = ["client"] }
 # —— 数据面(hyper 反向代理)——
 anyhow = "1"
 aes-gcm = "0.10"                     # 共享 TLS session ticket key 的 AES-256-GCM 认证加密
