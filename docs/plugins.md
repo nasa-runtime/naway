@@ -107,7 +107,7 @@ Lua 入口使用独立工作进程，准备时检查脚本工厂，调用时重�
 
 ## 在单机管理台安装和换版
 
-在部署目录登记签名包、发布方和授权。管理台会按已验签的 Schema 创建表单。选择工作区和版本，填写实例 ID，选择本版本的许可和需要填写的参数，加入草稿。实例可单独安装，已有绑定可逐路由挂载、启用或关闭。待修改的参数只在当前页面内存里存在，未选中的字段保持原值。
+部署方可以预置签名包，也可以开放[签名包导入与授权申请](plugin-library.md)。管理台会按已验签的 Schema 创建表单。选择工作区和版本，填写实例 ID，选择本版本的许可和需要填写的参数，加入草稿。实例可单独安装，已有绑定可逐路由挂载、启用或关闭。待修改的参数只在当前页面内存里存在，未选中的字段保持原值。
 
 每次预检只针对接入的本机。确认实际变化后提交到审批队列，由另一名有权复核的主体批准。批准时再次构建主文档并校验权限、基线和变化，再以文件事务替换原文并观察热加载。表单重新编码 YAML 时不保留原注释。未通过预检、未批准、已过期或版本漂移的候选不写文件。队列有容量和时限，待审记录只存在本次进程内。重启后从已提交的文件恢复，未执行的提案需重新提交。回执不明时先查看原审批记录和当前配置代。
 
@@ -142,7 +142,7 @@ Lua 入口使用独立工作进程，准备时检查脚本工厂，调用时重�
 }
 ```
 
-- 将预检返回的 `preview_digest` 填入同一对象的顶层，保持原 `If-Match`，带上本次唯一的 `Idempotency-Key`，提交到 `POST /api/plugins/drafts`。同一主体在原基线下重复提交同键同候选会取回原待审 ID。冲突时先核对原记录。支持 `install`、`configure`、`define_binding`、`configure_binding`、`bind`、`unbind`、`enable`、`disable`、`upgrade`、`rollback`、`remove_binding`、`uninstall` 和 `revoke`。
+- 将预检返回的 `preview_digest` 填入同一对象的顶层，保持原 `If-Match`，带上本次唯一的 `Idempotency-Key`，提交到 `POST /api/plugins/drafts`。同一主体在原基线下重复提交同键同候选会取回原待审 ID。冲突时先核对原记录。支持 `register_artifact`、`request_grant`、`set_requirement`、`require_bindings`、`install`、`configure`、`define_binding`、`configure_binding`、`bind`、`unbind`、`enable`、`disable`、`upgrade`、`rollback`、`remove_binding`、`uninstall` 和 `revoke`。
 - `GET /api/changes` 按当前身份返回审批摘要。复核使用记录的 `candidate_etag` 作为 `If-Match`，向 `POST /api/changes/{id}/approve` 或 `POST /api/changes/{id}/reject` 发送明确决定。审批和实际业务命中分别观察。
 
 手写原文走 `PUT /api/config/current`，插件变化同样需要幂等键和独立复核。与其他业务变更分开提交。发布方信任根、审批及认证边界由本机部署方维护。具名模块、普通远程配置与整份历史归档不能通过这些通道改写插件执行计划。

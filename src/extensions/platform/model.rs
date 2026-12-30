@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 pub struct Extensions {
     /// 按发布命名空间固定的 Ed25519 公钥，与包文件分开管理。
     pub publishers: BTreeMap<String, String>,
+    /// 仅部署方可配置的离线导入和仓库读取许可，按已登记的发布命名空间分配。
+    pub imports: BTreeMap<String, ImportRule>,
     pub artifacts: Vec<Artifact>,
     pub installations: Vec<Installation>,
     pub grants: Vec<Grant>,
@@ -17,6 +19,20 @@ pub struct Extensions {
     pub route_requirements: Vec<RouteRequirement>,
     pub revocations: Vec<Revocation>,
     pub diagnostics: Diagnostics,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportRule {
+    pub prefixes: Vec<String>,
+    #[serde(default)]
+    pub upload: bool,
+    #[serde(default)]
+    pub repositories: Vec<String>,
+    #[serde(default)]
+    pub expires_at_ms: Option<u64>,
+    #[serde(default)]
+    pub blocked: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

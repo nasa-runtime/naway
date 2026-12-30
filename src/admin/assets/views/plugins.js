@@ -1,5 +1,6 @@
 import { element, card, number } from "../core/dom.js";
 import { request } from "../core/http.js";
+import { library, grantEditor } from "./plugin-library.js";
 
 const phases = {
   request_headers: "请求头",
@@ -199,6 +200,8 @@ export function mount(root, session, openReviews, focus = {}) {
   status.setAttribute("role", "status");
   const info = element("div", "", "metric-grid");
   const tabs = element("div", "", "monitor-toolbar");
+  const packages = element("section", "", "panel plugin-editor");
+  packages.hidden = true;
   const list = element("div", "", "plugin-list");
   const work = element("section", "", "panel plugin-editor");
   const preview = element("div", "", "plugin-preview");
@@ -226,7 +229,7 @@ export function mount(root, session, openReviews, focus = {}) {
     toolbar.append(button("查看审批队列", openReviews));
   }
   header.append(toolbar, status, receipt);
-  root.append(header, info, work, tabs, list);
+  root.append(header, info, work, tabs, packages, list);
   let active = null;
   let alive = true;
   let epoch = 0;
@@ -248,6 +251,7 @@ export function mount(root, session, openReviews, focus = {}) {
     scope.disabled = pending || !report;
     query.disabled = pending || !report;
     tabs.inert = pending;
+    packages.inert = pending;
     list.inert = pending;
     form.inert = pending;
     queue.inert = pending;
@@ -286,6 +290,8 @@ export function mount(root, session, openReviews, focus = {}) {
     scope.replaceChildren();
     info.replaceChildren();
     list.replaceChildren();
+    packages.replaceChildren();
+    packages.hidden = true;
     tabs.replaceChildren();
     receipt.replaceChildren();
     clearDraft();
@@ -883,6 +889,53 @@ export function mount(root, session, openReviews, focus = {}) {
    */
   function routeInfo(box, item) {
     box.append(element("code", item.plan_digest));
+    if (
+      report.capabilities.reviewed_writes &&
+      report.grants &&
+      !unresolved &&
+      session.permissions["plugin-grants"]?.includes("write") &&
+      item.steps.some((step) => step.can_require)
+    ) {
+      box.append(
+        button("调整必需绑定", () =>
+          edit("必需绑定 · " + item.proxy + " / " + item.route, (container) => {
+            container.append(
+              element(
+                "p",
+                "勾选后必须保留此绑定。未勾选的认证与裁决在启用期间仍然必须成功。原有认证、授权、额度和签名策略保持不变。",
+                "plugin-parameter",
+              ),
+            );
+            const choices = item.steps.map((step) => {
+              const choice = field(
+                container,
+                step.phase + " / " + step.binding,
+                element("input"),
+              );
+              choice.type = "checkbox";
+              choice.checked = step.explicit_requirement;
+              choice.disabled = !step.can_require;
+              if (!step.can_require) {
+                choice.parentElement.append(
+                  element(
+                    "small",
+                    "该入口有跳过条件、允许失败继续或未覆盖全部方法。",
+                  ),
+                );
+              }
+              return { id: step.binding, choice };
+            });
+            return () => ({
+              operation: "require_bindings",
+              target: { proxy: item.proxy, route: item.route },
+              required_bindings: choices
+                .filter((row) => row.choice.checked)
+                .map((row) => row.id),
+            });
+          }),
+        ),
+      );
+    }
     if (item.attempts) {
       const counts = item.attempts;
       box.append(
@@ -1090,6 +1143,27 @@ export function mount(root, session, openReviews, focus = {}) {
       return;
     }
     if (tab === "artifacts") {
+      if (
+        canEdit &&
+        session.permissions["plugin-grants"]?.includes("write") &&
+        report.grants
+      ) {
+        for (const hook of item.hooks) {
+          actions.append(
+            button("申请授权 · " + hook.entry, () =>
+              grantEditor(
+                {
+                  field,
+                  edit,
+                  workspace: scope.value,
+                },
+                item,
+                hook,
+              ),
+            ),
+          );
+        }
+      }
       parent.append(
         element(
           "p",
@@ -1402,6 +1476,8 @@ export function mount(root, session, openReviews, focus = {}) {
       ),
     );
     tabs.replaceChildren();
+    packages.replaceChildren();
+    packages.hidden = true;
     for (const [key, title] of [
       ["routes", "路由执行链"],
       ["installations", "已安装"],
@@ -1418,6 +1494,26 @@ export function mount(root, session, openReviews, focus = {}) {
       choice.disabled = report[key] === null;
       choice.setAttribute("aria-pressed", String(tab === key));
       tabs.append(choice);
+    }
+    if (tab === "artifacts" && report.capabilities.sources?.length) {
+      tabs.append(
+        button("导入与待登记版本", () =>
+          library({
+            panel: packages,
+            report,
+            run,
+            field,
+            button,
+            choose,
+            enqueue,
+            canRegister:
+              !unresolved &&
+              report.capabilities.reviewed_writes &&
+              scope.value === "platform" &&
+              session.permissions["plugin-artifacts"]?.includes("write"),
+          }),
+        ),
+      );
     }
     list.replaceChildren();
     const needle = query.value.trim().toLowerCase();

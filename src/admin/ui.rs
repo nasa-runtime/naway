@@ -87,6 +87,10 @@ pub(super) fn asset(path: &str, state: &AdminState) -> Option<Response<BoxBody>>
             "application/javascript; charset=utf-8",
             include_bytes!("assets/views/plugins.js"),
         ),
+        "/ui/views/plugin-library.js" => (
+            "application/javascript; charset=utf-8",
+            include_bytes!("assets/views/plugin-library.js"),
+        ),
         "/ui/views/configuration.js" => (
             "application/javascript; charset=utf-8",
             include_bytes!("assets/views/configuration.js"),

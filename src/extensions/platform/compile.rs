@@ -157,6 +157,7 @@ impl<'a> Registry<'a> {
             identifier(namespace)?;
             keys.insert(namespace, public_key(key)?);
         }
+        self.catalog.imports = super::distribution::Trust::compile(spec)?;
         if spec.artifacts.is_empty() {
             return Ok(());
         }
@@ -199,17 +200,17 @@ impl<'a> Registry<'a> {
             remaining -= raw.len();
             let package =
                 Package::verify(&raw, &artifact.namespace, key).context("verify signed plugin")?;
+            // 明确封禁的制品不因其他文件名、缓存命中或恢复旧配置而获得安装资格。
+            self.catalog.check_artifact(&package, path)?;
             // 原文签名只证明发布方，版本和摘要还必须同时落在本次安装方的精确锁内。
             ensure!(
                 package.artifact == artifact.artifact
                     && package.manifest.plugin() == artifact.plugin,
                 "plugin artifact does not match lock"
             );
-            self.catalog.artifacts.push(json!({
-                "namespace":artifact.namespace,"plugin":artifact.plugin,"artifact":artifact.artifact,
-                "runtime":package.manifest.runtime,"hooks":package.manifest.hooks,"schema":package.schema,
-                "overridable_paths":package.manifest.overridable_paths,
-            }));
+            self.catalog
+                .artifacts
+                .push(super::distribution::describe(&package));
             ensure!(
                 self.packages
                     .insert(package.artifact.clone(), package)
@@ -1018,21 +1019,24 @@ fn plan(
                 .map(|(id, _)| id.clone()),
         )
         .collect::<BTreeSet<_>>();
+    // 必需入口要覆盖整条路由的全部方法。管理台可选项与候选门禁必须来自同一判定。
+    let can_require = |bound: &Bound| {
+        bound.binding.failure_mode == FailureMode::Closed
+            && bound.when.is_none()
+            && route
+                .predicates
+                .iter()
+                .filter_map(|p| p.strip_prefix("Method="))
+                .any(|raw| raw.split(',').all(|m| bound.methods.contains(m.trim())))
+    };
     for id in &required {
         let bound = active
             .get(id)
             .context("required binding is absent or disabled")?;
         ensure!(
-            bound.binding.failure_mode == FailureMode::Closed && bound.when.is_none(),
-            "required binding cannot skip or fail open"
+            can_require(bound),
+            "required binding cannot skip, fail open or omit route methods"
         );
-        // 保护要求必须覆盖本路由的每个可能方法，缺少可证明的静态范围时拒绝。
-        let covered = route
-            .predicates
-            .iter()
-            .filter_map(|p| p.strip_prefix("Method="))
-            .any(|raw| raw.split(',').all(|m| bound.methods.contains(m.trim())));
-        ensure!(covered, "required binding does not cover route methods");
     }
     let mut sources = BTreeMap::new();
     let mut writers = BTreeSet::new();
@@ -1113,6 +1117,9 @@ fn plan(
             scheduled.insert(chosen.binding.id.clone(), steps.len());
             steps.push(Step {
                 binding: chosen.clone(),
+                explicit_requirement: requirement
+                    .is_some_and(|policy| policy.required_bindings.contains(&chosen.binding.id)),
+                can_require: can_require(chosen),
                 inputs,
                 metrics: Stats::default(),
             });

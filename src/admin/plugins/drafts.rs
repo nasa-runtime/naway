@@ -164,6 +164,10 @@ async fn execute(
         Ok(bytes) => bytes,
         Err(response) => return *response,
     };
+    // 结构化动作内还有参数对象和授权字段，先拒绝重复键，避免送审内容与操作者看到的字段不一致。
+    if naway_plugin::document(&bytes).is_err() {
+        return plain(StatusCode::BAD_REQUEST, "invalid plugin intent document\n");
+    }
     let Ok(intent) = serde_json::from_slice::<edit::Intent>(&bytes) else {
         return plain(StatusCode::BAD_REQUEST, "invalid plugin intent\n");
     };

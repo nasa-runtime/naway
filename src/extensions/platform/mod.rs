@@ -1,6 +1,7 @@
 //! 路由插件的签名安装、逐入口授权与不可变执行计划。
 
 mod compile;
+pub(crate) mod distribution;
 mod execute;
 mod inventory;
 mod lifecycle;
@@ -36,6 +37,8 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 /// 返回：能够安全展示的稳定类别，未登记的错误不提供详情。
 pub(crate) fn preparation_reason(reason: &str) -> Option<&'static str> {
     const CODES: &[&str] = &[
+        "artifact_version_conflict",
+        "plugin_revocation_required",
         "native_disabled",
         "native_deployment_missing",
         "native_deployment_invalid",
@@ -82,6 +85,7 @@ pub(crate) struct Catalog {
     inventory: inventory::Inventory,
     generation: Arc<lifecycle::Generation>,
     unified: bool,
+    imports: BTreeMap<String, distribution::Trust>,
     artifacts: Vec<Value>,
     installations: Vec<Value>,
     grants: Vec<Value>,
@@ -110,6 +114,8 @@ pub(crate) struct Plan {
 
 struct Step {
     binding: Arc<Bound>,
+    explicit_requirement: bool,
+    can_require: bool,
     inputs: BTreeMap<String, (usize, String)>,
     metrics: Stats,
 }
@@ -279,6 +285,8 @@ impl Catalog {
                             "methods":entry.methods,
                             "revoked":entry.revoked,
                             "required":route.plan.required.contains(&entry.binding.id),
+                            "explicit_requirement":step.explicit_requirement,
+                            "can_require":step.can_require,
                             "calls":counts.calls.load(Ordering::Relaxed),
                             "continued":counts.continued.load(Ordering::Relaxed),
                             "errors":counts.errors.load(Ordering::Relaxed),

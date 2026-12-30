@@ -3,6 +3,7 @@
 pub(super) mod approval;
 mod drafts;
 mod edit;
+mod imports;
 
 use super::{
     authenticate_admin_request, collect_bounded_admin_body, config_etag, json, plain,
@@ -72,6 +73,9 @@ pub(super) async fn serve(request: AdminRequest, state: Arc<AdminState>) -> Resp
 ///
 /// 返回：本地事实、无副作用的模拟结果或明确拒绝。
 async fn handle(request: AdminRequest, state: Arc<AdminState>) -> Response<BoxBody> {
+    if request.method() == Method::POST && request.uri().path() == "/api/plugins/artifacts" {
+        return imports::handle(request, state).await;
+    }
     if request.method() == Method::POST
         && matches!(
             request.uri().path(),
@@ -92,13 +96,19 @@ async fn handle(request: AdminRequest, state: Arc<AdminState>) -> Response<BoxBo
         return plain(StatusCode::NOT_FOUND, "not found\n");
     }
     let path = parts.uri.path();
+    let artifact_read = path == "/api/plugins/artifacts"
+        || path.starts_with("/api/plugins/artifacts/")
+        || path.starts_with("/api/plugins/imports/");
     let permission = match path {
-        "/api/plugins/artifacts" => AdminResource::PluginArtifacts,
+        _ if artifact_read => AdminResource::PluginArtifacts,
         "/api/plugins/grants" => AdminResource::PluginGrants,
         _ => AdminResource::Plugins,
     };
     if !identity.allows(permission, AdminAction::Read) {
         return plain(StatusCode::FORBIDDEN, "forbidden\n");
+    }
+    if artifact_read && parts.method == Method::GET {
+        return imports::query(&state, path, parts.uri.query()).await;
     }
     if parts.uri.query().is_some() {
         return plain(StatusCode::BAD_REQUEST, "unsupported plugin query\n");
@@ -186,6 +196,14 @@ fn read(
     // 未分配目录或许可读取职责时仅保留当前实例与计划的引用，禁止交付完整字段范围和包 Schema。
     if !identity.allows(AdminResource::PluginArtifacts, AdminAction::Read) {
         report["artifacts"] = Value::Null;
+    } else {
+        let sources = active.plugins.import_sources(super::approval_now_ms());
+        report["capabilities"]["import"] = Value::Bool(
+            imports::available(active)
+                && identity.allows(AdminResource::PluginArtifacts, AdminAction::Write)
+                && !sources.is_empty(),
+        );
+        report["capabilities"]["sources"] = Value::Array(sources);
     }
     if !identity.allows(AdminResource::PluginGrants, AdminAction::Read) {
         report["grants"] = Value::Null;
@@ -193,7 +211,6 @@ fn read(
     let section = match path {
         "/api/plugins" => return json(StatusCode::OK, report),
         "/api/plugins/capabilities" => "capabilities",
-        "/api/plugins/artifacts" => "artifacts",
         "/api/plugins/grants" => "grants",
         "/api/plugins/installations" => "installations",
         "/api/plugins/bindings" => "bindings",

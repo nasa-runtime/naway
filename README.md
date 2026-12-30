@@ -1402,7 +1402,7 @@ upstreams:
         - uri: https://10.20.0.8:8443
 ```
 
-业务团队可以用[独立插件工具](sdk/rust/naway-plugin/README.md)创建、试跑和签名发布 Lua 插件。使用 `schema_version: 5` 和 `lua-scripts` 构建特性时，管理员可[安装签名包并绑定普通 HTTP 路由](docs/plugins.md)。安装后默认零路由执行。入口通过显式授权共享请求内结果，脚本在独立工作进程运行。
+业务团队可以用[独立插件工具](sdk/rust/naway-plugin/README.md)创建、试跑和签名发布 Lua 插件。使用 `schema_version: 5` 和 `lua-scripts` 构建特性时，管理员可[安装签名包并绑定普通 HTTP 路由](docs/plugins.md)。也可用[单机制品库](docs/plugin-library.md)验签入库、登记版本和申请授权。安装后默认零路由执行。入口通过显式授权共享请求内结果，脚本在独立工作进程运行。
 
 启用 `plugin-processor` 可在同一套安装与审批流程中接入[独立 gRPC 认证和授权服务](docs/processor.md)。网关分别锁定制品与服务身份，按入口投影业务主体，在每次业务发送前复核有效期和撤权状态。[处理器 SDK](sdk/rust/naway-processor/README.md)提供可生成跨语言接口的协议与 Rust 服务端。
 

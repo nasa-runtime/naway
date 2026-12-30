@@ -59,7 +59,14 @@ impl Inventory {
     /// 返回：写入按业务键稳定排序的比较值，序列化失败时整代候选拒绝。
     pub(super) fn collect(&mut self, spec: &Extensions) -> Result<()> {
         for (namespace, key) in &spec.publishers {
-            self.record(Kind::Publisher, "platform", "", namespace, key)?;
+            // 包名前缀、来源或拒绝清单的变化也属于部署信任根变更，普通提案不得扩大导入权。
+            self.record(
+                Kind::Publisher,
+                "platform",
+                "",
+                namespace,
+                &(key, spec.imports.get(namespace)),
+            )?;
         }
         for item in &spec.artifacts {
             self.record(
@@ -145,13 +152,33 @@ impl Inventory {
 }
 
 impl Catalog {
-    /// 业务作用：防止管理候选利用未发布的原生授权或待撤销的撤权记录提前加载业务库。
+    /// 业务作用：在管理候选启动资源前确认版本内容不可替换、现行撤权不回退且原生授权已生效。
     ///
     /// 参数说明:
     /// - `active`：管理请求进入时的活动发布目录。
     ///
-    /// 返回：每个需要实际装载的原生入口均可追溯到相同的现行授权才通过。未启用入口保留静态送审资格。
+    /// 返回：同版制品和撤权事实一致、实际装载的原生入口均有批准时通过。未启用入口保留静态送审资格。
     pub(super) fn validate_preparation(&self, active: &Self) -> Result<()> {
+        // 手写原文、历史候选与结构化表单使用同一版本约束。移动文件不改变签名内容身份。
+        let versions = active
+            .artifacts
+            .iter()
+            .map(|row| {
+                (
+                    (row["namespace"].as_str(), row["plugin"].as_str()),
+                    &row["artifact"],
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        for item in &self.artifacts {
+            let key = (item["namespace"].as_str(), item["plugin"].as_str());
+            anyhow::ensure!(
+                versions
+                    .get(&key)
+                    .is_none_or(|old| **old == item["artifact"]),
+                "artifact_version_conflict"
+            );
+        }
         let mut seen = BTreeSet::new();
         for step in self.routes.iter().flat_map(|route| &route.plan.steps) {
             let bound = &step.binding;
@@ -178,6 +205,18 @@ impl Catalog {
             anyhow::ensure!(
                 !active.inventory.hashes.contains_key(&key),
                 "native_grant_revoked"
+            );
+        }
+        // 恢复已失权的能力必须使用另行批准的新标识，回滚也不能顺带清除已有撤权。
+        for key in active
+            .inventory
+            .hashes
+            .keys()
+            .filter(|key| key.kind == Kind::Revocation)
+        {
+            anyhow::ensure!(
+                self.inventory.hashes.contains_key(key),
+                "plugin_revocation_required"
             );
         }
         Ok(())

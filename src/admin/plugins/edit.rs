@@ -21,6 +21,21 @@ pub(super) struct Intent {
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
+    RegisterArtifact {
+        namespace: String,
+        plugin: String,
+        artifact: String,
+    },
+    RequestGrant {
+        grant: Value,
+    },
+    SetRequirement {
+        requirement: Value,
+    },
+    RequireBindings {
+        target: Target,
+        required_bindings: Vec<String>,
+    },
     Install {
         id: String,
         artifact: String,
@@ -124,6 +139,80 @@ pub(super) fn apply(baseline: &str, intent: &Intent, limit: usize) -> Result<Edi
     for (index, action) in intent.actions.iter().enumerate() {
         let ext = &mut doc["extensions"];
         match action {
+            Action::RegisterArtifact {
+                namespace,
+                plugin,
+                artifact,
+            } => {
+                // 只能引用由内容身份决定的受管包，文件位置和执行入口由部署方及签名清单控制。
+                ensure!(
+                    owner == "platform",
+                    "artifact registration requires platform scope"
+                );
+                identifier(namespace)?;
+                let file = crate::extensions::platform::distribution::managed_path(artifact)?;
+                let versions = array(ext, "artifacts")?;
+                ensure!(
+                    !versions.iter().any(|item| item["artifact"] == *artifact
+                        || (item["namespace"] == *namespace && item["plugin"] == *plugin)),
+                    "artifact already registered"
+                );
+                versions.push(json!({
+                    "namespace":namespace,"plugin":plugin,"artifact":artifact,"file":file,
+                }));
+            }
+            Action::RequestGrant {
+                grant,
+            } => {
+                // 新增授权必须使用新的工作区标识，不能借重名覆盖已审批范围或清除撤权。
+                let record: crate::extensions::platform::model::Grant =
+                    serde_json::from_value(grant.clone())?;
+                let grants = array(ext, "grants")?;
+                ensure!(
+                    record.workspace == owner
+                        && !grants.iter().any(|row| same(row, owner, &record.id)),
+                    "grant outside workspace or already registered"
+                );
+                grants.push(grant.clone());
+            }
+            Action::SetRequirement {
+                requirement,
+            } => {
+                let rule: crate::extensions::platform::model::RouteRequirement =
+                    serde_json::from_value(requirement.clone())?;
+                ensure!(rule.workspace == owner, "requirement outside workspace");
+                let policies = array(ext, "route_requirements")?;
+                if let Some(current) = policies.iter_mut().find(|row| same(row, owner, &rule.id)) {
+                    // 保护要求不得借同一名称迁移到其他路由，原路径必须保留独立的保护边界。
+                    ensure!(
+                        current["target"] == requirement["target"],
+                        "requirement target changed"
+                    );
+                    *current = requirement.clone();
+                } else {
+                    policies.push(requirement.clone());
+                }
+            }
+            Action::RequireBindings {
+                target,
+                required_bindings,
+            } => {
+                let selected = json!(target);
+                let rules = array(ext, "route_requirements")?;
+                if let Some(existing) = rules
+                    .iter_mut()
+                    .find(|row| row["workspace"] == owner && row["target"] == selected)
+                {
+                    // 页面只编辑必需入口。既有认证、授权、额度和签名下限不得由表单投影重建。
+                    existing["required_bindings"] = json!(required_bindings);
+                } else {
+                    let key = digest(&serde_json::to_vec(&(owner, target))?);
+                    rules.push(json!({
+                        "id":format!("require-{}",&key[7..31]),
+                        "workspace":owner,"target":selected,"required_bindings":required_bindings,
+                    }));
+                }
+            }
             Action::Install {
                 id,
                 artifact,

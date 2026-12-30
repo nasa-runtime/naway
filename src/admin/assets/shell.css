@@ -828,8 +828,17 @@ td:not(:first-child) {
   margin: 0;
   min-width: 0;
 }
-.plugin-form select {
+.plugin-form select,
+.plugin-form input:not([type="checkbox"]),
+.plugin-form textarea {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+.plugin-form textarea {
+  resize: vertical;
+  font-family: var(--mono, monospace);
+  line-height: 1.45;
 }
 .plugin-form input[type="checkbox"] {
   justify-self: start;
