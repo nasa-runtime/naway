@@ -37,8 +37,10 @@ struct Registry {
 /// 每个获准实例有独立通道，多个绑定按授予的工作区和授权 ID 共享容量及撤权信号。
 pub(super) struct Slot {
     grant: Key,
+    routes: Vec<Origin>,
     binding: String,
     installation: String,
+    plugin: String,
     artifact: String,
     limit: usize,
     authority: Arc<Authority>,
@@ -46,6 +48,13 @@ pub(super) struct Slot {
     pub(super) worker: arc_swap::ArcSwapOption<super::worker::Pool>,
     #[cfg(feature = "plugin-processor")]
     pub(super) processor: arc_swap::ArcSwapOption<super::processor::Client>,
+}
+
+struct Origin {
+    proxy: String,
+    route: String,
+    plan_digest: String,
+    reservations: Arc<AtomicUsize>,
 }
 
 struct Authority {
@@ -58,6 +67,7 @@ pub(super) struct Permit<'a>(&'a Authority);
 
 /// 仅持有当前请求可能用到的工作进程，空闲连接即便仍保存旧监听快照也不占用这些进程。
 pub(super) struct Lease {
+    plan: Arc<Plan>,
     #[cfg(feature = "plugin-processor")]
     pub(super) book: Arc<super::processor::Book>,
     pub(super) slots: Vec<Option<Arc<Slot>>>,
@@ -138,7 +148,9 @@ impl Generation {
         );
         let slot = Slot {
             grant: key,
+            routes: Vec::new(),
             installation: bound.binding.installation.clone(),
+            plugin: bound.plugin.clone(),
             binding: bound.binding.id.clone(),
             artifact: bound.artifact.clone(),
             limit,
@@ -158,6 +170,37 @@ impl Generation {
         Ok(())
     }
 
+    /// 业务作用：把同一资源上的不同路由关联到各自的占用计数，旧代无需长期持有整份快照。
+    ///
+    /// 参数说明:
+    /// - `catalog`：已完成执行器准备且尚未开放接流的候选目录。
+    ///
+    /// 返回：每个有效步骤绑定到唯一资源槽；已经对外签发租约或缺少资源时拒绝候选。
+    pub(super) fn link(&self, catalog: &Catalog) -> Result<()> {
+        let mut state = self.registry.write();
+        for record in &catalog.routes {
+            for step in &record.plan.steps {
+                if step.binding.revoked {
+                    continue;
+                }
+                let slot = step
+                    .binding
+                    .slot
+                    .get()
+                    .and_then(|index| state.active.get_mut(*index))
+                    .and_then(Arc::get_mut)
+                    .context("plugin slot not exclusively prepared")?;
+                slot.routes.push(Origin {
+                    proxy: record.proxy.clone(),
+                    route: record.route.clone(),
+                    plan_digest: record.plan.digest.clone(),
+                    reservations: step.reservations.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// 业务作用：只为活动代内已开始的请求冻结运行时，拒绝从被移除的旧监听重新取得调用资格。
     ///
     /// 参数说明:
@@ -165,7 +208,7 @@ impl Generation {
     /// - `method`：本请求的方法，未命中的入口不应占住其他资源。
     ///
     /// 返回：按计划位置排列的独占请求视图，换代已经封闭或槽位不完整时整组拒绝。
-    pub(super) fn acquire(&self, plan: &Plan, method: &http::Method) -> Result<Lease> {
+    pub(super) fn acquire(&self, plan: &Arc<Plan>, method: &http::Method) -> Result<Lease> {
         let state = self.registry.read();
         ensure!(!state.closed, "plugin generation retired");
         let mut slots = Vec::with_capacity(plan.steps.len());
@@ -184,7 +227,14 @@ impl Generation {
                     .clone(),
             ));
         }
+        // 全部资源都能取得后才计入排空凭据，避免部分失败留下无人释放的占用。
+        for (slot, step) in slots.iter().zip(&plan.steps) {
+            if slot.is_some() {
+                step.reservations.fetch_add(1, Ordering::AcqRel);
+            }
+        }
         Ok(Lease {
+            plan: plan.clone(),
             #[cfg(feature = "plugin-processor")]
             book: state.book.clone(),
             slots,
@@ -203,14 +253,44 @@ impl Generation {
             .draining
             .iter()
             .filter_map(Weak::upgrade)
-            .map(|slot| {
-                serde_json::json!({
+            .filter_map(|slot| {
+                let routes = slot
+                    .routes
+                    .iter()
+                    .filter_map(|origin| {
+                        let held = origin.reservations.load(Ordering::Acquire);
+                        (held > 0).then(|| {
+                            serde_json::json!({
+                                "proxy":origin.proxy,"route":origin.route,
+                                "plan_digest":origin.plan_digest,"reservations":held,
+                            })
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                // 后台回收任务也可能短暂持有旧池，只有实际租约才能作为在途证据。
+                (!routes.is_empty()).then(|| serde_json::json!({
                     "workspace":slot.grant.0,"grant":slot.grant.1,"binding":slot.binding,
-                    "installation":slot.installation,"artifact":slot.artifact,
+                    "installation":slot.installation,"artifact":slot.artifact,"plugin":slot.plugin,
                     "revoked":slot.authority.stop.is_cancelled(),
-                })
+                    "routes":routes,
+                }))
             })
             .collect()
+    }
+}
+
+impl Drop for Lease {
+    /// 业务作用：在请求及其最后一个发送守卫释放后撤下排空占用，取消和提前失败走同一路径。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：只归还实际取得的步骤计数，不影响其它路由的共享执行器。
+    fn drop(&mut self) {
+        for (slot, step) in self.slots.iter().zip(&self.plan.steps) {
+            if slot.is_some() {
+                step.reservations.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
     }
 }
 

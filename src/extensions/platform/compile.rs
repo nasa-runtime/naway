@@ -140,6 +140,8 @@ pub(crate) fn compile(
     registry.start_workers()?;
     #[cfg(feature = "plugin-processor")]
     super::processor::start(&registry.catalog)?;
+    // 同一绑定可以挂在不同路由，冻结逐路由的占用来源后才允许向请求签发租约。
+    registry.catalog.generation.link(&registry.catalog)?;
     Ok(Arc::new(registry.catalog))
 }
 
@@ -1117,6 +1119,7 @@ fn plan(
             scheduled.insert(chosen.binding.id.clone(), steps.len());
             steps.push(Step {
                 binding: chosen.clone(),
+                reservations: Arc::default(),
                 explicit_requirement: requirement
                     .is_some_and(|policy| policy.required_bindings.contains(&chosen.binding.id)),
                 can_require: can_require(chosen),

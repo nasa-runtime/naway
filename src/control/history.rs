@@ -43,6 +43,7 @@ struct ConfigHistoryState {
     next_event_id: u64,
     events: VecDeque<ConfigHistoryEvent>,
     archives: BTreeMap<u64, ArchivedConfigSet>,
+    plugin_references: BTreeMap<u64, Arc<[u8]>>,
 }
 
 /// Admin 输出的配置历史快照。
@@ -91,7 +92,12 @@ enum ArchivedConfigSet {
     Named(Arc<named::Archive>),
 }
 
-pub(crate) struct PreparedArchive(Result<ArchivedConfigSet>);
+pub(crate) struct PreparedArchive(Result<ArchivedConfigSet>, Option<Arc<[u8]>>);
+
+pub(crate) struct PluginArchive {
+    pub(crate) version: u64,
+    pub(crate) references: Option<Arc<[u8]>>,
+}
 
 pub(crate) struct PublishedArchive(Result<Option<ArchivedConfigSet>>);
 
@@ -275,6 +281,7 @@ impl ConfigHistory {
                 next_event_id: 1,
                 events: VecDeque::new(),
                 archives: BTreeMap::new(),
+                plugin_references: BTreeMap::new(),
             })),
             archive_root: Arc::new(archive_root),
             file_transaction: Arc::new(RwLock::new(())),
@@ -334,7 +341,8 @@ impl ConfigHistory {
             );
             Ok(archive)
         });
-        let archive = self.publish_archive(snap.version, PreparedArchive(archive_result), || {});
+        let prepared = PreparedArchive(archive_result, snap.plugins.archive_references());
+        let archive = self.publish_archive(snap.version, prepared, || {});
         self.record_published(trigger, cfg_path, old_version, snap, archive);
     }
 
@@ -345,7 +353,10 @@ impl ConfigHistory {
     ///
     /// 返回：归档句柄或归档错误。原文必须匹配候选身份，调用方仍须复验发布条件才可登记索引。
     pub(crate) fn prepare_archive(&self, snapshot: &GatewaySnapshot) -> PreparedArchive {
-        PreparedArchive(self.archive_config_set(snapshot))
+        PreparedArchive(
+            self.archive_config_set(snapshot),
+            snapshot.plugins.archive_references(),
+        )
     }
 
     /// 业务作用：在历史读取互斥区内切换活动快照和归档索引，读到新活动代的比较请求可取得同代原文。
@@ -366,8 +377,26 @@ impl ConfigHistory {
         let retired = prepared.0.map(|archive| {
             let bounded = matches!(&archive, ArchivedConfigSet::Named(_));
             state.archives.insert(version, archive);
+            // 引用与可回滚归档在同一临界区登记，未成功归档的版本不能作为回滚依据。
+            state.plugin_references.remove(&version);
+            if let Some(references) = prepared.1 {
+                state.plugin_references.insert(version, references);
+                let mut bytes: usize = state
+                    .plugin_references
+                    .values()
+                    .map(|value| value.len())
+                    .sum();
+                while state.plugin_references.len() > state.max_events || bytes > 16 * 1024 * 1024 {
+                    if let Some((_, evicted)) = state.plugin_references.pop_first() {
+                        bytes -= evicted.len();
+                    }
+                }
+            }
             if bounded && state.archives.len() > state.max_events {
-                state.archives.pop_first().map(|(_, archive)| archive)
+                state.archives.pop_first().map(|(id, archive)| {
+                    state.plugin_references.remove(&id);
+                    archive
+                })
             } else {
                 None
             }
@@ -494,6 +523,27 @@ impl ConfigHistory {
             events: state.events.iter().cloned().collect(),
             archived_versions: state.archives.keys().copied().collect(),
         }
+    }
+
+    /// 业务作用：按归档目录原有顺序读取回滚引用，已超出索引预算的代也保留占位。
+    ///
+    /// 参数说明:
+    /// - `before`：本页排他上界，首次读取使用当前生效代。
+    /// - `limit`：本页包含的最大归档数。
+    ///
+    /// 返回：由新到旧的归档代与可选引用，调用方在释放历史锁后解码并按权限筛选。
+    pub(crate) fn plugin_archives(&self, before: u64, limit: usize) -> Vec<PluginArchive> {
+        let state = self.inner.lock();
+        state
+            .archives
+            .range(..before)
+            .rev()
+            .take(limit)
+            .map(|(version, _)| PluginArchive {
+                version: *version,
+                references: state.plugin_references.get(version).cloned(),
+            })
+            .collect()
     }
 
     /// 业务作用：为具名模块目录列出可读取的整组历史，不把旧模型的版本展示为可恢复证据。

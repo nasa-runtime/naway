@@ -105,6 +105,23 @@ Lua 入口使用独立工作进程，准备时检查脚本工厂，调用时重�
 
 在管理台的「代理配置 → 插件中心」查看本节点当前配置代、安装、引用、计划顺序以及调用、跳过、拒绝和故障计数。计数属于当前计划。主动诊断需在清单申请 `log.emit`，并在 Grant 的 `log_templates` 中批准模板 ID。`extensions.diagnostics.warn_on_err` 设定默认故障日志开关，安装和绑定可分别覆盖。日志受宿主输出范围和级别约束。
 
+## 查看安装、排空和影响范围
+
+从插件库、授权或已安装列表展开一项，选择“查看影响范围”。同一制品可以被多个工作区共用。实例和授权 ID 只在指定工作区内解析。当前引用包含已停用的引用和未挂载定义。排空部分只计算仍持有旧代资源的真实请求，按代理、路由和计划摘要区分，后台等待退出的空闲进程不计入。
+
+| 读取入口 | 用法 |
+| --- | --- |
+| `GET /api/plugins/installations` | 可按 `workspace`、`version`、`node`、`state` 及成对的 `proxy` 和 `route` 精确筛选。`state` 可选 `unbound`、`disabled`、`enabled`、`mixed`、`revoked`、`draining`。排空中的旧版本单列在 `draining` |
+| `GET /api/plugins/nodes/{node}/installations?workspace=books` | 本机节点用总览中的 `boot_id`。本次进程无法证明的节点返回 `unknown` 和空值，不填入本机版本。观察有效五秒，过期后重新查询 |
+| `GET /api/plugins/bindings` | 可按 `workspace`、`installation`、`phase` 筛选。指定 `proxy` 和 `route` 后可以再给出 `method`，需要授权读权。返回已启用、已停用、可提议复用、需另建绑定或超出许可范围。复用仍需完整预检 |
+| `GET /api/plugins/installations/{id}?workspace=books` | 实例当前状态、引用与旧代关系。具备授权读权时补充许可详情 |
+| `GET /api/plugins/grants/{id}/impact?workspace=books` | 单份授权在当前、排空和可回滚归档中的引用 |
+| `GET /api/plugins/artifacts/{digest}/impact` | 制品的跨工作区引用，可用 `workspace` 缩小范围 |
+
+这些入口需要 `plugins/read`，制品或授权影响查询还分别需要 `plugin-artifacts/read` 或 `plugin-grants/read`。`accepting` 表示本机数据面就绪且存在已准备的有效步骤。实际调用仍取决于方法、条件、额度和当时的执行器状态。
+
+实例详情与影响查询支持 `limit` 指定每页检查的历史代数，默认 8，最多 16。将 `next_cursor` 原样作为下一次请求的 `cursor`，保持对象和工作区不变。启动身份、活动配置代或权限变化后从第一页重新查询。每页只列命中的归档及引用未知的 `unknown_history`。同代索引只保留引用，不保留参数、凭据或可执行代码。单代索引最多 1 MiB，合计最多 16 MiB，保留代数受本机历史事件上限约束。缺失索引和未观察到的其它节点均不能用来证明制品可删除。
+
 ## 在单机管理台安装和换版
 
 部署方可以预置签名包，也可以开放[签名包导入与授权申请](plugin-library.md)。管理台会按已验签的 Schema 创建表单。选择工作区和版本，填写实例 ID，选择本版本的许可和需要填写的参数，加入草稿。实例可单独安装，已有绑定可逐路由挂载、启用或关闭。待修改的参数只在当前页面内存里存在，未选中的字段保持原值。

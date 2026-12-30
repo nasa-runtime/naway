@@ -8,6 +8,7 @@ mod lifecycle;
 pub mod model;
 #[cfg(feature = "plugin-processor")]
 mod processor;
+mod references;
 mod supervision;
 #[cfg(feature = "lua-scripts")]
 mod worker;
@@ -114,6 +115,7 @@ pub(crate) struct Plan {
 
 struct Step {
     binding: Arc<Bound>,
+    reservations: Arc<std::sync::atomic::AtomicUsize>,
     explicit_requirement: bool,
     can_require: bool,
     inputs: BTreeMap<String, (usize, String)>,
@@ -287,6 +289,7 @@ impl Catalog {
                             "required":route.plan.required.contains(&entry.binding.id),
                             "explicit_requirement":step.explicit_requirement,
                             "can_require":step.can_require,
+                            "reservations":step.reservations.load(Ordering::Acquire),
                             "calls":counts.calls.load(Ordering::Relaxed),
                             "continued":counts.continued.load(Ordering::Relaxed),
                             "errors":counts.errors.load(Ordering::Relaxed),

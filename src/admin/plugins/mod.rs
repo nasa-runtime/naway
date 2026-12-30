@@ -3,7 +3,9 @@
 pub(super) mod approval;
 mod drafts;
 mod edit;
+mod impact;
 mod imports;
+mod inventory;
 
 use super::{
     authenticate_admin_request, collect_bounded_admin_body, config_etag, json, plain,
@@ -85,6 +87,7 @@ async fn handle(request: AdminRequest, state: Arc<AdminState>) -> Response<BoxBo
         return drafts::handle(request, state).await;
     }
     let (parts, body) = request.into_parts();
+    let generation = state.snap.load().version;
     let identity = match authenticate_admin_request(&parts, &state) {
         Ok(identity) => identity,
         Err(response) => return *response,
@@ -101,11 +104,50 @@ async fn handle(request: AdminRequest, state: Arc<AdminState>) -> Response<BoxBo
         || path.starts_with("/api/plugins/imports/");
     let permission = match path {
         _ if artifact_read => AdminResource::PluginArtifacts,
-        "/api/plugins/grants" => AdminResource::PluginGrants,
+        _ if path == "/api/plugins/grants" || path.starts_with("/api/plugins/grants/") => {
+            AdminResource::PluginGrants
+        }
         _ => AdminResource::Plugins,
     };
     if !identity.allows(permission, AdminAction::Read) {
         return plain(StatusCode::FORBIDDEN, "forbidden\n");
+    }
+    let impact = path.starts_with("/api/plugins/installations/")
+        || ((artifact_read || path.starts_with("/api/plugins/grants/"))
+            && path.ends_with("/impact"));
+    if parts.method == Method::GET
+        && (impact
+            || path.starts_with("/api/plugins/nodes/")
+            || matches!(path, "/api/plugins/installations" | "/api/plugins/bindings"))
+    {
+        // 读取对象关系必须同时具有插件读权。归档分页不能借制品库权限枚举项目路由。
+        if !identity.allows(AdminResource::Plugins, AdminAction::Read) {
+            return plain(StatusCode::FORBIDDEN, "forbidden\n");
+        }
+        static READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+        let Ok(permit) = READERS.try_acquire() else {
+            return plain(StatusCode::SERVICE_UNAVAILABLE, "plugin inventory busy\n");
+        };
+        let shared = state.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            if impact {
+                impact::inspect(&shared, &identity, parts.uri.path(), parts.uri.query())
+            } else {
+                inventory::list(&shared, &identity, parts.uri.path(), parts.uri.query())
+            }
+        })
+        .await;
+        // 从身份校验到响应形成期间若发生角色或配置切换，不交付旧授权范围内的结果。
+        if state.snap.load().version != generation {
+            return plain(StatusCode::CONFLICT, "plugin generation changed\n");
+        }
+        return result.unwrap_or_else(|_| {
+            plain(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "plugin inventory unavailable\n",
+            )
+        });
     }
     if artifact_read && parts.method == Method::GET {
         return imports::query(&state, path, parts.uri.query()).await;
@@ -212,8 +254,6 @@ fn read(
         "/api/plugins" => return json(StatusCode::OK, report),
         "/api/plugins/capabilities" => "capabilities",
         "/api/plugins/grants" => "grants",
-        "/api/plugins/installations" => "installations",
-        "/api/plugins/bindings" => "bindings",
         "/api/plugins/plans" => "routes",
         _ => return plain(StatusCode::NOT_FOUND, "not found\n"),
     };

@@ -1129,6 +1129,120 @@ export function mount(root, session, openReviews, focus = {}) {
   }
 
   /**
+   * 业务作用：从已选对象追踪当前、排空和历史引用，工作区内的同名对象各自单独查询。
+   * 参数说明:
+   * - `parent`：详情区域。
+   * - `item`：已经通过目录权限裁剪的目标。
+   * - `section`：打开详情时冻结的对象种类。
+   * 返回：加入按需加载的影响范围，分页时再次核对启动身份与配置代。
+   */
+  function impact(parent, item, section) {
+    const id = section === "artifacts" ? item.artifact : item.id;
+    const suffix = section === "installations" ? "" : "/impact";
+    const path = "/api/plugins/" + section + "/" + id + suffix;
+    const output = element("div", "", "plugin-impact");
+    const show = (label, data) => {
+      const block = element("div");
+      block.append(element("strong", label));
+      if (!data) {
+        block.append(element("p", "该代未登记此对象。", "subtle"));
+        return block;
+      }
+      block.append(
+        element(
+          "p",
+          `${data.installations.length} 个实例 · ${data.grants.length} 份授权 · ${data.bindings.length} 个绑定 · ${data.routes.length} 条路由`,
+        ),
+      );
+      for (const route of data.routes) {
+        const references = route.references.map(
+          (ref) => ref.binding + (ref.enabled ? "（启用）" : "（停用）"),
+        );
+        block.append(
+          element(
+            "p",
+            `${route.workspace} · ${route.proxy} / ${route.route} · ${references.join("、")}`,
+          ),
+        );
+      }
+      return block;
+    };
+    const page = (cursor) =>
+      run(async (fetchData) => {
+        const params = new URLSearchParams();
+        if (item.workspace) {
+          params.set("workspace", item.workspace);
+        }
+        if (cursor) {
+          params.set("cursor", cursor);
+        }
+        const data = await fetchData(path + (params.size ? "?" + params : ""));
+        // 同名对象在重启或换代后可能已经指向不同的制品，不把旧页拼到新目录中。
+        if (
+          data.boot_id !== report.boot_id ||
+          data.generation !== report.generation
+        ) {
+          output.replaceChildren();
+          throw new Error("节点或配置已更新，请刷新本机状态后重试。");
+        }
+        output.replaceChildren(
+          element(
+            "p",
+            "仅本机观察 · " + new Date(data.observed_at_ms).toLocaleString(),
+            "subtle",
+          ),
+          show("当前引用", data.current),
+        );
+        if (data.installation) {
+          output.append(
+            element(
+              "p",
+              data.installation.accepting
+                ? "存在可接流入口"
+                : "当前没有可接流入口",
+            ),
+          );
+        }
+        output.append(
+          element("strong", "排空中的绑定 · " + data.draining.length),
+        );
+        for (const slot of data.draining) {
+          for (const route of slot.routes) {
+            output.append(
+              element(
+                "p",
+                `${slot.workspace} · ${slot.binding} · ${route.proxy} / ${route.route} · ${route.reservations} 个在途请求${slot.revoked ? " · 已撤权" : ""}`,
+              ),
+            );
+          }
+        }
+        output.append(
+          element("p", "本页涉及的回滚归档 · " + data.history.length),
+        );
+        for (const archive of data.history) {
+          output.append(
+            show("配置代 " + archive.generation, archive.references),
+          );
+        }
+        if (data.unknown_history.length) {
+          output.append(
+            element("p", "引用未知的归档 · " + data.unknown_history.join("、")),
+          );
+        }
+        if (data.next_cursor) {
+          output.append(button("查看更早的归档", () => page(data.next_cursor)));
+        }
+        output.append(
+          element("p", "其它节点尚未核对，不能据此删除制品。", "subtle"),
+        );
+      });
+    parent.append(
+      button("查看影响范围", () => page(null)),
+      output,
+    );
+  }
+
+  /**
    * 业务作用：把安装、可复用绑定、授权和签名版本分别展示，并从对应事实建立草稿。
    * 参数说明:
    * - `parent`：单项详情区域。
@@ -1446,6 +1560,9 @@ export function mount(root, session, openReviews, focus = {}) {
       }
     }
     parent.append(actions);
+    if (["installations", "grants", "artifacts"].includes(tab)) {
+      impact(parent, item, tab);
+    }
   }
 
   /**
