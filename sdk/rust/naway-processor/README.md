@@ -1,0 +1,18 @@
+# Naway Processor
+
+本包为独立业务服务生成 Naway 插件的阶段消息与 gRPC 服务接口。发布方使用相同的协议定义生成其他语言的服务。部署地址、服务身份与调用授权由网关管理。
+
+## 开发处理器
+
+Rust 服务依赖本目录的 `naway-processor` 包，默认启用 `server`。实现 `v1::processor_server::Processor` 并使用 `ProcessorServer::new` 挂载到应用自己的 Tonic 服务。其他语言可从 [processor-v1.proto](proto/processor-v1.proto) 生成同名服务。构建 Rust 包时会自动选择随依赖提供的 protoc。
+
+- `Describe` 只协商指定的 `name@version`、部署标识、入口和正数消息上限。部署身份还须经宿主独立核验。
+- `Invoke` 每次只接收一个阶段的输入。认证产生候选主体、缺失或无效结果，授权只允许放行或登记过原因的拒绝。准入与签名阶段分别返回额度建议和模板选择，实际动作由宿主决定。以网关公布的已支持阶段为准。
+- 服务原样回填 `call_id` 与 `generation`。失败使用已定义的 `Failure`，不附带凭据、堆栈或业务文本。请求期限到达或流被取消时立即停止工作。
+- 仅协商了 `diagnostics.batch.v1` 时使用 [独立诊断服务](proto/processor-diagnostics-v1.proto)。将裁决按完整 `InvokeReply` 编码到 `verdict`，诊断按 `DiagnosticBatch` 单独编码到 `batch`。每项是从 1 开始连续编号的 `DiagnosticEvent`。无日志时省略批次。
+
+## 接收边界
+
+启用 `client` 后，`Processor::new` 只接收调用方配置的 Tonic 通道。调用方负责服务身份、部署锁、外层本地超时、取消以及输入和裁决的业务授权。客户端按逐次上限收发，并等到只收到一条消息且 RPC 成功结束才交付结果。不会自动重放业务请求。
+
+`decode` 和本包的 gRPC 解码器在反序列化前检查原始字段。每条消息最多 256 KiB、2048 个字段、12 层子消息。未知字段、重复单值、互斥分支重复或缺失、无效线型、重复的资源或签名事实名称均拒绝。服务还需设置与公布能力相符的传输帧上限。内部 JSON、模板参数、具体阶段与授权的对应关系由业务边界另行检查。

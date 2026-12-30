@@ -1,0 +1,28 @@
+[package]
+name = "naway-processor"
+version = "0.1.0"
+edition = "2021"
+authors = ["Naway contributors"]
+description = "Naway 独立处理器协议、严格消息解码与 gRPC 服务接口"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/nasa-runtime/naway"
+readme = "README.md"
+publish = false
+autotests = false
+
+[features]
+default = ["server"]
+server = ["tonic/server", "tonic/router"]
+client = ["tonic/channel"]
+
+[dependencies]
+bytes = "1"
+prost = "0.14.4"
+prost-reflect = "0.16.5"
+tonic = { version = "0.14.6", default-features = false, features = ["codegen"] }
+tonic-prost = "0.14.6"
+
+[build-dependencies]
+prost-build = "0.14.4"
+protoc-bin-vendored = "3"
+tonic-prost-build = "0.14.6"

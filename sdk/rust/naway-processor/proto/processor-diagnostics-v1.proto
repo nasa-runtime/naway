@@ -1,0 +1,51 @@
+syntax = "proto3";
+
+package naway.extensions.v1;
+
+import "processor-v1.proto";
+
+option java_multiple_files = true;
+option java_package = "naway.extensions.v1";
+
+service ProcessorDiagnostics {
+  // 业务作用：在业务裁决之外，允许返回经过协商的结构化诊断。
+  // 参数说明:
+  // - DiagnosticInvocation：本次输入与可用模板及事件上限。
+  // 返回：原始裁决和独立诊断，诊断内容不得影响业务结果。
+  rpc InvokeWithDiagnostics(DiagnosticInvocation) returns (DiagnosticReply);
+}
+
+message DiagnosticInvocation {
+  InvokeRequest request = 1;
+  // 本次允许的已登记模板。空列表禁止主动日志，不影响业务调用。
+  repeated string enabled_templates = 2;
+  uint32 max_events = 3;
+  uint32 max_batch_bytes = 4;
+}
+
+message DiagnosticReply {
+  // 独立验证原始 InvokeReply。调用关联和唯一业务结果只在这里定义。
+  bytes verdict = 1;
+  // 可省略。内部解析失败时只丢诊断，外层截断则没有完整回复。
+  bytes batch = 2;
+}
+
+message DiagnosticBatch {
+  // 每项单独编码一个 DiagnosticEvent，方便丢弃无法识别的单项。
+  repeated bytes events = 1;
+}
+
+message DiagnosticEvent {
+  uint32 sequence = 1;
+  // 模板锁定级别、文本及参数类型，宿主填入来源与调用身份。
+  string template_id = 2;
+  repeated DiagnosticArgument arguments = 3;
+}
+
+message DiagnosticArgument {
+  string name = 1;
+  oneof value {
+    string symbol = 2; // 必须命中模板的有限枚举。
+    uint64 count = 3; // 必须位于模板批准的闭区间。
+  }
+}

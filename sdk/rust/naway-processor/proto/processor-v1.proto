@@ -1,0 +1,186 @@
+// 传输对端身份、授权、大小与期限由宿主校验。所有枚举的零值均不可执行。
+syntax = "proto3";
+
+package naway.extensions.v1;
+
+option java_multiple_files = true;
+option java_package = "naway.extensions.v1";
+
+service Processor {
+  // 业务作用：协商入口与消息预算，不接收业务凭据。
+  // 参数说明:
+  // - DescribeRequest：已锁定的插件和需要的协议特性。
+  // 返回：可提供的版本、入口及预算，不能满足时拒绝协商。
+  rpc Describe(DescribeRequest) returns (DescribeReply);
+  // 业务作用：只根据已授权的单次输入提出阶段裁决。
+  // 参数说明:
+  // - InvokeRequest：含调用关联、目标投影、配置与唯一阶段输入。
+  // 返回：含相同调用关联和唯一结果的回复，传输失败不产生裁决。
+  rpc Invoke(InvokeRequest) returns (InvokeReply);
+}
+
+enum Phase {
+  PHASE_UNSPECIFIED = 0;
+  AUTHENTICATE = 1;
+  AUTHORIZE = 2;
+  ADMIT = 3;
+  SIGN_ATTEMPT = 4;
+}
+
+message DescribeRequest {
+  string plugin = 1; // 已锁定的 name@version
+  repeated string required_features = 2;
+}
+
+message Entry {
+  string name = 1;
+  Phase phase = 2;
+  uint32 max_input_bytes = 3;
+  uint32 max_output_bytes = 4;
+}
+
+message DescribeReply {
+  string plugin = 1;
+  string release = 2; // 对照受信部署记录，不能仅凭自述放行
+  repeated Entry entries = 3;
+  repeated string features = 4;
+}
+
+// 路由归属由宿主固定。只投影授权可见的目标字段，路径不含查询。
+message Target {
+  string workspace = 1;
+  string proxy = 2;
+  string route = 3;
+  string service = 4;
+  string method = 5;
+  string matched_path = 6;
+}
+
+message StringList {
+  repeated string values = 1;
+}
+
+// 仅用于自定义凭据、资源及签名事实。业务主体的 JSON 不使用 Attribute。
+message Attribute {
+  string name = 1;
+  oneof value {
+    string text = 2;
+    sint64 number = 3;
+    bool flag = 4;
+    StringList strings = 5;
+    bytes binary = 6;
+  }
+}
+
+message PrincipalProposal {
+  string kind = 1;
+  string subject = 2;
+  uint64 valid_for_ms = 3; // 正值。从宿主发起该调用时保守计算，并受授权上限限制
+  reserved 4;
+  reserved "attributes";
+  bytes principal_json = 5; // 必填，受限 UTF-8 JSON 对象。业务字段由项目定义。
+}
+
+// 前三项是单独授权的宿主元数据，JSON 内的同名字段不能覆盖它们。
+message VerifiedPrincipalView {
+  string issuer = 1;
+  string kind = 2;
+  string subject = 3;
+  reserved 4;
+  reserved "attributes";
+  bytes principal_json = 5; // 必填，宿主按当前入口投影的只读 JSON。无可见字段时发送 {}。
+}
+
+message Empty {}
+
+message IdentityView {
+  oneof identity {
+    Empty anonymous = 1;
+    VerifiedPrincipalView principal = 2;
+  }
+}
+
+message AuthenticateInput {
+  // 未携带、空值、重复凭据由宿主区分。这里至多出现一种已授权的凭据。
+  oneof credential {
+    Empty missing = 1;
+    bytes bearer = 2;
+    Attribute custom = 3; // 按已注册的凭据类型定义投影
+  }
+}
+
+message AuthorizeInput {
+  IdentityView identity = 1;
+  repeated Attribute resource = 2;
+}
+
+message AdmitInput {
+  IdentityView identity = 1;
+  repeated string permitted_policy_ids = 2;
+}
+
+message SignAttemptInput {
+  string attempt_id = 1;
+  string target_ref = 2;
+  repeated string permitted_template_ids = 3;
+  repeated Attribute facts = 4; // 白名单事实。签名原文与密钥始终由宿主持有
+  IdentityView identity = 5; // 本次尝试使用原请求的获准主体视图。
+}
+
+message InvokeRequest {
+  string call_id = 1;
+  string request_id = 2; // 宿主生成的关联 ID
+  uint64 generation = 3; // 节点本次启动内的快照编号
+  string binding = 4;
+  string plugin = 5;
+  string entry = 6;
+  uint32 remaining_ms = 7;
+  Target target = 8;
+  bytes config_json = 9; // 经过 Schema 校验的 UTF-8 参数，不得含密钥
+  oneof input {
+    AuthenticateInput authenticate = 10;
+    AuthorizeInput authorize = 11;
+    AdmitInput admit = 12;
+    SignAttemptInput sign_attempt = 13;
+  }
+}
+
+message Denial {
+  string reason_code = 1; // 注册的稳定原因码，不是自由文本或任意 HTTP 状态
+}
+
+message Admission {
+  string policy_id = 1;
+  uint32 cost = 2; // 正整数，宿主校验允许区间并负责扣减
+  optional uint64 tighter_limit = 3;
+}
+
+message SignPlan {
+  string template_id = 1;
+}
+
+message Failure {
+  enum Code {
+    CODE_UNSPECIFIED = 0;
+    UNAVAILABLE = 1;
+    INVALID_REPLY = 2;
+    CAPACITY = 3;
+  }
+  Code code = 1;
+}
+
+message InvokeReply {
+  string call_id = 1;
+  uint64 generation = 2;
+  // 必须且只能有一种结果，须与请求阶段匹配。任何空缺或未知动作均拒绝。
+  oneof result {
+    PrincipalProposal principal = 10;
+    Empty missing = 11;
+    Empty invalid = 12;
+    Empty allow = 13;
+    Denial deny = 14;
+    Admission admission = 15;
+    SignPlan sign_plan = 16;
+    Failure failure = 17;
+  }
+}
