@@ -363,6 +363,7 @@ pub struct Metrics {
     external_plugin_fail_open_total: AtomicU64,
     external_plugin_error_total: AtomicU64,
     external_plugin_invalid_input_total: AtomicU64,
+    external_plugin_status_skips_total: AtomicU64,
     /// 多注册中心后台轮询；后端和结果都是编译期固定集合，不使用 service label。
     registry_poll_success_total: [AtomicU64; 4],
     registry_poll_error_total: [AtomicU64; 4],
@@ -651,6 +652,7 @@ impl Default for Metrics {
             external_plugin_fail_open_total: AtomicU64::new(0),
             external_plugin_error_total: AtomicU64::new(0),
             external_plugin_invalid_input_total: AtomicU64::new(0),
+            external_plugin_status_skips_total: AtomicU64::new(0),
             registry_poll_success_total: Default::default(),
             registry_poll_error_total: Default::default(),
             registry_poll_timeout_total: Default::default(),
@@ -1391,6 +1393,16 @@ impl Metrics {
             WasmExecutionMetric::Error => &self.wasm_error_total,
         };
         counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// 业务作用：单独统计未命中响应条件的入口，保持外部调用量与故障率的分母不变。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：累计一次跳过，不创建按路由或状态划分的标签。
+    pub(crate) fn inc_external_plugin_status_skip(&self) {
+        self.external_plugin_status_skips_total
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// 业务作用：记录一次外部 HTTP 插件调用的最终结果。
@@ -2885,6 +2897,12 @@ impl Metrics {
                 "gw_external_plugin_calls_total{{result=\"{result}\"}} {value}\n"
             ));
         }
+        render_counter(
+            &mut out,
+            "gw_external_plugin_status_skips_total",
+            self.external_plugin_status_skips_total
+                .load(Ordering::Relaxed),
+        );
         out.push_str("# HELP gw_usage_plan_requests_total Usage Plan decisions by final result.\n");
         out.push_str("# TYPE gw_usage_plan_requests_total counter\n");
         for (result, value) in [

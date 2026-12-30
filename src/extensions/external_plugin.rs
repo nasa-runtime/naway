@@ -19,6 +19,7 @@ use http_body_util::BodyExt;
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserialize, Serialize, Serializer};
 
+use super::condition::ResponseCondition;
 use crate::config::model::{ExternalPluginCfg, ExternalPluginPhaseCfg};
 use crate::{full_body, BoxBody};
 
@@ -81,6 +82,7 @@ pub(crate) struct ExternalPlugin {
     authorization: Option<HeaderValue>,
     include_request_headers: Arc<[HeaderName]>,
     include_response_headers: Arc<[HeaderName]>,
+    when: Option<ResponseCondition>,
     mutation_headers: HashSet<HeaderName>,
     max_header_value_bytes: usize,
     max_input_bytes: usize,
@@ -177,6 +179,13 @@ impl ExternalPluginChain {
 
 impl ExternalPlugin {
     /// 业务作用：冻结外部插件的调用目标、认证、超时和头部权限，拒绝不可执行或越权配置。
+    ///
+    /// 参数说明:
+    /// - `cfg`：当前入口的权限、条件和资源预算。
+    /// - `config_dir`：解析认证材料的配置根目录。
+    /// - `route_id`：用于定位配置错误的路由标识。
+    ///
+    /// 返回：通过完整校验的入口；阶段和条件不兼容时拒绝构建。
     fn build(cfg: &ExternalPluginCfg, config_dir: &Path, route_id: &str) -> Result<Self> {
         if cfg.id.is_empty()
             || cfg.id.len() > MAX_PLUGIN_ID_BYTES
@@ -209,6 +218,15 @@ impl ExternalPlugin {
         {
             bail!("request_headers phase cannot include response headers");
         }
+        // 请求阶段尚无响应状态，不能把此时不可计算的条件降级为无条件调用。
+        if cfg.phase == ExternalPluginPhaseCfg::RequestHeaders && cfg.when.is_some() {
+            bail!("when requires response_headers phase");
+        }
+        let when = cfg
+            .when
+            .as_ref()
+            .map(ResponseCondition::compile)
+            .transpose()?;
         let (upstream, path) = compile_target(&cfg.target, &cfg.path)?;
         let include_request_headers = compile_headers(&cfg.include_request_headers, "include")?;
         let include_response_headers = compile_headers(&cfg.include_response_headers, "include")?;
@@ -240,6 +258,7 @@ impl ExternalPlugin {
             authorization,
             include_request_headers: include_request_headers.into(),
             include_response_headers: include_response_headers.into(),
+            when,
             mutation_headers,
             max_header_value_bytes: cfg.max_header_value_bytes,
             max_input_bytes: cfg.max_input_bytes,
@@ -261,6 +280,16 @@ impl ExternalPlugin {
     /// 业务作用：提供构建期冻结的插件方法路径，避免任意外呼路径。
     pub(crate) fn path(&self) -> &str {
         &self.path
+    }
+
+    /// 业务作用：在生成插件调用输入之前判定响应阶段是否启用该入口。
+    ///
+    /// 参数说明:
+    /// - `status`：已完成本地响应处理的状态码。
+    ///
+    /// 返回：未声明条件或状态命中时允许执行，其余情况跳过本入口。
+    pub(crate) fn matches_response_status(&self, status: StatusCode) -> bool {
+        self.when.as_ref().is_none_or(|when| when.matches(status))
     }
 
     /// 业务作用：提供插件依赖故障的声明处理策略，本地权限拒绝不由此转为放行。

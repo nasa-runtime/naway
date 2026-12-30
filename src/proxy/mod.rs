@@ -5762,8 +5762,18 @@ impl GatewayProxy {
         None
     }
 
-    /// 业务作用：执行 外部 HTTP response_headers 插件链。只修改 response head；body 保持原流，
-    /// 除非插件显式返回有界 local_response，此时丢弃原 body 会自然取消上游读取。
+    /// 业务作用：依次执行命中条件的外部响应头插件，未短路时保留原响应流。
+    ///
+    /// 参数说明:
+    /// - `snap`：本请求固定的网关快照。
+    /// - `proxy`：提供服务发现与外呼策略的代理。
+    /// - `route`：本次匹配的路由及其执行链。
+    /// - `response`：当前响应，只有通过校验的头变更可以写入。
+    /// - `request`：响应入口有权读取的请求头快照。
+    /// - `request_id`：本请求的关联标识。
+    /// - `trace`：本次处理的追踪上下文。
+    ///
+    /// 返回：本地响应或拒绝将替换原流；全部继续或跳过时返回空并保留原流。
     #[allow(clippy::too_many_arguments)]
     async fn enforce_external_response_headers(
         &self,
@@ -5780,6 +5790,11 @@ impl GatewayProxy {
             .as_ref()
             .expect("response external plugin requires a built chain");
         for plugin in chain.response_plugins() {
+            // 未命中的入口不能收到响应数据，也不应因该入口的编码预算或依赖故障中断后续链。
+            if !plugin.matches_response_status(response.status()) {
+                self.metrics.inc_external_plugin_status_skip();
+                continue;
+            }
             let payload = match plugin.encode_response(request, response, route.id.as_str()) {
                 Ok(payload) => payload,
                 Err(error) => {

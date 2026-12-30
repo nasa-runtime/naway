@@ -294,6 +294,9 @@ pub struct ExternalPluginCfg {
     pub path: String,
     /// 执行相位。
     pub phase: ExternalPluginPhaseCfg,
+    /// 响应阶段的调用条件。只有省略才表示无条件执行。
+    #[serde(default, deserialize_with = "deserialize_plugin_when")]
+    pub when: Option<serde_json::Value>,
     /// response head + body 的共同 deadline。
     #[serde(default = "default_external_plugin_timeout_ms")]
     pub timeout_ms: u64,
@@ -324,6 +327,22 @@ pub struct ExternalPluginCfg {
     /// `local_response.body` UTF-8 字节硬上限。
     #[serde(default = "default_external_plugin_max_local_response_body_bytes")]
     pub max_local_response_body_bytes: usize,
+}
+
+/// 业务作用：区分未声明条件与显式空值，防止格式错误扩大插件收到的响应范围。
+///
+/// 参数说明:
+/// - `deserializer`：配置中实际出现的 when 字段。
+///
+/// 返回：保留原始条件供阶段编译器验证；显式 null 或无法解析的值阻断候选。
+pub(crate) fn deserialize_plugin_when<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    let expression = serde_json::Value::deserialize(deserializer)?;
+    if expression.is_null() {
+        return Err(serde::de::Error::custom("when cannot be null"));
+    }
+    Ok(Some(expression))
 }
 
 /// 外部 HTTP 插件执行相位。

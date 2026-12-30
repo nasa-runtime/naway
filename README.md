@@ -1402,6 +1402,27 @@ upstreams:
         - uri: https://10.20.0.8:8443
 ```
 
+外部 HTTP 响应头插件可以在路由上声明 `when`。例如，只让指定状态的响应进入处理器。
+
+```yaml
+external_plugins:
+  - id: label-response
+    target: http://127.0.0.1:18451
+    path: /label
+    phase: response_headers
+    when: { in: [response.status, [200, 201]] }
+    mutation_headers: [content-language]
+```
+
+网关用进入响应插件链的实际状态判断，重试的中间响应不会触发此入口。未命中时跳过本入口的
+编码和外呼，后续入口仍可执行。`gw_external_plugin_status_skips_total` 单独计数，跳过不计入
+`gw_external_plugin_calls_total`。省略 `when` 表示始终执行。显式空值和请求阶段的条件会阻止发布。
+
+条件只读 `response.status`，支持 `eq: [response.status, 200]`、`in`、闭区间
+`range: [response.status, 200, 299]` 和组合 `all: [...]`、`any: [...]`、`not: {...}`。
+每个对象只含一个算子，组和集合均不能为空。状态须为 100 到 599 的整数，超出此范围的实际
+状态即使在否定表达式下也不命中。最多嵌套 8 层、共 64 个算子，每个集合最多 64 个值。
+
 Proxy-Wasm 路由使用通过 `cargo build --release --features proxy-wasm` 构建的制品。默认制品
 在启动、预检或热更新时拒绝任何声明 `wasm_plugins` 的候选。已有插件路由的集群在滚动部署前
 须确认所有校验候选或运行数据面的节点都启用了该特性。使用仓库 Dockerfile 构建时传入

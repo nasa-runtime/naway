@@ -3,6 +3,11 @@ export const externalPluginFields = [
   ["target", "固定服务 origin：HTTP(S) 或 lb://service", "string"],
   ["path", "服务绝对路径（1–2048 字节，无 query）", "string"],
   ["phase", "执行相位：request_headers / response_headers", "string"],
+  [
+    "when",
+    '仅响应阶段，省略时始终执行。示例 {"eq":["response.status",200]}',
+    "json",
+  ],
   ["timeout_ms", "单次调用总期限（1–60000 毫秒，含响应正文）", "number"],
   ["fail_open", "依赖失败时丢弃本插件结果后继续", "boolean"],
   ["authorization", "完整服务 Authorization 值 SecretSource", "string"],

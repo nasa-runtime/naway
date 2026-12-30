@@ -281,12 +281,17 @@ distributed经DynamicStore复验修订、过期与义务，启用时共享容量
 须合法。依赖错误不缓存；首次退避1–60000毫秒，上限不低于首次且最多300000毫秒，
 不能把退避期间不外呼当成缓存错误结果。原认证、WAF和其它独立治理保持原声明。
 
-外部 HTTP 头部插件链在有序列表中提供全部十四个原生字段。既有元素按原始位置编辑
-十三个非身份字段，id 保持原声明；新增或整值替换须显式填写 id，替换会移除旧元素的
+外部 HTTP 头部插件链在有序列表中提供原生字段。既有元素按原始位置编辑，id 保持原声明。
+新增或整值替换须显式填写 id，替换会移除旧元素的
 其它字段。id 在整条链中唯一，使用1–128字节ASCII字母、数字、下划线、连字符或点。
 最多16项；先按 `request_headers` 与 `response_headers` 分组，各相位内保持原数组
 顺序，跨相位移动本身不改变同相位的先后。空数组或移除完整 `external_plugins` 停用链，
 不移除认证、WAF或其它独立治理；internal和公共proxy_cache不能声明该链。
+
+响应相位的 `when` 使用 JSON 对象，例如 `{"eq":["response.status",200]}`。可用
+`in`、闭区间 `range` 和 `all`、`any`、`not` 组合条件。只接受 100 至 599 的整数状态码。
+省略或移除条件后所有响应均可调用，显式 null、空集合和请求相位的条件会被拒绝。
+不匹配时跳过该入口，继续后续处理。可通过 `gw_external_plugin_status_skips_total` 查看累计跳过数。
 
 固定目标支持HTTP(S) origin或 `lb://service`，独立path为1–2048字节绝对路径且不能有
 scheme、authority或query。完整服务Authorization值支持SecretSource，构建时冻结，
