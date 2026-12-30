@@ -4,6 +4,8 @@ pub mod headers;
 #[cfg(feature = "lua")]
 pub mod lua;
 mod manifest;
+#[cfg(feature = "native")]
+pub mod native;
 mod package;
 pub mod schema;
 

@@ -42,3 +42,25 @@ Lua 源码返回一个接收 `ctx` 的函数。每次调用在独立工作进程
 * 参数与主体采用封闭对象，必须写出 `properties` 和 `additionalProperties: false`。支持有界同类数组、枚举、有限长度字符串、带上下界的整数、布尔与显式空值。禁止外部引用和隐式类型转换。包默认参数可部分填写，实例与绑定合并完成后检查必填项。
 * `mode: paths` 按 JSON Pointer 授予叶子，数组作为一个整体。对象须用 `subtrees` 显式申请。只允许 `mode: full` 读取整个根对象。发布方声明读写意图，部署方独立批准。
 * 结构检查不加载动态库、不执行 Lua，也不连接业务服务。`pending` 列出部署时需要继续核对的条件。远程服务的实际发布身份和节点运行能力须另行确认。
+
+## 原生授权入口
+
+Unix 上用 `cargo install --path . --locked --features native` 构建带原生工具的 CLI。发布者将已编译的动态库和目标三元组写入 `runtime.targets`，按普通包流程签名。仅开放 HTTP 的 `authorize` 阶段。库在自己的进程里同步接收一次授权所需的 protobuf 字节，不能替代身份核验或直接调用网关对象。
+
+* `naway.native/v1` 使用 [C 入口](include/naway_plugin_v1.h) 和 [基础消息](../naway-processor/proto/processor-v1.proto)。只导出 `naway_plugin_v1`。操作 1 协商插件、release、全部入口和预算，操作 2 传送单个 `InvokeRequest` 与 `InvokeReply`。
+* `naway.native/v2` 只导出 [naway_plugin_v2](include/naway_plugin_v2.h)。申请 `log.emit` 时必须协商 `diagnostics.batch.v1` 并使用操作 3 的 [诊断信封](../naway-processor/proto/processor-diagnostics-v1.proto)。双向上限都覆盖完整信封，回复为裁决预留 512 字节，另预留 8 字节信封开销。诊断最多 8 个事件、8192 字节，受本次 `max_batch_bytes` 进一步约束。诊断超限独立丢弃，完整裁决仍受调用标识和代号校验。
+* 仅在当前调用期间借用缓冲区，禁止保留地址、释放调用方内存或跨边界展开异常。成功写入一份非空的完整回复时返回 `NW_OK`，允许和拒绝都走此路径。其余状态要求 `written = 0`，当前进程退役，调用不自动重放。库内部异常应在导出入口捕获并返回 `NW_INTERNAL`。
+
+以下命令各自验签。第一条只解析二进制，第二条启动一次性进程并握手，第三条另起进程执行脱敏的原始 `InvokeRequest` 文件。样本需指定正的 `generation`、唯一的 `call_id`、`request_id`、`binding`、`plugin`、`entry`、1 至 5000 的 `remaining_ms` 及已投影的 `authorize` 输入。使用 `--max-input-bytes` 和 `--max-output-bytes` 覆盖默认 8192 和 4096，不能超过入口声明。主动日志入口需逐项指定 `--log-template`。
+
+```sh
+naway-plugin native inspect catalog.nwp --namespace team --public-key "$PUBLIC_KEY"
+naway-plugin native describe catalog.nwp --namespace team --public-key "$PUBLIC_KEY" --entry check
+naway-plugin native run catalog.nwp --namespace team --public-key "$PUBLIC_KEY" --entry check --sample authorize.pb
+```
+
+### 执行环境
+
+`native-local-v1` 仅接收 `aarch64-unknown-linux-gnu` 的小端 ELF64 共享对象。只允许平台安装的 `libc.so.6`、`libgcc_s.so.1`、`libm.so.6`、`libstdc++.so.6`、`ld-linux-aarch64.so.1`，按需从受信的 `/usr/lib/aarch64-linux-gnu` 核实。库需禁用可执行栈，不可设置 RPATH、RUNPATH、文本重定位或额外导出。实际符号版本还须由节点动态链接器立即解析。其他平台可以打包，不能据此取得执行资格。
+
+使用无特权且无附加能力的独立服务身份。节点须有可用的 procfs、支持封印的 memfd、Landlock ABI 3 或更高版本、seccomp 过滤器和父进程死亡通知。子进程先清空环境和多余句柄，禁用转储、派生进程和外部网络，限制文件访问，再通过匿名封存映像装载业务库。地址空间上限为 512 MiB，进程累计 CPU 上限为 120 秒，最多 16 个文件描述符，继承的更严上限继续生效。部署方还须限制节点进程组总资源。任一必要条件不满足时停止准备，不能改在网关或命令行主进程中装载。

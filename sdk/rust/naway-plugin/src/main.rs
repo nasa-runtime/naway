@@ -12,6 +12,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
+#[cfg(all(unix, feature = "native"))]
+mod native_cli;
 mod replay;
 
 #[derive(Parser)]
@@ -23,6 +25,12 @@ struct Arguments {
 
 #[derive(Subcommand)]
 enum Command {
+    /// 核对原生制品或使用一次性隔离进程执行已签名入口。
+    #[cfg(all(unix, feature = "native"))]
+    Native {
+        #[command(subcommand)]
+        operation: native_cli::Operation,
+    },
     /// 创建一个只修改获准响应头的 Lua 项目。
     Init {
         directory: PathBuf,
@@ -93,6 +101,11 @@ enum Command {
 ///
 /// 返回：成功输出结构化收据；校验失败时输出诊断并以非零状态结束。
 fn main() -> std::process::ExitCode {
+    // 本地调用也只能由同一受限启动器装载，不在打包或验签进程打开业务库。
+    #[cfg(feature = "native")]
+    if std::env::args_os().skip(1).eq(["--naway-native-worker"]) {
+        naway_plugin::native::serve()
+    }
     // 独立子进程只使用二进制帧，不能把命令行输出混入调用通道。
     if std::env::args_os().skip(1).eq(["--lua-worker"]) {
         return if naway_plugin::lua::serve().is_ok() {
@@ -121,6 +134,10 @@ fn main() -> std::process::ExitCode {
 /// 返回：含确切版本、摘要或公钥的收据；任意一步失败均不生成成功收据。
 fn run(command: Command) -> Result<Value> {
     match command {
+        #[cfg(all(unix, feature = "native"))]
+        Command::Native {
+            operation,
+        } => native_cli::run(operation),
         Command::Init {
             directory,
             name,

@@ -14,6 +14,7 @@ autotests = false
 default = ["cli"]
 cli = ["dep:clap", "dep:getrandom", "dep:zeroize", "lua"]
 lua = ["dep:mlua"]
+native = ["dep:libc", "dep:libloading", "dep:object", "dep:tokio", "dep:naway-processor", "dep:prost"]
 
 [[bin]]
 name = "naway-plugin"
@@ -26,6 +27,12 @@ base64 = "0.22"
 clap = { version = "4", features = ["derive"], optional = true }
 ed25519-dalek = "2.2"
 getrandom = { version = "0.3", optional = true }
+libc = { version = "0.2", optional = true }
+libloading = { version = "0.8.9", optional = true }
+naway-processor = { path = "../naway-processor", default-features = false, optional = true }
+object = { version = "0.39.1", default-features = false, features = ["read_core", "elf", "std", "unaligned"], optional = true }
+prost = { version = "0.14.4", optional = true }
+tokio = { version = "1", features = ["rt", "time", "net", "io-util", "sync"], optional = true }
 mlua = { version = "0.12.2", optional = true, default-features = false, features = ["lua54", "vendored", "error-send"] }
 naml = "2.0.3"
 semver = "1"
