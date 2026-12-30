@@ -6,6 +6,9 @@ mod edit;
 mod impact;
 mod imports;
 mod inventory;
+mod revocations;
+
+pub(super) use revocations::Delivery;
 
 use super::{
     authenticate_admin_request, collect_bounded_admin_body, config_etag, json, plain,
@@ -75,6 +78,14 @@ pub(super) async fn serve(request: AdminRequest, state: Arc<AdminState>) -> Resp
 ///
 /// 返回：本地事实、无副作用的模拟结果或明确拒绝。
 async fn handle(request: AdminRequest, state: Arc<AdminState>) -> Response<BoxBody> {
+    if request.uri().path() == "/api/plugins/revocations"
+        || request
+            .uri()
+            .path()
+            .starts_with("/api/plugins/revocations/")
+    {
+        return revocations::handle(request, state).await;
+    }
     if request.method() == Method::POST && request.uri().path() == "/api/plugins/artifacts" {
         return imports::handle(request, state).await;
     }
@@ -232,6 +243,8 @@ fn read(
         && identity.allows(AdminResource::Plugins, AdminAction::DryRun)
         && identity.allows(AdminResource::Plugins, AdminAction::Write);
     report["capabilities"]["reviewed_writes"] = Value::Bool(can_edit);
+    report["capabilities"]["emergency_kill"] =
+        Value::Bool(revocations::available(active, identity));
     report["capabilities"]["explain"] =
         Value::Bool(identity.allows(AdminResource::Plugins, AdminAction::DryRun));
     report["etag"] = json!(active.config_fingerprint.map(config_etag));

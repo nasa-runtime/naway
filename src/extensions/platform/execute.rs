@@ -128,7 +128,7 @@ impl Call {
                 continue;
             }
             // 撤权先于任何数据投影，失败开放也无权把数据交给已撤销的入口。
-            if entry.revoked {
+            if entry.blocked() {
                 step.metrics.denied.fetch_add(1, Ordering::Relaxed);
                 anyhow::bail!("plugin grant revoked");
             }
@@ -275,11 +275,11 @@ impl Step {
     /// 返回：合法动作与单独的诊断；无执行器、通道故障或无权输出均失败。
     async fn invoke(&self, slot: &Slot, input: &[u8]) -> Result<Reply, Fault> {
         // 绑定专用池之外再获取共享上限，任务取消和超时均随借用自动释放。
-        let _permit = slot.permit().map_err(|_| Fault::Capacity)?;
+        let _permit = slot.permit()?;
         #[cfg(feature = "lua-scripts")]
         {
             let entry = &self.binding;
-            let worker = slot.worker.load_full().ok_or(Fault::Unavailable)?;
+            let worker = slot.channels.worker.load_full().ok_or(Fault::Unavailable)?;
             worker
                 .invoke(input, entry.grant.limits.max_output_bytes)
                 .await

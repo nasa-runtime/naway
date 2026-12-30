@@ -317,7 +317,6 @@ impl AdminAuditLog {
     /// - `payload`：调用模块基于当前认证身份与配置权威生成的低敏操作事实。
     ///
     /// 返回：完整持久确认后成功；审计关闭、未同步刷盘、容量不足或存储失败均拒绝后续副作用。
-    #[cfg(any(feature = "webdav", feature = "xds-server", feature = "node-actions"))]
     pub(crate) async fn record_required(&self, payload: AdminAuditPayload) -> Result<()> {
         static CAPACITY: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
             std::sync::OnceLock::new();

@@ -34,6 +34,7 @@ fn scope(active: &GatewaySnapshot, identity: &AdminIdentity, expires: u128) -> O
         "naway.plugin.local",
         active.version,
         active.config_fingerprint?,
+        active.plugins.revocation_watermark(),
         identity.principal_id.as_ref(),
         expires,
     ))
@@ -75,6 +76,7 @@ pub(super) fn context(active: &GatewaySnapshot, identity: &AdminIdentity) -> Res
         StatusCode::OK,
         json!({
             "scope":"local","context_id":token,"etag":etag,"generation":active.version,
+            "revocation_watermark":active.plugins.revocation_watermark(),
             "expires_at_ms":expires,"authority":"file","max_actions":64,
             "required_approvals":1,"max_intent_bytes":MAX_INTENT_BYTES
         }),
@@ -194,6 +196,7 @@ async fn execute(
     let baseline = prepared.baseline.gateway.clone();
     let workspace = intent.workspace.clone();
     let preview = intent.preview_digest.clone();
+    let watermark = active.plugins.revocation_watermark();
     let context = intent.context_id.clone();
     let permit = match state.candidate_builds.acquire() {
         Ok(permit) => permit,
@@ -265,6 +268,8 @@ async fn execute(
     if !current_config_baseline_matches(state, prepared.base_version, prepared.base_fingerprint)
         .await
         || approval_now_ms() >= expiry
+        || scope(&active, who, expiry).as_ref() != Some(&context)
+        || active.plugins.revocation_watermark() != watermark
     {
         return plain(
             StatusCode::PRECONDITION_FAILED,
@@ -276,6 +281,7 @@ async fn execute(
         difference: changes.into(),
         key: naway_plugin::digest(context.as_bytes()),
         version: prepared.base_version,
+        watermark,
         fingerprint: prepared.base_fingerprint,
     };
     let digest = approval::seal(&review);
@@ -302,6 +308,7 @@ async fn execute(
         who,
         review.body,
         &active,
+        watermark,
         review.difference.to_vec(),
     )
 }

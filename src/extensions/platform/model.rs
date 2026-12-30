@@ -79,6 +79,12 @@ pub struct Grant {
     pub id: String,
     pub workspace: String,
     pub artifact: String,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expires_at_ms: Option<u64>,
     pub phase: String,
     pub entry: String,
     pub scope: Scope,

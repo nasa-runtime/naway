@@ -253,13 +253,21 @@ impl Pool {
     /// 业务作用：在候选接流前实际预热所需进程，所有通道必须就同一个入口预算达成一致。
     ///
     /// 参数说明:
+    /// - `access`：当前准备的授权与回收记录。
     /// - `program`：受信的原生入口及批准的进程计划。
     /// - `size`：对安装额度分配后的专属名额数。
     /// - `minimum`：路由和配置投影所需的最小业务输入字节数。
     ///
     /// 返回：所有进程已经握手且可复用的池，部分准备或不一致都不能发布。
-    pub(super) async fn prepare(program: &Program, size: usize, minimum: usize) -> Result<Self> {
+    pub(super) async fn prepare(
+        access: &super::super::revocation::Access,
+        program: &Program,
+        size: usize,
+        minimum: usize,
+    ) -> Result<Self> {
         let capacity = Arc::new(Semaphore::new(size));
+        // 进程额度一直持有到操作系统确认退出，不能只凭取消通知报告回收。
+        access.watch(&capacity)?;
         let idle = stream::iter(0..size)
             .map(|_| {
                 launch(

@@ -70,12 +70,19 @@ impl Pool {
     /// 业务作用：在候选阶段启动受控工作进程并检查脚本工厂，未确认成功的程序不得发布。
     ///
     /// 参数说明:
+    /// - `access`：预热和进程回收所属的唯一许可。
     /// - `program`：仅含本绑定获准的代码、合同和预算。
     /// - `capacity`：允许的最大在途数，每个进程同一时刻只处理一条消息。
     ///
     /// 返回：至少有一个就绪进程的独立池；准备失败时回收新建进程。
-    pub(super) fn prepare(program: Program, capacity: usize) -> Result<Self> {
+    pub(super) fn prepare(
+        access: &super::revocation::Access,
+        program: Program,
+        capacity: usize,
+    ) -> Result<Self> {
         let capacity = Arc::new(tokio::sync::Semaphore::new(capacity));
+        // 先关联实际进程额度，撤权必须等待子进程退出而不能只等待池对象被释放。
+        access.watch(&capacity)?;
         let first = Worker::spawn(&program, capacity.clone().try_acquire_owned()?)?;
         Ok(Self {
             program: Arc::new(program),
@@ -206,6 +213,7 @@ impl Pool {
 /// 业务作用：只在脚本特性已装配的工作进程中生成程序描述，宿主不编译或解析脚本源码。
 ///
 /// 参数说明:
+/// - `access`：负责该工作池的独立授权与撤权信号。
 /// - `source`：已验签的 Lua 原始字节。
 /// - `contract`：本入口独有的可读写范围。
 /// - `limits`：安装方批准的计算与内存上限。
@@ -213,12 +221,14 @@ impl Pool {
 ///
 /// 返回：使用冻结源码和授权初始化的工作进程池。
 pub(super) fn prepare(
+    access: &super::revocation::Access,
     source: &[u8],
     contract: &Contract,
     limits: &super::model::Limits,
     timeout_ms: u64,
 ) -> Result<Pool> {
     Pool::prepare(
+        access,
         Program {
             source: std::str::from_utf8(source)?.to_owned(),
             contract: contract.clone(),

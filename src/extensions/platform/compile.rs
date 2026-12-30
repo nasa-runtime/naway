@@ -48,6 +48,7 @@ struct Registry<'a> {
 /// - `directory`：固定的受管制品路径根。
 /// - `ownership`：同代工作区和路由权威。
 /// - `active`：管理候选允许采用的已发布准备资格，直接部署时由部署方提供批准文件。
+/// - `audit_key`：节点固定的审计材料，用于确认本机撤权顺序。
 ///
 /// 返回：与实际执行步骤一致的只读管理目录；任何未解析引用都会中断整代构建。
 pub(crate) fn compile(
@@ -55,8 +56,13 @@ pub(crate) fn compile(
     directory: &Path,
     ownership: &OwnershipCatalog,
     active: Option<&Catalog>,
+    audit_key: &str,
 ) -> Result<Arc<Catalog>> {
     if cfg.schema_version != Some(5) {
+        // 保有独立阻断记录的节点不得借旧配置切换到不认识该水位的执行路径。
+        if cfg!(unix) && directory.join(super::storage::CHECKPOINT).try_exists()? {
+            anyhow::bail!("plugin authority requires a unified configuration");
+        }
         ensure!(
             cfg.extensions.is_none()
                 && cfg
@@ -102,17 +108,25 @@ pub(crate) fn compile(
             && spec.revocations.len() <= 1024,
         "plugin inventory exceeds budget"
     );
+    // 先接入独立于候选的阻断顺序，之后才允许签发本代任何许可。
+    let control = super::revocation::Control::open(directory, audit_key)?;
     let mut registry = Registry {
         packages: BTreeMap::new(),
         grants: BTreeMap::new(),
         revoked: BTreeSet::new(),
         requirements: BTreeMap::new(),
         bindings: BTreeMap::new(),
-        catalog: Catalog::default(),
+        catalog: Catalog {
+            control,
+            ..Catalog::default()
+        },
     };
     registry.load_packages(spec, directory)?;
     registry.authorize(spec, ownership)?;
-    registry.catalog.generation.revocations(&registry.revoked);
+    registry
+        .catalog
+        .generation
+        .revocations(&registry.revoked, registry.catalog.control.commit.clone());
     registry.prepare(spec, ownership, directory)?;
     if cfg.proxies.is_empty() {
         registry.routes("default", &mut cfg.routes, ownership)?;
@@ -266,10 +280,13 @@ impl<'a> Registry<'a> {
             );
         }
         for (key, grant) in &self.grants {
+            let namespace = &self.packages[&grant.artifact].namespace;
+            let access = self.catalog.control.issue(grant.clone(), namespace)?;
+            self.catalog.accesses.insert(key.clone(), access);
             self.catalog.grants.push(json!({
                 "workspace":grant.workspace,"id":grant.id,"artifact":grant.artifact,
                 "entry":grant.entry,"phase":grant.phase,"scope":grant.scope,"limits":grant.limits,
-                "capabilities":grant.capabilities,"revoked":self.revoked.contains(key),
+                "capabilities":grant.capabilities,"revoked":self.revoked.contains(key),"expires_at_ms":grant.expires_at_ms,
                 "read_headers":grant.read_headers,"write_headers":grant.write_headers,
                 "config_read":grant.config_read,"overridable_paths":grant.overridable_paths,
                 "services":grant.services,"prepare":grant.prepare,"target_fields":grant.target_fields,
@@ -463,6 +480,7 @@ impl<'a> Registry<'a> {
                 grant,
                 binding,
                 self.revoked.contains(&key),
+                &self.catalog.accesses[&key],
                 spec.diagnostics.warn_on_err,
             )
             .with_context(|| format!("invalid plugin binding {}", binding.id))?;
@@ -584,7 +602,7 @@ impl<'a> Registry<'a> {
         for route in &self.catalog.routes {
             for step in &route.plan.steps {
                 let bound = &step.binding;
-                if bound.revoked || bound.slot.get().is_some() {
+                if bound.blocked() || bound.slot.get().is_some() {
                     continue;
                 }
                 #[cfg(feature = "plugin-processor")]
@@ -601,7 +619,10 @@ impl<'a> Registry<'a> {
                 else {
                     anyhow::bail!("unavailable plugin runtime");
                 };
+                // 启动前再次取得准备资格，并将尚未登记的进程计入撤权回收范围。
+                let _opening = bound.access.preparing()?;
                 let pool = super::worker::prepare(
+                    &bound.access,
                     package.file(file)?,
                     &bound.contract,
                     &bound.grant.limits,
@@ -658,6 +679,13 @@ fn owner<'a>(catalog: &'a OwnershipCatalog, proxy: &str, route: &str) -> Result<
 ///
 /// 返回：授权完整覆盖声明且不含未知字段或无界预算时成功。
 fn check_grant(grant: &Grant, package: &Package, entry: &Hook) -> Result<()> {
+    // 截止时刻须能在管理界面和执行节点间无损往返。过去的有效时刻保留为已失效声明。
+    ensure!(
+        grant
+            .expires_at_ms
+            .is_none_or(|end| (1..=253_402_300_799_999).contains(&end)),
+        "invalid plugin grant deadline"
+    );
     identifier(&grant.scope.proxy)?;
     unique(&grant.scope.routes, 1024)?;
     ensure!(!grant.scope.routes.is_empty(), "empty grant scope");
@@ -786,6 +814,7 @@ fn methods(raw: &[String]) -> Result<()> {
 /// - `grant`：当前入口唯一批准。
 /// - `binding`：本次执行的声明。
 /// - `revoked`：是否已被工作区撤销。
+/// - `access`：独立的时限与应急阻断许可。
 /// - `warn`：宿主默认的低敏故障日志策略。
 ///
 /// 返回：可被显式引用的入口；绑定不得放宽方法、参数、字段和期限。
@@ -794,6 +823,7 @@ fn bind(
     grant: &Arc<Grant>,
     binding: &Binding,
     revoked: bool,
+    access: &Arc<super::revocation::Access>,
     warn: bool,
 ) -> Result<Bound> {
     ensure!(
@@ -929,6 +959,7 @@ fn bind(
     Ok(Bound {
         binding: binding.clone(),
         grant: grant.clone(),
+        access: access.clone(),
         slot: std::sync::OnceLock::new(),
         plugin: installed.spec.plugin.clone(),
         artifact: installed.spec.artifact.clone(),

@@ -480,8 +480,12 @@ impl Request<'_> {
         input: Input,
         started: Instant,
     ) -> Result<(Verdict, Reply), Fault> {
-        let _permit = slot.permit().map_err(|_| Fault::Capacity)?;
-        let client = slot.processor.load_full().ok_or(Fault::Unavailable)?;
+        let _permit = slot.permit()?;
+        let client = slot
+            .channels
+            .processor
+            .load_full()
+            .ok_or(Fault::Unavailable)?;
         let binding = &step.binding;
         let budget = started + Duration::from_millis(binding.binding.timeout_ms);
         let deadline = self.deadline.map_or(budget, |limit| limit.min(budget));

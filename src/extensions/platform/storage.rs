@@ -1,4 +1,4 @@
-//! 制品库只读写配置根内的固定子目录。业务请求只能提供预登记的仓库名与摘要。
+//! 节点持久目录仅允许固定的存储区域和程序生成的单段名称。制品与撤权记录分别取得独占权。
 
 use crate::extensions::platform::distribution::{hex, STORE};
 use anyhow::{ensure, Context, Result};
@@ -8,7 +8,9 @@ use std::{
     path::Path,
 };
 
-pub(super) struct Files {
+pub(super) const CHECKPOINT: &str = "naway-plugin-watermark.json";
+
+pub(crate) struct Files {
     directory: Dir,
     writer: Option<std::fs::File>,
 }
@@ -55,6 +57,18 @@ fn child(parent: &Dir, name: &str) -> std::io::Result<Dir> {
     Ok(Dir::from_std_file(file))
 }
 
+/// 业务作用：将父目录中的创建或替换操作持久化，不能把路径定位能力当作可同步的目录句柄。
+///
+/// 参数说明:
+/// - `directory`：已固定身份的父目录。
+///
+/// 返回：目录元数据已经同步，无法确认落盘时向调用者报告失败。
+fn sync_parent(directory: &Dir) -> Result<()> {
+    // Linux 的环境目录可能仅持有 O_PATH。相对自身重新取得可读目录，避免按原始路径重新解析。
+    child(directory, ".")?.into_std_file().sync_all()?;
+    Ok(())
+}
+
 /// 业务作用：从已固定的目录读取有界的普通文件，不能使用检查之前的路径重新定位。
 ///
 /// 参数说明:
@@ -82,7 +96,7 @@ fn read(dir: &Dir, name: &str, limit: usize) -> Result<Option<Vec<u8>>> {
 /// - `digest`：调用方要求的制品索引摘要。
 ///
 /// 返回：受限的单个包封套，调用方仍须核验发布者和实际索引摘要。
-pub(super) fn fetch(root: &Path, repository: &str, digest: &str) -> Result<Vec<u8>> {
+pub(crate) fn fetch(root: &Path, repository: &str, digest: &str) -> Result<Vec<u8>> {
     naway_plugin::identifier(repository)?;
     let base = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
     let source = child(&child(&base, "naway-repositories")?, repository)?;
@@ -102,28 +116,66 @@ impl Files {
     /// - `write`：只有已授权导入才可创建目录和申请排他锁。
     ///
     /// 返回：可读或独占写入的制品库，首次读取尚未创建的库时返回空值。
-    pub(super) fn open(root: &Path, write: bool) -> Result<Option<Self>> {
+    pub(crate) fn open(root: &Path, write: bool) -> Result<Option<Self>> {
+        Self::area(root, STORE, write)
+    }
+
+    /// 业务作用：把紧急撤权持久事务与制品导入的排他锁和临时文件完全隔离。
+    ///
+    /// 参数说明:
+    /// - `root`：节点配置目录。
+    /// - `create`：只有首次写入可以新建撤权区域。
+    ///
+    /// 返回：已经取得独占权的撤权区域。恢复时没有已建目录则返回空。
+    pub(super) fn authority(root: &Path, create: bool) -> Result<Option<Self>> {
+        let Some(mut files) = Self::area(root, "naway-plugin-authority", create)? else {
+            return Ok(None);
+        };
+        if !create {
+            // 恢复时直接锁住已核验的旧目录，不能在核验后按路径重新打开或创建空目录。
+            let handle = files.directory.try_clone()?.into_std_file();
+            handle.try_lock()?;
+            files.writer = Some(handle);
+        } else {
+            // 启动后若另一实例已经写入撤权事实，必须从持久顺序重建，禁止用空内存覆盖已有水位。
+            ensure!(
+                Self::checkpoint(root)?.is_none() && files.read("op-1.json", 8192)?.is_none(),
+                "plugin authority changed since startup"
+            );
+        }
+        Ok(Some(files))
+    }
+
+    /// 业务作用：把存储区域与打开的目录对象绑定，防止另一个服务身份替换持久记录。
+    ///
+    /// 参数说明:
+    /// - `root`：固定节点目录。
+    /// - `area`：由平台代码选择的子目录。
+    /// - `write`：是否允许首次创建和申请写锁。
+    ///
+    /// 返回：受管的读句柄或独占写句柄；无法确认目录权限和持有者时拒绝。
+    fn area(root: &Path, area: &str, write: bool) -> Result<Option<Self>> {
         let base = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
-        let directory = match child(&base, STORE) {
+        let directory = match child(&base, area) {
             Ok(dir) => dir,
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 if !write {
                     return Ok(None);
                 }
-                // 目录包含待验证材料，只允许本机服务身份进入，创建后先持久化其父目录项。
+                // 目录包含受控材料，只允许本机服务身份进入，创建后先持久化其父目录项。
                 #[cfg(unix)]
                 {
                     use cap_std::fs::{DirBuilder, DirBuilderExt};
                     let mut builder = DirBuilder::new();
                     builder.mode(0o700);
-                    if let Err(error) = base.create_dir_with(STORE, &builder) {
+                    if let Err(error) = base.create_dir_with(area, &builder) {
                         if error.kind() != ErrorKind::AlreadyExists {
                             return Err(error.into());
                         }
                     }
                 }
-                base.try_clone()?.into_std_file().sync_all()?;
-                child(&base, STORE)?
+                sync_parent(&base)?;
+                child(&base, area)?
             }
             Err(err) => return Err(err.into()),
         };
@@ -134,11 +186,11 @@ impl Files {
             let metadata = handle.metadata()?;
             ensure!(
                 metadata.mode() & 0o077 == 0 && metadata.uid() == unsafe { libc::geteuid() },
-                "private artifact directory required"
+                "private plugin storage directory required"
             );
         }
         let writer = if write {
-            // 锁覆盖任务提交、验签、内容持久化与索引切换，进程异常退出时由操作系统回收。
+            // 锁覆盖该存储区域的持久事务，进程异常退出时由操作系统回收。
             handle.try_lock()?;
             Some(handle)
         } else {
@@ -155,7 +207,7 @@ impl Files {
     /// 参数说明: 无。
     ///
     /// 返回：仅当制品库存在活跃的排他事务时为真。无法检查文件锁时不推断任务结论。
-    pub(super) fn busy(&self) -> Result<bool> {
+    pub(crate) fn busy(&self) -> Result<bool> {
         let probe = self.directory.try_clone()?.into_std_file();
         match probe.try_lock_shared() {
             Ok(()) => Ok(false),
@@ -171,7 +223,7 @@ impl Files {
     /// - `limit`：该类型文件的读取上限。
     ///
     /// 返回：完整字节或缺失，异常类型、链接和过大文件一律报错。
-    pub(super) fn read(&self, name: &str, limit: usize) -> Result<Option<Vec<u8>>> {
+    pub(crate) fn read(&self, name: &str, limit: usize) -> Result<Option<Vec<u8>>> {
         read(&self.directory, name, limit)
     }
 
@@ -181,7 +233,7 @@ impl Files {
     /// - `name`：账本或包写入流程生成的临时名称。
     ///
     /// 返回：只删除指定的暂存项，缺失视为已经清理。
-    pub(super) fn discard(&self, name: &str) -> Result<()> {
+    pub(crate) fn discard(&self, name: &str) -> Result<()> {
         ensure!(
             self.writer.is_some() && (name == "index.next" || name.ends_with(".pending")),
             "invalid import staging slot"
@@ -200,7 +252,7 @@ impl Files {
     /// - `data`：已完成大小校验的完整封套或索引。
     ///
     /// 返回：正文及目录项已同步，失败时后续重试可按原槽清理。
-    pub(super) fn stage(&self, name: &str, data: &[u8]) -> Result<()> {
+    pub(crate) fn stage(&self, name: &str, data: &[u8]) -> Result<()> {
         self.discard(name)?;
         let mut options = options(false)?;
         options.read(false).write(true).create_new(true);
@@ -222,7 +274,7 @@ impl Files {
     /// - `target`：账本名或制品摘要构造的不可变名称。
     ///
     /// 返回：文件目录已同步。制品遇到同名项直接拒绝，不能覆盖正在装载的字节。
-    pub(super) fn publish(&self, name: &str, target: &str) -> Result<()> {
+    pub(crate) fn publish(&self, name: &str, target: &str) -> Result<()> {
         ensure!(self.writer.is_some(), "artifact writer required");
         if target == "index.json" {
             self.directory.rename(name, &self.directory, target)?;
@@ -233,12 +285,55 @@ impl Files {
         self.sync()
     }
 
+    /// 业务作用：从独立于撤权子目录的固定位置读取最后确认的操作，识别整目录缺失和旧副本覆盖。
+    ///
+    /// 参数说明:
+    /// - `root`：节点固定的配置目录。
+    ///
+    /// 返回：首次启用前返回空；已有水位必须是有界普通文件，签名由权威恢复逻辑复验。
+    pub(super) fn checkpoint(root: &Path) -> Result<Option<Vec<u8>>> {
+        let directory = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
+        read(&directory, CHECKPOINT, 8192)
+    }
+
+    /// 业务作用：先持久化追加顺序，再在配置根登记独立水位，不能把目录丢失误判为从未撤权。
+    ///
+    /// 参数说明:
+    /// - `root`：持有撤权子目录的固定节点目录。
+    /// - `bytes`：本次已追加并签名的完整记录。
+    ///
+    /// 返回：两个目录项均已同步才算本机确认，写入中断后可按同一操作重试。
+    pub(super) fn confirm_record(&self, root: &Path, bytes: &[u8]) -> Result<()> {
+        ensure!(self.writer.is_some(), "plugin writer required");
+        self.sync()?;
+        let base = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
+        // 向上层发布独立副本，不能靠修改一份文件同时改写本地顺序和已确认水位。
+        self.stage("checkpoint.pending", bytes)?;
+        self.directory
+            .rename("checkpoint.pending", &base, CHECKPOINT)?;
+        sync_parent(&base)?;
+        self.discard("index.next")
+    }
+
+    /// 业务作用：在许可切换临界区内只追加一个已刷盘的撤权记录，不覆盖已有的范围水位。
+    ///
+    /// 参数说明:
+    /// - `target`：以顺序号构造的不可变记录名。
+    ///
+    /// 返回：成功后该记录已可见，调用方必须同步目录后才能确认持久化。
+    pub(super) fn append_record(&self, target: &str) -> Result<()> {
+        ensure!(self.writer.is_some(), "plugin writer required");
+        self.directory
+            .hard_link("index.next", &self.directory, target)?;
+        Ok(())
+    }
+
     /// 业务作用：保证目标名称已经持久化后才发布指向它的回执。
     ///
     /// 参数说明: 无。
     ///
     /// 返回：目录同步完成，任何失败都不能报告已持久提交。
-    fn sync(&self) -> Result<()> {
+    pub(super) fn sync(&self) -> Result<()> {
         self.directory.try_clone()?.into_std_file().sync_all()?;
         Ok(())
     }

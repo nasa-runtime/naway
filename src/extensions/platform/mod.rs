@@ -9,6 +9,8 @@ pub mod model;
 #[cfg(feature = "plugin-processor")]
 mod processor;
 mod references;
+pub(crate) mod revocation;
+pub(crate) mod storage;
 mod supervision;
 #[cfg(feature = "lua-scripts")]
 mod worker;
@@ -39,6 +41,8 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 pub(crate) fn preparation_reason(reason: &str) -> Option<&'static str> {
     const CODES: &[&str] = &[
         "artifact_version_conflict",
+        "blocked_plugin_change",
+        "blocked_route_requires_replacement",
         "plugin_revocation_required",
         "native_disabled",
         "native_deployment_missing",
@@ -84,6 +88,8 @@ pub(crate) fn compilation_error(error: anyhow::Error) -> anyhow::Error {
 #[derive(Default)]
 pub(crate) struct Catalog {
     inventory: inventory::Inventory,
+    control: Arc<revocation::Control>,
+    accesses: BTreeMap<(String, String), Arc<revocation::Access>>,
     generation: Arc<lifecycle::Generation>,
     unified: bool,
     imports: BTreeMap<String, distribution::Trust>,
@@ -138,6 +144,7 @@ struct Stats {
 struct Bound {
     binding: Binding,
     grant: Arc<Grant>,
+    access: Arc<revocation::Access>,
     slot: std::sync::OnceLock<usize>,
     plugin: String,
     artifact: String,
@@ -152,6 +159,17 @@ struct Bound {
     warn_on_err: bool,
     revoked: bool,
     identity: String,
+}
+
+impl Bound {
+    /// 业务作用：配置停用与独立撤权分别生效，任何一项都不能由另一份旧快照解除。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：该入口已被撤销或许可已到期时为真。
+    fn blocked(&self) -> bool {
+        self.revoked || self.access.blocked()
+    }
 }
 
 impl std::fmt::Debug for Plan {
@@ -240,13 +258,13 @@ impl Catalog {
                     match status {
                         None => "needs_response_status",
                         Some(code) if !condition.matches(code) => "skip_status",
-                        Some(_) if entry.revoked => {
+                        Some(_) if entry.blocked() => {
                             blocked = true;
                             "deny_revoked"
                         }
                         Some(_) => "needs_execution",
                     }
-                } else if entry.revoked {
+                } else if entry.blocked() {
                     blocked = true;
                     "deny_revoked"
                 } else {
@@ -265,6 +283,20 @@ impl Catalog {
     ///
     /// 返回：本机已发布事实与执行计数，不推断其他节点状态。
     pub(crate) fn describe(&self, generation: u64) -> Value {
+        let mut grants = self.grants.clone();
+        let mut bindings = self.bindings.clone();
+        // 管理快照中的声明不持有永久授权，读面必须合并当前水位和到期事实。
+        for (rows, key) in [(&mut grants, "id"), (&mut bindings, "grant")] {
+            for row in rows {
+                let id = (
+                    row["workspace"].as_str().unwrap_or_default().to_owned(),
+                    row[key].as_str().unwrap_or_default().to_owned(),
+                );
+                if self.accesses.get(&id).is_none_or(|access| access.blocked()) {
+                    row["revoked"] = Value::Bool(true);
+                }
+            }
+        }
         let routes = self
             .routes
             .iter()
@@ -285,7 +317,7 @@ impl Catalog {
                             "plugin":entry.plugin,
                             "artifact":entry.artifact,
                             "methods":entry.methods,
-                            "revoked":entry.revoked,
+                            "revoked":entry.blocked(),
                             "required":route.plan.required.contains(&entry.binding.id),
                             "explicit_requirement":step.explicit_requirement,
                             "can_require":step.can_require,
@@ -344,8 +376,9 @@ impl Catalog {
                 "native":native,"native_compiled":cfg!(feature="native-plugins")},
             "artifacts":self.artifacts,
             "installations":self.installations,
-            "grants":self.grants,
-            "bindings":self.bindings,
+            "grants":grants,
+            "bindings":bindings,
+            "revocation_watermark":self.revocation_watermark(),
             "routes":routes,
         })
     }

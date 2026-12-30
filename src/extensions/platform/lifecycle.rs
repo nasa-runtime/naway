@@ -1,12 +1,15 @@
 //! 配置持有执行计划，当前代持有接流资格。只有已进入计划的请求能在普通换代后继续使用资源。
 
+use super::revocation::Access;
+#[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
+use super::revocation::Channels;
+use super::supervision::Fault;
 use super::{Bound, Catalog, Plan};
 use anyhow::{ensure, Context, Result};
 use parking_lot::RwLock;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
-use tokio_util::sync::CancellationToken;
 
 type Key = (String, String);
 
@@ -44,10 +47,9 @@ pub(super) struct Slot {
     artifact: String,
     limit: usize,
     authority: Arc<Authority>,
-    #[cfg(feature = "lua-scripts")]
-    pub(super) worker: arc_swap::ArcSwapOption<super::worker::Pool>,
-    #[cfg(feature = "plugin-processor")]
-    pub(super) processor: arc_swap::ArcSwapOption<super::processor::Client>,
+    access: Arc<Access>,
+    #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
+    pub(super) channels: Arc<Channels>,
 }
 
 struct Origin {
@@ -60,7 +62,6 @@ struct Origin {
 struct Authority {
     used: AtomicUsize,
     limit: AtomicUsize,
-    stop: CancellationToken,
 }
 
 pub(super) struct Permit<'a>(&'a Authority);
@@ -85,11 +86,11 @@ impl Generation {
         let state = self.registry.read();
         let slot = state.active.get(*bound.slot.get()?)?;
         #[cfg(feature = "lua-scripts")]
-        let pool = slot.worker.load_full().map(|pool| pool.describe());
+        let pool = slot.channels.worker.load_full().map(|pool| pool.describe());
         #[cfg(not(feature = "lua-scripts"))]
         let pool = Option::<serde_json::Value>::None;
         #[cfg(feature = "plugin-processor")]
-        let (remote, native) = match slot.processor.load_full().as_deref() {
+        let (remote, native) = match slot.channels.processor.load_full().as_deref() {
             Some(super::processor::Client::Grpc(remote)) => {
                 (Some(remote.describe()), None::<serde_json::Value>)
             }
@@ -111,10 +112,13 @@ impl Generation {
     ///
     /// 参数说明:
     /// - `revoked`：本次候选已经验证存在的工作区和授权 ID。
+    /// - `commit`：当前权威与所有执行代共用的提交门。
     ///
     /// 返回：只改变未发布候选，不会在预检时影响活动请求。
-    pub(super) fn revocations(&self, revoked: &BTreeSet<Key>) {
-        self.registry.write().revoked.clone_from(revoked);
+    pub(super) fn revocations(&self, revoked: &BTreeSet<Key>, commit: Arc<RwLock<()>>) {
+        let mut state = self.registry.write();
+        state.revoked.clone_from(revoked);
+        state.commit = commit;
     }
 
     /// 业务作用：将已预热的执行器登记为当前候选中的唯一资源槽。
@@ -127,7 +131,10 @@ impl Generation {
     #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
     pub(super) fn register(&self, bound: &Bound, executor: Executor) -> Result<()> {
         let mut state = self.registry.write();
-        ensure!(!state.closed && !bound.revoked, "plugin generation closed");
+        ensure!(
+            !state.closed && !bound.blocked(),
+            "plugin generation closed"
+        );
         let key = (bound.grant.workspace.clone(), bound.grant.id.clone());
         let limit = bound.grant.limits.max_in_flight;
         let authority = state
@@ -139,7 +146,6 @@ impl Generation {
                 Arc::new(Authority {
                     used: AtomicUsize::new(0),
                     limit: AtomicUsize::new(limit),
-                    stop: CancellationToken::new(),
                 })
             });
         ensure!(
@@ -155,17 +161,17 @@ impl Generation {
             artifact: bound.artifact.clone(),
             limit,
             authority,
-            #[cfg(feature = "lua-scripts")]
-            worker: arc_swap::ArcSwapOption::empty(),
-            #[cfg(feature = "plugin-processor")]
-            processor: arc_swap::ArcSwapOption::empty(),
+            access: bound.access.clone(),
+            channels: Arc::default(),
         };
         match executor {
             #[cfg(feature = "lua-scripts")]
-            Executor::Lua(pool) => slot.worker.store(Some(Arc::new(pool))),
+            Executor::Lua(pool) => slot.channels.worker.store(Some(Arc::new(pool))),
             #[cfg(feature = "plugin-processor")]
-            Executor::Processor(client) => slot.processor.store(Some(Arc::new(client))),
+            Executor::Processor(client) => slot.channels.processor.store(Some(Arc::new(client))),
         }
+        // 预热完成后复验独立阻断信号，失权时不能把迟到的执行器装入候选。
+        slot.access.attach(&slot.channels)?;
         state.active.push(Arc::new(slot));
         Ok(())
     }
@@ -180,7 +186,7 @@ impl Generation {
         let mut state = self.registry.write();
         for record in &catalog.routes {
             for step in &record.plan.steps {
-                if step.binding.revoked {
+                if step.binding.blocked() {
                     continue;
                 }
                 let slot = step
@@ -211,10 +217,18 @@ impl Generation {
     pub(super) fn acquire(&self, plan: &Arc<Plan>, method: &http::Method) -> Result<Lease> {
         let state = self.registry.read();
         ensure!(!state.closed, "plugin generation retired");
+        // 获取和登记请求占用必须与撤权互斥，避免回收已确认后又出现新租约。
+        let _barrier = state.commit.read();
         let mut slots = Vec::with_capacity(plan.steps.len());
         for step in &plan.steps {
             let bound = &step.binding;
-            if bound.revoked || !bound.methods.contains(method.as_str()) {
+            if !bound.methods.contains(method.as_str()) {
+                slots.push(None);
+                continue;
+            }
+            // 即使授权只用于响应头，也不能先联系上游再发现该请求路径已被紧急封闭。
+            ensure!(!bound.access.blocked(), "plugin grant revoked");
+            if bound.revoked {
                 slots.push(None);
                 continue;
             }
@@ -230,6 +244,7 @@ impl Generation {
         // 全部资源都能取得后才计入排空凭据，避免部分失败留下无人释放的占用。
         for (slot, step) in slots.iter().zip(&plan.steps) {
             if slot.is_some() {
+                step.binding.access.held.fetch_add(1, Ordering::AcqRel);
                 step.reservations.fetch_add(1, Ordering::AcqRel);
             }
         }
@@ -271,7 +286,7 @@ impl Generation {
                 (!routes.is_empty()).then(|| serde_json::json!({
                     "workspace":slot.grant.0,"grant":slot.grant.1,"binding":slot.binding,
                     "installation":slot.installation,"artifact":slot.artifact,"plugin":slot.plugin,
-                    "revoked":slot.authority.stop.is_cancelled(),
+                    "revoked":slot.access.blocked(),
                     "routes":routes,
                 }))
             })
@@ -289,6 +304,7 @@ impl Drop for Lease {
         for (slot, step) in self.slots.iter().zip(&self.plan.steps) {
             if slot.is_some() {
                 step.reservations.fetch_sub(1, Ordering::AcqRel);
+                step.binding.access.held.fetch_sub(1, Ordering::AcqRel);
             }
         }
     }
@@ -306,7 +322,7 @@ impl Lease {
         for (slot, accessed) in self.slots.iter().zip(used) {
             if *accessed {
                 let slot = slot.as_ref().context("plugin grant revoked")?;
-                ensure!(!slot.authority.stop.is_cancelled(), "plugin grant revoked");
+                ensure!(!slot.access.blocked(), "plugin grant revoked");
             }
         }
         Ok(guard)
@@ -319,14 +335,17 @@ impl Slot {
     /// 参数说明: 无。
     ///
     /// 返回：仍有效且有余量时占用一份额度，过载或撤权时不调用执行器。
-    pub(super) fn permit(&self) -> Result<Permit<'_>> {
+    pub(super) fn permit(&self) -> Result<Permit<'_>, Fault> {
         let auth = &self.authority;
-        ensure!(!auth.stop.is_cancelled(), "plugin grant revoked");
+        // 失权不能当作可选入口的容量不足处理，即使配置允许依赖过载时继续。
+        if self.access.blocked() {
+            return Err(Fault::Unavailable);
+        }
         auth.used
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
                 (value < auth.limit.load(Ordering::Acquire)).then_some(value + 1)
             })
-            .map_err(|_| anyhow::anyhow!("grant capacity exhausted"))?;
+            .map_err(|_| Fault::Capacity)?;
         Ok(Permit(auth))
     }
 
@@ -336,7 +355,7 @@ impl Slot {
     ///
     /// 返回：仅在所属授权被撤销后完成，普通停用不会中断已经取得许可的请求。
     pub(super) async fn revoked(&self) {
-        self.authority.stop.cancelled().await;
+        self.access.cancelled().await;
     }
 }
 
@@ -370,7 +389,9 @@ impl Catalog {
         let barrier = commit.write();
         // 旧监听可能仍被连接持有。先停止签发新租约，既有请求用自己的资源句柄完成排空。
         old.closed = true;
-        new.commit = commit.clone();
+        if !next.unified {
+            new.commit = commit.clone();
+        }
         #[cfg(feature = "plugin-processor")]
         {
             // 发布新制品或停用后重新挂载都不能清空仍有效的本机额度窗口。
@@ -383,19 +404,13 @@ impl Catalog {
                 .filter_map(Weak::upgrade),
         );
         let mut authorities = BTreeMap::new();
-        #[cfg(feature = "lua-scripts")]
         let mut quarantined = Vec::new();
         for slot in &retired {
             if new.revoked.contains(&slot.grant) {
                 // 明确撤权同时作用于更早的排空代，迟到的结果不能再取得提交资格。
-                slot.authority.stop.cancel();
-                #[cfg(feature = "plugin-processor")]
-                slot.processor.store(None);
-                #[cfg(feature = "lua-scripts")]
-                if let Some(pool) = slot.worker.swap(None) {
-                    quarantined.push(pool);
-                }
-            } else if !slot.authority.stop.is_cancelled() {
+                slot.access.block();
+                quarantined.push(slot.access.clone());
+            } else if !slot.access.blocked() {
                 authorities.insert(&slot.grant, slot.authority.clone());
             }
             new.draining.push(Arc::downgrade(slot));
@@ -416,8 +431,9 @@ impl Catalog {
         // 进程退出和 wait 不能占住发布锁。仍有请求持有的槽位在最后一次请求释放时自然退休。
         if !retired.is_empty() {
             tokio::task::spawn_blocking(move || {
-                #[cfg(feature = "lua-scripts")]
-                drop(quarantined);
+                for access in quarantined {
+                    access.release();
+                }
                 drop(retired);
             });
         }

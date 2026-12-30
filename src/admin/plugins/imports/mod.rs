@@ -1,8 +1,9 @@
 //! 签名包导入只有受限取件和入库权限。安装、授权、路由编辑仍须走独立的配置提案。
 
-mod files;
 mod ledger;
 mod read;
+
+use crate::extensions::platform::storage as files;
 
 use super::{
     json, plain, request_content_type, request_key, AdminAction, AdminRequest, AdminRequestParts,

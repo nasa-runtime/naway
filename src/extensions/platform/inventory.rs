@@ -152,6 +152,130 @@ impl Inventory {
 }
 
 impl Catalog {
+    /// 业务作用：限制失权入口只能原位保留拒绝或由新许可接替，禁止借普通编辑扩大或绕开受保护的范围。
+    ///
+    /// 参数说明:
+    /// - `active`：已发布的许可、路由及其固定依赖。
+    ///
+    /// 返回：原阻断关系得到保留或在同一候选中明确更换有效提供者才可继续。
+    fn validate_blocked(&self, active: &Self) -> Result<()> {
+        let unchanged = |kind, workspace: &str, id: &str| {
+            let key = Object {
+                kind,
+                workspace: workspace.to_owned(),
+                proxy: String::new(),
+                id: id.to_owned(),
+            };
+            active.inventory.hashes.contains_key(&key)
+                && active.inventory.hashes.get(&key) == self.inventory.hashes.get(&key)
+        };
+        if !active
+            .accesses
+            .values()
+            .chain(self.accesses.values())
+            .any(|access| access.blocked())
+        {
+            return Ok(());
+        }
+        let mut denied = BTreeSet::new();
+        for ((workspace, id), access) in &self.accesses {
+            if access.blocked() {
+                // 已失权的授权 ID 不得指向新的制品或扩大任何可读取字段。
+                anyhow::ensure!(
+                    unchanged(Kind::Grant, workspace, id),
+                    "blocked_plugin_change"
+                );
+                denied.insert((workspace.as_str(), id.as_str()));
+            }
+        }
+        let mut bindings = BTreeSet::new();
+        for row in &self.installations {
+            let workspace = row["workspace"].as_str().unwrap_or_default();
+            if row["grants"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|grant| denied.contains(&(workspace, grant.as_str().unwrap_or_default())))
+            {
+                anyhow::ensure!(
+                    unchanged(
+                        Kind::Installation,
+                        workspace,
+                        row["id"].as_str().unwrap_or_default()
+                    ),
+                    "blocked_plugin_change"
+                );
+            }
+        }
+        for row in &self.bindings {
+            let workspace = row["workspace"].as_str().unwrap_or_default();
+            let id = row["id"].as_str().unwrap_or_default();
+            if denied.contains(&(workspace, row["grant"].as_str().unwrap_or_default())) {
+                anyhow::ensure!(
+                    unchanged(Kind::Binding, workspace, id),
+                    "blocked_plugin_change"
+                );
+                bindings.insert((workspace, id));
+            }
+        }
+        // 旧代已启用的保护不能退化成无引用链。替换方必须覆盖同一阶段和方法，且自身不得失败开放。
+        let candidate = self
+            .routes
+            .iter()
+            .map(|item| ((&item.workspace, &item.proxy, &item.route), &item.plan))
+            .collect::<BTreeMap<_, _>>();
+        for old in &active.routes {
+            for prior in old
+                .plan
+                .steps
+                .iter()
+                .filter(|step| step.binding.access.blocked())
+            {
+                let before = &prior.binding;
+                let retained = candidate
+                    .get(&(&old.workspace, &old.proxy, &old.route))
+                    .is_some_and(|plan| {
+                        plan.steps.iter().any(|step| {
+                            let next = &step.binding;
+                            if before.identity == next.identity {
+                                return true;
+                            }
+                            !next.blocked()
+                                && next.grant.id != before.grant.id
+                                && next.binding.id == before.binding.id
+                                && next.binding.phase == before.binding.phase
+                                && next.binding.failure_mode == super::model::FailureMode::Closed
+                                && next.when.is_none()
+                                && before.methods.is_subset(&next.methods)
+                        })
+                    });
+                anyhow::ensure!(retained, "blocked_route_requires_replacement");
+            }
+        }
+        if !bindings.is_empty() {
+            let previous = active
+                .routes
+                .iter()
+                .map(|item| ((&item.workspace, &item.proxy, &item.route), &item.plan))
+                .collect::<BTreeMap<_, _>>();
+            for item in &self.routes {
+                for record in &item.plan.references {
+                    let binding = record["binding"].as_str().unwrap_or_default();
+                    if bindings.contains(&(item.workspace.as_str(), binding)) {
+                        // 停用引用也不能移到新路由；重新启用必须改用新批准的授权。
+                        anyhow::ensure!(
+                            previous
+                                .get(&(&item.workspace, &item.proxy, &item.route))
+                                .is_some_and(|plan| plan.references.contains(record)),
+                            "blocked_plugin_change"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// 业务作用：在管理候选启动资源前确认版本内容不可替换、现行撤权不回退且原生授权已生效。
     ///
     /// 参数说明:
@@ -159,6 +283,7 @@ impl Catalog {
     ///
     /// 返回：同版制品和撤权事实一致、实际装载的原生入口均有批准时通过。未启用入口保留静态送审资格。
     pub(super) fn validate_preparation(&self, active: &Self) -> Result<()> {
+        self.validate_blocked(active)?;
         // 手写原文、历史候选与结构化表单使用同一版本约束。移动文件不改变签名内容身份。
         let versions = active
             .artifacts
@@ -183,7 +308,7 @@ impl Catalog {
         for step in self.routes.iter().flat_map(|route| &route.plan.steps) {
             let bound = &step.binding;
             let grant = &bound.grant;
-            if bound.revoked
+            if bound.blocked()
                 || grant.native.is_none()
                 || !seen.insert((&grant.workspace, &grant.id))
             {

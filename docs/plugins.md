@@ -101,6 +101,8 @@ Lua 入口使用独立工作进程，准备时检查脚本工厂，调用时重�
 
 配置内的 `extensions.revocations` 接受 `{workspace: platform, grant: allow-label}`。本机发布这份配置时取消所有仍在排空的相关调用，提交结果时再次检查授权。此操作无法收回已经送往上游的请求或已发出的响应。移除撤权声明也不会恢复已取消的旧租约。多节点部署需分别确认每台节点的生效状态。
 
+如需限定执行许可的有效期或独立于配置立即停止某个工作区、发布域、制品、授权或服务，参见[授权到期与本机紧急撤权](plugin-revocations.md)。紧急记录跨重启保留，审批期间水位变化需重新预检。
+
 `GET /api/plugins` 的 `draining` 列出仍持有旧资源的绑定。步骤的 `faults` 按本代观察到的原因计数，`executor` 展示共享许可占用与本地进程池的空闲通道、创建次数和剩余冷却时间。进程异常后短暂限制重建，避免连续故障耗尽节点资源。
 
 在管理台的「代理配置 → 插件中心」查看本节点当前配置代、安装、引用、计划顺序以及调用、跳过、拒绝和故障计数。计数属于当前计划。主动诊断需在清单申请 `log.emit`，并在 Grant 的 `log_templates` 中批准模板 ID。`extensions.diagnostics.warn_on_err` 设定默认故障日志开关，安装和绑定可分别覆盖。日志受宿主输出范围和级别约束。
@@ -137,6 +139,7 @@ Lua 入口使用独立工作进程，准备时检查脚本工厂，调用时重�
 | 修改安装和绑定 | `config` 的 `write` 与 `plugins` 的 `read, dry-run, write`。影响实际路由另需 `routes` 的 `write` |
 | 版本回退 | 在变更权限上增加 `plugins` 的 `rollback`。目标包应有独立有效的许可 |
 | 登记制品或修改许可 | 在变更权限上分别增加 `plugin-artifacts` 或 `plugin-grants` 的 `write` |
+| 本机紧急撤权 | `plugin-grants` 单独授予 `read, emergency-kill`，覆盖节点全部工作区 |
 | 独立复核 | 另一主体的 `plugin-reviews` 需要 `read, write` |
 
 ### 本机管理接口

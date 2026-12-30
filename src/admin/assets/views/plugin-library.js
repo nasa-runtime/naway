@@ -315,6 +315,14 @@ export function grantEditor(ui, version, hook) {
     const proxy = ui.field(box, "代理 ID", element("input"));
     const routes = ui.field(box, "路由 ID，逗号分隔", element("input"));
     const methods = ui.field(box, "允许的方法，逗号分隔", element("input"));
+    const expiry = ui.field(
+      box,
+      "授权截止时间（本地时间，可选）",
+      element("input"),
+    );
+    expiry.type = "datetime-local";
+    expiry.step = "1";
+    expiry.max = "9999-12-31T23:59:59";
     const defaults = {
       timeout_ms: 100,
       max_in_flight: 1,
@@ -405,6 +413,14 @@ export function grantEditor(ui, version, hook) {
       ) {
         throw new Error("请仅填写该入口的授权字段。");
       }
+      const deadline = expiry.value ? Date.parse(expiry.value) : undefined;
+      if (
+        !expiry.validity.valid ||
+        (deadline !== undefined &&
+          (!Number.isSafeInteger(deadline) || deadline <= Date.now()))
+      ) {
+        throw new Error("授权截止时间必须晚于现在。");
+      }
       const budget = {};
       for (const [key, input] of Object.entries(limits)) {
         budget[key] = Number(input.value);
@@ -419,6 +435,7 @@ export function grantEditor(ui, version, hook) {
         operation: "request_grant",
         grant: {
           ...extra,
+          expires_at_ms: deadline,
           id: id.value.trim(),
           workspace: ui.workspace,
           artifact: version.artifact,

@@ -178,6 +178,7 @@ pub struct AdminState {
     http_cache: Arc<crate::cache::http::SwappableHttpCacheRuntime>,
     /// 管理写操作 append-only HMAC 审计与外部持久 sink。
     audit: crate::admin::audit::AdminAuditLog,
+    plugin_delivery: plugins::Delivery,
     /// 集群流量计数器的上次成功采样；仅用于把单调 counter 换算为节点速率。
     cluster_metric_samples: parking_lot::Mutex<HashMap<String, ClusterMetricSample>>,
     /// 实时监控共享采样；没有观察者时释放基线，不存储监控历史。
@@ -381,6 +382,7 @@ impl AdminState {
             interface_disable: runtime_state.interface_disable,
             http_cache: runtime_state.http_cache,
             audit: runtime_state.audit,
+            plugin_delivery: Default::default(),
             usage_meter: runtime_state.usage_meter,
             traffic_meter: runtime_state.traffic_meter,
             portal_saml_replay: Default::default(),
@@ -434,6 +436,8 @@ pub async fn serve_until(
     );
     monitor::start(&state);
     cluster::start(&state);
+    // 待确认的撤权外送独立恢复，不能挡住管理监听或占用配置审批的执行资格。
+    state.plugin_delivery.start(&state);
     // 注解路由先由链接期表装配，成熟的精确分发器作为 fallback；当前注解只声明
     // method/path/content-type，认证/RBAC/审计仍由统一 dispatch 执行。使用显式 empty runtime
     // 做启动审计，不能再走会忽略未来安全元数据的 deprecated register_all 兼容入口。

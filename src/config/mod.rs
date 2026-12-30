@@ -1337,10 +1337,17 @@ fn build_snapshot_from_config(
         .context("build scoped policies")?;
     // 自动目录与静态策略物化后再次验证，派生对象也不能绕过配额和跨域引用图。
     let ownership = crate::control::ownership::OwnershipCatalog::build(&cfg)?;
+    // 在任一插件取得预热资格前复验独立撤权记录，重启或旧配置不能恢复已撤销的签发域。
+    let admin_audit = build_admin_audit(&cfg.admin, config_dir).context("build admin audit")?;
     // 所有来源和归属均已固定。路由计划、制品锁与管理目录须同代构建，不能跨代拼装。
-    let plugins =
-        crate::extensions::platform::compile(&mut cfg, config_dir, &ownership, active_plugins)
-            .map_err(crate::extensions::platform::compilation_error)?;
+    let plugins = crate::extensions::platform::compile(
+        &mut cfg,
+        config_dir,
+        &ownership,
+        active_plugins,
+        &admin_audit.signing_key,
+    )
+    .map_err(crate::extensions::platform::compilation_error)?;
     cgi::validate_services(&cfg)?;
     webdav::validate_routes(&cfg, config_dir)?;
     let usage_meter =
@@ -1395,7 +1402,6 @@ fn build_snapshot_from_config(
             || admin_auth.enabled,
         "management receiver requires admin.auth.enabled=true"
     );
-    let admin_audit = build_admin_audit(&cfg.admin, config_dir).context("build admin audit")?;
     #[cfg(feature = "admin-grpc")]
     anyhow::ensure!(
         !admin_management

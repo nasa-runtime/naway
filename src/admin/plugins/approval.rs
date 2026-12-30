@@ -17,6 +17,7 @@ pub(in crate::admin) struct Review {
     pub(in crate::admin) difference: Arc<[Difference]>,
     pub(in crate::admin) key: String,
     pub(super) version: u64,
+    pub(super) watermark: u64,
     pub(super) fingerprint: u64,
 }
 
@@ -32,6 +33,7 @@ pub(in crate::admin) fn seal(review: &Review) -> String {
     let mut hash = Sha256::new();
     hash.update(b"naway.local.plugin.approval");
     hash.update(review.version.to_be_bytes());
+    hash.update(review.watermark.to_be_bytes());
     hash.update(review.fingerprint.to_be_bytes());
     hash.update(review.key.as_bytes());
     for item in review.difference.iter() {
@@ -175,6 +177,7 @@ pub(in crate::admin) async fn submit_main(
     body: Bytes,
     active: Arc<GatewaySnapshot>,
 ) -> Response<BoxBody> {
+    let watermark = active.plugins.revocation_watermark();
     let next = match candidate::build_main(state, body.clone()).await {
         Ok(next) => next,
         Err(error) => return error.response(),
@@ -238,7 +241,7 @@ pub(in crate::admin) async fn submit_main(
             json!({"ok":false,"error":"plugin audit unavailable"}),
         );
     }
-    let response = submit(state, parts, identity, body, &active, changes);
+    let response = submit(state, parts, identity, body, &active, watermark, changes);
     super::super::finish_config_write(state, identity, parts, AdminResource::Plugins, response)
         .await
 }
@@ -251,6 +254,7 @@ pub(in crate::admin) async fn submit_main(
 /// - `identity`：原始提交主体。
 /// - `body`：预检对应的精确主配置字节。
 /// - `active`：基线所属活动快照。
+/// - `watermark`：开始预检时的撤权顺序，审核期间不能跨过新阻断。
 /// - `changes`：完整编译得出的实际变化。
 ///
 /// 返回：登记成功时返回待复核收据，不支持的部署、越权、冲突或过载均不保存新提案。
@@ -260,6 +264,7 @@ pub(super) fn submit(
     identity: &AdminIdentity,
     body: Bytes,
     active: &GatewaySnapshot,
+    watermark: u64,
     changes: Vec<Difference>,
 ) -> Response<BoxBody> {
     if !can_propose(identity, &changes) {
@@ -267,6 +272,13 @@ pub(super) fn submit(
             StatusCode::FORBIDDEN,
             "plugin proposal permissions required\n",
         );
+    }
+    // 许可内容变更须另领新 ID。保留旧声明和撤权记录，防止先删除再复用旧批准。
+    if changes
+        .iter()
+        .any(|item| item.object.kind == Kind::Grant && item.change != "add")
+    {
+        return plain(StatusCode::CONFLICT, "new plugin grant identity required\n");
     }
     if !available(active) || changes.is_empty() || changes.len() > 512 {
         return plain(
@@ -288,11 +300,15 @@ pub(super) fn submit(
         difference: changes.into(),
         key,
         version: active.version,
+        watermark,
         fingerprint,
     });
     let digest = approval_payload_digest(&payload);
     let policy = &active.admin_approval;
-    if state.snap.load().version != active.version {
+    // 异步审计可能让位给紧急撤权，先冻结新水位下的证据才能再次提交。
+    if state.snap.load().version != active.version
+        || active.plugins.revocation_watermark() != watermark
+    {
         return plain(StatusCode::PRECONDITION_FAILED, "plugin baseline changed\n");
     }
     match state.approvals.submit(
@@ -347,6 +363,7 @@ pub(in crate::admin) async fn execute(
     // 审批不能跨越换代、撤权或外部依赖变化，即便配置原文字节相同也要重新核对有效计划。
     if !available(&current)
         || current.version != review.version
+        || current.plugins.revocation_watermark() != review.watermark
         || current.config_fingerprint != Some(review.fingerprint)
         || !authority_unchanged(&current, &next)
         || current.plugins.differences(&next.plugins).as_slice() != review.difference.as_ref()

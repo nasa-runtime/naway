@@ -1,6 +1,7 @@
 import { element, card, number } from "../core/dom.js";
 import { request } from "../core/http.js";
 import { library, grantEditor } from "./plugin-library.js";
+import { emergency } from "./plugin-emergency.js";
 
 const phases = {
   request_headers: "请求头",
@@ -239,6 +240,17 @@ export function mount(root, session, openReviews, focus = {}) {
   let approvedPreview = null;
   let unresolved = false;
   let tab = focus.installations ? "installations" : "routes";
+  const urgent = emergency(
+    header,
+    () => {
+      // 紧急阻断不能排在普通预检之后，切换页面代以作废旧候选和迟到的读取响应。
+      epoch += 1;
+      active?.abort();
+      active = null;
+      load();
+    },
+    retire,
+  );
 
   /**
    * 业务作用：按页面代和预检结果控制操作资格，迟到响应不能重新开放旧提案。
@@ -286,6 +298,7 @@ export function mount(root, session, openReviews, focus = {}) {
     active?.abort();
     active = null;
     report = null;
+    urgent.clear();
     query.value = "";
     scope.replaceChildren();
     info.replaceChildren();
@@ -359,6 +372,7 @@ export function mount(root, session, openReviews, focus = {}) {
         return;
       }
       report = data;
+      urgent.update(data);
       const workspaces = new Set(["platform"]);
       for (const field of ["installations", "bindings", "grants", "routes"]) {
         for (const item of report[field] ?? []) {
@@ -384,6 +398,9 @@ export function mount(root, session, openReviews, focus = {}) {
             ? "本机原生平台不匹配"
             : "原生执行器未编译";
         status.textContent = `本机配置代 ${data.generation} · Lua 进程${data.capabilities.lua ? "可用" : "未编译"} · gRPC 处理器${data.capabilities.grpc ? "可用" : "未编译"} · ${nativeStatus} · ${data.capabilities.reviewed_writes ? "单机双人复核" : "当前仅查看"}`;
+      }
+      if (data.revocation_watermark) {
+        status.textContent += " · 本机撤权水位 " + data.revocation_watermark;
       }
       if (unresolved) {
         status.textContent += " · 上次提案回执待核实，请查看审批队列。";
@@ -1334,6 +1351,12 @@ export function mount(root, session, openReviews, focus = {}) {
         element(
           "p",
           `${item.scope.proxy} · ${item.scope.routes.join("、")} · ${item.scope.methods.join("、")}`,
+        ),
+        element(
+          "p",
+          item.expires_at_ms == null
+            ? "未指定授权截止时间"
+            : "授权截止 · " + new Date(item.expires_at_ms).toLocaleString(),
         ),
         element("p", "许可能力 · " + item.capabilities.join("、")),
         element(

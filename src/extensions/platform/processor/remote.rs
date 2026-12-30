@@ -328,7 +328,7 @@ pub(in crate::extensions::platform) fn start(catalog: &Catalog) -> Result<()> {
         .map(|step| step.binding.clone())
         .filter(|bound| {
             bound.decision.is_some()
-                && !bound.revoked
+                && !bound.blocked()
                 && seen.insert((bound.binding.workspace.clone(), bound.binding.id.clone()))
         })
         .collect();
@@ -351,6 +351,8 @@ pub(in crate::extensions::platform) fn start(catalog: &Catalog) -> Result<()> {
     let task = driver.spawn(async move {
         let jobs = stream::iter(pending.into_iter().zip(sizes))
             .map(|(bound, _size)| async move {
+                // 许可覆盖整个握手与交付过程，已撤权的候选不能利用准备通道重新外呼。
+                let opening=bound.access.preparing()?;
                 let decision = bound
                     .decision
                     .as_ref()
@@ -361,16 +363,18 @@ pub(in crate::extensions::platform) fn start(catalog: &Catalog) -> Result<()> {
                         Provider::Grpc(_) => Remote::prepare(&bound).await.map(Client::Grpc),
                         #[cfg(feature = "native-plugins")]
                         Provider::Native(program) => {
-                            super::native::Pool::prepare(program, _size, decision.minimum_input)
+                            super::native::Pool::prepare(&bound.access,program, _size, decision.minimum_input)
                                 .await
                                 .map(Client::Native)
                         }
                     }
                 };
-                let client = tokio::time::timeout(Duration::from_secs(6), prepare)
-                    .await
-                    .context("processor preparation timed out")??;
-                Ok::<_, anyhow::Error>((bound, client))
+                let client = tokio::select! {
+                    biased;
+                    _ = bound.access.cancelled() => anyhow::bail!("plugin grant revoked during preparation"),
+                    result=tokio::time::timeout(Duration::from_secs(6),prepare)=>result.context("processor preparation timed out")??,
+                };
+                Ok::<_, anyhow::Error>((bound, client,opening))
             })
             .buffer_unordered(8)
             .try_collect::<Vec<_>>();
@@ -381,7 +385,7 @@ pub(in crate::extensions::platform) fn start(catalog: &Catalog) -> Result<()> {
         .inspect_err(|_| task.abort())
         .context("processor preparation stopped")?
         .context("processor preparation deadline")??;
-    for (bound, client) in prepared {
+    for (bound, client, _opening) in prepared {
         catalog
             .generation
             .register(&bound, Executor::Processor(client))?;
