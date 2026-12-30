@@ -1,0 +1,459 @@
+//! 业务包可申请的入口、字段和运行方式。任何部署授权都由网关另行提供。
+
+use crate::{identifier, schema};
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    #[serde(rename = "apiVersion")]
+    pub api_version: String,
+    pub kind: String,
+    pub metadata: Metadata,
+    pub runtime: Runtime,
+    pub hooks: Vec<Hook>,
+    #[serde(default)]
+    pub config_schema: Option<String>,
+    #[serde(default = "empty_object")]
+    pub config_defaults: Value,
+    #[serde(default)]
+    pub overridable_paths: Vec<String>,
+    #[serde(default)]
+    pub contracts: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub diagnostics: BTreeMap<String, Diagnostic>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Metadata {
+    pub name: String,
+    pub version: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Runtime {
+    Lua {
+        protocol: String,
+        file: String,
+    },
+    Grpc {
+        protocol: String,
+        release: String,
+    },
+    Http {
+        protocol: String,
+        release: String,
+    },
+    Native {
+        abi: String,
+        requires: Vec<String>,
+        protocol: String,
+        release: String,
+        targets: Vec<NativeTarget>,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeTarget {
+    pub target: String,
+    pub file: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Diagnostic {
+    pub level: String,
+    pub message: String,
+    #[serde(default)]
+    pub fields: BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hook {
+    pub phase: String,
+    pub entry: String,
+    pub protocols: Vec<String>,
+    pub requires: Vec<String>,
+    pub effects: Vec<String>,
+    #[serde(default)]
+    pub reads: Reads,
+    #[serde(default)]
+    pub writes: Writes,
+    #[serde(default)]
+    pub proposes: Option<Proposal>,
+    #[serde(default)]
+    pub reason_codes: Vec<String>,
+    #[serde(default)]
+    pub inputs: BTreeMap<String, String>,
+    #[serde(default)]
+    pub outputs: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reads {
+    #[serde(default)]
+    pub headers: Vec<String>,
+    #[serde(default)]
+    pub target: Vec<String>,
+    #[serde(default)]
+    pub config: Option<Projection>,
+    #[serde(default)]
+    pub principal: Option<Projection>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Writes {
+    #[serde(default)]
+    pub headers: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Proposal {
+    pub data: Projection,
+    pub schema: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Projection {
+    pub mode: String,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub subtrees: Vec<String>,
+}
+
+/// 业务作用：无参数的入口仅获得空对象，避免将缺省值解释为整份配置。
+///
+/// 参数说明: 无。
+///
+/// 返回：不包含任何字段的对象。
+pub fn empty_object() -> Value {
+    Value::Object(Default::default())
+}
+
+/// 业务作用：对跨发布方与宿主的集合执行同一数量和唯一性检查。
+///
+/// 参数说明:
+/// - `values`：声明的能力、标识或可见字段。
+/// - `max`：该集合允许的最大元素数。
+///
+/// 返回：未超出容量且不存在重复值时成功。
+pub fn unique(values: &[String], max: usize) -> Result<()> {
+    ensure!(
+        values.len() <= max && values.iter().collect::<BTreeSet<_>>().len() == values.len(),
+        "duplicate or excessive declarations (max {max})"
+    );
+    Ok(())
+}
+
+impl Manifest {
+    /// 业务作用：从签名清单生成精确的逻辑版本名，供安装锁与部署描述共同核对。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：包含包名和精确版本的标识。
+    pub fn plugin(&self) -> String {
+        format!("{}@{}", self.metadata.name, self.metadata.version)
+    }
+
+    /// 业务作用：列举清单声明的最小分发集合，禁止把业务仓库的其他文件一并发布。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：校验过的逻辑文件名与角色；重名、错误平台或未支持的运行协议都会失败。
+    pub fn files(&self) -> Result<BTreeMap<String, String>> {
+        ensure!(
+            self.api_version == "naway.extensions/v1" && self.kind == "Plugin",
+            "unknown plugin manifest"
+        );
+        identifier(&self.metadata.name)?;
+        ensure!(self.metadata.version.len() <= 64, "version too long");
+        semver::Version::parse(&self.metadata.version)
+            .context("plugin requires an exact semantic version")?;
+        let mut files = BTreeMap::new();
+        let mut add = |path: &str, role: &str| -> Result<()> {
+            ensure!(
+                path.len() <= 256 && path.split('/').count() <= 8,
+                "invalid package path"
+            );
+            for segment in path.split('/') {
+                identifier(segment)?;
+            }
+            ensure!(
+                files.insert(path.to_owned(), role.to_owned()).is_none(),
+                "duplicate package path"
+            );
+            Ok(())
+        };
+        add("plugin.yaml", "manifest")?;
+        if let Some(path) = &self.config_schema {
+            add(path, "schema")?;
+        }
+        ensure!(
+            (1..=32).contains(&self.hooks.len()),
+            "requires 1..=32 hooks"
+        );
+        let mut entries = BTreeSet::new();
+        for hook in &self.hooks {
+            identifier(&hook.entry)?;
+            ensure!(entries.insert(&hook.entry), "duplicate plugin entry");
+            hook.validate(self)
+                .with_context(|| format!("entry {}", hook.entry))?;
+        }
+        match &self.runtime {
+            Runtime::Lua {
+                protocol,
+                file,
+            } => {
+                ensure!(
+                    protocol == "naway.lua/v1" && self.hooks.len() == 1 && file.ends_with(".lua"),
+                    "Lua requires one function"
+                );
+                add(file, "lua")?;
+            }
+            Runtime::Grpc {
+                protocol,
+                release,
+            } => {
+                identifier(release)?;
+                ensure!(
+                    matches!(
+                        protocol.as_str(),
+                        "naway.extensions.v1.Processor" | "naway.extensions.v1.HeaderProcessor"
+                    ),
+                    "unsupported gRPC contract"
+                );
+            }
+            Runtime::Http {
+                protocol,
+                release,
+            } => {
+                identifier(release)?;
+                ensure!(protocol == "naway.headers/v1", "unsupported HTTP contract");
+            }
+            Runtime::Native {
+                abi,
+                requires,
+                protocol,
+                release,
+                targets,
+            } => {
+                identifier(release)?;
+                ensure!(
+                    matches!(abi.as_str(), "naway.native/v1" | "naway.native/v2")
+                        && requires == &["native.execute"]
+                        && protocol == "naway.extensions.v1.Processor",
+                    "unsupported native contract"
+                );
+                let mut platforms = BTreeSet::new();
+                ensure!(
+                    (1..=16).contains(&targets.len()),
+                    "invalid native target count"
+                );
+                for target in targets {
+                    identifier(&target.target)?;
+                    ensure!(platforms.insert(&target.target), "duplicate native target");
+                    let ext = if target.target.ends_with("-apple-darwin") {
+                        ".dylib"
+                    } else if target.target.ends_with("-pc-windows-msvc") {
+                        ".dll"
+                    } else if target.target.ends_with("-linux-gnu")
+                        || target.target.ends_with("-linux-musl")
+                    {
+                        ".so"
+                    } else {
+                        bail!("unknown native target");
+                    };
+                    ensure!(
+                        target.file.ends_with(ext),
+                        "target and library extension disagree"
+                    );
+                    add(&target.file, &target.target)?;
+                }
+            }
+        }
+        Ok(files)
+    }
+}
+
+impl Hook {
+    /// 业务作用：检查入口的读写意图、交付协议与声明能力是否相符，防止未协商阶段被当作普通回调。
+    ///
+    /// 参数说明:
+    /// - `package`：提供运行方式、诊断模板和文本契约的包清单。
+    ///
+    /// 返回：入口可由对应协议表达时成功；字段、阶段或权限缺失则拒绝登记。
+    fn validate(&self, package: &Manifest) -> Result<()> {
+        let phase = self.phase.as_str();
+        let headers = matches!(phase, "request_headers" | "response_headers");
+        let decision = matches!(
+            phase,
+            "authenticate" | "authorize" | "admit" | "sign_attempt"
+        );
+        let compatible = match &package.runtime {
+            Runtime::Lua {
+                ..
+            }
+            | Runtime::Http {
+                ..
+            } => headers,
+            Runtime::Grpc {
+                protocol,
+                ..
+            } if protocol.ends_with(".HeaderProcessor") => headers,
+            Runtime::Grpc {
+                ..
+            } => decision,
+            Runtime::Native {
+                ..
+            } => phase == "authorize",
+        };
+        ensure!(
+            compatible && self.protocols == ["http"],
+            "phase and runtime disagree"
+        );
+        unique(&self.requires, 32)?;
+        unique(&self.effects, 8)?;
+        unique(&self.reason_codes, 64)?;
+        for item in self
+            .requires
+            .iter()
+            .chain(&self.effects)
+            .chain(&self.reason_codes)
+        {
+            identifier(item)?;
+        }
+        ensure!(!self.effects.is_empty(), "effects must be explicit");
+        let has = |cap: &str| self.requires.iter().any(|item| item == cap);
+        ensure!(
+            has("config.read") == self.reads.config.is_some(),
+            "config projection and capability disagree"
+        );
+        ensure!(
+            has("principal.read") == self.reads.principal.is_some(),
+            "principal projection and capability disagree"
+        );
+        ensure!(
+            has("request.target.read") != self.reads.target.is_empty(),
+            "target projection and capability disagree"
+        );
+        unique(&self.reads.target, 6)?;
+        for key in &self.reads.target {
+            ensure!(
+                matches!(
+                    key.as_str(),
+                    "workspace" | "proxy" | "route" | "service" | "method" | "matched_path"
+                ),
+                "unknown target field"
+            );
+        }
+        if let Some(projection) = &self.reads.principal {
+            projection.validate()?;
+        }
+        if let Some(projection) = &self.reads.config {
+            projection.validate()?;
+        }
+        if let Some(proposal) = &self.proposes {
+            ensure!(
+                phase == "authenticate" && has("principal.propose"),
+                "principal proposal requires authentication"
+            );
+            proposal.data.validate()?;
+            schema::check(&proposal.schema)?;
+            schema::check_projection(&proposal.schema, &proposal.data)?;
+        }
+        ensure!(
+            phase != "authenticate" || self.proposes.is_some(),
+            "authentication requires a principal schema"
+        );
+        ensure!(
+            !has("log.emit") || !package.diagnostics.is_empty(),
+            "log.emit requires templates"
+        );
+        ensure!(
+            !has("log.emit")
+                || !matches!(&package.runtime, Runtime::Native{abi,..} if abi.ends_with("/v1")),
+            "native diagnostic operation requires a compatible ABI"
+        );
+        if headers {
+            let prefix = if phase == "request_headers" {
+                "request"
+            } else {
+                "response"
+            };
+            ensure!(
+                self.reads.principal.is_none(),
+                "header entry cannot read principal"
+            );
+            for (names, action) in [
+                (&self.reads.headers, "read"),
+                (&self.writes.headers, "write"),
+            ] {
+                unique(names, 32)?;
+                ensure!(
+                    has(&format!("{prefix}.header.{action}")) != names.is_empty(),
+                    "header capability and fields disagree"
+                );
+                for name in names {
+                    ensure!(
+                        !name.is_empty()
+                            && name.len() <= 128
+                            && name
+                                .bytes()
+                                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'),
+                        "invalid header name"
+                    );
+                }
+            }
+            for slots in [&self.inputs, &self.outputs] {
+                ensure!(slots.len() <= 16, "too many property slots");
+                for (name, contract) in slots {
+                    identifier(name)?;
+                    ensure!(
+                        package.contracts.contains_key(contract),
+                        "undeclared property contract"
+                    );
+                }
+            }
+        } else {
+            ensure!(
+                self.inputs.is_empty()
+                    && self.outputs.is_empty()
+                    && self.reads.headers.is_empty()
+                    && self.writes.headers.is_empty(),
+                "unsupported processor fields"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Projection {
+    /// 业务作用：核对入口请求的只读视图，禁止将路径遗漏解释为开放全部字段。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：完整投影或互不重叠的规范路径集合有效。
+    pub fn validate(&self) -> Result<()> {
+        match self.mode.as_str() {
+            "full" if self.paths.is_empty() && self.subtrees.is_empty() => Ok(()),
+            "paths" if !self.paths.is_empty() || !self.subtrees.is_empty() => {
+                let mut selectors = self.paths.clone();
+                selectors.extend_from_slice(&self.subtrees);
+                schema::non_overlapping(&selectors)
+            }
+            _ => bail!("invalid projection mode or paths"),
+        }
+    }
+}

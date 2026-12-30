@@ -1,0 +1,304 @@
+//! 对有界文件集合使用确定的索引签名。受信公钥和命名空间由安装方提供。
+
+use crate::{document, identifier, schema, Manifest, Runtime};
+use anyhow::{ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use ed25519_dalek::{Signature, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+
+/// 单个签名包原文上限，包含 Base64 包装、签名和内容索引。
+pub const MAX_PACKAGE: usize = 32 * 1024 * 1024;
+pub const MAX_CONTENT: usize = 24 * 1024 * 1024 - 128 * 1024;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope {
+    index: Index,
+    signature: String,
+    files: BTreeMap<String, String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Index {
+    format: String,
+    namespace: String,
+    plugin: String,
+    files: BTreeMap<String, FileLock>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileLock {
+    role: String,
+    size: usize,
+    digest: String,
+}
+
+pub struct Package {
+    pub namespace: String,
+    pub manifest: Manifest,
+    pub schema: Value,
+    pub artifact: String,
+    files: BTreeMap<String, Vec<u8>>,
+}
+
+/// 业务作用：按单个文件的原始字节计算内容标识，不受来源路径和时间戳影响。
+///
+/// 参数说明:
+/// - `bytes`：待锁定的索引或文件正文。
+///
+/// 返回：带算法标识的小写十六进制摘要。
+pub fn digest(bytes: &[u8]) -> String {
+    format!("sha256:{:x}", Sha256::digest(bytes))
+}
+
+/// 业务作用：从安装方指定的信任根解析公钥，不接受包自行声明的签名身份。
+///
+/// 参数说明:
+/// - `text`：管理员登记的标准 Base64 公钥。
+///
+/// 返回：有效的 Ed25519 验签公钥；错误编码或长度会阻断安装。
+pub fn public_key(text: &str) -> Result<VerifyingKey> {
+    let raw: [u8; 32] = STANDARD
+        .decode(text)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid public key length"))?;
+    let key = VerifyingKey::from_bytes(&raw)?;
+    ensure!(!key.is_weak(), "invalid publisher key");
+    Ok(key)
+}
+
+impl Package {
+    /// 业务作用：按清单重新建立内容索引，静态校验参数、入口声明与全部交付文件。
+    ///
+    /// 参数说明:
+    /// - `namespace`：发布身份所属的受控命名空间。
+    /// - `files`：发布者实际提供的相对文件名及原始字节。
+    ///
+    /// 返回：仅完成内容检查的包；从外部接收时须先使用 verify 核对签名。
+    pub fn from_files(namespace: &str, files: BTreeMap<String, Vec<u8>>) -> Result<Self> {
+        identifier(namespace)?;
+        ensure!(
+            files.len() <= 18 && files.values().map(Vec::len).sum::<usize>() <= MAX_CONTENT,
+            "plugin contents exceed limit"
+        );
+        let manifest: Manifest = serde_json::from_value(document(
+            files.get("plugin.yaml").context("missing plugin.yaml")?,
+        )?)?;
+        let roles = manifest.files()?;
+        ensure!(
+            roles.keys().eq(files.keys()),
+            "file set differs from manifest"
+        );
+        let schema = match &manifest.config_schema {
+            Some(path) => {
+                let data = &files[path];
+                let value = document(data)?;
+                // 参数合同要求严格 JSON，另用有界文档解析器排除重复键与超深结构。
+                ensure!(
+                    serde_json::from_slice::<Value>(data)? == value,
+                    "config schema must be unambiguous JSON"
+                );
+                value
+            }
+            None => {
+                serde_json::json!({"type":"object","properties":{},"additionalProperties":false})
+            }
+        };
+        schema::check(&schema)?;
+        schema::validate(&schema, &manifest.config_defaults, true).context("config_defaults")?;
+        schema::non_overlapping(&manifest.overridable_paths)?;
+        for path in &manifest.overridable_paths {
+            schema::at(&schema, path)?;
+        }
+        for hook in &manifest.hooks {
+            if let Some(view) = &hook.reads.config {
+                schema::check_projection(&schema, view)?;
+            }
+        }
+        ensure!(manifest.contracts.len() <= 64, "too many text contracts");
+        for (contract, values) in &manifest.contracts {
+            let (key, version) = contract
+                .rsplit_once('@')
+                .context("contract requires a version")?;
+            let (group, name) = key
+                .split_once('/')
+                .context("contract requires a namespace")?;
+            identifier(group)?;
+            identifier(name)?;
+            let major = version.parse::<u32>()?;
+            ensure!(
+                major > 0 && major.to_string() == version,
+                "invalid contract version"
+            );
+            crate::unique(values, 128)?;
+            ensure!(
+                !values.is_empty()
+                    && values
+                        .iter()
+                        .all(|v| v.len() <= 1024 && !v.chars().any(char::is_control)),
+                "invalid text contract values"
+            );
+        }
+        ensure!(
+            manifest.diagnostics.len() <= 64,
+            "too many diagnostic templates"
+        );
+        for (name, descriptor) in &manifest.diagnostics {
+            identifier(name)?;
+            ensure!(
+                matches!(
+                    descriptor.level.as_str(),
+                    "trace" | "debug" | "info" | "warn" | "error"
+                ) && (1..=256).contains(&descriptor.message.len())
+                    && !descriptor.message.chars().any(char::is_control)
+                    && descriptor.fields.len() <= 8,
+                "invalid diagnostic template"
+            );
+            for (name, field) in &descriptor.fields {
+                identifier(name)?;
+                ensure!(
+                    field["type"] == "integer"
+                        || field["type"] == "boolean"
+                        || (field["type"] == "string" && field["enum"].is_array()),
+                    "diagnostic fields require a bounded type"
+                );
+                schema::check(
+                    &serde_json::json!({"type":"object","properties":{(name):field},"additionalProperties":false}),
+                )?;
+            }
+        }
+        if let Runtime::Lua {
+            file,
+            ..
+        } = &manifest.runtime
+        {
+            let script = &files[file];
+            ensure!(
+                (1..=256 * 1024).contains(&script.len())
+                    && std::str::from_utf8(script).is_ok()
+                    && !script.contains(&0),
+                "Lua source must be bounded UTF-8 text"
+            );
+        }
+        let mut package = Self {
+            namespace: namespace.to_owned(),
+            manifest,
+            schema,
+            artifact: String::new(),
+            files,
+        };
+        package.artifact = digest(&serde_json::to_vec(&package.index()?)?);
+        Ok(package)
+    }
+
+    /// 业务作用：将文件角色、名称、长度和摘要与逻辑包身份绑定，签名封套不参与自引用。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：按相对路径排序的完整内容索引，文件缺失时拒绝。
+    fn index(&self) -> Result<Index> {
+        let mut locks = BTreeMap::new();
+        for (path, role) in self.manifest.files()? {
+            let content = self.files.get(&path).context("missing file")?;
+            locks.insert(
+                path,
+                FileLock {
+                    role,
+                    size: content.len(),
+                    digest: digest(content),
+                },
+            );
+        }
+        Ok(Index {
+            format: "naway.package/v1".to_owned(),
+            namespace: self.namespace.clone(),
+            plugin: self.manifest.plugin(),
+            files: locks,
+        })
+    }
+
+    /// 业务作用：向执行器提供与签名一致的只读内存内容，禁止按包内路径再次打开宿主文件。
+    ///
+    /// 参数说明:
+    /// - `path`：已锁定的包内相对文件名。
+    ///
+    /// 返回：包内原始字节；不存在的文件不会回退到磁盘查找。
+    pub fn file(&self, path: &str) -> Result<&[u8]> {
+        self.files
+            .get(path)
+            .map(Vec::as_slice)
+            .context("file outside plugin")
+    }
+
+    /// 业务作用：为已检查的内容索引生成确定性签名和可移交的单文件制品。
+    ///
+    /// 参数说明:
+    /// - `key`：由发布方独立管理的签名密钥。
+    ///
+    /// 返回：签名包原文，超出传输预算或内存中内容已变化则拒绝发布。
+    #[cfg(feature = "cli")]
+    pub fn sign(&self, key: &ed25519_dalek::SigningKey) -> Result<Vec<u8>> {
+        use ed25519_dalek::Signer;
+        let index = self.index()?;
+        let bytes = serde_json::to_vec(&index)?;
+        ensure!(digest(&bytes) == self.artifact, "content index changed");
+        let envelope = Envelope {
+            index,
+            signature: STANDARD.encode(key.sign(&bytes).to_bytes()),
+            files: self
+                .files
+                .iter()
+                .map(|(path, data)| (path.clone(), STANDARD.encode(data)))
+                .collect(),
+        };
+        let result = serde_json::to_vec(&envelope)?;
+        ensure!(result.len() <= MAX_PACKAGE, "package too large");
+        Ok(result)
+    }
+
+    /// 业务作用：独立复核命名空间与受信签名，逐文件重建索引，拒绝外层替换、歧义编码和未签名附件。
+    ///
+    /// 参数说明:
+    /// - `encoded`：单个包的原始字节。
+    /// - `namespace`：安装方允许的发布命名空间。
+    /// - `key`：该命名空间已登记的发布方公钥。
+    ///
+    /// 返回：签名、角色、大小、内容摘要及内部声明一致的包；安装方还须比对安装锁中的精确摘要和版本。
+    pub fn verify(encoded: &[u8], namespace: &str, key: &VerifyingKey) -> Result<Self> {
+        ensure!(encoded.len() <= MAX_PACKAGE, "package too large");
+        let envelope: Envelope = serde_json::from_slice(encoded)?;
+        // 只接受发布工具的唯一编码，避免不同解析器对重复键、顺序和签名覆盖范围作出不同解释。
+        ensure!(
+            envelope.index.namespace == namespace
+                && envelope.index.files.len() <= 18
+                && envelope.index.files.keys().eq(envelope.files.keys())
+                && serde_json::to_vec(&envelope)? == encoded,
+            "noncanonical package or wrong namespace"
+        );
+        let index = serde_json::to_vec(&envelope.index)?;
+        let signature = Signature::from_slice(&STANDARD.decode(&envelope.signature)?)?;
+        key.verify_strict(&index, &signature)
+            .context("untrusted publisher signature")?;
+        let mut files = BTreeMap::new();
+        for (path, payload) in envelope.files {
+            let content = STANDARD.decode(payload)?;
+            let expected = &envelope.index.files[&path];
+            ensure!(
+                content.len() == expected.size && digest(&content) == expected.digest,
+                "file does not match signed index"
+            );
+            files.insert(path, content);
+        }
+        let package = Self::from_files(namespace, files)?;
+        ensure!(
+            package.artifact == digest(&index),
+            "manifest and signed index disagree"
+        );
+        Ok(package)
+    }
+}
