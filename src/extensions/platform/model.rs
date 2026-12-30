@@ -47,6 +47,12 @@ pub struct Installation {
     pub config: Value,
     #[serde(default)]
     pub service_ref: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub native: Option<NativeInstallation>,
     #[serde(default)]
     pub warn_on_err: Option<bool>,
 }
@@ -65,6 +71,12 @@ pub struct Grant {
     pub services: Vec<String>,
     #[serde(default)]
     pub prepare: Option<Preparation>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub native: Option<NativeGrant>,
     #[serde(default)]
     pub target_fields: Vec<String>,
     #[serde(default)]
@@ -98,6 +110,20 @@ pub struct Grant {
 #[serde(deny_unknown_fields)]
 pub struct Preparation {
     pub allow_describe: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeGrant {
+    pub isolation_profile: String,
+    pub max_workers: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeInstallation {
+    pub isolation_profile: String,
+    pub workers: usize,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

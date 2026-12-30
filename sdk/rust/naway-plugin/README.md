@@ -45,7 +45,7 @@ Lua 源码返回一个接收 `ctx` 的函数。每次调用在独立工作进程
 
 ## 原生授权入口
 
-Unix 上用 `cargo install --path . --locked --features native` 构建带原生工具的 CLI。发布者将已编译的动态库和目标三元组写入 `runtime.targets`，按普通包流程签名。仅开放 HTTP 的 `authorize` 阶段。库在自己的进程里同步接收一次授权所需的 protobuf 字节，不能替代身份核验或直接调用网关对象。
+在支持的平台上运行 `cargo install --path . --locked --features native-runner`，安装 CLI 和同目录的 `naway-plugin-runner`。仅开启 `native` 可以静态检查，加载和运行还需要独立的运行器。在线部署见[节点配置](../../../docs/native-plugins.md)。发布者将已编译的动态库和目标三元组写入 `runtime.targets`，按普通包流程签名。仅开放 HTTP 的 `authorize` 阶段。库在自己的进程里同步接收一次授权所需的 protobuf 字节，不能替代身份核验或直接调用网关对象。
 
 * `naway.native/v1` 使用 [C 入口](include/naway_plugin_v1.h) 和 [基础消息](../naway-processor/proto/processor-v1.proto)。只导出 `naway_plugin_v1`。操作 1 协商插件、release、全部入口和预算，操作 2 传送单个 `InvokeRequest` 与 `InvokeReply`。
 * `naway.native/v2` 只导出 [naway_plugin_v2](include/naway_plugin_v2.h)。申请 `log.emit` 时必须协商 `diagnostics.batch.v1` 并使用操作 3 的 [诊断信封](../naway-processor/proto/processor-diagnostics-v1.proto)。双向上限都覆盖完整信封，回复为裁决预留 512 字节，另预留 8 字节信封开销。诊断最多 8 个事件、8192 字节，受本次 `max_batch_bytes` 进一步约束。诊断超限独立丢弃，完整裁决仍受调用标识和代号校验。

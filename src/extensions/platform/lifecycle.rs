@@ -15,7 +15,7 @@ pub(super) enum Executor {
     #[cfg(feature = "lua-scripts")]
     Lua(super::worker::Pool),
     #[cfg(feature = "plugin-processor")]
-    Remote(super::processor::Remote),
+    Processor(super::processor::Client),
 }
 
 #[derive(Default)]
@@ -45,7 +45,7 @@ pub(super) struct Slot {
     #[cfg(feature = "lua-scripts")]
     pub(super) worker: arc_swap::ArcSwapOption<super::worker::Pool>,
     #[cfg(feature = "plugin-processor")]
-    pub(super) remote: arc_swap::ArcSwapOption<super::processor::Remote>,
+    pub(super) processor: arc_swap::ArcSwapOption<super::processor::Client>,
 }
 
 struct Authority {
@@ -79,14 +79,22 @@ impl Generation {
         #[cfg(not(feature = "lua-scripts"))]
         let pool = Option::<serde_json::Value>::None;
         #[cfg(feature = "plugin-processor")]
-        let remote = slot.remote.load_full().map(|remote| remote.describe());
+        let (remote, native) = match slot.processor.load_full().as_deref() {
+            Some(super::processor::Client::Grpc(remote)) => {
+                (Some(remote.describe()), None::<serde_json::Value>)
+            }
+            #[cfg(feature = "native-plugins")]
+            Some(super::processor::Client::Native(pool)) => (None, Some(pool.describe())),
+            None => (None, None),
+        };
         #[cfg(not(feature = "plugin-processor"))]
-        let remote = Option::<serde_json::Value>::None;
+        let (remote, native) = (None::<serde_json::Value>, None::<serde_json::Value>);
         Some(serde_json::json!({
             "in_flight":slot.authority.used.load(Ordering::Acquire),
             "limit":slot.authority.limit.load(Ordering::Acquire),
             "pool":pool,
             "remote":remote,
+            "native":native,
         }))
     }
     /// 业务作用：独立保存撤权集合，未挂载的旧授权也必须传递到仍在排空的代。
@@ -138,13 +146,13 @@ impl Generation {
             #[cfg(feature = "lua-scripts")]
             worker: arc_swap::ArcSwapOption::empty(),
             #[cfg(feature = "plugin-processor")]
-            remote: arc_swap::ArcSwapOption::empty(),
+            processor: arc_swap::ArcSwapOption::empty(),
         };
         match executor {
             #[cfg(feature = "lua-scripts")]
             Executor::Lua(pool) => slot.worker.store(Some(Arc::new(pool))),
             #[cfg(feature = "plugin-processor")]
-            Executor::Remote(remote) => slot.remote.store(Some(Arc::new(remote))),
+            Executor::Processor(client) => slot.processor.store(Some(Arc::new(client))),
         }
         state.active.push(Arc::new(slot));
         Ok(())
@@ -302,7 +310,7 @@ impl Catalog {
                 // 明确撤权同时作用于更早的排空代，迟到的结果不能再取得提交资格。
                 slot.authority.stop.cancel();
                 #[cfg(feature = "plugin-processor")]
-                slot.remote.store(None);
+                slot.processor.store(None);
                 #[cfg(feature = "lua-scripts")]
                 if let Some(pool) = slot.worker.swap(None) {
                     quarantined.push(pool);

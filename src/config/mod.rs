@@ -1242,8 +1242,8 @@ fn load_snapshot_input(
         documents,
         version,
         dynamic_upstreams,
-        loaded.value,
-        loaded.sources,
+        loaded,
+        None,
         #[cfg(feature = "config-providers")]
         input,
     )?;
@@ -1264,8 +1264,8 @@ fn load_snapshot_input(
 /// - `documents`：是本次实际读取的主文档与可选规则 base。
 /// - `version`：是候选版本
 /// - `dynamic_upstreams`：是发现事实源
-/// - `cfg`：是完成分层合并的配置
-/// - `sources`：是同一次 naml tracked load 返回的本地来源。 启用动态配置来源时
+/// - `loaded`：完成分层合并的配置及同一次读取跟踪到的本地来源。
+/// - `active_plugins`：管理候选准备前可使用的已发布插件授权。受信部署直接使用已落盘的授权。
 /// - `provider_input`：提供同代来源目录与待验证的新观测。
 ///
 /// 返回：全部运行态计划和资源预算合法时返回快照；任一依赖或安全门失败时返回错误。
@@ -1274,10 +1274,12 @@ fn build_snapshot_from_config(
     documents: candidate::Documents<'_>,
     version: u64,
     dynamic_upstreams: Arc<DynamicUpstreamStore>,
-    mut cfg: GatewayConfig,
-    sources: YmlLocalSources,
+    loaded: LoadedYml<GatewayConfig>,
+    active_plugins: Option<&crate::extensions::platform::Catalog>,
     #[cfg(feature = "config-providers")] provider_input: crate::control::providers::Input,
 ) -> Result<GatewaySnapshot> {
+    let mut cfg = loaded.value;
+    let sources = loaded.sources;
     centers::apply(&mut cfg)?;
     let schema_version = resolve_schema_version_with_limit(
         cfg.schema_version,
@@ -1336,8 +1338,9 @@ fn build_snapshot_from_config(
     // 自动目录与静态策略物化后再次验证，派生对象也不能绕过配额和跨域引用图。
     let ownership = crate::control::ownership::OwnershipCatalog::build(&cfg)?;
     // 所有来源和归属均已固定。路由计划、制品锁与管理目录须同代构建，不能跨代拼装。
-    let plugins = crate::extensions::platform::compile(&mut cfg, config_dir, &ownership)
-        .context("compile route plugin bindings")?;
+    let plugins =
+        crate::extensions::platform::compile(&mut cfg, config_dir, &ownership, active_plugins)
+            .map_err(crate::extensions::platform::compilation_error)?;
     cgi::validate_services(&cfg)?;
     webdav::validate_routes(&cfg, config_dir)?;
     let usage_meter =
@@ -5859,6 +5862,16 @@ fn collect_secret_dependencies(cfg: &model::GatewayConfig, config_dir: &Path) ->
                 .iter()
                 .map(|artifact| config_dir.join(&artifact.file)),
         );
+        #[cfg(feature = "native-plugins")]
+        if extensions
+            .installations
+            .iter()
+            .any(|item| item.native.is_some())
+        {
+            // 运行器和许可独立部署，任一变化均须重新核对摘要、隔离档和进程预算。
+            paths.push(config_dir.join("naway-native.json"));
+            paths.extend(naway_plugin::native::Runner::path());
+        }
         // 部署锁独立于制品。信任锚或节点变化后重新协商，不能默默改变在途调用的服务身份。
         if extensions
             .installations

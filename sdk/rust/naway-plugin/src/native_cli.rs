@@ -80,7 +80,9 @@ pub(super) fn run(operation: Operation) -> Result<Value> {
         output: args.max_output_bytes,
         diagnostics: !args.templates.is_empty(),
     };
-    let plan = Plan::new(image, &args.entry, limits, args.templates.clone())?;
+    let runner = native::Runner::installed(None)?;
+    receipt["selection"]["runner_digest"] = json!(runner.digest());
+    let plan = Plan::new(runner, image, &args.entry, limits, args.templates.clone())?;
     let request = sample
         .map(|path| -> Result<InvokeRequest> {
             let input = decode::<InvokeRequest>(&read(path, plan.input_limit())?)?;

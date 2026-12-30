@@ -1,6 +1,8 @@
 //! 处理器只能提出当前阶段的裁决。身份、受众、有效期和业务写入由宿主决定。
 
 mod invoke;
+#[cfg(feature = "native-plugins")]
+pub(in crate::extensions::platform) mod native;
 mod policy;
 mod quota;
 mod remote;
@@ -17,3 +19,15 @@ pub(super) use remote::{start, Deployment, Deployments, Remote};
 pub(super) use signing::validate_targets;
 
 const DIAGNOSTICS: &str = "diagnostics.batch.v1";
+
+pub(super) enum Provider {
+    Grpc(std::sync::Arc<Deployment>),
+    #[cfg(feature = "native-plugins")]
+    Native(native::Program),
+}
+
+pub(super) enum Client {
+    Grpc(Remote),
+    #[cfg(feature = "native-plugins")]
+    Native(native::Pool),
+}

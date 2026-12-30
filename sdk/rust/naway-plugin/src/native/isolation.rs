@@ -71,6 +71,14 @@ pub(super) fn initialize() -> Result<()> {
         "unexpected native environment"
     );
     let status = std::fs::read_to_string("/proc/self/status")?;
+    // 既有映射不会因 setrlimit 自动缩小。给校验、封存和立即重定位留出空间后才准许传入主库。
+    let reserved = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmSize:"))
+        .and_then(|value| value.split_whitespace().next())
+        .context("native memory accounting unavailable")?
+        .parse::<u64>()?;
+    ensure!(reserved <= 384 * 1024, "native address space exhausted");
     for key in ["CapInh:", "CapPrm:", "CapEff:", "CapAmb:"] {
         let value = status
             .lines()

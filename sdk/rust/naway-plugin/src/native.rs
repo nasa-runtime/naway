@@ -1,15 +1,29 @@
 //! 仅处理签名包选中的本机调用。宿主只读 ELF 和消息，动态加载仅发生在受限进程中。
 
+#[cfg(unix)]
+mod executable;
 mod image;
-#[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "aarch64"))]
+#[cfg(all(
+    feature = "native-runner",
+    target_os = "linux",
+    target_env = "gnu",
+    target_arch = "aarch64"
+))]
 mod isolation;
 #[cfg(unix)]
 mod process;
-#[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "aarch64"))]
+#[cfg(all(
+    feature = "native-runner",
+    target_os = "linux",
+    target_env = "gnu",
+    target_arch = "aarch64"
+))]
 mod runner;
 #[cfg(unix)]
 mod wire;
 
+#[cfg(unix)]
+pub use executable::Runner;
 pub use image::Image;
 #[cfg(unix)]
 pub use process::{Plan, Process};
@@ -68,6 +82,7 @@ pub const fn supported() -> bool {
 /// 参数说明: 无。
 ///
 /// 返回：服务结束时退出进程，隔离、加载或通信失败均不启用任何备用执行入口。
+#[cfg(feature = "native-runner")]
 pub fn serve() -> ! {
     #[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "aarch64"))]
     {

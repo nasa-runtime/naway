@@ -28,6 +28,8 @@ struct Installed<'a> {
     effective: Value,
     #[cfg(feature = "plugin-processor")]
     deployment: Option<Arc<super::processor::Deployment>>,
+    #[cfg(feature = "native-plugins")]
+    image: Option<super::processor::native::Material>,
 }
 
 struct Registry<'a> {
@@ -45,12 +47,14 @@ struct Registry<'a> {
 /// - `cfg`：所有静态来源与生成路由已物化的候选。
 /// - `directory`：固定的受管制品路径根。
 /// - `ownership`：同代工作区和路由权威。
+/// - `active`：管理候选允许采用的已发布准备资格，直接部署时由部署方提供批准文件。
 ///
 /// 返回：与实际执行步骤一致的只读管理目录；任何未解析引用都会中断整代构建。
 pub(crate) fn compile(
     cfg: &mut GatewayConfig,
     directory: &Path,
     ownership: &OwnershipCatalog,
+    active: Option<&Catalog>,
 ) -> Result<Arc<Catalog>> {
     if cfg.schema_version != Some(5) {
         ensure!(
@@ -123,6 +127,10 @@ pub(crate) fn compile(
     );
     registry.catalog.unified = true;
     registry.catalog.inventory.collect(spec)?;
+    if let Some(active) = active {
+        // 新增或扩大原生权限自身尚待审批，不能借候选握手先运行库的构造函数。
+        registry.catalog.validate_preparation(active)?;
+    }
     #[cfg(feature = "plugin-processor")]
     super::processor::validate_quotas(&registry.catalog, &cfg.runtime_state.rate_limiter)?;
     #[cfg(feature = "plugin-processor")]
@@ -263,7 +271,7 @@ impl<'a> Registry<'a> {
                 "config_read":grant.config_read,"overridable_paths":grant.overridable_paths,
                 "services":grant.services,"prepare":grant.prepare,"target_fields":grant.target_fields,
                 "audiences":grant.audiences,"principal":grant.principal,"principal_read":grant.principal_read,
-                "admission":grant.admission,
+                "admission":grant.admission,"native":grant.native,
                 "signing_templates":grant.signing_templates,
                 "inputs":grant.inputs,"outputs":grant.outputs,"log_templates":grant.log_templates
             }));
@@ -321,6 +329,8 @@ impl<'a> Registry<'a> {
         #[cfg(not(feature = "plugin-processor"))]
         let _ = directory;
         let mut installations = Index::new();
+        #[cfg(feature = "native-plugins")]
+        let mut images = super::processor::native::Cache::new(directory, &spec.publishers);
         for item in &spec.installations {
             identifier(&item.id)?;
             check_owner(ownership, &item.workspace)?;
@@ -331,6 +341,11 @@ impl<'a> Registry<'a> {
             ensure!(
                 package.namespace == item.namespace && package.manifest.plugin() == item.plugin,
                 "installation version or publisher mismatch"
+            );
+            // 安装只允许一种执行方式，禁止把原生启动参数附到未获执行资格的包上。
+            ensure!(
+                item.native.is_some() == matches!(package.manifest.runtime, Runtime::Native { .. }),
+                "native installation mismatch"
             );
             match &package.manifest.runtime {
                 Runtime::Lua {
@@ -352,8 +367,28 @@ impl<'a> Registry<'a> {
                 } if protocol == "naway.extensions.v1.Processor" => {
                     ensure!(item.service_ref.is_some(), "missing processor service");
                 }
+                #[cfg(feature = "native-plugins")]
+                Runtime::Native {
+                    ..
+                } => {
+                    ensure!(
+                        item.service_ref.is_none(),
+                        "native plugin cannot use a remote service"
+                    );
+                }
                 _ => anyhow::bail!("installation requires an available plugin runtime"),
             }
+            #[cfg(feature = "native-plugins")]
+            let image = if let Some(native) = &item.native {
+                // 未启用的安装也须核对目标材料，静态解析不会启动库或取得调用权。
+                Some(images.select(package, native, &item.workspace)?)
+            } else {
+                None
+            };
+            #[cfg(feature = "native-plugins")]
+            let selection = image.as_ref().map(super::processor::native::selection);
+            #[cfg(not(feature = "native-plugins"))]
+            let selection = Value::Null;
             #[cfg(feature = "plugin-processor")]
             let deployment = deployments.select(item, package)?;
             unique(&item.grants, 64)?;
@@ -372,6 +407,17 @@ impl<'a> Registry<'a> {
                         "processor service outside grant"
                     );
                 }
+                if let Some(native) = &item.native {
+                    ensure!(
+                        grant
+                            .native
+                            .as_ref()
+                            .is_some_and(|approval| native.isolation_profile
+                                == approval.isolation_profile
+                                && native.workers <= approval.max_workers),
+                        "native_grant_capacity"
+                    );
+                }
             }
             schema::validate(&package.schema, &item.config, true)?;
             let mut effective = package.manifest.config_defaults.clone();
@@ -384,6 +430,8 @@ impl<'a> Registry<'a> {
                 effective,
                 #[cfg(feature = "plugin-processor")]
                 deployment,
+                #[cfg(feature = "native-plugins")]
+                image,
             };
             ensure!(
                 installations.insert(identity, installed).is_none(),
@@ -392,7 +440,7 @@ impl<'a> Registry<'a> {
             self.catalog.installations.push(json!({
                 "id":item.id,"workspace":item.workspace,"namespace":item.namespace,
                 "plugin":item.plugin,"artifact":item.artifact,"grants":item.grants,
-                "service_ref":item.service_ref,
+                "service_ref":item.service_ref,"native":item.native,"selection":selection,
                 "config_fields":item.config.as_object().map(|obj|obj.keys().collect::<Vec<_>>())
             }));
         }
@@ -614,8 +662,22 @@ fn check_grant(grant: &Grant, package: &Package, entry: &Hook) -> Result<()> {
         identifier(route)?;
     }
     methods(&grant.scope.methods)?;
+    let native = matches!(package.manifest.runtime, Runtime::Native { .. });
+    ensure!(native == grant.native.is_some(), "native grant mismatch");
+    let mut required = entry.requires.clone();
+    if let Some(approval) = &grant.native {
+        // 启动权限只交给监督器，业务入口不能自行申请或转交执行宿主命令的资格。
+        ensure!(
+            cfg!(feature = "native-plugins")
+                && approval.isolation_profile == "native-local-v1"
+                && (1..=16).contains(&approval.max_workers)
+                && !entry.requires.iter().any(|name| name == "native.execute"),
+            "unsupported native execution grant"
+        );
+        required.push("native.execute".to_owned());
+    }
     for (requested, approved) in [
-        (&entry.requires, &grant.capabilities),
+        (&required, &grant.capabilities),
         (&entry.reads.headers, &grant.read_headers),
         (&entry.writes.headers, &grant.write_headers),
     ] {
@@ -674,11 +736,11 @@ fn check_grant(grant: &Grant, package: &Package, entry: &Hook) -> Result<()> {
                 .is_none_or(|n| (100..=10_000_000).contains(&n)),
         "unsupported plugin budget"
     );
-    if remote {
+    if remote || native {
         #[cfg(feature = "plugin-processor")]
         super::processor::check_grant(grant, package, entry)?;
         #[cfg(not(feature = "plugin-processor"))]
-        anyhow::bail!("remote grant requires plugin-processor");
+        anyhow::bail!("decision grant requires plugin-processor");
     } else {
         ensure!(
             grant.services.is_empty()
@@ -785,23 +847,48 @@ fn bind(
         "configuration exceeds input budget"
     );
     #[cfg(feature = "plugin-processor")]
-    let decision = installed
-        .deployment
-        .as_ref()
-        .map(|deployment| {
-            super::processor::Decision::new(
-                deployment.clone(),
+    let provider = match &manifest.runtime {
+        Runtime::Grpc {
+            ..
+        } => Some(super::processor::Provider::Grpc(
+            installed
+                .deployment
+                .clone()
+                .context("processor deployment missing")?,
+        )),
+        #[cfg(feature = "native-plugins")]
+        Runtime::Native {
+            release,
+            ..
+        } => Some(super::processor::Provider::Native(
+            super::processor::native::Program::new(
+                installed
+                    .image
+                    .clone()
+                    .context("native selection missing")?,
+                installed
+                    .spec
+                    .native
+                    .as_ref()
+                    .context("native installation missing")?,
                 grant,
-                manifest,
-                entry,
-                binding,
-                &config,
-            )
+                release,
+            )?,
+        )),
+        _ => None,
+    };
+    #[cfg(feature = "plugin-processor")]
+    let decision = provider
+        .map(|provider| {
+            super::processor::Decision::new(provider, grant, manifest, entry, binding, &config)
         })
         .transpose()?;
     let contract = match &manifest.runtime {
         #[cfg(feature = "plugin-processor")]
         Runtime::Grpc {
+            ..
+        }
+        | Runtime::Native {
             ..
         } => super::processor::diagnostic_contract(manifest, entry, grant)?,
         _ => Contract::compile(manifest, entry, &grant.log_templates)?,
@@ -830,6 +917,11 @@ fn bind(
         warn_on_err,
         #[cfg(feature = "plugin-processor")]
         installed.deployment.as_deref(),
+        #[cfg(feature = "native-plugins")]
+        installed
+            .image
+            .as_ref()
+            .map(super::processor::native::selection),
     ))?);
     Ok(Bound {
         binding: binding.clone(),

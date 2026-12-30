@@ -1,6 +1,6 @@
 //! 独立审阅的保护策略覆盖入口、方法与路径，不能仅凭一条绑定声明授予身份写入资格。
 
-use super::{Binding, Bound, Deployment, FailureMode, Grant, RouteRequirement};
+use super::{Binding, Bound, Deployment, FailureMode, Grant, Provider, RouteRequirement};
 use crate::config::model::RouteCfg;
 use anyhow::{ensure, Context, Result};
 use http::HeaderName;
@@ -15,7 +15,7 @@ use std::{
 };
 
 pub(in crate::extensions::platform) struct Decision {
-    pub(super) deployment: Arc<Deployment>,
+    pub(super) provider: Provider,
     pub(super) entries: BTreeMap<String, Phase>,
     pub(super) hook: Hook,
     pub(super) minimum_input: usize,
@@ -69,7 +69,7 @@ pub(in crate::extensions::platform) fn diagnostic_contract(
     })
 }
 
-/// 业务作用：核对每条远端授权的服务、必需能力、可见目标和候选主体合同，禁止拼接不同批准。
+/// 业务作用：核对每条裁决授权的执行资格、必需能力、可见目标和候选主体合同，禁止拼接不同批准。
 ///
 /// 参数说明:
 /// - `grant`：当前工作区授予的输入、输出和资源上限。
@@ -82,8 +82,10 @@ pub(in crate::extensions::platform) fn check_grant(
     package: &Package,
     entry: &Hook,
 ) -> Result<()> {
+    let native = matches!(package.manifest.runtime, Runtime::Native { .. });
     ensure!(
-        matches!(&package.manifest.runtime,Runtime::Grpc{protocol,..} if protocol=="naway.extensions.v1.Processor")
+        (native
+            || matches!(&package.manifest.runtime,Runtime::Grpc{protocol,..} if protocol=="naway.extensions.v1.Processor"))
             && entry.effects == ["read_only"]
             && entry.inputs.is_empty()
             && entry.outputs.is_empty()
@@ -100,8 +102,9 @@ pub(in crate::extensions::platform) fn check_grant(
         identifier(id)?;
     }
     ensure!(
-        !grant.services.is_empty() && grant.prepare.as_ref().is_some_and(|p| p.allow_describe),
-        "processor service and preparation grant required"
+        native == grant.services.is_empty()
+            && grant.prepare.as_ref().is_some_and(|p| p.allow_describe),
+        "processor placement and preparation grant required"
     );
     ensure!(
         entry.reads.target.len() == grant.target_fields.len()
@@ -116,6 +119,7 @@ pub(in crate::extensions::platform) fn check_grant(
     let authenticate = entry.phase == "authenticate";
     ensure!(
         grant.capabilities.iter().all(|cap| match cap.as_str() {
+            "native.execute" => native && entry.phase == "authorize",
             "config.read" | "request.target.read" | "log.emit" => true,
             "credential.bearer.read" | "principal.propose" => authenticate,
             "principal.read" =>
@@ -193,10 +197,23 @@ pub(in crate::extensions::platform) fn check_grant(
 }
 
 impl Decision {
+    /// 业务作用：要求依赖服务部署锁的操作显式核对执行方式，原生入口不得取用远端签名材料。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：只对具名 gRPC 通道提供同代部署记录，其他执行方式拒绝。
+    pub(super) fn deployment(&self) -> Result<&Deployment> {
+        match &self.provider {
+            Provider::Grpc(record) => Ok(record),
+            #[cfg(feature = "native-plugins")]
+            Provider::Native(_) => anyhow::bail!("remote processor required"),
+        }
+    }
+
     /// 业务作用：在参数覆盖完成后锁定受众和可协商入口，阻止绑定通过参数切换到未批准受众。
     ///
     /// 参数说明:
-    /// - `deployment`：节点独立确认的服务身份。
+    /// - `provider`：节点独立确认的服务身份或专用原生进程计划。
     /// - `grant`：单个入口的完整授权。
     /// - `manifest`：包内应当由目标服务实现的入口表。
     /// - `entry`：当前绑定唯一调用的入口。
@@ -205,7 +222,7 @@ impl Decision {
     ///
     /// 返回：冻结绑定的裁决投影与最小输入预算，条件跳过和失败开放均不能用于裁决。
     pub(in crate::extensions::platform) fn new(
-        deployment: Arc<Deployment>,
+        provider: Provider,
         grant: &Grant,
         manifest: &Manifest,
         entry: &Hook,
@@ -250,7 +267,7 @@ impl Decision {
             "processor grant cannot carry required fields"
         );
         Ok(Self {
-            deployment,
+            provider,
             entries,
             minimum_input,
             hook: entry.clone(),

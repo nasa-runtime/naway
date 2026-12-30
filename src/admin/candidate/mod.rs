@@ -375,13 +375,7 @@ fn load_documents(
     active: &GatewaySnapshot,
     history: &crate::control::history::ConfigHistory,
 ) -> Result<GatewaySnapshot> {
-    let built = crate::config::candidate::load_documents(
-        real,
-        documents,
-        version,
-        #[cfg(feature = "config-providers")]
-        active.providers.clone(),
-    )?;
+    let built = crate::config::candidate::load_documents(real, documents, version, Some(active))?;
     // 管理候选不能先修改事实源再由reload拒绝跨节点或跨集群的身份变化。
     history.validate_candidate(&built)?;
     // 中心切换和日志 writer 都属于进程启动权威，审批与落盘之前必须拒绝热替换。

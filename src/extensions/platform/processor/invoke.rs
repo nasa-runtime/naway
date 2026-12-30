@@ -5,7 +5,7 @@ use super::super::{
     lifecycle::{Lease, Slot},
     supervision::Fault,
 };
-use super::{Decision, Plan, Protection, Remote, Step};
+use super::{Client, Decision, Plan, Protection, Remote, Step};
 pub(crate) use attempt::{Attempt, Attempts};
 use http::{request::Parts, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use naway_plugin::{
@@ -460,11 +460,11 @@ pub(in crate::extensions::platform) async fn authorize(
 }
 
 impl Request<'_> {
-    /// 业务作用：在单次授权额度和截止时间内执行远程裁决，撤权优先于同时到达的回包。
+    /// 业务作用：在单次授权额度和截止时间内执行阶段裁决，撤权优先于同时到达的回包。
     ///
     /// 参数说明:
     /// - `step`：执行合同和调用计数。
-    /// - `slot`：当前请求已取得的远端执行槽。
+    /// - `slot`：当前请求已取得的同代裁决执行槽。
     /// - `entry`：本次入口的最小字段清单。
     /// - `position`：请求内唯一的计划位置。
     /// - `input`：唯一阶段输入。
@@ -481,7 +481,7 @@ impl Request<'_> {
         started: Instant,
     ) -> Result<(Verdict, Reply), Fault> {
         let _permit = slot.permit().map_err(|_| Fault::Capacity)?;
-        let remote = slot.remote.load_full().ok_or(Fault::Unavailable)?;
+        let client = slot.processor.load_full().ok_or(Fault::Unavailable)?;
         let binding = &step.binding;
         let budget = started + Duration::from_millis(binding.binding.timeout_ms);
         let deadline = self.deadline.map_or(budget, |limit| limit.min(budget));
@@ -509,7 +509,12 @@ impl Request<'_> {
         if request.remaining_ms == 0 {
             return Err(Fault::Timeout);
         }
-        if request.encoded_len() > remote.input {
+        let limit = match client.as_ref() {
+            Client::Grpc(remote) => remote.input,
+            #[cfg(feature = "native-plugins")]
+            Client::Native(pool) => pool.input(),
+        };
+        if request.encoded_len() > limit {
             return Err(Fault::Capacity);
         }
         // 传输层按整毫秒计时，有可能比宿主的精确期限更早以取消结束。用实际发送的预算判定，
@@ -519,7 +524,7 @@ impl Request<'_> {
         let result = tokio::select! {
             biased;
             _ = slot.revoked() => return Err(Fault::Unavailable),
-            result = tokio::time::timeout_at(deadline.into(),remote.invoke(step,request)) => result.map_err(|_|Fault::Timeout)?,
+            result = tokio::time::timeout_at(deadline.into(),client.invoke(step,request)) => result.map_err(|_|Fault::Timeout)?,
         };
         if Instant::now() >= deadline {
             return Err(Fault::Timeout);
@@ -530,6 +535,40 @@ impl Request<'_> {
             return Err(Fault::InvalidReply);
         }
         Ok((reply.result.ok_or(Fault::InvalidReply)?, logs))
+    }
+}
+
+impl Client {
+    /// 业务作用：按当前安装的唯一执行方式发送一次裁决，诊断超限不得使完整的拒绝失效。
+    ///
+    /// 参数说明:
+    /// - `step`：本路由上的执行计划和计数归属。
+    /// - `request`：已核验预算的最小输入。
+    ///
+    /// 返回：独立的裁决和受限诊断，底层调用失败不更换执行器。
+    async fn invoke(
+        &self,
+        step: &Step,
+        request: v1::InvokeRequest,
+    ) -> Result<(v1::InvokeReply, Reply), Fault> {
+        match self {
+            Self::Grpc(remote) => {
+                step.metrics.calls.fetch_add(1, Ordering::Relaxed);
+                remote.invoke(step, request).await
+            }
+            #[cfg(feature = "native-plugins")]
+            Self::Native(pool) => {
+                let (reply, batch) = pool.invoke(request, &step.metrics.calls).await?;
+                let logs = if let Some(batch) = batch {
+                    diagnostics(&batch)
+                } else {
+                    let mut discarded = diagnostics(&[]);
+                    discarded.dropped_events = 1;
+                    discarded
+                };
+                Ok((reply, logs))
+            }
+        }
     }
 }
 
@@ -552,7 +591,6 @@ impl Remote {
             tonic::Code::ResourceExhausted => Fault::Capacity,
             _ => Fault::Transport,
         };
-        step.metrics.calls.fetch_add(1, Ordering::Relaxed);
         if !self.diagnostics {
             let verdict = self
                 .client

@@ -73,7 +73,6 @@ pub fn load_candidate_snapshot(
             sidecars: None,
         },
         version,
-        #[cfg(feature = "config-providers")]
         None,
     )
 }
@@ -84,14 +83,14 @@ pub fn load_candidate_snapshot(
 /// - `cfg_path`：真实主配置路径，决定主 profile 和相对依赖。
 /// - `documents`：本次读取的主文档与可选规则 base。
 /// - `version`：候选版本。
-/// - `previous`：启用动态来源时沿用的当前目录。
+/// - `active`：管理入口已发布的快照，用于复核执行资格并沿用动态来源目录。
 ///
 /// 返回：完整构建但尚未发布的快照；缺失、超限、来源或规则非法时拒绝，不写原始文件。
 pub(crate) fn load_documents(
     cfg_path: &Path,
     documents: Documents<'_>,
     version: u64,
-    #[cfg(feature = "config-providers")] previous: Option<Arc<crate::control::providers::Snapshot>>,
+    active: Option<&GatewaySnapshot>,
 ) -> Result<GatewaySnapshot> {
     // 三文档归档与回滚不拥有模块目录，不能把入口覆盖为单份配置或承诺未归档模块的回滚。
     anyhow::ensure!(
@@ -102,23 +101,23 @@ pub(crate) fn load_documents(
     // 与启动和在线重载共用原文检查，不能在解码为空列表后丢失旧插件字段的声明事实。
     let loaded = load_gateway_documents(cfg_path, documents.gateway, &[])
         .context("load candidate configuration")?;
-    let cfg = loaded.value;
+    let cfg = &loaded.value;
     anyhow::ensure!(
         cfg.module_sources.is_none(),
         "named configuration requires a module-aware publication operation"
     );
     let identity =
-        super::source_identity::Prepared::new(Paths::new(cfg_path, &cfg), documents, main)?;
+        super::source_identity::Prepared::new(Paths::new(cfg_path, cfg), documents, main)?;
     let snapshot = build_snapshot_from_config(
         cfg_path,
         documents,
         version,
         DynamicUpstreamStore::new(),
-        cfg,
-        loaded.sources,
+        loaded,
+        active.map(|snapshot| snapshot.plugins.as_ref()),
         #[cfg(feature = "config-providers")]
         crate::control::providers::Input {
-            previous,
+            previous: active.and_then(|snapshot| snapshot.providers.clone()),
             observation: None,
         },
     )?;
@@ -202,8 +201,8 @@ pub(crate) fn load_named_modules(
         documents,
         version,
         DynamicUpstreamStore::new(),
-        loaded.value,
-        loaded.sources,
+        loaded,
+        Some(&active.plugins),
         #[cfg(feature = "config-providers")]
         crate::control::providers::Input {
             previous: active.providers.clone(),
@@ -318,8 +317,8 @@ pub(crate) fn load_replicated_named(
         physical,
         version,
         DynamicUpstreamStore::new(),
-        loaded.value,
-        loaded.sources,
+        loaded,
+        Some(&active.plugins),
         #[cfg(feature = "config-providers")]
         crate::control::providers::Input {
             previous: active.providers.clone(),

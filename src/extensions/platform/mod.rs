@@ -28,6 +28,54 @@ use std::sync::Arc;
 const MAX_REFERENCES: usize = 16;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 
+/// 业务作用：仅允许部署方可处置的固定原因穿过候选构建边界，隔离文件名、密钥和业务回包。
+///
+/// 参数说明:
+/// - `reason`：来自编译或准备流程的单层错误说明。
+///
+/// 返回：能够安全展示的稳定类别，未登记的错误不提供详情。
+pub(crate) fn preparation_reason(reason: &str) -> Option<&'static str> {
+    const CODES: &[&str] = &[
+        "native_disabled",
+        "native_deployment_missing",
+        "native_deployment_invalid",
+        "native_publisher_denied",
+        "native_workspace_denied",
+        "native_workspace_capacity",
+        "native_workspace_occupied",
+        "native_approval_required",
+        "native_grant_revoked",
+        "native_grant_capacity",
+        "native_node_capacity",
+        "native_pool_capacity",
+        "target_missing",
+        "abi_mismatch",
+        "isolation_unavailable",
+        "dependency_missing",
+        "runner_missing",
+        "runner_identity_rejected",
+        "runner_digest_mismatch",
+        "runner_unhealthy",
+        "native_load_failed",
+        "native_handshake_failed",
+    ];
+    CODES.iter().copied().find(|code| reason == *code)
+}
+
+/// 业务作用：保留服务端完整错误链，同时限制管理候选可见的顶层拒绝原因。
+///
+/// 参数说明:
+/// - `error`：路由插件编译或资源准备失败。
+///
+/// 返回：包裹稳定原因的原始错误，普通配置问题沿用统一拒绝文案。
+pub(crate) fn compilation_error(error: anyhow::Error) -> anyhow::Error {
+    let reason = error
+        .chain()
+        .find_map(|cause| preparation_reason(&cause.to_string()))
+        .unwrap_or("compile route plugin bindings");
+    error.context(reason)
+}
+
 /// 管理目录只持有脱敏展示材料、计数和运行关系，原包与服务凭据不进入响应。
 #[derive(Default)]
 pub(crate) struct Catalog {
@@ -272,12 +320,17 @@ impl Catalog {
                 })
             })
             .collect::<Vec<_>>();
+        #[cfg(feature = "native-plugins")]
+        let native = naway_plugin::native::supported();
+        #[cfg(not(feature = "native-plugins"))]
+        let native = false;
         json!({
             "generation":generation,
             "scope":"local",
             "draining":self.generation.draining(),
             "unified":self.unified,
-            "capabilities":{"lua":cfg!(feature="lua-scripts"),"grpc":cfg!(feature="plugin-processor")},
+            "capabilities":{"lua":cfg!(feature="lua-scripts"),"grpc":cfg!(feature="plugin-processor"),
+                "native":native,"native_compiled":cfg!(feature="native-plugins")},
             "artifacts":self.artifacts,
             "installations":self.installations,
             "grants":self.grants,

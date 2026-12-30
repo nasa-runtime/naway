@@ -56,8 +56,12 @@ pub(super) fn serve() -> Result<()> {
         let _ = channel.write_all(&[2]);
     })?;
     let library = ManuallyDrop::new(
-        unsafe { Library::open(Some(path), RTLD_LOCAL | RTLD_NOW) }.inspect_err(|_| {
-            let _ = channel.write_all(&[3]);
+        unsafe {
+            // 此处只允许装载刚才封存的匿名文件，不能尝试同名候选。
+            Library::open(Some(path), RTLD_LOCAL | RTLD_NOW)
+        }
+        .inspect_err(|_| {
+            let _ = channel.write_all(&[4]);
         })?,
     );
     let symbol = if setup.version == 1 {

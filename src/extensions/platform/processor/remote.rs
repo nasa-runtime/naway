@@ -1,7 +1,7 @@
 //! 处理器的信任锚、套接字和部署版本只来自节点部署记录。描述包不指定网络目标。
 
 use super::super::lifecycle::Executor;
-use super::{Bound, Catalog, Extensions, Installation, DIAGNOSTICS};
+use super::{Bound, Catalog, Client, Extensions, Installation, Provider, DIAGNOSTICS};
 use anyhow::{ensure, Context, Result};
 use futures::{stream, StreamExt, TryStreamExt};
 use naway_plugin::{identifier, unique, Package, Runtime};
@@ -218,7 +218,7 @@ impl Remote {
             .decision
             .as_ref()
             .context("processor decision missing")?;
-        let record = &decision.deployment;
+        let record = decision.deployment()?;
         let diagnostics = !bound.contract.diagnostics.is_empty();
         let features = if diagnostics {
             vec![DIAGNOSTICS.to_owned()]
@@ -321,7 +321,7 @@ static DRIVER: LazyLock<std::io::Result<TokioRuntime>> = LazyLock::new(|| {
 /// 返回：只有全部可用时才登记各入口。未挂载、显式停用和已撤权的入口没有业务或准备调用。
 pub(in crate::extensions::platform) fn start(catalog: &Catalog) -> Result<()> {
     let mut seen = BTreeSet::new();
-    let pending: Vec<_> = catalog
+    let mut pending: Vec<_> = catalog
         .routes
         .iter()
         .flat_map(|route| &route.plan.steps)
@@ -336,18 +336,41 @@ pub(in crate::extensions::platform) fn start(catalog: &Catalog) -> Result<()> {
         return Ok(());
     }
     ensure!(pending.len() <= 128, "processor channel capacity exceeded");
+    pending.sort_by(|a, b| {
+        (&a.binding.workspace, &a.binding.id).cmp(&(&b.binding.workspace, &b.binding.id))
+    });
+    #[cfg(feature = "native-plugins")]
+    let sizes = super::native::allocate(&pending)?;
+    #[cfg(not(feature = "native-plugins"))]
+    let sizes = std::iter::repeat(0usize);
     let driver = DRIVER
         .as_ref()
         .map_err(|_| anyhow::anyhow!("processor runtime unavailable"))?;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     // 等待端不进入现有异步运行时。独立驱动执行握手和统一截止，取消候选时自动释放未采用通道。
     let task = driver.spawn(async move {
-        let jobs = stream::iter(pending)
-            .map(|bound| async move {
-                let remote = tokio::time::timeout(Duration::from_secs(4), Remote::prepare(&bound))
+        let jobs = stream::iter(pending.into_iter().zip(sizes))
+            .map(|(bound, _size)| async move {
+                let decision = bound
+                    .decision
+                    .as_ref()
+                    .context("missing processor decision")?;
+                // 启动方式由已批准的包和部署锁决定，任一执行器准备失败都不能通过另一方式重试。
+                let prepare = async {
+                    match &decision.provider {
+                        Provider::Grpc(_) => Remote::prepare(&bound).await.map(Client::Grpc),
+                        #[cfg(feature = "native-plugins")]
+                        Provider::Native(program) => {
+                            super::native::Pool::prepare(program, _size, decision.minimum_input)
+                                .await
+                                .map(Client::Native)
+                        }
+                    }
+                };
+                let client = tokio::time::timeout(Duration::from_secs(6), prepare)
                     .await
                     .context("processor preparation timed out")??;
-                Ok::<_, anyhow::Error>((bound, remote))
+                Ok::<_, anyhow::Error>((bound, client))
             })
             .buffer_unordered(8)
             .try_collect::<Vec<_>>();
@@ -358,10 +381,10 @@ pub(in crate::extensions::platform) fn start(catalog: &Catalog) -> Result<()> {
         .inspect_err(|_| task.abort())
         .context("processor preparation stopped")?
         .context("processor preparation deadline")??;
-    for (bound, remote) in prepared {
+    for (bound, client) in prepared {
         catalog
             .generation
-            .register(&bound, Executor::Remote(remote))?;
+            .register(&bound, Executor::Processor(client))?;
     }
     Ok(())
 }

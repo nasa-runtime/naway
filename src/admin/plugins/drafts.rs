@@ -217,9 +217,23 @@ async fn execute(
     let source = Bytes::from(edited.source);
     let candidate = match candidate::build_main(state, source.clone()).await {
         Ok(candidate) => candidate,
-        Err(error) => {
-            return error.policy_response("plugin configuration, plan or grant rejected\n")
+        Err(candidate::BuildError::Invalid(message)) => {
+            // 仅发布稳定的准备失败类别，通用错误或来自制品的任意字符串均不回显。
+            if let Some(code) = crate::extensions::platform::preparation_reason(&message) {
+                return json(
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "ok": false,
+                        "error": code,
+                    }),
+                );
+            }
+            return plain(
+                StatusCode::BAD_REQUEST,
+                "plugin configuration, plan or grant rejected\n",
+            );
         }
+        Err(error) => return error.response(),
     };
     let changes = active.plugins.differences(&candidate.plugins);
     if changes.iter().any(|item| item.change == "rollback")

@@ -372,7 +372,12 @@ export function mount(root, session, openReviews, focus = {}) {
         status.textContent =
           "当前配置尚未使用 schema_version 5，统一插件不可编辑。";
       } else {
-        status.textContent = `本机配置代 ${data.generation} · Lua 进程${data.capabilities.lua ? "可用" : "未编译"} · gRPC 处理器${data.capabilities.grpc ? "可用" : "未编译"} · ${data.capabilities.reviewed_writes ? "单机双人复核" : "当前仅查看"}`;
+        const nativeStatus = data.capabilities.native
+          ? "支持原生预检"
+          : data.capabilities.native_compiled
+            ? "本机原生平台不匹配"
+            : "原生执行器未编译";
+        status.textContent = `本机配置代 ${data.generation} · Lua 进程${data.capabilities.lua ? "可用" : "未编译"} · gRPC 处理器${data.capabilities.grpc ? "可用" : "未编译"} · ${nativeStatus} · ${data.capabilities.reviewed_writes ? "单机双人复核" : "当前仅查看"}`;
       }
       if (unresolved) {
         status.textContent += " · 上次提案回执待核实，请查看审批队列。";
@@ -595,6 +600,40 @@ export function mount(root, session, openReviews, focus = {}) {
   }
 
   /**
+   * 业务作用：原生安装只接受平台固定的隔离档和有限进程数，变更版本重新选择执行额度。
+   * 参数说明:
+   * - `container`：当前安装或切换版本的表单。
+   * - `version`：目标签名制品。
+   * 返回：仅原生执行器收集隔离档与规模，授权交集由节点预检确认。
+   */
+  function nativeChoice(container, version) {
+    if (version.runtime.kind !== "native") {
+      return undefined;
+    }
+    container.append(
+      element(
+        "p",
+        "隔离档 native-local-v1 · 每个启用绑定至少独占一个进程。正式启用前需取得原生执行和握手授权。",
+        "subtle",
+      ),
+    );
+    const workers = field(
+      container,
+      "安装进程数",
+      choose(
+        Array.from({ length: 16 }, (_, index) => [
+          String(index + 1),
+          String(index + 1),
+        ]),
+      ),
+    );
+    return () => ({
+      isolation_profile: "native-local-v1",
+      workers: Number(workers.value),
+    });
+  }
+
+  /**
    * 业务作用：对已登记包选择安装参数和同一版本的授权，不接受文件路径。
    * 参数说明:
    * - `version`：已验签的完整制品锁和字段约束。
@@ -605,6 +644,7 @@ export function mount(root, session, openReviews, focus = {}) {
       const id = field(container, "实例 ID", element("input"));
       id.maxLength = 128;
       const service = serviceChoice(container, version);
+      const native = nativeChoice(container, version);
       const checks = [];
       for (const grant of rows("grants").filter(
         (item) => item.artifact === version.artifact && !item.revoked,
@@ -624,6 +664,7 @@ export function mount(root, session, openReviews, focus = {}) {
         id: id.value.trim(),
         artifact: version.artifact,
         service_ref: service?.value,
+        native: native?.(),
         grants: checks.filter(([, box]) => box.checked).map(([name]) => name),
         config: collect(),
       });
@@ -643,6 +684,7 @@ export function mount(root, session, openReviews, focus = {}) {
       `${operation === "rollback" ? "回滚" : "换版"} ${item.id} → ${version.plugin}`,
       (container) => {
         const service = serviceChoice(container, version);
+        const native = nativeChoice(container, version);
         const map = [];
         for (const id of item.grants) {
           const old = rows("grants").find((row) => row.id === id);
@@ -667,6 +709,7 @@ export function mount(root, session, openReviews, focus = {}) {
           installation: item.id,
           artifact: version.artifact,
           service_ref: service?.value,
+          native: native?.(),
           grants: Object.fromEntries(
             map.map(([id, choice]) => [id, choice.value]),
           ),
@@ -926,6 +969,36 @@ export function mount(root, session, openReviews, focus = {}) {
             ),
           );
         }
+        if (current.native) {
+          const run = current.native;
+          const confirmed = new Date(run.confirmed_at_ms).toLocaleString();
+          row.append(
+            element(
+              "p",
+              `${run.selection.target} · ${run.profile} · ABI ${run.selection.abi} · ${run.release} · ${run.diagnostics ? "已协商主动日志" : "仅宿主自动诊断"}`,
+            ),
+            element(
+              "p",
+              `进程 ${run.workers} · 空闲 ${run.available} · 在途 ${run.in_flight} · 排队 ${run.queued} · 重启 ${run.restarts} · 退役 ${run.retired} · 冷却 ${run.backoff_ms} ms`,
+              "subtle",
+            ),
+            element(
+              "p",
+              `握手确认 ${confirmed} · ${run.selection.runner} · 输入 / 输出 ${run.max_input_bytes} / ${run.max_output_bytes} 字节`,
+              "subtle",
+            ),
+            element(
+              "p",
+              "运行器摘要 · 工作区单代上限 " +
+                run.selection.workspace_limit +
+                " 个进程",
+              "subtle",
+            ),
+            element("code", run.selection.runner_digest),
+            element("p", "主库摘要", "subtle"),
+            element("code", run.selection.digest),
+          );
+        }
       }
       const faults = Object.entries(step.faults ?? {})
         .filter(([, count]) => count > 0)
@@ -1024,6 +1097,19 @@ export function mount(root, session, openReviews, focus = {}) {
         ),
         element("code", item.artifact),
       );
+      if (item.runtime.kind === "native") {
+        parent.append(
+          element(
+            "p",
+            `原生授权 · ${item.runtime.abi} · ${item.runtime.release} · 需要独立的 native.execute 许可`,
+          ),
+          element(
+            "p",
+            "包内平台 · " +
+              item.runtime.targets.map((row) => row.target).join("、"),
+          ),
+        );
+      }
       for (const hook of item.hooks) {
         parent.append(
           element(
@@ -1045,7 +1131,10 @@ export function mount(root, session, openReviews, focus = {}) {
         ),
       );
       parent.append(schema);
-      if (canEdit) {
+      if (
+        canEdit &&
+        (item.runtime.kind !== "native" || report.capabilities.native)
+      ) {
         actions.append(button("安装", () => install(item)));
       }
     } else if (tab === "grants") {
@@ -1077,6 +1166,8 @@ export function mount(root, session, openReviews, focus = {}) {
               write_headers: item.write_headers,
               config_read: item.config_read,
               services: item.services,
+              native: item.native,
+              prepare: item.prepare,
               target_fields: item.target_fields,
               principal: item.principal,
               principal_read: item.principal_read,
@@ -1197,6 +1288,22 @@ export function mount(root, session, openReviews, focus = {}) {
       if (item.service_ref) {
         parent.append(element("p", "处理器服务 · " + item.service_ref));
       }
+      if (item.native && item.selection) {
+        parent.append(
+          element(
+            "p",
+            `原生安装 · ${item.native.isolation_profile} · ${item.native.workers} 个进程 · ${item.selection.target}`,
+          ),
+          element(
+            "p",
+            "系统依赖 · " + (item.selection.dependencies.join("、") || "无"),
+          ),
+          element("code", item.selection.digest),
+        );
+        if (!steps.length) {
+          parent.append(element("p", "材料已核对，尚无启用入口。", "subtle"));
+        }
+      }
       for (const old of rows("draining").filter(
         (entry) => entry.installation === item.id,
       )) {
@@ -1235,6 +1342,7 @@ export function mount(root, session, openReviews, focus = {}) {
         for (const version of rows("artifacts").filter(
           (row) =>
             row.namespace === item.namespace &&
+            (row.runtime.kind !== "native" || report.capabilities.native) &&
             row.plugin.split("@")[0] === item.plugin.split("@")[0] &&
             row.artifact !== item.artifact,
         )) {

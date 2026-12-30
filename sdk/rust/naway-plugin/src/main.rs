@@ -101,11 +101,6 @@ enum Command {
 ///
 /// 返回：成功输出结构化收据；校验失败时输出诊断并以非零状态结束。
 fn main() -> std::process::ExitCode {
-    // 本地调用也只能由同一受限启动器装载，不在打包或验签进程打开业务库。
-    #[cfg(feature = "native")]
-    if std::env::args_os().skip(1).eq(["--naway-native-worker"]) {
-        naway_plugin::native::serve()
-    }
     // 独立子进程只使用二进制帧，不能把命令行输出混入调用通道。
     if std::env::args_os().skip(1).eq(["--lua-worker"]) {
         return if naway_plugin::lua::serve().is_ok() {

@@ -145,6 +145,44 @@ impl Inventory {
 }
 
 impl Catalog {
+    /// 业务作用：防止管理候选利用未发布的原生授权或待撤销的撤权记录提前加载业务库。
+    ///
+    /// 参数说明:
+    /// - `active`：管理请求进入时的活动发布目录。
+    ///
+    /// 返回：每个需要实际装载的原生入口均可追溯到相同的现行授权才通过。未启用入口保留静态送审资格。
+    pub(super) fn validate_preparation(&self, active: &Self) -> Result<()> {
+        let mut seen = BTreeSet::new();
+        for step in self.routes.iter().flat_map(|route| &route.plan.steps) {
+            let bound = &step.binding;
+            let grant = &bound.grant;
+            if bound.revoked
+                || grant.native.is_none()
+                || !seen.insert((&grant.workspace, &grant.id))
+            {
+                continue;
+            }
+            let mut key = Object {
+                kind: Kind::Grant,
+                workspace: grant.workspace.clone(),
+                proxy: String::new(),
+                id: grant.id.clone(),
+            };
+            // 完整授权同时固定制品摘要、入口、隔离档、握手资格、作用域与限额，不能仅按同名引用放行。
+            let current = active.inventory.hashes.get(&key);
+            anyhow::ensure!(
+                current.is_some() && current == self.inventory.hashes.get(&key),
+                "native_approval_required"
+            );
+            key.kind = Kind::Revocation;
+            anyhow::ensure!(
+                !active.inventory.hashes.contains_key(&key),
+                "native_grant_revoked"
+            );
+        }
+        Ok(())
+    }
+
     /// 业务作用：快速识别授权体系外的旧写入入口是否试图修改实际插件声明或计划。
     ///
     /// 参数说明:

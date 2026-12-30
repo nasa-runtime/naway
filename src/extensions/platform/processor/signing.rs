@@ -235,7 +235,7 @@ impl Decision {
     pub(super) fn check_templates(&self, grant: &Grant, service: &str, path: &str) -> Result<()> {
         for id in &grant.signing_templates {
             let template = self
-                .deployment
+                .deployment()?
                 .signing_templates
                 .iter()
                 .find(|item| &item.id == id)
@@ -286,7 +286,7 @@ impl Decision {
         );
         let mut templates = Vec::new();
         let mut target_ref = None;
-        for template in &self.deployment.signing_templates {
+        for template in &self.deployment()?.signing_templates {
             if !grant.signing_templates.contains(&template.id)
                 || !template
                     .methods
@@ -351,19 +351,16 @@ pub(in crate::extensions::platform) fn validate_targets(
             .find(|step| step.binding.binding.id == signing.binding)
             .and_then(|step| step.binding.decision.as_ref())
             .context("mandatory signing step missing")?;
+        let deployment = decision.deployment()?;
         let approved = |uri: &str| {
             let origin = uri.strip_suffix('/').unwrap_or(uri);
-            decision
-                .deployment
-                .signing_templates
-                .iter()
-                .any(|template| {
-                    signing.templates.contains(&template.id)
-                        && template
-                            .targets
-                            .iter()
-                            .any(|target| target.origin == origin)
-                })
+            deployment.signing_templates.iter().any(|template| {
+                signing.templates.contains(&template.id)
+                    && template
+                        .targets
+                        .iter()
+                        .any(|target| target.origin == origin)
+            })
         };
         if policy.destination.starts_with("lb://") {
             let service = upstreams

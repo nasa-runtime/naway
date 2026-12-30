@@ -14,12 +14,18 @@ autotests = false
 default = ["cli"]
 cli = ["dep:clap", "dep:getrandom", "dep:zeroize", "lua"]
 lua = ["dep:mlua"]
-native = ["dep:libc", "dep:libloading", "dep:object", "dep:tokio", "dep:naway-processor", "dep:prost"]
+native = ["dep:libc", "dep:object", "dep:tokio", "dep:naway-processor", "dep:prost"]
+native-runner = ["native", "dep:libloading"]
 
 [[bin]]
 name = "naway-plugin"
 path = "src/main.rs"
 required-features = ["cli"]
+
+[[bin]]
+name = "naway-plugin-runner"
+path = "src/bin/naway-plugin-runner.rs"
+required-features = ["native-runner"]
 
 [dependencies]
 anyhow = "1"

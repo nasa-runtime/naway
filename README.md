@@ -1406,6 +1406,8 @@ upstreams:
 
 启用 `plugin-processor` 可在同一套安装与审批流程中接入[独立 gRPC 认证和授权服务](docs/processor.md)。网关分别锁定制品与服务身份，按入口投影业务主体，在每次业务发送前复核有效期和撤权状态。[处理器 SDK](sdk/rust/naway-processor/README.md)提供可生成跨语言接口的协议与 Rust 服务端。
 
+启用 `native-plugins` 后，业务团队可将 Rust、C 或 C++ 编写的[原生授权入口](docs/native-plugins.md)随签名包交付。支持的 Linux AArch64 节点使用独立的 `naway-plugin-runner` 运行动态库，网关按工作区、安装与授权分配进程，换版和撤权无需重启网关。
+
 [主体准入](docs/admission.md)按授权成功的逻辑请求计量，支持固定成本或独立的 `admit` 成本建议。重试沿用同一份准入结果。集群模式复用受管 Redis，以原子计数和操作回执处理返回途中断连。主库切换、回执无法确认或账本容量耗尽时返回 503。
 
 需要向业务实例证明请求身份时，可在无正文的 GET 和 HEAD 上启用[逐次回源签名](docs/request-signing.md)。处理器选择已批准的模板，网关签署实际目标、路径、查询与主体。每次重试使用新的尝试号。受保护路由使用独立 HTTP 发送端，在连接就绪后复核授权并单次提交，沿用实例的物理连接上限。

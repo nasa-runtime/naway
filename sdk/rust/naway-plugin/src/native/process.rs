@@ -3,7 +3,7 @@
 use super::{
     supported,
     wire::{Setup, HEADER},
-    Image, Limits,
+    Image, Limits, Runner,
 };
 use anyhow::{ensure, Context, Result};
 use naway_processor::{
@@ -15,9 +15,9 @@ use std::{
     collections::BTreeSet,
     os::{
         fd::{AsRawFd, OwnedFd},
-        unix::net::UnixStream,
+        unix::{net::UnixStream, process::ExitStatusExt},
     },
-    process::{Command, Stdio},
+    process::Stdio,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc,
@@ -34,6 +34,7 @@ const VERDICT_BYTES: usize = 512;
 const ENVELOPE_BYTES: usize = 8;
 
 pub struct Plan {
+    runner: Arc<Runner>,
     image: Arc<Image>,
     entry: String,
     limits: Limits,
@@ -47,7 +48,7 @@ pub struct Process {
     sequence: u64,
     live: Option<Live>,
     exited: Arc<AtomicBool>,
-    reaped: tokio::sync::oneshot::Receiver<()>,
+    reaped: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 struct Live {
@@ -59,6 +60,7 @@ impl Plan {
     /// 业务作用：在启动前把目标切片、授权入口、诊断操作和整帧限额固定为不可切换的调用合同。
     ///
     /// 参数说明:
+    /// - `runner`：节点核定的专用可执行映像，不能由制品提供或替换。
     /// - `image`：静态检查过的签名制品切片。
     /// - `entry`：获准授权判断的唯一入口。
     /// - `limits`：完整载荷的双向字节限制和主动日志批准状态。
@@ -66,6 +68,7 @@ impl Plan {
     ///
     /// 返回：可重复创建同一信任范围内的进程计划，缺少隔离实现、模板或诊断空间时拒绝。
     pub fn new(
+        runner: Arc<Runner>,
         image: Arc<Image>,
         entry: &str,
         limits: Limits,
@@ -93,6 +96,7 @@ impl Plan {
             0
         };
         Ok(Arc::new(Self {
+            runner,
             image,
             entry: entry.to_owned(),
             limits,
@@ -208,12 +212,17 @@ impl Process {
         let exited = Arc::new(AtomicBool::new(false));
         let (notify, reaped) = tokio::sync::oneshot::channel();
         let mut worker = Self {
-            live: Some(Live::spawn(reservation, exited.clone(), notify)?),
+            live: Some(Live::spawn(
+                plan.runner.clone(),
+                reservation,
+                exited.clone(),
+                notify,
+            )?),
             plan,
             setup,
             sequence: 1,
             exited,
-            reaped,
+            reaped: Some(reaped),
         };
         // 启动信息、库传输、构造函数和握手共用同一上限，短读或慢加载不能刷新期限。
         if let Err(error) = tokio::time::timeout(Duration::from_secs(3), worker.prepare())
@@ -235,7 +244,9 @@ impl Process {
     /// 返回：进程已退出且名额已释放时成功，无法确认时不报告正常结束。
     pub async fn shutdown(mut self) -> Result<()> {
         self.live.take();
-        tokio::time::timeout(Duration::from_secs(2), self.reaped).await??;
+        if let Some(reaped) = self.reaped {
+            tokio::time::timeout(Duration::from_secs(2), reaped).await??;
+        }
         Ok(())
     }
 
@@ -257,6 +268,7 @@ impl Process {
             1 => {}
             2 => anyhow::bail!("isolation_unavailable"),
             3 => anyhow::bail!("dependency_missing"),
+            4 => anyhow::bail!("native_load_failed"),
             _ => anyhow::bail!("runner_unhealthy"),
         }
         let request = v1::DescribeRequest {
@@ -269,13 +281,19 @@ impl Process {
         };
         let reply = live
             .exchange(&self.setup, 1, &request.encode_to_vec(), 2000)
-            .await?;
-        let reply = decode(&reply)?;
-        self.setup.negotiate(&reply)?;
-        self.plan.validate(reply)?;
+            .await
+            .context("native_handshake_failed")?;
+        let reply = decode(&reply).context("native_handshake_failed")?;
+        self.setup
+            .negotiate(&reply)
+            .context("native_handshake_failed")?;
+        self.plan
+            .validate(reply)
+            .context("native_handshake_failed")?;
         // 真实上限可能比授权更小，必须按新额度重新预留诊断与裁决空间。
         if self.setup.limits != self.plan.limits {
             self.plan = Plan::new(
+                self.plan.runner.clone(),
                 self.plan.image.clone(),
                 &self.plan.entry,
                 self.setup.limits,
@@ -303,7 +321,7 @@ impl Process {
     ///
     /// 参数说明: 无。
     ///
-    /// 返回：系统已经确认子进程退出时为真。
+    /// 返回：系统已确认子进程非监督器主动终止时为真。
     pub fn exited(&self) -> bool {
         self.exited.load(Ordering::Acquire)
     }
@@ -342,11 +360,29 @@ impl Process {
         let payload = self.plan.encode(&request);
         // 领取后先移出可复用状态。Future 在任何等待点被取消，连接与进程都随局部变量退出。
         let mut live = self.live.take().context("native channel closed")?;
-        let raw = tokio::time::timeout(
+        let exchange = tokio::time::timeout(
             Duration::from_millis(request.remaining_ms.into()),
             live.exchange(&self.setup, self.sequence, &payload, request.remaining_ms),
         )
-        .await??;
+        .await?;
+        let raw = match exchange {
+            Ok(raw) => raw,
+            Err(error) => {
+                // EOF 可能先于系统退出通知。关闭通道后短暂等待独立回收证据，仍受外层请求期限约束。
+                drop(live);
+                if error.is::<std::io::Error>() {
+                    if let Some(reaped) = &mut self.reaped {
+                        if tokio::time::timeout(Duration::from_millis(10), reaped)
+                            .await
+                            .is_ok()
+                        {
+                            self.reaped = None;
+                        }
+                    }
+                }
+                return Err(error);
+            }
+        };
         let (reply, batch) = if self.plan.limits.diagnostics {
             let envelope = decode::<v1::DiagnosticReply>(&raw)?;
             ensure!(
@@ -379,15 +415,17 @@ impl Process {
 }
 
 impl Live {
-    /// 业务作用：固定使用当前可执行映像，清空环境并让直接父线程存活到子进程真正退出。
+    /// 业务作用：固定使用受信运行器的文件句柄，清空环境并让直接父线程存活到子进程真正退出。
     ///
     /// 参数说明:
+    /// - `runner`：校验过的运行器文件引用。
     /// - `reservation`：覆盖启动、接流、退出与回收的容量占位。
     /// - `exited`：向调用方报告系统观察到的退出。
     /// - `notify`：释放占位后向等待卸载的调用方发送确认。
     ///
     /// 返回：不对外监听的全双工连接，丢弃连接会通知监督线程先停止再回收子进程。
     fn spawn(
+        runner: Arc<Runner>,
         reservation: impl Send + 'static,
         exited: Arc<AtomicBool>,
         notify: tokio::sync::oneshot::Sender<()>,
@@ -400,7 +438,8 @@ impl Live {
         std::thread::Builder::new()
             .name("naway-native".into())
             .spawn(move || {
-                let child = Command::new("/proc/self/exe")
+                let child = runner
+                    .command()
                     .arg("--naway-native-worker")
                     .env_clear()
                     .current_dir("/")
@@ -411,7 +450,10 @@ impl Live {
                 if let Ok(mut process) = child {
                     loop {
                         match process.try_wait() {
-                            Ok(Some(_)) => break,
+                            Ok(Some(_)) => {
+                                exited.store(true, Ordering::Release);
+                                break;
+                            }
                             Ok(None)
                                 if matches!(
                                     end.recv_timeout(Duration::from_millis(100)),
@@ -419,14 +461,23 @@ impl Live {
                                 ) => {}
                             _ => {
                                 // 失去持有者后不让旧库继续处理或占用新一代名额，阻塞回收只发生在监督线程。
-                                let _ = process.kill();
-                                let _ = process.wait();
+                                if matches!(process.try_wait(), Ok(Some(_))) {
+                                    exited.store(true, Ordering::Release);
+                                } else {
+                                    let _ = process.kill();
+                                    // 通道先关闭时，若系统提供了自主退出状态，仍归因于进程而非强制回收。
+                                    if let Ok(status) = process.wait() {
+                                        exited.store(
+                                            status.signal() != Some(libc::SIGKILL),
+                                            Ordering::Release,
+                                        );
+                                    }
+                                }
                                 break;
                             }
                         }
                     }
                 }
-                exited.store(true, Ordering::Release);
                 drop(reservation);
                 let _ = notify.send(());
             })?;

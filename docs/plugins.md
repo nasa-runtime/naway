@@ -4,6 +4,8 @@
 
 普通 HTTP 路由可以同时选择[远端认证与授权处理器](processor.md)、[主体准入](admission.md)和 Lua 头部入口。处理器使用 `plugin-processor`，共享主体准入还需 `redis-runtime`，Lua 使用 `lua-scripts`。认证、授权和配置的准入策略全部通过后才进入一般请求头处理。
 
+[原生授权插件](native-plugins.md)可作为同一受保护路由的附加裁决。启用 `native-plugins` 后，节点还需独立批准发布者和运行器，允许加载的原生库只在受限子进程中工作。
+
 [逐次回源签名](request-signing.md)在最终实例确定后执行。业务重试沿用准入，签名只覆盖本次目标。插件中心可以分别查看签名、协议交付、未发和未知结果。
 
 ## 本地安装一个响应头入口

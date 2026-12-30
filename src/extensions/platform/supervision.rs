@@ -8,13 +8,13 @@ pub(super) enum Fault {
     Timeout,
     #[cfg(feature = "lua-scripts")]
     Callback,
-    #[cfg(feature = "lua-scripts")]
+    #[cfg(any(feature = "lua-scripts", feature = "native-plugins"))]
     WorkerExit,
-    #[cfg(feature = "lua-scripts")]
+    #[cfg(any(feature = "lua-scripts", feature = "native-plugins"))]
     Channel,
     #[cfg(feature = "lua-scripts")]
     Restart,
-    #[cfg(feature = "lua-scripts")]
+    #[cfg(any(feature = "lua-scripts", feature = "native-plugins"))]
     Backoff,
     #[cfg(feature = "plugin-processor")]
     Transport,
@@ -35,13 +35,13 @@ impl Fault {
             Self::Timeout => "timeout",
             #[cfg(feature = "lua-scripts")]
             Self::Callback => "callback_failed",
-            #[cfg(feature = "lua-scripts")]
+            #[cfg(any(feature = "lua-scripts", feature = "native-plugins"))]
             Self::WorkerExit => "worker_exit",
-            #[cfg(feature = "lua-scripts")]
+            #[cfg(any(feature = "lua-scripts", feature = "native-plugins"))]
             Self::Channel => "worker_channel",
             #[cfg(feature = "lua-scripts")]
             Self::Restart => "worker_start",
-            #[cfg(feature = "lua-scripts")]
+            #[cfg(any(feature = "lua-scripts", feature = "native-plugins"))]
             Self::Backoff => "restart_backoff",
             #[cfg(feature = "plugin-processor")]
             Self::Transport => "remote_transport",
@@ -93,13 +93,13 @@ impl Counters {
             Fault::Capacity => &self.capacity,
             #[cfg(feature = "lua-scripts")]
             Fault::Callback => &self.callback,
-            #[cfg(feature = "lua-scripts")]
+            #[cfg(any(feature = "lua-scripts", feature = "native-plugins"))]
             Fault::WorkerExit => &self.exits,
-            #[cfg(feature = "lua-scripts")]
+            #[cfg(any(feature = "lua-scripts", feature = "native-plugins"))]
             Fault::Channel => &self.channel,
             #[cfg(feature = "lua-scripts")]
             Fault::Restart => &self.start,
-            #[cfg(feature = "lua-scripts")]
+            #[cfg(any(feature = "lua-scripts", feature = "native-plugins"))]
             Fault::Backoff => &self.backoff,
             #[cfg(feature = "plugin-processor")]
             Fault::Transport => &self.transport,

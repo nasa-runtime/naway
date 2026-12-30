@@ -1,7 +1,7 @@
 //! 在未求值的部署原文上修改明确的插件对象。草稿不接受任意 JSON 路径或整份主配置替换。
 
 use crate::config::document;
-use crate::extensions::platform::model::Target;
+use crate::extensions::platform::model::{NativeInstallation, Target};
 use anyhow::{ensure, Context, Result};
 use naway_plugin::{digest, empty_object, identifier, schema};
 use serde::Deserialize;
@@ -30,6 +30,8 @@ enum Action {
         config: Value,
         #[serde(default)]
         service_ref: Option<String>,
+        #[serde(default)]
+        native: Option<NativeInstallation>,
     },
     Configure {
         installation: String,
@@ -41,6 +43,8 @@ enum Action {
         grants: BTreeMap<String, String>,
         #[serde(default)]
         service_ref: Option<String>,
+        #[serde(default)]
+        native: Option<NativeInstallation>,
     },
     Rollback {
         installation: String,
@@ -48,6 +52,8 @@ enum Action {
         grants: BTreeMap<String, String>,
         #[serde(default)]
         service_ref: Option<String>,
+        #[serde(default)]
+        native: Option<NativeInstallation>,
     },
     Uninstall {
         installation: String,
@@ -124,6 +130,7 @@ pub(super) fn apply(baseline: &str, intent: &Intent, limit: usize) -> Result<Edi
                 grants,
                 config,
                 service_ref,
+                native,
             } => {
                 identifier(id)?;
                 let version = package(ext, artifact)?;
@@ -133,6 +140,9 @@ pub(super) fn apply(baseline: &str, intent: &Intent, limit: usize) -> Result<Edi
                 });
                 if let Some(reference) = service_ref {
                     installed["service_ref"] = json!(reference);
+                }
+                if let Some(settings) = native {
+                    installed["native"] = json!(settings);
                 }
                 let items = array(ext, "installations")?;
                 ensure!(
@@ -160,12 +170,14 @@ pub(super) fn apply(baseline: &str, intent: &Intent, limit: usize) -> Result<Edi
                 artifact,
                 grants,
                 service_ref,
+                native,
             }
             | Action::Rollback {
                 installation,
                 artifact,
                 grants,
                 service_ref,
+                native,
             } => {
                 rollback |= matches!(action, Action::Rollback { .. });
                 switch(
@@ -175,6 +187,7 @@ pub(super) fn apply(baseline: &str, intent: &Intent, limit: usize) -> Result<Edi
                     artifact,
                     grants,
                     service_ref.as_deref(),
+                    native.as_ref(),
                 )?;
             }
             Action::Uninstall {
@@ -355,6 +368,7 @@ fn package<'a>(ext: &'a Value, artifact: &str) -> Result<&'a Value> {
 /// - `artifact`：已登记的目标包摘要。
 /// - `grants`：由旧授权到新授权的完整显式映射。
 /// - `service_ref`：目标制品获准使用的具名部署，远端版本必须重新指定。
+/// - `native`：新制品对应的固定隔离档与进程上限，不能继承旧版本的执行许可。
 ///
 /// 返回：实例与本域绑定同步切换，跨插件、部分授权或重复映射由本步骤或完整预检拒绝。
 fn switch(
@@ -364,6 +378,7 @@ fn switch(
     artifact: &str,
     grants: &BTreeMap<String, String>,
     service_ref: Option<&str>,
+    native: Option<&NativeInstallation>,
 ) -> Result<()> {
     let target = package(ext, artifact)?.clone();
     let installed = resolve(ext, "installations", owner, id)?;
@@ -395,6 +410,12 @@ fn switch(
         installed["service_ref"] = json!(service);
     } else if let Some(object) = installed.as_object_mut() {
         object.remove("service_ref");
+    }
+    // 原生执行资格和制品摘要一同变更，未明确选择的执行方式不能从旧代残留。
+    if let Some(settings) = native {
+        installed["native"] = json!(settings);
+    } else if let Some(object) = installed.as_object_mut() {
+        object.remove("native");
     }
     if let Some(bindings) = ext.get_mut("bindings").and_then(Value::as_array_mut) {
         for row in bindings

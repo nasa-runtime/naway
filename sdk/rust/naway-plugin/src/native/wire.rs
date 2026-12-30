@@ -55,7 +55,12 @@ impl Setup {
     /// - `bytes`：从父进程专用通道读取的固定头。
     ///
     /// 返回：完整核验过的启动材料元数据，未知魔数和信封组合均失败。
-    #[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "aarch64"))]
+    #[cfg(all(
+        feature = "native-runner",
+        target_os = "linux",
+        target_env = "gnu",
+        target_arch = "aarch64"
+    ))]
     pub fn parse(bytes: &[u8; SETUP]) -> Result<Self> {
         let setup = Self {
             version: u16::from_be_bytes(bytes[8..10].try_into()?),
