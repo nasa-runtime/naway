@@ -646,3 +646,91 @@ fn change_reference(
     }
     Ok(())
 }
+
+impl Intent {
+    /// 业务作用：在触发候选构建前只允许项目使用已获准的制品、安装和路由，平台声明不属于委派范围。
+    ///
+    /// 参数说明:
+    /// - `active`：本次申请所依据的活动归属和已批准制品。
+    /// - `who`：项目成员在本域的明确委派权限。
+    ///
+    /// 返回：全部动作可由项目提交时为真，目标、保护范围、平台签发或实际动作越界即拒绝整组。
+    pub(super) fn delegated(
+        &self,
+        active: &super::GatewaySnapshot,
+        who: &super::AdminIdentity,
+    ) -> bool {
+        use super::{AdminAction as Operation, AdminResource as Resource};
+        let version = |artifact: &str| {
+            who.allows(Resource::PluginArtifacts, Operation::Read)
+                && who.allows(Resource::PluginGrants, Operation::Read)
+                && active.plugins.workspace_version(&self.workspace, artifact)
+        };
+        self.actions.iter().all(|action| match action {
+            Action::Install {
+                artifact,
+                ..
+            }
+            | Action::Upgrade {
+                artifact,
+                ..
+            } => version(artifact),
+            Action::Rollback {
+                artifact,
+                ..
+            } => who.allows(Resource::Plugins, Operation::Rollback) && version(artifact),
+            Action::Bind {
+                target,
+                ..
+            }
+            | Action::Unbind {
+                target,
+                ..
+            }
+            | Action::Enable {
+                target,
+                ..
+            }
+            | Action::Disable {
+                target,
+                ..
+            } => {
+                who.allows(Resource::Routes, Operation::Write)
+                    && active
+                        .ownership
+                        .route_owner(&target.proxy, &target.route)
+                        .is_some_and(|owner| owner.workspace == self.workspace)
+            }
+            Action::Configure {
+                ..
+            }
+            | Action::Uninstall {
+                ..
+            }
+            | Action::DefineBinding {
+                ..
+            }
+            | Action::ConfigureBinding {
+                ..
+            }
+            | Action::RemoveBinding {
+                ..
+            } => true,
+            Action::RegisterArtifact {
+                ..
+            }
+            | Action::RequestGrant {
+                ..
+            }
+            | Action::SetRequirement {
+                ..
+            }
+            | Action::RequireBindings {
+                ..
+            }
+            | Action::Revoke {
+                ..
+            } => false,
+        })
+    }
+}

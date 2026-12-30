@@ -6,7 +6,8 @@ use super::super::{
     request_content_type, AdminAction, AdminIdentity, AdminRequest, AdminRequestParts,
     AdminResource, AdminState, BoxBody, GatewaySnapshot, PreparedConfigWrite,
 };
-use super::{approval, edit};
+use super::{approval, edit, workspace::Scope};
+use crate::control::ownership::Binding;
 use bytes::Bytes;
 use hyper::{Response, StatusCode};
 use serde_json::json;
@@ -21,9 +22,15 @@ const MAX_INTENT_BYTES: usize = 128 * 1024;
 /// - `active`：签发时使用的活动基线。
 /// - `identity`：已认证的实际操作者。
 /// - `expires`：服务器计算的过期时刻。
+/// - `binding`：已冻结的项目归属及权限图，平台提案没有项目委派。
 ///
 /// 返回：只可在当前进程内复核的作用域标识，随机源或指纹缺失时不签发。
-fn scope(active: &GatewaySnapshot, identity: &AdminIdentity, expires: u128) -> Option<String> {
+fn scope(
+    active: &GatewaySnapshot,
+    identity: &AdminIdentity,
+    expires: u128,
+    binding: Option<&Binding>,
+) -> Option<String> {
     static KEY: OnceLock<String> = OnceLock::new();
     if KEY.get().is_none() {
         let mut bytes = [0u8; 32];
@@ -36,6 +43,7 @@ fn scope(active: &GatewaySnapshot, identity: &AdminIdentity, expires: u128) -> O
         active.config_fingerprint?,
         active.plugins.revocation_watermark(),
         identity.principal_id.as_ref(),
+        binding,
         expires,
     ))
     .ok()?;
@@ -50,9 +58,14 @@ fn scope(active: &GatewaySnapshot, identity: &AdminIdentity, expires: u128) -> O
 /// 参数说明:
 /// - `active`：本次请求的活动配置版本。
 /// - `identity`：具备插件读取权限的主体。
+/// - `binding`：项目调用中由服务端附带的固定归属，平台调用不携带。
 ///
 /// 返回：整组文档强 ETag、截止时间和绑定上下文；来源或权限不满足时不分配。
-pub(super) fn context(active: &GatewaySnapshot, identity: &AdminIdentity) -> Response<BoxBody> {
+pub(super) fn context(
+    active: &GatewaySnapshot,
+    identity: &AdminIdentity,
+    binding: Option<&Binding>,
+) -> Response<BoxBody> {
     if !identity.allows(AdminResource::Plugins, AdminAction::DryRun) {
         return plain(
             StatusCode::FORBIDDEN,
@@ -60,9 +73,10 @@ pub(super) fn context(active: &GatewaySnapshot, identity: &AdminIdentity) -> Res
         );
     }
     let expires = approval_now_ms() + TTL_MS;
-    let (Some(token), Some(fingerprint)) =
-        (scope(active, identity, expires), active.config_fingerprint)
-    else {
+    let (Some(token), Some(fingerprint)) = (
+        scope(active, identity, expires, binding),
+        active.config_fingerprint,
+    ) else {
         return plain(
             StatusCode::SERVICE_UNAVAILABLE,
             "plugin context unavailable\n",
@@ -76,7 +90,8 @@ pub(super) fn context(active: &GatewaySnapshot, identity: &AdminIdentity) -> Res
         StatusCode::OK,
         json!({
             "scope":"local","context_id":token,"etag":etag,"generation":active.version,
-            "revocation_watermark":active.plugins.revocation_watermark(),
+            "revocation_watermark":binding.is_none().then(|| active.plugins.revocation_watermark()),
+            "owner":binding.map(|scope|&scope.owner),
             "expires_at_ms":expires,"authority":"file","max_actions":64,
             "required_approvals":1,"max_intent_bytes":MAX_INTENT_BYTES
         }),
@@ -95,8 +110,8 @@ pub(super) fn context(active: &GatewaySnapshot, identity: &AdminIdentity) -> Res
 ///
 /// 返回：预检或待复核收据；完成审计不明时禁止将写入视为可自动重试。
 pub(super) async fn handle(request: AdminRequest, state: Arc<AdminState>) -> Response<BoxBody> {
-    let (parts, body) = request.into_parts();
-    let commit = parts.uri.path() == "/api/plugins/drafts";
+    let (mut parts, body) = request.into_parts();
+    let commit = parts.uri.path().ends_with("/plugins/drafts");
     let action = if commit {
         AdminAction::Write
     } else {
@@ -107,7 +122,7 @@ pub(super) async fn handle(request: AdminRequest, state: Arc<AdminState>) -> Res
         Ok(value) => value,
         Err(response) => return *response,
     };
-    let response = execute(&state, &parts, body, &prepared, commit).await;
+    let response = execute(&state, &mut parts, body, &prepared, commit).await;
     if record_admin_audit(
         &state,
         &prepared.identity,
@@ -134,7 +149,7 @@ pub(super) async fn handle(request: AdminRequest, state: Arc<AdminState>) -> Res
 ///
 /// 参数说明:
 /// - `state`：候选限流与审批记录的本机权威。
-/// - `parts`：所属接口及重放键。
+/// - `parts`：所属接口及重放键，项目请求在完整意图通过校验后附带本域审计凭据。
 /// - `body`：只允许有界的 JSON 意图。
 /// - `prepared`：认证、CAS、审计和归档读取已完成的上下文。
 /// - `commit`：为真时必须携带完整预检摘要，只创建待审批记录。
@@ -142,7 +157,7 @@ pub(super) async fn handle(request: AdminRequest, state: Arc<AdminState>) -> Res
 /// 返回：预检仅揭示业务标识；重放、权限漂移、错误作用域或字段不合法时不产生发布副作用。
 async fn execute(
     state: &Arc<AdminState>,
-    parts: &AdminRequestParts,
+    parts: &mut AdminRequestParts,
     body: axum::body::Body,
     prepared: &PreparedConfigWrite,
     commit: bool,
@@ -181,11 +196,24 @@ async fn execute(
         return plain(StatusCode::PRECONDITION_FAILED, "invalid plugin context\n");
     };
     let active = state.snap.load_full();
+    let domain = parts.extensions.get::<Scope>().cloned();
+    let binding = domain.as_ref().map(|scope| &scope.binding);
+    // 先核对路径限定的项目及动作，尚未获准的对象不得进入外部准备流程。
+    if binding.is_some_and(|scope| {
+        active.ownership.binding(&scope.owner.workspace).as_ref() != Some(scope)
+            || scope.owner.workspace != intent.workspace
+            || !intent.delegated(&active, who)
+    }) {
+        return plain(
+            StatusCode::FORBIDDEN,
+            "outside delegated plugin permissions\n",
+        );
+    }
     // 客户端不能利用被撤销的草稿上下文读取另一来源或用旧权限选择新版本。
     if active.version != prepared.base_version
         || !approval::available(&active)
         || expiry <= approval_now_ms()
-        || scope(&active, who, expiry).as_ref() != Some(&intent.context_id)
+        || scope(&active, who, expiry, binding).as_ref() != Some(&intent.context_id)
     {
         return plain(
             StatusCode::PRECONDITION_FAILED,
@@ -222,6 +250,43 @@ async fn execute(
         );
     }
     let source = Bytes::from(edited.source);
+    if let Some(binding) = binding {
+        // 归档中的完整主文档不进入工作区读面。外部准备前用精确候选摘要登记项目审计。
+        parts
+            .extensions
+            .insert(crate::admin::audit::WorkspaceAudit {
+                binding: binding.clone(),
+                candidate_sha256: naway_plugin::digest(&source),
+                approved_by: None,
+            });
+        let action = if commit {
+            AdminAction::Write
+        } else {
+            AdminAction::DryRun
+        };
+        if record_admin_audit(
+            state,
+            who,
+            parts,
+            AdminResource::Plugins,
+            action,
+            "attempt",
+            None,
+        )
+        .await
+        .is_err()
+        {
+            return plain(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "workspace plugin audit unavailable\n",
+            );
+        }
+        if state.snap.load().version != active.version
+            || active.plugins.revocation_watermark() != watermark
+        {
+            return plain(StatusCode::PRECONDITION_FAILED, "workspace changed\n");
+        }
+    }
     let candidate = match candidate::build_main(state, source.clone()).await {
         Ok(candidate) => candidate,
         Err(candidate::BuildError::Invalid(message)) => {
@@ -268,7 +333,7 @@ async fn execute(
     if !current_config_baseline_matches(state, prepared.base_version, prepared.base_fingerprint)
         .await
         || approval_now_ms() >= expiry
-        || scope(&active, who, expiry).as_ref() != Some(&context)
+        || scope(&active, who, expiry, binding).as_ref() != Some(&context)
         || active.plugins.revocation_watermark() != watermark
     {
         return plain(
@@ -278,6 +343,7 @@ async fn execute(
     }
     let review = approval::Review {
         body: source,
+        binding: binding.cloned(),
         difference: changes.into(),
         key: naway_plugin::digest(context.as_bytes()),
         version: prepared.base_version,
@@ -291,7 +357,7 @@ async fn execute(
             json!({
                 "ok":true,"scope":"local","applied":false,"preview_digest":digest,
                 "generation":active.version,"binding_ids":edited.binding_ids,"changes":review.difference.as_ref(),
-                "can_submit":approval::can_propose(who,&review.difference),
+                "can_submit":approval::can_propose(who,&review.difference,binding),
                 "expires_at_ms":expiry,"required_approvals":1,"comments_preserved":false
             }),
         );

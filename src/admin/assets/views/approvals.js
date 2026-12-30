@@ -9,6 +9,8 @@ import { request } from "../core/http.js";
  * 返回：离开页面时撤销在途显示资格，不重发审批或取消已提交动作。
  */
 export function mount(root, session) {
+  const project = session.pluginWorkspace;
+  const path = project ? "/api/workspaces/" + encodeURIComponent(project.id) + "/changes" : "/api/changes";
   const panel = element("section", "", "panel");
   const toolbar = element("div", "", "monitor-toolbar");
   const refresh = element("button", "刷新审批队列");
@@ -180,16 +182,20 @@ export function mount(root, session) {
    */
   function read() {
     return run(async (signal, epoch) => {
-      const { data } = await request("/api/changes", { signal });
+      const { data } = await request(path, { signal });
       current(epoch);
       if (
-        data.ok !== true ||
+        (project ? !Number.isSafeInteger(data.configuration_version) : data.ok !== true) ||
         !Array.isArray(data.changes) ||
         data.changes.length > 4096
       ) {
         throw new Error("审批列表响应不完整或超出页面容量。");
       }
-      rows = data.changes;
+      if (project && !data.changes.every((row) => row.workspace?.owner?.workspace === project.id
+          && row.workspace.owner.tenant === project.tenant && row.workspace.owner.environment === project.environment)) {
+        throw new Error("审批归属已变化，请重新登录。");
+      }
+      rows = project ? data.changes.filter((row) => row.resource === "plugins") : data.changes;
       for (const row of rows) {
         if (row.status !== "pending") {
           unknown.delete(row.id);
@@ -225,7 +231,7 @@ export function mount(root, session) {
       timer = null;
       unknown.add(row.id);
       const { data } = await request(
-        `/api/changes/${encodeURIComponent(row.id)}/${action}`,
+        `${path}/${encodeURIComponent(row.id)}/${action}`,
         {
           method: "POST",
           headers: { "If-Match": row.candidate_etag },

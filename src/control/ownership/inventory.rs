@@ -43,6 +43,9 @@ pub(super) fn collect(cfg: &GatewayConfig, graph: &mut Builder<'_>) -> Result<()
             "process-wide resource cannot be delegated"
         );
     }
+    if let Some(spec) = &cfg.extensions {
+        super::plugins::collect(graph, spec)?;
+    }
     if cfg.proxies.is_empty() {
         let proxy = graph.add("proxy", "default", None)?;
         if let Some(tls) = cfg.server.as_ref().and_then(|server| server.tls.as_ref()) {
@@ -318,6 +321,9 @@ fn collect_route(
     let id = format!("{proxy}/{}", route.id);
     let key = graph.add("route", &id, Some(parent))?;
     graph.edge(&key, "proxy", proxy)?;
+    if let Some(references) = &route.plugins {
+        super::plugins::route(graph, &key, references)?;
+    }
     if let Some(parent) = route
         .layer
         .as_ref()

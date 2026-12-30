@@ -1,6 +1,6 @@
 //! 许可与容量分开存续。普通换代共享并发预算，紧急停用同时覆盖预热、当前与排空中的执行器。
 
-use super::{now, Grant, Target};
+use super::{now, Command, Grant};
 #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
 use anyhow::{ensure, Result};
 use parking_lot::{Mutex, RwLock};
@@ -31,6 +31,7 @@ struct Deadline {
 
 pub(in crate::extensions::platform) struct Access {
     grant: Arc<Grant>,
+    pub(in crate::extensions::platform) owner: Option<crate::control::ownership::Owner>,
     namespace: String,
     deadline: Option<Deadline>,
     stop: CancellationToken,
@@ -49,6 +50,7 @@ impl Access {
     /// 参数说明:
     /// - `grant`：已核验的入口许可。
     /// - `namespace`：制品发布域。
+    /// - `owner`：授权签发时的完整项目归属，平台授权不携带。
     /// - `blocked`：登记前已经命中的持久撤权。
     /// - `commit`：发送、结果提交与主动停用共用的同步边界。
     ///
@@ -56,6 +58,7 @@ impl Access {
     pub(super) fn new(
         grant: Arc<Grant>,
         namespace: &str,
+        owner: Option<crate::control::ownership::Owner>,
         blocked: bool,
         commit: Arc<RwLock<()>>,
     ) -> Arc<Self> {
@@ -73,6 +76,7 @@ impl Access {
         });
         let access = Arc::new(Self {
             grant,
+            owner,
             namespace: namespace.to_owned(),
             deadline,
             stop: CancellationToken::new(),
@@ -152,11 +156,15 @@ impl Access {
     /// 业务作用：判定一份撤权记录覆盖的完整许可，不能按工作区内的同名绑定推断。
     ///
     /// 参数说明:
-    /// - `target`：权威中的归属、制品、发布者、服务或授权目标。
+    /// - `command`：包含原始项目身份与具体撤权范围的权威操作。
     ///
     /// 返回：命中该许可的任一目标域时为真。
-    pub(super) fn matches(&self, target: &Target) -> bool {
-        target.covers(&self.grant, &self.namespace)
+    pub(super) fn matches(&self, command: &Command) -> bool {
+        command
+            .binding
+            .as_ref()
+            .is_none_or(|binding| self.owner.as_ref() == Some(&binding.owner))
+            && command.target.covers(&self.grant, &self.namespace)
     }
 
     /// 业务作用：同步取消已有许可并禁止随后开始的投影和发送，回收资源不影响阻断结论。

@@ -7,6 +7,7 @@ mod impact;
 mod imports;
 mod inventory;
 mod revocations;
+pub(super) mod workspace;
 
 pub(super) use revocations::Delivery;
 
@@ -167,12 +168,38 @@ async fn handle(request: AdminRequest, state: Arc<AdminState>) -> Response<BoxBo
         return plain(StatusCode::BAD_REQUEST, "unsupported plugin query\n");
     }
     let snapshot = state.snap.load_full();
+    // 获取配置和认证主体之间发生换代时不允许混用两份权限。
+    if snapshot.version != generation {
+        return plain(StatusCode::CONFLICT, "plugin generation changed\n");
+    }
     if parts.method == Method::GET {
         return read(&snapshot, &identity, path, state.monitor.boot_id());
     }
     if parts.method != Method::POST || path != "/api/plugins/explain" {
         return plain(StatusCode::NOT_FOUND, "not found\n");
     }
+    explain(&state, &snapshot, &identity, parts, body, None).await
+}
+
+/// 业务作用：用固定归属和已发布计划做无副作用模拟，工作区调用不能指定其他项目。
+///
+/// 参数说明:
+/// - `state`：复验管理身份和计划所属的配置代。
+/// - `snapshot`：本次只读模拟依据的活动快照。
+/// - `identity`：已按平台或工作区裁剪的权限。
+/// - `parts`：带请求类型的管理请求头。
+/// - `body`：只包含目标、方法和可选状态的模拟输入。
+/// - `workspace`：工作区路径强制限定的归属，平台调用不设置。
+///
+/// 返回：只返回计划上的静态结论，越界或不存在的计划不交付。
+async fn explain(
+    state: &AdminState,
+    snapshot: &GatewaySnapshot,
+    identity: &AdminIdentity,
+    parts: AdminRequestParts,
+    body: axum::body::Body,
+    workspace: Option<&str>,
+) -> Response<BoxBody> {
     if !identity.allows(AdminResource::Plugins, AdminAction::DryRun) {
         return plain(StatusCode::FORBIDDEN, "forbidden\n");
     }
@@ -189,6 +216,9 @@ async fn handle(request: AdminRequest, state: Arc<AdminState>) -> Response<BoxBo
     let Ok(input) = serde_json::from_slice::<Simulation>(&bytes) else {
         return plain(StatusCode::BAD_REQUEST, "invalid simulation\n");
     };
+    if workspace.is_some_and(|id| id != input.workspace) {
+        return plain(StatusCode::NOT_FOUND, "plan not found\n");
+    }
     let Ok(method) = input.method.parse::<Method>() else {
         return plain(StatusCode::BAD_REQUEST, "invalid HTTP method\n");
     };
@@ -234,7 +264,7 @@ fn read(
     boot: &str,
 ) -> Response<BoxBody> {
     if path == "/api/plugins/drafts/context" {
-        return drafts::context(active, identity);
+        return drafts::context(active, identity, None);
     }
     let mut report = active.plugins.describe(active.version);
     report["boot_id"] = json!(boot);

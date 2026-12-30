@@ -1490,13 +1490,8 @@ fn build_snapshot_from_config(
         &admin_audit,
     )
     .context("validate admin rollout")?;
-    validate_admin_approval(
-        &cfg.admin.approval,
-        &admin_auth,
-        &admin_audit,
-        ownership.enabled(),
-    )
-    .context("validate admin approval")?;
+    validate_admin_approval(&cfg.admin.approval, &admin_auth, &admin_audit, &ownership)
+        .context("validate admin approval")?;
     anyhow::ensure!(
         (1024..=16 * 1024 * 1024).contains(&cfg.admin.max_config_body_bytes),
         "admin.max_config_body_bytes must be within 1024..=16777216"
@@ -2538,14 +2533,14 @@ fn validate_admin_rollout(
 /// - `cfg`：是审批策略
 /// - `auth`：是已编译主体权限
 /// - `audit`：是持久审计事实
-/// - `workspace_approvals`：表示有独立角色与容量约束的工作区审批域。
+/// - `ownership`：同代归属目录，用于检查工作区独立审批角色和容量范围。
 ///
 /// 返回：资源、容量与独立复核职责均满足时成功。插件要求提交和复核角色分立，其余域要求两名写主体。
 fn validate_admin_approval(
     cfg: &AdminApprovalCfg,
     auth: &AdminAuthRuntimeCfg,
     audit: &AdminAuditRuntimeCfg,
-    workspace_approvals: bool,
+    ownership: &crate::control::ownership::OwnershipCatalog,
 ) -> Result<()> {
     anyhow::ensure!(
         (30..=86_400).contains(&cfg.ttl_seconds),
@@ -2575,7 +2570,7 @@ fn validate_admin_approval(
     }
     if cfg.enabled {
         anyhow::ensure!(
-            !cfg.resources.is_empty() || workspace_approvals,
+            !cfg.resources.is_empty() || ownership.enabled(),
             "admin.approval.enabled requires at least one resource"
         );
         anyhow::ensure!(
@@ -2601,7 +2596,7 @@ fn validate_admin_approval(
                                     && reviewer
                                         .allows(AdminResource::PluginReviews, AdminAction::Write)
                             })
-                    }),
+                    }) || ownership.plugin_review_pair(),
                     "plugin approval requires distinct plugin writer and reviewer"
                 );
                 continue;
@@ -2825,7 +2820,7 @@ fn add_role_permissions(permissions: &mut u128, role: AdminRole) {
 /// - `action`：是已解析枚举。
 ///
 /// 返回：u128 中唯一授权位，每个资源固定占五位。
-const fn permission_bit(resource: AdminResource, action: AdminAction) -> u128 {
+pub(crate) const fn permission_bit(resource: AdminResource, action: AdminAction) -> u128 {
     1_u128 << (resource.index() * AdminAction::COUNT + action.index())
 }
 

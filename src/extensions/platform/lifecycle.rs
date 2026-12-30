@@ -284,7 +284,7 @@ impl Generation {
                     .collect::<Vec<_>>();
                 // 后台回收任务也可能短暂持有旧池，只有实际租约才能作为在途证据。
                 (!routes.is_empty()).then(|| serde_json::json!({
-                    "workspace":slot.grant.0,"grant":slot.grant.1,"binding":slot.binding,
+                    "owner":slot.access.owner,"workspace":slot.grant.0,"grant":slot.grant.1,"binding":slot.binding,
                     "installation":slot.installation,"artifact":slot.artifact,"plugin":slot.plugin,
                     "revoked":slot.access.blocked(),
                     "routes":routes,

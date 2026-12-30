@@ -186,6 +186,10 @@ function parameters(parent, schema, paths = null, path = "") {
  * 返回：离开页面时取消读取、清除参数和过期草稿的清理函数。
  */
 export function mount(root, session, openReviews, focus = {}) {
+  const project = session.pluginWorkspace;
+  const base = project
+    ? "/api/workspaces/" + encodeURIComponent(project.id) + "/plugins"
+    : "/api/plugins";
   const header = element("section", "", "panel");
   const toolbar = element("div", "", "monitor-toolbar");
   const refresh = button("刷新本机状态", load);
@@ -250,6 +254,7 @@ export function mount(root, session, openReviews, focus = {}) {
       load();
     },
     retire,
+    base,
   );
 
   /**
@@ -260,7 +265,7 @@ export function mount(root, session, openReviews, focus = {}) {
   function lock() {
     const pending = Boolean(active) || !alive || document.hidden;
     refresh.disabled = pending;
-    scope.disabled = pending || !report;
+    scope.disabled = pending || !report || Boolean(project);
     query.disabled = pending || !report;
     tabs.inert = pending;
     packages.inert = pending;
@@ -362,9 +367,13 @@ export function mount(root, session, openReviews, focus = {}) {
     const previous = scope.value || focus.workspace;
     clearDraft();
     return run(async (fetchData) => {
-      const data = await fetchData("/api/plugins");
+      const data = await fetchData(base);
       if (
         data.scope !== "local" ||
+        (project &&
+          (data.owner?.workspace !== project.id ||
+            data.owner.tenant !== project.tenant ||
+            data.owner.environment !== project.environment)) ||
         (focus.boot && data.boot_id !== focus.boot)
       ) {
         retire();
@@ -373,7 +382,7 @@ export function mount(root, session, openReviews, focus = {}) {
       }
       report = data;
       urgent.update(data);
-      const workspaces = new Set(["platform"]);
+      const workspaces = new Set([project?.id ?? "platform"]);
       for (const field of ["installations", "bindings", "grants", "routes"]) {
         for (const item of report[field] ?? []) {
           workspaces.add(item.workspace);
@@ -476,7 +485,7 @@ export function mount(root, session, openReviews, focus = {}) {
       if (!commit) {
         approvedPreview = null;
         preview.replaceChildren();
-        context = await fetchData("/api/plugins/drafts/context");
+        context = await fetchData(base + "/drafts/context");
       }
       if (
         context.generation !== report.generation ||
@@ -500,14 +509,11 @@ export function mount(root, session, openReviews, focus = {}) {
         body.preview_digest = approvedPreview.preview_digest;
         unresolved = true;
       }
-      const data = await fetchData(
-        commit ? "/api/plugins/drafts" : "/api/plugins/preflight",
-        {
-          method: "POST",
-          headers,
-          body: JSON.stringify(body),
-        },
-      );
+      const data = await fetchData(base + (commit ? "/drafts" : "/preflight"), {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+      });
       if (commit) {
         if (
           data.status !== "awaiting_approval" ||
@@ -1118,7 +1124,7 @@ export function mount(root, session, openReviews, focus = {}) {
           if (code.value) {
             body.status = Number(code.value);
           }
-          const data = await fetchData("/api/plugins/explain", {
+          const data = await fetchData(base + "/explain", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(body),
@@ -1583,7 +1589,7 @@ export function mount(root, session, openReviews, focus = {}) {
       }
     }
     parent.append(actions);
-    if (["installations", "grants", "artifacts"].includes(tab)) {
+    if (!project && ["installations", "grants", "artifacts"].includes(tab)) {
       impact(parent, item, tab);
     }
   }

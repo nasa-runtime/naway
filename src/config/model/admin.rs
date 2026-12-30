@@ -265,7 +265,7 @@ pub struct AdminPrincipalCfg {
 }
 
 /// 一条自定义 RBAC 授权，表达固定资源域上的动作集合。
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, serde::Serialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AdminGrantCfg {
     /// 受控资源域。
@@ -291,7 +291,7 @@ pub enum AdminRole {
 }
 
 /// 管理面资源域；值固定，因此可在快照构建期编译为低成本权限位图。
-#[derive(Debug, Deserialize, Clone, Copy, Eq, PartialEq)]
+#[derive(Debug, Deserialize, serde::Serialize, Clone, Copy, Eq, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub enum AdminResource {
     /// 完整配置 bundle、历史与发布状态。
@@ -404,7 +404,7 @@ impl AdminResource {
 }
 
 /// 管理动作按风险递增；emergency-kill 与普通 write 始终分开授权。
-#[derive(Debug, Deserialize, Clone, Copy, Eq, PartialEq)]
+#[derive(Debug, Deserialize, serde::Serialize, Clone, Copy, Eq, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub enum AdminAction {
     /// 读取状态或配置。

@@ -58,11 +58,31 @@ pub(super) fn read(state: &AdminState, identity: &AdminIdentity) -> Response<Box
         .iter()
         .take(256)
         .map(|workspace| {
+            // 同一主体在不同项目中的角色和授权可以不同，页面切换时仅使用该项目自己的动作。
+            let scoped = super::plugins::workspace::identity(
+                &snapshot,
+                identity,
+                workspace["id"].as_str().unwrap_or_default(),
+            );
+            let delegated = resources
+                .iter()
+                .filter_map(|(name, resource)| {
+                    let permitted = actions
+                        .iter()
+                        .filter_map(|(action, operation)| {
+                            scoped.allows(*resource, *operation).then_some(*action)
+                        })
+                        .collect::<Vec<_>>();
+                    (!permitted.is_empty())
+                        .then(|| ((*name).to_owned(), serde_json::json!(permitted)))
+                })
+                .collect::<serde_json::Map<_, _>>();
             serde_json::json!({
                 "id": workspace["id"],
                 "tenant": workspace["tenant"],
                 "environment": workspace["environment"],
                 "role": workspace["role"],
+                "plugin_permissions":delegated,
             })
         })
         .collect();

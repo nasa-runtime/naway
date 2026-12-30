@@ -6,6 +6,7 @@ mod cluster;
 pub mod config;
 mod inventory;
 pub mod mutation;
+mod plugins;
 #[cfg(feature = "node-actions")]
 mod replacement;
 mod reservation;
@@ -26,7 +27,7 @@ use config::{Action, OwnershipCfg, Role, WorkspaceCfg};
 pub const PLATFORM: &str = "platform";
 
 /// 归属只来自冻结配置；运行期请求提供的 tenant/workspace 字符串不参与选择。
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Owner {
     pub workspace: String,
     pub tenant: String,
@@ -221,6 +222,8 @@ impl OwnershipCatalog {
                     "workspace references unknown authenticated principal"
                 );
             }
+            // 先验证委派动作属于成员职责，后续读取和提案只能取得本域已核准的权限。
+            plugins::validate_permissions(workspace)?;
             let quota = &workspace.quota;
             ensure!(
                 (1..=16_384).contains(&quota.max_objects)
@@ -542,12 +545,23 @@ impl OwnershipCatalog {
         {
             return None;
         }
+        let permissions = self.plugin_permissions(workspace, principal);
         let mut page = self
             .objects
             .values()
-            .filter(|o| o.owner.workspace == workspace)
+            .filter(|o| o.owner.workspace == workspace && plugins::visible(&o.key, permissions))
             .skip(offset);
-        let values: Vec<_> = page.by_ref().take(limit).collect();
+        // 归属图保留完整依赖用于发布核验。低权限视图还须移除指向不可见对象的引用。
+        let values: Vec<_> = page
+            .by_ref()
+            .take(limit)
+            .cloned()
+            .map(|mut item| {
+                item.dependencies
+                    .retain(|key| plugins::visible(key, permissions));
+                item
+            })
+            .collect();
         let next = page.next().map(|_| offset + limit);
         Some(json!({
             "objects":values,

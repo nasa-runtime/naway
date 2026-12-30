@@ -409,3 +409,29 @@ impl Catalog {
             .collect()
     }
 }
+
+impl super::Catalog {
+    /// 业务作用：将项目可选的目标版本限制在至少有一份本域有效批准的制品内。
+    ///
+    /// 参数说明:
+    /// - `workspace`：路径上固定且已经认证的所属项目。
+    /// - `artifact`：完整制品摘要。
+    ///
+    /// 返回：本域存在有效许可时可进入完整候选校验，具体安装仍需逐条核验入口和能力。
+    pub(crate) fn workspace_version(&self, workspace: &str, artifact: &str) -> bool {
+        self.grants
+            .iter()
+            .filter(|row| {
+                row["workspace"] == workspace
+                    && row["artifact"] == artifact
+                    && row["revoked"] == false
+            })
+            .any(|row| {
+                row["id"].as_str().is_some_and(|id| {
+                    self.accesses
+                        .get(&(workspace.to_owned(), id.to_owned()))
+                        .is_some_and(|access| !access.blocked())
+                })
+            })
+    }
+}

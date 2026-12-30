@@ -281,7 +281,13 @@ impl<'a> Registry<'a> {
         }
         for (key, grant) in &self.grants {
             let namespace = &self.packages[&grant.artifact].namespace;
-            let access = self.catalog.control.issue(grant.clone(), namespace)?;
+            let owner = ownership
+                .binding(&grant.workspace)
+                .map(|binding| binding.owner);
+            let access = self
+                .catalog
+                .control
+                .issue(grant.clone(), namespace, owner)?;
             self.catalog.accesses.insert(key.clone(), access);
             self.catalog.grants.push(json!({
                 "workspace":grant.workspace,"id":grant.id,"artifact":grant.artifact,

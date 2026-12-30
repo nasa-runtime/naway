@@ -39,6 +39,70 @@ function allowed(resource, action = "read") {
 }
 
 /**
+ * 业务作用：筛选有独立插件权限的项目，平台提案与工作区委派不混用。
+ * 参数说明:
+ * - `view`：插件中心或复核队列。
+ * 返回：仅包含当前主体在本页可用的项目，平台资格单独检查。
+ */
+function pluginProjects(view) {
+  return (session?.workspaces ?? []).filter((project) => {
+    const permissions = project.plugin_permissions ?? {};
+    if (view === "plugins") {
+      return permissions.plugins?.includes("read");
+    }
+    return permissions["plugin-reviews"]?.includes("read") || permissions.plugins?.includes("write");
+  });
+}
+
+/**
+ * 业务作用：将插件中心或审批队列切换到单一授权域，切换前销毁旧视图和未提交表单。
+ * 参数说明:
+ * - `view`：当前插件页面。
+ * - `focus`：首次定位或跨页返回时保留的项目选择。
+ * 返回：平台主体或只携带选定工作区权限的会话视图，不修改认证状态。
+ */
+function pluginSession(view, focus) {
+  const platform = view === "plugins" ? allowed("plugins") : allowed("plugin-reviews") ||
+    ["config", "sentinel", "consumers", "certs", "plugins"].some(resource => allowed(resource, "write"));
+  const projects = pluginProjects(view);
+  if (!projects.length) {
+    return session;
+  }
+  const toolbar = element("div","","monitor-toolbar");
+  const label = element("label","管理范围 ");
+  const select = element("select");
+  select.setAttribute("aria-label","管理范围");
+  if (platform) {
+    const option = element("option","平台授权");
+    option.value = "";
+    select.append(option);
+  }
+  for (const project of projects) {
+    const option = element("option",[project.tenant,project.environment,project.id].join(" / "));
+    option.value = project.id;
+    select.append(option);
+  }
+  if (projects.some(item=>item.id===focus.project)) {
+    select.value = focus.project;
+  }
+  select.addEventListener("change", () => {
+    navigate(view,"",{project:select.value});
+  });
+  label.append(select);
+  toolbar.append(label);
+  root.append(toolbar);
+  const selected=projects.find(item=>item.id===select.value);
+  if (!selected) {
+    return session;
+  }
+  return {
+    ...session,
+    pluginWorkspace:selected,
+    permissions:selected.plugin_permissions,
+  };
+}
+
+/**
  * 业务作用：根据部署的材料存储能力和当前主体权限开放证书材料入口。
  * 参数说明: 无。
  * 返回：存储已启用且主体有平台读取权限或工作区范围时为真。
@@ -104,14 +168,15 @@ function navigate(name, service = "", focus = {}) {
       session,
       name === "sentinel-proposals" ? "sentinel" : "gateway",
     );
-  } else if (name === "plugins" && allowed("plugins")) {
+  } else if (name === "plugins" && (allowed("plugins") || pluginProjects(name).length)) {
     document.getElementById("title").textContent = "插件中心";
     document.getElementById("subtitle").textContent =
       "本机签名制品、安装实例、路由执行顺序与独立复核";
-    dispose = plugins(root, session, () => navigate("approvals"), focus);
+    const chosen=pluginSession(name,focus);
+    dispose = plugins(root, chosen, () => navigate("approvals","",{project:chosen.pluginWorkspace?.id}), focus);
   } else if (
     name === "approvals" &&
-    (allowed("plugin-reviews") ||
+    (pluginProjects(name).length || allowed("plugin-reviews") ||
       ["config", "sentinel", "consumers", "certs", "plugins"].some((resource) =>
         allowed(resource, "write"),
       ))
@@ -119,7 +184,7 @@ function navigate(name, service = "", focus = {}) {
     document.getElementById("title").textContent = "配置审批队列";
     document.getElementById("subtitle").textContent =
       "固定候选摘要 · 独立复核 · 发布结果与集群收敛分开观察";
-    dispose = approvals(root, session);
+    dispose = approvals(root, pluginSession(name,focus));
   } else if (
     name === "operations" &&
     session.operations?.enabled &&
@@ -366,7 +431,7 @@ async function login(event) {
       !allowed("config");
     for (const button of document.querySelectorAll("[data-view]")) {
       if (button.dataset.view === "plugins") {
-        button.disabled = !allowed("plugins");
+        button.disabled = !allowed("plugins") && !pluginProjects("plugins").length;
       }
       if (Object.hasOwn(configurationPages, button.dataset.view)) {
         button.disabled = !allowed(
@@ -388,7 +453,7 @@ async function login(event) {
       }
       if (button.dataset.view === "approvals") {
         button.disabled =
-          !allowed("plugin-reviews") &&
+          !pluginProjects("approvals").length && !allowed("plugin-reviews") &&
           !["config", "sentinel", "consumers", "certs", "plugins"].some(
             (resource) => allowed(resource, "write"),
           );

@@ -123,7 +123,14 @@ impl Delivery {
             "plugin revocation audit destination changed"
         );
         let payload = AdminAuditPayload {
-            workspace: None,
+            workspace: command
+                .binding
+                .clone()
+                .map(|binding| crate::admin::audit::WorkspaceAudit {
+                    binding,
+                    candidate_sha256: command.id.clone(),
+                    approved_by: None,
+                }),
             ts_ms: u128::from(command.at_ms),
             principal: command.principal.clone(),
             method: "POST".into(),
@@ -183,14 +190,28 @@ pub(super) async fn handle(request: AdminRequest, state: Arc<AdminState>) -> Res
     if !state.mode.full_control_plane() || parts.uri.query().is_some() {
         return plain(StatusCode::NOT_FOUND, "not found\n");
     }
+    let scope = parts.extensions.get::<super::workspace::Scope>();
+    let identity = if let Some(scope) = scope {
+        let Some(scoped) = scope.resolve(&active, &identity) else {
+            return plain(StatusCode::CONFLICT, "workspace changed\n");
+        };
+        scoped
+    } else {
+        identity
+    };
+    let owner = scope.map(|s| &s.binding.owner);
+    let path = owner.map_or_else(
+        || PATH.to_owned(),
+        |owner| format!("/api/workspaces/{}/plugins/revocations", owner.workspace),
+    );
     if identity.permissions.is_none()
         || !identity.allows(AdminResource::PluginGrants, AdminAction::Read)
     {
         return plain(StatusCode::FORBIDDEN, "grant read required\n");
     }
     if parts.method == Method::GET {
-        if parts.uri.path() == PATH {
-            let records = active.plugins.recent_revocations();
+        if parts.uri.path() == path {
+            let records = active.plugins.recent_revocations(owner);
             if state.snap.load().version != active.version {
                 return plain(StatusCode::CONFLICT, "plugin generation changed\n");
             }
@@ -202,21 +223,25 @@ pub(super) async fn handle(request: AdminRequest, state: Arc<AdminState>) -> Res
         let Some(id) = parts
             .uri
             .path()
-            .strip_prefix("/api/plugins/revocations/")
+            .strip_prefix(&path)
+            .and_then(|tail| tail.strip_prefix('/'))
             .filter(|id| hex(id).is_ok())
         else {
             return plain(StatusCode::NOT_FOUND, "not found\n");
         };
-        let Some(mut status) = active.plugins.revocation(id) else {
+        let Some(mut status) = active.plugins.revocation(id, owner) else {
             return plain(StatusCode::NOT_FOUND, "unknown plugin revocation\n");
         };
         if state.snap.load().version != active.version {
             return plain(StatusCode::CONFLICT, "plugin generation changed\n");
         }
         status["boot_id"] = json!(state.monitor.boot_id());
+        if owner.is_some() {
+            restrict(&mut status);
+        }
         return json(StatusCode::OK, status);
     }
-    if parts.method != Method::POST || parts.uri.path() != PATH {
+    if parts.method != Method::POST || parts.uri.path() != path {
         return plain(StatusCode::NOT_FOUND, "not found\n");
     }
     if !available(&active, &identity) {
@@ -274,7 +299,26 @@ pub(super) async fn handle(request: AdminRequest, state: Arc<AdminState>) -> Res
     {
         return plain(StatusCode::BAD_REQUEST, "invalid revocation intent\n");
     }
+    // 委派的应急动作不得扩大到共享发布者、服务或制品，也不能用项目名称选择另一租户。
+    let project = match &intent.target {
+        Target::Workspace {
+            workspace,
+        }
+        | Target::Grant {
+            workspace,
+            ..
+        } => Some(workspace.as_str()),
+        _ => None,
+    };
+    if owner.is_some_and(|owner| project != Some(&owner.workspace)) {
+        return plain(
+            StatusCode::FORBIDDEN,
+            "outside workspace revocation authority\n",
+        );
+    }
+    let delegated = scope.is_some();
     let command = Command {
+        binding: project.and_then(|id| active.ownership.binding(id)),
         id: id.clone(),
         principal: identity.principal_id.to_string(),
         at_ms: super::super::approval_now_ms() as u64,
@@ -298,7 +342,12 @@ pub(super) async fn handle(request: AdminRequest, state: Arc<AdminState>) -> Res
     })
     .await;
     match result {
-        Ok(Ok(status)) => json(StatusCode::ACCEPTED, status),
+        Ok(Ok(mut status)) => {
+            if delegated {
+                restrict(&mut status);
+            }
+            json(StatusCode::ACCEPTED, status)
+        }
         Ok(Err(Refusal::Changed)) => plain(StatusCode::CONFLICT, "revocation operation changed\n"),
         Ok(Err(Refusal::Stale)) => plain(StatusCode::CONFLICT, "plugin generation changed\n"),
         Ok(Err(Refusal::Unknown)) => plain(StatusCode::NOT_FOUND, "unknown revocation target\n"),
@@ -308,5 +357,18 @@ pub(super) async fn handle(request: AdminRequest, state: Arc<AdminState>) -> Res
                 "operation_id":id,"operation_may_have_completed":true,"error":"revocation confirmation unavailable"
             }),
         ),
+    }
+}
+
+/// 业务作用：项目只能按本域操作号核对进度，节点全局顺序会泄露其它项目的动作频率。
+///
+/// 参数说明:
+/// - `status`：已验证归属的本机应急回执。
+///
+/// 返回：原地移除跨域计数，仅保留该目标的本机确认和回收证据。
+fn restrict(status: &mut serde_json::Value) {
+    if let Some(row) = status.as_object_mut() {
+        row.remove("sequence");
+        row.remove("watermark");
     }
 }

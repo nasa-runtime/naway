@@ -4336,6 +4336,7 @@ impl ApprovalRegistry {
                 binding,
                 ..
             } => Some(binding.clone()),
+            ApprovalPayload::Plugins(review) => review.binding.clone(),
             _ => None,
         };
         // 同域名额在登记锁内比较并占用；平台和各工作区分别预留，不能以并发提交越过公平边界。
@@ -4552,12 +4553,14 @@ impl ApprovalRegistry {
     /// 业务作用：输出已授权单工作区的审批元信息，不含候选正文或其它域统计。
     ///
     /// 参数说明：
-    /// - `owner`：是 handler 已复验的工作区、租户与环境，不能仅凭可复用的显示标识查询历史。
+    /// - `owner`：已复验的工作区、租户与环境，不能仅凭可复用的显示标识查询历史。
+    /// - `identity`：工作区显式委派的职责，仅复核人及本人的有效提案可见插件差异。
     ///
     /// 返回：当前域有限审批列表，读取时退休过期候选。
     fn workspace_snapshot(
         &self,
         owner: &crate::control::ownership::Owner,
+        identity: &AdminIdentity,
     ) -> Vec<serde_json::Value> {
         let mut records = self.inner.lock();
         expire_approval_records(&mut records, approval_now_ms());
@@ -4568,6 +4571,10 @@ impl ApprovalRegistry {
                     .workspace
                     .as_ref()
                     .is_some_and(|binding| &binding.owner == owner)
+                    && (record.resource != AdminResource::Plugins
+                        || identity.allows(AdminResource::PluginReviews, AdminAction::Read)
+                        || (record.initiator == identity.principal_id.as_ref()
+                            && identity.allows(AdminResource::Plugins, AdminAction::Write)))
             })
             .map(approval_record_json)
             .collect()
@@ -6608,6 +6615,22 @@ async fn prepare_config_action(
     if !state.mode.full_control_plane() {
         return Err(Box::new(plain(StatusCode::NOT_FOUND, "not found\n")));
     }
+    let identity = if let Some(scope) = parts.extensions.get::<plugins::workspace::Scope>() {
+        // 项目委派仅对结构化插件处理链有效，绝不能给主配置写入口增权。
+        let snapshot = state.snap.load();
+        let Some(scoped) = scope
+            .resolve(&snapshot, &identity)
+            .filter(|_| resource == AdminResource::Plugins)
+        else {
+            return Err(Box::new(plain(
+                StatusCode::PRECONDITION_FAILED,
+                "workspace changed\n",
+            )));
+        };
+        scoped
+    } else {
+        identity
+    };
     if !identity.allows(resource, action) {
         let _ = record_admin_audit(
             state,
@@ -6976,7 +6999,12 @@ async fn review_pending_change(req: AdminRequest, state: Arc<AdminState>) -> Res
     let binding = state.approvals.workspace(&id).flatten();
     let authorized = if let Some(binding) = &binding {
         let snapshot = state.snap.load();
-        requested_workspace.as_deref() == Some(binding.owner.workspace.as_str())
+        let scoped = plugins::workspace::identity(&snapshot, &identity, &binding.owner.workspace);
+        // 普通工作区管理资格只给出角色上限，插件复核还要本域明确授权。
+        (resource != AdminResource::Plugins
+            || (scoped.allows(AdminResource::PluginReviews, AdminAction::Read)
+                && scoped.allows(AdminResource::PluginReviews, AdminAction::Write)))
+            && requested_workspace.as_deref() == Some(binding.owner.workspace.as_str())
             && snapshot
                 .ownership
                 .binding(&binding.owner.workspace)

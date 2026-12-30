@@ -80,6 +80,19 @@ pub(super) async fn handle(req: AdminRequest, state: Arc<AdminState>) -> Respons
             )
         }
     };
+    if endpoint == "plugins" || endpoint.starts_with("plugins/") {
+        // 工作区名额覆盖整个预检和写入过程，不能由插件入口借用平台保留容量。
+        let response = plugins::workspace::handle(
+            AdminRequest::from_parts(request, body),
+            state.clone(),
+            &snapshot,
+            &identity,
+            &workspace,
+            &endpoint,
+        )
+        .await;
+        return private(response, None);
+    }
     if request.method == Method::POST && review_path(request.uri.path()).is_some() {
         return review_pending_change(AdminRequest::from_parts(request, body), state.clone()).await;
     }
@@ -142,7 +155,7 @@ pub(super) async fn handle(req: AdminRequest, state: Arc<AdminState>) -> Respons
                 .objects_page(&identity.principal_id, &workspace, offset, limit)
         }
         "changes" => Some(serde_json::json!({
-            "changes":state.approvals.workspace_snapshot(&binding.owner)
+            "changes":state.approvals.workspace_snapshot(&binding.owner,&plugins::workspace::identity(&snapshot,&identity,&workspace))
         })),
         "rollouts" => {
             let records = state.rollouts.inner.lock();

@@ -24,6 +24,9 @@ pub struct WorkspaceCfg {
     pub labels: BTreeMap<String, String>,
     /// 主体 id 必须存在于管理面认证目录，HTTP header 不能新增主体或工作区。
     pub members: BTreeMap<String, Role>,
+    /// 仅在该工作区的插件入口生效。成员角色是权限上限，不自动授予任何插件职责。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugin_permissions: BTreeMap<String, Vec<crate::config::model::AdminGrantCfg>>,
     /// 平台授权的集群读取节点身份；空列表不提供工作区集群视图，不能由委派动作扩大。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cluster_nodes: Vec<String>,

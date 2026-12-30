@@ -269,12 +269,16 @@ impl OwnershipCatalog {
             (1..=128).contains(&limit) && offset <= 65_536,
             "invalid export page"
         );
+        let permissions = self.plugin_permissions(workspace, principal);
         let mut source = document.clone();
         let mut values = Vec::new();
         let mut page = self
             .objects
             .values()
-            .filter(|object| object.owner.workspace == workspace)
+            .filter(|object| {
+                object.owner.workspace == workspace
+                    && super::plugins::visible(&object.key, permissions)
+            })
             .skip(offset);
         for object in page.by_ref().take(limit) {
             let Some(value) =

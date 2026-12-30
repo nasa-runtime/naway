@@ -1,7 +1,6 @@
 import { element } from "../core/dom.js";
 import { request } from "../core/http.js";
 
-const path = "/api/plugins/revocations";
 const delivery = {
   external_pending: "外部审计待确认",
   external_confirmed: "外部审计已确认",
@@ -52,9 +51,11 @@ function action(name, invoke) {
  * - `header`：管理台的插件页头。
  * - `changed`：本机已阻断后作废原预检并刷新当前目录。
  * - `retire`：失去身份后清除本页私有信息。
+ * - `base`：当前管理范围使用的固定插件接口。
  * 返回：在目录更新时核对权限，退出后取消网络等待并清除未发送内容。
  */
-export function emergency(header, changed, retire) {
+export function emergency(header, changed, retire, base) {
+  const path = base + "/revocations";
   const panel = element("section", "", "plugin-emergency");
   const editor = element("div", "", "plugin-form");
   const output = element("div");
@@ -124,7 +125,12 @@ export function emergency(header, changed, retire) {
     id.value = item.operation_id;
     output.replaceChildren(
       element("strong", label(item.target)),
-      element("p", `本机水位 ${item.watermark} · 原操作顺序 ${item.sequence}`),
+      element(
+        "p",
+        item.sequence == null
+          ? "工作区操作 · " + item.operation_id
+          : `本机水位 ${item.watermark} · 原操作顺序 ${item.sequence}`,
+      ),
       element(
         "p",
         [
@@ -219,8 +225,11 @@ export function emergency(header, changed, retire) {
       history.replaceChildren();
       for (const row of data.records) {
         history.append(
-          action("查看 #" + row.sequence + " · " + label(row.target), () =>
-            inspect(row.operation_id),
+          action(
+            (row.sequence == null
+              ? "查看 · "
+              : "查看 #" + row.sequence + " · ") + label(row.target),
+            () => inspect(row.operation_id),
           ),
         );
       }
@@ -332,12 +341,12 @@ export function emergency(header, changed, retire) {
         items.add(
           JSON.stringify({ kind: "workspace", workspace: grant.workspace }),
         );
-        for (const service of grant.services) {
+        for (const service of report.owner ? [] : grant.services) {
           items.add(JSON.stringify({ kind: "service", service }));
         }
       }
     }
-    for (const artifact of report.artifacts ?? []) {
+    for (const artifact of report.owner ? [] : (report.artifacts ?? [])) {
       items.add(
         JSON.stringify({ kind: "artifact", artifact: artifact.artifact }),
       );

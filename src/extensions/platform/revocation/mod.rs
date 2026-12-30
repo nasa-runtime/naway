@@ -201,9 +201,15 @@ impl Control {
     /// 参数说明:
     /// - `grant`：已核对制品、入口和范围的完整许可。
     /// - `namespace`：该制品的发布域。
+    /// - `owner`：独立于工作区名称的原租户和环境，平台许可不携带。
     ///
     /// 返回：新许可受全部历史撤权与时限约束，撤权命中时只允许保留静态声明。
-    pub(super) fn issue(&self, grant: Arc<Grant>, namespace: &str) -> Result<Arc<Access>> {
+    pub(super) fn issue(
+        &self,
+        grant: Arc<Grant>,
+        namespace: &str,
+        owner: Option<crate::control::ownership::Owner>,
+    ) -> Result<Arc<Access>> {
         let mut memory = self.memory.lock();
         if memory.issued.len() >= 1024 {
             memory
@@ -211,8 +217,8 @@ impl Control {
                 .retain(|permit| Arc::strong_count(permit) > 1 || !permit.reclaimed());
         }
         ensure!(memory.issued.len() < 16384, "plugin authority capacity");
-        let blocked = memory.journal.denies(&grant, namespace);
-        let access = Access::new(grant, namespace, blocked, self.commit.clone());
+        let blocked = memory.journal.denies(&grant, namespace, owner.as_ref());
+        let access = Access::new(grant, namespace, owner, blocked, self.commit.clone());
         memory.issued.push(access.clone());
         Ok(access)
     }
@@ -261,7 +267,9 @@ impl super::Catalog {
         let id = command.id.clone();
         let original = control.memory.lock().journal.get(&id).cloned();
         if let Some(receipt) = original {
-            if receipt.command.target != command.target
+            if receipt.command.binding.as_ref().map(|value| &value.owner)
+                != command.binding.as_ref().map(|value| &value.owner)
+                || receipt.command.target != command.target
                 || receipt.command.reason_digest != command.reason_digest
                 || receipt.command.principal != command.principal
             {
@@ -280,7 +288,7 @@ impl super::Catalog {
                 files.confirm_record(&writer.directory, &bytes)?;
                 control.memory.lock().journal.confirm();
             }
-            return self.revocation(&id).ok_or(Refusal::Unavailable);
+            return self.revocation(&id, None).ok_or(Refusal::Unavailable);
         }
         let (record, bytes) = {
             let memory = control.memory.lock();
@@ -291,9 +299,9 @@ impl super::Catalog {
                 && !self
                     .accesses
                     .values()
-                    .any(|permit| permit.matches(&command.target))
+                    .any(|permit| permit.matches(&command))
                 && !memory.issued.iter().any(|permit| {
-                    permit.matches(&command.target)
+                    permit.matches(&command)
                         && permit.held.load(std::sync::atomic::Ordering::Acquire) > 0
                 })
             {
@@ -320,7 +328,7 @@ impl super::Catalog {
             let affected = memory
                 .issued
                 .iter()
-                .filter(|access| access.matches(&record.command.target))
+                .filter(|access| access.matches(&record.command))
                 .cloned()
                 .collect::<Vec<_>>();
             // 记录可见后先同步关闭全部代，迟到的预热、裁决与发送不能跨过本次阻断。
@@ -336,25 +344,35 @@ impl super::Catalog {
         // 水位索引和目录均持久后才确认原操作，失败时已施加的阻断不回退。
         files.confirm_record(&writer.directory, &bytes)?;
         control.memory.lock().journal.confirm();
-        self.revocation(&id).ok_or(Refusal::Unavailable)
+        self.revocation(&id, None).ok_or(Refusal::Unavailable)
     }
 
     /// 业务作用：分别显示已阻断、持久确认、外送状态与本机资源回收进度。
     ///
     /// 参数说明:
     /// - `id`：按原主体及幂等键生成的操作号。
+    /// - `owner`：按完整项目身份限定可见操作，平台不限定。
     ///
     /// 返回：当前本机证据；未知操作返回空，不把本机收据外推为所有节点已确认。
-    pub(crate) fn revocation(&self, id: &str) -> Option<Value> {
+    pub(crate) fn revocation(
+        &self,
+        id: &str,
+        owner: Option<&crate::control::ownership::Owner>,
+    ) -> Option<Value> {
         let memory = self.control.memory.lock();
         let receipt = memory.journal.get(id)?;
+        if owner
+            .is_some_and(|owner| receipt.command.binding.as_ref().map(|b| &b.owner) != Some(owner))
+        {
+            return None;
+        }
         let (durable, reported) = memory.journal.status(receipt.sequence);
         let mut held = 0;
         let mut reclaimed = true;
         for access in memory
             .issued
             .iter()
-            .filter(|access| access.matches(&receipt.command.target))
+            .filter(|access| access.matches(&receipt.command))
         {
             held += access.held.load(std::sync::atomic::Ordering::Acquire);
             reclaimed &= access.reclaimed();
@@ -373,11 +391,15 @@ impl super::Catalog {
 
     /// 业务作用：向已获授权读权的操作者提供有限的本机应急操作入口。
     ///
-    /// 参数说明: 无。
+    /// 参数说明:
+    /// - `owner`：限定可见操作的完整项目归属，平台不限定。
     ///
     /// 返回：最新的撤权摘要，具体进度仍需按操作号向原节点确认。
-    pub(crate) fn recent_revocations(&self) -> Vec<Value> {
-        self.control.memory.lock().journal.recent()
+    pub(crate) fn recent_revocations(
+        &self,
+        owner: Option<&crate::control::ownership::Owner>,
+    ) -> Vec<Value> {
+        self.control.memory.lock().journal.recent(owner)
     }
 
     /// 业务作用：为管理审计外送恢复取得最早一项尚未确认的本机撤权。

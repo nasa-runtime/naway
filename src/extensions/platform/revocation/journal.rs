@@ -13,6 +13,8 @@ const ENTRY_BYTES: usize = 8192;
 pub(crate) struct Command {
     pub(crate) id: String,
     pub(crate) principal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) binding: Option<crate::control::ownership::Binding>,
     pub(crate) boot_id: String,
     pub(crate) generation: u64,
     pub(crate) at_ms: u64,
@@ -34,7 +36,7 @@ pub(crate) struct Receipt {
 #[derive(Default)]
 pub(super) struct Journal {
     records: BTreeMap<String, Receipt>,
-    denied: BTreeSet<Target>,
+    denied: BTreeSet<(Option<crate::control::ownership::Owner>, Target)>,
     reported: BTreeSet<u64>,
     head: String,
     confirmed: u64,
@@ -183,7 +185,14 @@ impl Journal {
     ///
     /// 返回：更新最近签名、阻断集合和可查询的原操作。
     pub(super) fn append(&mut self, record: Receipt) {
-        self.denied.insert(record.command.target.clone());
+        self.denied.insert((
+            record
+                .command
+                .binding
+                .as_ref()
+                .map(|scope| scope.owner.clone()),
+            record.command.target.clone(),
+        ));
         self.head.clone_from(&record.signature);
         self.records.insert(record.command.id.clone(), record);
     }
@@ -218,12 +227,18 @@ impl Journal {
     /// 参数说明:
     /// - `grant`：候选许可。
     /// - `namespace`：原制品的发布者。
+    /// - `owner`：候选授权所属的完整项目身份。
     ///
     /// 返回：任一域已撤销时为真。
-    pub(super) fn denies(&self, grant: &Grant, namespace: &str) -> bool {
-        self.denied
-            .iter()
-            .any(|target| target.covers(grant, namespace))
+    pub(super) fn denies(
+        &self,
+        grant: &Grant,
+        namespace: &str,
+        owner: Option<&crate::control::ownership::Owner>,
+    ) -> bool {
+        self.denied.iter().any(|(scope, target)| {
+            (scope.is_none() || scope.as_ref() == owner) && target.covers(grant, namespace)
+        })
     }
 
     /// 业务作用：读取本机累计阻断顺序，不使用配置代或时间戳作为替代。
@@ -269,14 +284,30 @@ impl Journal {
 
     /// 业务作用：枚举最近的操作号，供回执丢失或重启后的管理台按原始收据继续核对。
     ///
-    /// 参数说明: 无。
+    /// 参数说明:
+    /// - `owner`：限定已登记的项目操作，平台不限定。
     ///
     /// 返回：按本域水位倒序的有限目标摘要，不包含原因、签名和操作者凭据。
-    pub(super) fn recent(&self) -> Vec<serde_json::Value> {
-        let mut records = self.records.values().collect::<Vec<_>>();
+    pub(super) fn recent(
+        &self,
+        owner: Option<&crate::control::ownership::Owner>,
+    ) -> Vec<serde_json::Value> {
+        let mut records = self
+            .records
+            .values()
+            .filter(|value| {
+                owner.is_none_or(|owner| {
+                    value
+                        .command
+                        .binding
+                        .as_ref()
+                        .is_some_and(|binding| &binding.owner == owner)
+                })
+            })
+            .collect::<Vec<_>>();
         records.sort_unstable_by_key(|record| std::cmp::Reverse(record.sequence));
         records.into_iter().take(32).map(|record| serde_json::json!({
-            "operation_id":record.command.id, "sequence":record.sequence,"target":record.command.target
+            "operation_id":record.command.id, "sequence":owner.is_none().then_some(record.sequence),"target":record.command.target
         })).collect()
     }
 

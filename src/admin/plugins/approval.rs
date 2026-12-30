@@ -6,6 +6,7 @@ use super::super::{
 };
 use crate::config::model::{AdminAction, AdminResource};
 use crate::config::GatewaySnapshot;
+use crate::control::ownership::Binding;
 use crate::extensions::platform::{Difference, Kind};
 use bytes::Bytes;
 use hyper::{Response, StatusCode};
@@ -14,6 +15,7 @@ use std::sync::Arc;
 
 pub(in crate::admin) struct Review {
     pub(super) body: Bytes,
+    pub(in crate::admin) binding: Option<Binding>,
     pub(in crate::admin) difference: Arc<[Difference]>,
     pub(in crate::admin) key: String,
     pub(super) version: u64,
@@ -36,6 +38,7 @@ pub(in crate::admin) fn seal(review: &Review) -> String {
     hash.update(review.watermark.to_be_bytes());
     hash.update(review.fingerprint.to_be_bytes());
     hash.update(review.key.as_bytes());
+    hash.update(serde_json::to_vec(&review.binding).expect("serializable plugin owner"));
     for item in review.difference.iter() {
         let bytes = serde_json::to_vec(&(item, &item.before, &item.after))
             .expect("serializable plugin difference");
@@ -51,14 +54,29 @@ pub(in crate::admin) fn seal(review: &Review) -> String {
 /// 参数说明:
 /// - `identity`：当前授权快照解析出的主体。
 /// - `difference`：候选完整构建后的双向差异。
+/// - `binding`：项目提案固定的归属，平台提案不携带项目委派。
 ///
 /// 返回：全部职责都具备且没有改动本机发布信任根时为真。
-pub(super) fn can_propose(identity: &AdminIdentity, difference: &[Difference]) -> bool {
+pub(super) fn can_propose(
+    identity: &AdminIdentity,
+    difference: &[Difference],
+    binding: Option<&Binding>,
+) -> bool {
     identity.permissions.is_some()
-        && identity.allows(AdminResource::Config, AdminAction::Write)
+        && (binding.is_some() || identity.allows(AdminResource::Config, AdminAction::Write))
         && identity.allows(AdminResource::Plugins, AdminAction::Read)
         && identity.allows(AdminResource::Plugins, AdminAction::Write)
         && difference.iter().all(|item| {
+            // 项目持有人仅能在本域操作安装、绑定与路由引用。不得借同名差异取得平台签发资格。
+            if binding.is_some_and(|scope| {
+                item.object.workspace != scope.owner.workspace
+                    || !matches!(
+                        item.object.kind,
+                        Kind::Installation | Kind::Binding | Kind::Route
+                    )
+            }) {
+                return false;
+            }
             if item.change == "rollback"
                 && !identity.allows(AdminResource::Plugins, AdminAction::Rollback)
             {
@@ -108,6 +126,7 @@ pub(in crate::admin) fn authority_unchanged(
         return true;
     }
     active.plugins.unified() == next.plugins.unified()
+        && active.ownership.same_plugin_authority(&next.ownership)
         && active.admin_auth == next.admin_auth
         && active.admin_approval == next.admin_approval
         && active.admin_audit.same_bootstrap(&next.admin_audit)
@@ -267,7 +286,11 @@ pub(super) fn submit(
     watermark: u64,
     changes: Vec<Difference>,
 ) -> Response<BoxBody> {
-    if !can_propose(identity, &changes) {
+    let binding = parts
+        .extensions
+        .get::<super::workspace::Scope>()
+        .map(|scope| &scope.binding);
+    if !can_propose(identity, &changes, binding) {
         return plain(
             StatusCode::FORBIDDEN,
             "plugin proposal permissions required\n",
@@ -297,6 +320,7 @@ pub(super) fn submit(
     };
     let payload = ApprovalPayload::Plugins(Review {
         body,
+        binding: binding.cloned(),
         difference: changes.into(),
         key,
         version: active.version,
@@ -319,7 +343,10 @@ pub(super) fn submit(
         fingerprint,
         digest,
         payload,
-        active.ownership.approval_capacity(None, policy.max_pending),
+        active.ownership.approval_capacity(
+            binding.map(|scope| scope.owner.workspace.as_str()),
+            policy.max_pending,
+        ),
     ) {
         Ok((id, digest)) => json(
             StatusCode::ACCEPTED,
@@ -363,6 +390,9 @@ pub(in crate::admin) async fn execute(
     // 审批不能跨越换代、撤权或外部依赖变化，即便配置原文字节相同也要重新核对有效计划。
     if !available(&current)
         || current.version != review.version
+        || review.binding.as_ref().is_some_and(|binding| {
+            current.ownership.binding(&binding.owner.workspace).as_ref() != Some(binding)
+        })
         || current.plugins.revocation_watermark() != review.watermark
         || current.config_fingerprint != Some(review.fingerprint)
         || !authority_unchanged(&current, &next)
@@ -383,16 +413,29 @@ pub(in crate::admin) async fn execute(
         .principals
         .iter()
         .find(|item| item.id == reviewer.principal_id);
+    // 独立复核时从同一活动目录重新取双方权限，工作区批准不能复用平台身份的更大权限。
+    let current_identity = |user: &crate::config::AdminPrincipalRuntime| AdminIdentity {
+        principal_id: user.id.clone(),
+        permissions: Some(review.binding.as_ref().map_or_else(
+            || user.permission_bits(),
+            |binding| {
+                current
+                    .ownership
+                    .plugin_permissions(&binding.owner.workspace, &user.id)
+            },
+        )),
+    };
     if !maker.is_some_and(|user| {
-        let identity = AdminIdentity {
-            principal_id: user.id.clone(),
-            permissions: Some(user.permission_bits()),
-        };
-        can_propose(&identity, &review.difference)
+        can_propose(
+            &current_identity(user),
+            &review.difference,
+            review.binding.as_ref(),
+        )
     }) || !checker.is_some_and(|user| {
+        let checked = current_identity(user);
         user.id.as_ref() != creator
-            && user.allows(AdminResource::PluginReviews, AdminAction::Read)
-            && user.allows(AdminResource::PluginReviews, AdminAction::Write)
+            && checked.allows(AdminResource::PluginReviews, AdminAction::Read)
+            && checked.allows(AdminResource::PluginReviews, AdminAction::Write)
             && Some(user.permission_bits()) == reviewer.permissions
     }) {
         return plain(

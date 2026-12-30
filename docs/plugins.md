@@ -142,6 +142,8 @@ Lua 入口使用独立工作进程，准备时检查脚本工厂，调用时重�
 | 本机紧急撤权 | `plugin-grants` 单独授予 `read, emergency-kill`，覆盖节点全部工作区 |
 | 独立复核 | 另一主体的 `plugin-reviews` 需要 `read, write` |
 
+按项目授权时，在工作区声明 `plugin_permissions`。项目成员从「管理范围」进入本域插件中心及审批队列，参见[按项目管理插件](plugin-workspaces.md)。
+
 ### 本机管理接口
 
 - `GET /api/plugins` 返回本机总览。可分别读取 `/api/plugins/capabilities`、`/api/plugins/artifacts`、`/api/plugins/installations`、`/api/plugins/grants`、`/api/plugins/bindings` 和 `/api/plugins/plans`。
