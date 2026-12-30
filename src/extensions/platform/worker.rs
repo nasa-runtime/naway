@@ -1,5 +1,6 @@
 //! 每份 Lua 绑定拥有独立的进程池。租约独占通道，取消和超时直接退役进程。
 
+use super::supervision::Fault;
 use anyhow::{ensure, Context, Result};
 use naway_plugin::headers::{Contract, Reply};
 use naway_plugin::lua::{read_frame, write_frame, Outcome, Program, FRAME_LIMIT, PREPARE_LIMIT};
@@ -7,20 +8,62 @@ use parking_lot::Mutex;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub(super) struct Pool {
     program: Arc<Program>,
-    capacity: tokio::sync::Semaphore,
+    capacity: Arc<tokio::sync::Semaphore>,
     idle: Mutex<Vec<Worker>>,
-    retry: Mutex<Option<Instant>>,
+    supervision: Arc<Mutex<Supervisor>>,
+    calls: AtomicU64,
+}
+
+#[derive(Default)]
+struct Supervisor {
+    starting: bool,
+    failures: u32,
+    retry_at: Option<Instant>,
+    created: u64,
 }
 
 struct Worker {
-    process: Child,
+    process: Option<Child>,
     channel: Option<UnixStream>,
+    reservation: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+struct Exchange<'a> {
+    supervision: &'a Mutex<Supervisor>,
+    complete: bool,
+}
+
+impl Drop for Exchange<'_> {
+    /// 业务作用：未收到完整可信回包的通道进入重建退避，覆盖超时和调用方取消。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：每个未完成交换只记录一次冷却，不把主动取消误报成进程崩溃。
+    fn drop(&mut self) {
+        if !self.complete {
+            self.supervision.lock().failed();
+        }
+    }
+}
+
+impl Supervisor {
+    /// 业务作用：对连续失败的进程池逐步延长重建间隔，允许同池已有的健康进程继续工作。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：第一次失败后等待四分之一秒，连续失败进入最长八秒的冷却期。
+    fn failed(&mut self) {
+        self.failures = self.failures.saturating_add(1);
+        let delay = 250u64 << self.failures.saturating_sub(1).min(5);
+        self.retry_at = Some(Instant::now() + Duration::from_millis(delay));
+    }
 }
 
 impl Pool {
@@ -32,12 +75,36 @@ impl Pool {
     ///
     /// 返回：至少有一个就绪进程的独立池；准备失败时回收新建进程。
     pub(super) fn prepare(program: Program, capacity: usize) -> Result<Self> {
-        let first = Worker::spawn(&program)?;
+        let capacity = Arc::new(tokio::sync::Semaphore::new(capacity));
+        let first = Worker::spawn(&program, capacity.clone().try_acquire_owned()?)?;
         Ok(Self {
             program: Arc::new(program),
-            capacity: tokio::sync::Semaphore::new(capacity),
+            capacity,
             idle: Mutex::new(vec![first]),
-            retry: Mutex::new(None),
+            supervision: Arc::new(Mutex::new(Supervisor {
+                created: 1,
+                ..Default::default()
+            })),
+            calls: AtomicU64::new(0),
+        })
+    }
+
+    /// 业务作用：将已确认的握手数量与可用通道分开展示，冷却期间不把空池解释为就绪。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：本池的实时槽位、累计创建次数和重试窗口，不含进程号。
+    pub(super) fn describe(&self) -> serde_json::Value {
+        let idle = self.idle.lock().len();
+        let state = self.supervision.lock();
+        let backoff = state.retry_at.map_or(0, |when| {
+            when.saturating_duration_since(Instant::now()).as_millis()
+        });
+        serde_json::json!({
+            "created":state.created,"idle_channels":idle,
+            "unallocated":self.capacity.available_permits(),"starting":state.starting,
+            "consecutive_failures":state.failures,"backoff_ms":backoff,
+            "calls":self.calls.load(Ordering::Relaxed),
         })
     }
 
@@ -48,38 +115,91 @@ impl Pool {
     /// - `max_output`：业务动作可占用的编码字节数，诊断另行计费。
     ///
     /// 返回：完整回包通过通道和预算检查后复用进程；取消、超时及断帧都不能复用旧通道。
-    pub(super) async fn invoke(&self, bytes: &[u8], max_output: usize) -> Result<Reply> {
-        let _permit = self.capacity.try_acquire().context("plugin capacity")?;
+    pub(super) async fn invoke(&self, bytes: &[u8], max_output: usize) -> Result<Reply, Fault> {
         let idle = self.idle.lock().pop();
         let mut worker = if let Some(worker) = idle {
             worker
         } else {
-            // 失效后仅允许一个请求尝试重建，持续故障不能转化为无限制进程创建。
+            // 创建前预留到进程退出为止的名额。外层超时时阻塞任务仍持有许可，不能再次超配。
+            let reservation = self
+                .capacity
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| Fault::Capacity)?;
             {
-                let mut retry = self.retry.lock();
-                ensure!(
-                    retry.is_none_or(|deadline| Instant::now() >= deadline),
-                    "plugin restart backoff"
-                );
-                *retry = Some(Instant::now() + Duration::from_millis(250));
+                let mut state = self.supervision.lock();
+                if state
+                    .retry_at
+                    .is_some_and(|deadline| Instant::now() < deadline)
+                {
+                    return Err(Fault::Backoff);
+                }
+                if state.starting {
+                    return Err(Fault::Capacity);
+                }
+                state.starting = true;
             }
             let program = self.program.clone();
-            let created = tokio::task::spawn_blocking(move || Worker::spawn(&program)).await??;
-            *self.retry.lock() = None;
-            created
+            let supervisor = self.supervision.clone();
+            tokio::task::spawn_blocking(move || {
+                let result = Worker::spawn(&program, reservation);
+                let mut state = supervisor.lock();
+                state.starting = false;
+                if result.is_ok() {
+                    state.created += 1;
+                } else {
+                    state.failed();
+                }
+                result
+            })
+            .await
+            .map_err(|_| Fault::Restart)?
+            .map_err(|_| Fault::Restart)?
         };
-        let outcome = worker.exchange(bytes, max_output).await?;
-        ensure!(
-            outcome.failure.is_none() != outcome.reply.is_none(),
-            "ambiguous plugin result"
-        );
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let mut exchange = Exchange {
+            supervision: &self.supervision,
+            complete: false,
+        };
+        let outcome = match worker.exchange(bytes, max_output).await {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                // 只有系统确认退出时才归为进程退出，其他通道错误一律隔离且不推测语言异常。
+                return Err(
+                    if worker
+                        .process
+                        .as_mut()
+                        .is_some_and(|child| child.try_wait().ok().flatten().is_some())
+                    {
+                        Fault::WorkerExit
+                    } else {
+                        Fault::Channel
+                    },
+                );
+            }
+        };
+        let result = match (outcome.reply, outcome.failure.as_deref()) {
+            (Some(reply), None)
+                if self.program.contract.validate_action(&reply.action).is_ok()
+                    && serde_json::to_vec(&reply.action)
+                        .is_ok_and(|value| value.len() <= max_output) =>
+            {
+                Ok(reply)
+            }
+            (None, Some("callback_failed")) => Err(Fault::Callback),
+            _ => {
+                // 未经确认的动作和未知故障信号都不得归还通道，也不能当成普通脚本错误。
+                return Err(Fault::Channel);
+            }
+        };
+        exchange.complete = true;
+        {
+            let mut state = self.supervision.lock();
+            state.failures = 0;
+            state.retry_at = None;
+        }
         self.idle.lock().push(worker);
-        let reply = outcome.reply.context("plugin callback failed")?;
-        ensure!(
-            serde_json::to_vec(&reply.action)?.len() <= max_output,
-            "plugin action too large"
-        );
-        Ok(reply)
+        result
     }
 }
 
@@ -115,9 +235,10 @@ impl Worker {
     ///
     /// 参数说明:
     /// - `program`：一次进程生命周期内固定不变的入口和预算。
+    /// - `reservation`：从准备到进程退出均不可重用的容量许可。
     ///
     /// 返回：工厂已成功执行的独占通道；未确认、退出或超时均中止准备。
-    fn spawn(program: &Program) -> Result<Self> {
+    fn spawn(program: &Program, reservation: tokio::sync::OwnedSemaphorePermit) -> Result<Self> {
         let (mut local, remote) = UnixStream::pair()?;
         let deadline = Some(Duration::from_secs(2));
         local.set_read_timeout(deadline)?;
@@ -134,8 +255,9 @@ impl Worker {
             .spawn()?;
         // 从创建成功起立即托管子进程。写入失败或工厂超时也必须结束并等待回收。
         let mut worker = Self {
-            process,
+            process: Some(process),
             channel: None,
+            reservation: Some(reservation),
         };
         write_frame(&mut local, program, PREPARE_LIMIT)?;
         ensure!(
@@ -177,10 +299,27 @@ impl Drop for Worker {
     ///
     /// 参数说明: 无。
     ///
-    /// 返回：关闭通道，终止并等待本租约创建的进程，不触及其他绑定。
+    /// 返回：立即关闭通道并终止本租约的进程，确认退出后才归还名额，不触及其他绑定。
     fn drop(&mut self) {
         self.channel.take();
-        let _ = self.process.kill();
-        let _ = self.process.wait();
+        let Some(mut process) = self.process.take() else {
+            return;
+        };
+        let reservation = self.reservation.take();
+        let _ = process.kill();
+        // 内核回收可能晚于业务期限，不能让等待退出阻塞异步转发线程，未确认前也不能归还容量。
+        let reap = move || {
+            if process.wait().is_err() {
+                if let Some(permit) = reservation {
+                    permit.forget();
+                }
+                tracing::error!("plugin worker exit unconfirmed");
+            }
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(reap);
+        } else {
+            reap();
+        }
     }
 }

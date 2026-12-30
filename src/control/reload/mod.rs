@@ -1376,7 +1376,13 @@ async fn apply_reload_input(
                 archive = Some(history.publish_archive(
                     next,
                     prepared_archive.take().expect("archive worker completed"),
-                    || snap.store(new_snap.clone()),
+                    || {
+                        // 在同一个归档提交点关闭旧插件入口、同步在途撤权，再允许请求加载新快照。
+                        let previous_plugins = snap.load().plugins.clone();
+                        previous_plugins.handover(&new_snap.plugins, || {
+                            snap.store(new_snap.clone());
+                        });
+                    },
                 ));
                 if !reuse_scoped_log {
                     new_snap.scoped_log.activate();

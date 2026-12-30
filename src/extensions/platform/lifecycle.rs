@@ -1,0 +1,299 @@
+//! 配置持有执行计划，当前代持有接流资格。只有已进入计划的请求能在普通换代后继续使用资源。
+
+use super::{Bound, Catalog, Plan};
+use anyhow::{ensure, Context, Result};
+use parking_lot::RwLock;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
+use tokio_util::sync::CancellationToken;
+
+type Key = (String, String);
+
+#[derive(Default)]
+pub(super) struct Generation {
+    registry: RwLock<Registry>,
+}
+
+#[derive(Default)]
+struct Registry {
+    closed: bool,
+    revoked: BTreeSet<Key>,
+    active: Vec<Arc<Slot>>,
+    draining: Vec<Weak<Slot>>,
+    commit: Arc<RwLock<()>>,
+}
+
+/// 每个获准实例有独立通道，多个绑定按授予的工作区和授权 ID 共享容量及撤权信号。
+pub(super) struct Slot {
+    grant: Key,
+    binding: String,
+    installation: String,
+    artifact: String,
+    limit: usize,
+    authority: Arc<Authority>,
+    #[cfg(feature = "lua-scripts")]
+    pub(super) worker: arc_swap::ArcSwapOption<super::worker::Pool>,
+}
+
+struct Authority {
+    used: AtomicUsize,
+    limit: AtomicUsize,
+    stop: CancellationToken,
+}
+
+pub(super) struct Permit<'a>(&'a Authority);
+
+/// 仅持有当前请求可能用到的工作进程，空闲连接即便仍保存旧监听快照也不占用这些进程。
+pub(super) struct Lease {
+    pub(super) slots: Vec<Option<Arc<Slot>>>,
+    commit: Arc<RwLock<()>>,
+}
+
+impl Generation {
+    /// 业务作用：展示当前执行槽的授权占用与执行器健康，不读取工作进程环境或业务数据。
+    ///
+    /// 参数说明:
+    /// - `bound`：同代的已验证绑定声明。
+    ///
+    /// 返回：存在可分配资源时给出本地观察值，已撤权、未准备或已排空时返回空值。
+    pub(super) fn describe(&self, bound: &Bound) -> Option<serde_json::Value> {
+        let state = self.registry.read();
+        let slot = state.active.get(*bound.slot.get()?)?;
+        #[cfg(feature = "lua-scripts")]
+        let pool = slot.worker.load_full().map(|pool| pool.describe());
+        #[cfg(not(feature = "lua-scripts"))]
+        let pool = Option::<serde_json::Value>::None;
+        Some(serde_json::json!({
+            "in_flight":slot.authority.used.load(Ordering::Acquire),
+            "limit":slot.authority.limit.load(Ordering::Acquire),
+            "pool":pool,
+        }))
+    }
+    /// 业务作用：独立保存撤权集合，未挂载的旧授权也必须传递到仍在排空的代。
+    ///
+    /// 参数说明:
+    /// - `revoked`：本次候选已经验证存在的工作区和授权 ID。
+    ///
+    /// 返回：只改变未发布候选，不会在预检时影响活动请求。
+    pub(super) fn revocations(&self, revoked: &BTreeSet<Key>) {
+        self.registry.write().revoked.clone_from(revoked);
+    }
+
+    /// 业务作用：将已预热的执行器登记为当前候选中的唯一资源槽。
+    ///
+    /// 参数说明:
+    /// - `bound`：已校验且未撤权的绑定。
+    /// - `pool`：当前绑定独占的工作进程池。
+    ///
+    /// 返回：计划取得稳定下标，重复登记或已停止接流时拒绝。
+    #[cfg(feature = "lua-scripts")]
+    pub(super) fn register(&self, bound: &Bound, pool: super::worker::Pool) -> Result<()> {
+        let mut state = self.registry.write();
+        ensure!(!state.closed && !bound.revoked, "plugin generation closed");
+        let key = (bound.grant.workspace.clone(), bound.grant.id.clone());
+        let limit = bound.grant.limits.max_in_flight;
+        let authority = state
+            .active
+            .iter()
+            .find(|slot| slot.grant == key)
+            .map(|slot| slot.authority.clone())
+            .unwrap_or_else(|| {
+                Arc::new(Authority {
+                    used: AtomicUsize::new(0),
+                    limit: AtomicUsize::new(limit),
+                    stop: CancellationToken::new(),
+                })
+            });
+        ensure!(
+            bound.slot.set(state.active.len()).is_ok(),
+            "duplicate plugin slot"
+        );
+        state.active.push(Arc::new(Slot {
+            grant: key,
+            installation: bound.binding.installation.clone(),
+            binding: bound.binding.id.clone(),
+            artifact: bound.artifact.clone(),
+            limit,
+            authority,
+            worker: arc_swap::ArcSwapOption::from(Some(Arc::new(pool))),
+        }));
+        Ok(())
+    }
+
+    /// 业务作用：只为活动代内已开始的请求冻结运行时，拒绝从被移除的旧监听重新取得调用资格。
+    ///
+    /// 参数说明:
+    /// - `plan`：本请求命中路由的同代程序。
+    /// - `method`：本请求的方法，未命中的入口不应占住其他资源。
+    ///
+    /// 返回：按计划位置排列的独占请求视图，换代已经封闭或槽位不完整时整组拒绝。
+    pub(super) fn acquire(&self, plan: &Plan, method: &http::Method) -> Result<Lease> {
+        let state = self.registry.read();
+        ensure!(!state.closed, "plugin generation retired");
+        let mut slots = Vec::with_capacity(plan.steps.len());
+        for step in &plan.steps {
+            let bound = &step.binding;
+            if bound.revoked || !bound.methods.contains(method.as_str()) {
+                slots.push(None);
+                continue;
+            }
+            let index = *bound.slot.get().context("missing plugin slot")?;
+            slots.push(Some(
+                state
+                    .active
+                    .get(index)
+                    .context("inactive plugin slot")?
+                    .clone(),
+            ));
+        }
+        Ok(Lease {
+            slots,
+            commit: state.commit.clone(),
+        })
+    }
+
+    /// 业务作用：按还被真实请求占用的旧代槽位回显排空状态，不用配置快照引用数推断流量。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：仍持有资源的旧绑定及撤权事实；弱引用不会阻止回收。
+    pub(super) fn draining(&self) -> Vec<serde_json::Value> {
+        self.registry
+            .read()
+            .draining
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|slot| {
+                serde_json::json!({
+                    "workspace":slot.grant.0,"grant":slot.grant.1,"binding":slot.binding,
+                    "installation":slot.installation,"artifact":slot.artifact,
+                    "revoked":slot.authority.stop.is_cancelled(),
+                })
+            })
+            .collect()
+    }
+}
+
+impl Lease {
+    /// 业务作用：在提交点复核已使用的每份许可，使迟到响应和多阶段属性不能跨越撤权提交。
+    ///
+    /// 参数说明:
+    /// - `used`：已实际进入过的计划位置，跳过步骤不参与判断。
+    ///
+    /// 返回：成功时调用方持有同步读门直至本次投影或提交完成，不能跨异步等待持有。
+    pub(super) fn validate(&self, used: &[bool]) -> Result<parking_lot::RwLockReadGuard<'_, ()>> {
+        let guard = self.commit.read();
+        for (slot, accessed) in self.slots.iter().zip(used) {
+            if *accessed {
+                let slot = slot.as_ref().context("plugin grant revoked")?;
+                ensure!(!slot.authority.stop.is_cancelled(), "plugin grant revoked");
+            }
+        }
+        Ok(guard)
+    }
+}
+
+impl Slot {
+    /// 业务作用：在旧代排空和新代接流期间共用同一授权的并发上限。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：仍有效且有余量时占用一份额度，过载或撤权时不调用执行器。
+    pub(super) fn permit(&self) -> Result<Permit<'_>> {
+        let auth = &self.authority;
+        ensure!(!auth.stop.is_cancelled(), "plugin grant revoked");
+        auth.used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                (value < auth.limit.load(Ordering::Acquire)).then_some(value + 1)
+            })
+            .map_err(|_| anyhow::anyhow!("grant capacity exhausted"))?;
+        Ok(Permit(auth))
+    }
+
+    /// 业务作用：向正在等待执行器的调用提供立即撤权的取消通知。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：仅在所属授权被撤销后完成，普通停用不会中断已经取得许可的请求。
+    pub(super) async fn revoked(&self) {
+        self.authority.stop.cancelled().await;
+    }
+}
+
+impl Drop for Permit<'_> {
+    /// 业务作用：调用结束或取消时向原授权归还并发额度。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：准确释放一个名额，其他代共享相同的在途计数。
+    fn drop(&mut self) {
+        self.0.used.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl Catalog {
+    /// 业务作用：在归档提交点封闭旧代、传递在途约束、执行撤权，再开放新配置。
+    ///
+    /// 参数说明:
+    /// - `next`：所有构建和监听检查都已通过的待发布目录。
+    /// - `publish`：唯一的活动快照交换，不做阻塞 I/O。
+    ///
+    /// 返回：外部仅能看到已有在途租约或新代入口；空闲旧池在阻塞线程回收。
+    pub(crate) fn handover(&self, next: &Self, publish: impl FnOnce()) {
+        if Arc::ptr_eq(&self.generation, &next.generation) {
+            publish();
+            return;
+        }
+        let mut old = self.generation.registry.write();
+        let mut new = next.generation.registry.write();
+        let commit = old.commit.clone();
+        let barrier = commit.write();
+        // 旧监听可能仍被连接持有。先停止签发新租约，既有请求用自己的资源句柄完成排空。
+        old.closed = true;
+        new.commit = commit.clone();
+        let mut retired = std::mem::take(&mut old.active);
+        retired.extend(
+            std::mem::take(&mut old.draining)
+                .iter()
+                .filter_map(Weak::upgrade),
+        );
+        let mut authorities = BTreeMap::new();
+        #[cfg(feature = "lua-scripts")]
+        let mut quarantined = Vec::new();
+        for slot in &retired {
+            if new.revoked.contains(&slot.grant) {
+                // 明确撤权同时作用于更早的排空代，迟到的结果不能再取得提交资格。
+                slot.authority.stop.cancel();
+                #[cfg(feature = "lua-scripts")]
+                if let Some(pool) = slot.worker.swap(None) {
+                    quarantined.push(pool);
+                }
+            } else if !slot.authority.stop.is_cancelled() {
+                authorities.insert(&slot.grant, slot.authority.clone());
+            }
+            new.draining.push(Arc::downgrade(slot));
+        }
+        for incoming in &mut new.active {
+            if let Some(existing) = authorities.get(&incoming.grant) {
+                // 候选尚未对外签发租约，缩小上限时保留全部旧计数，待自然释放后才允许再取得额度。
+                let entry = Arc::get_mut(incoming).expect("unpublished plugin slot is exclusive");
+                existing.limit.store(entry.limit, Ordering::Release);
+                entry.authority = existing.clone();
+            }
+        }
+        publish();
+        drop(barrier);
+        drop(new);
+        drop(old);
+        drop(authorities);
+        // 进程退出和 wait 不能占住发布锁。仍有请求持有的槽位在最后一次请求释放时自然退休。
+        if !retired.is_empty() {
+            tokio::task::spawn_blocking(move || {
+                #[cfg(feature = "lua-scripts")]
+                drop(quarantined);
+                drop(retired);
+            });
+        }
+    }
+}

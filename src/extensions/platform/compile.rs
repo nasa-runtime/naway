@@ -106,6 +106,7 @@ pub(crate) fn compile(
     };
     registry.load_packages(spec, directory)?;
     registry.authorize(spec, ownership)?;
+    registry.catalog.generation.revocations(&registry.revoked);
     registry.prepare(spec, ownership)?;
     if cfg.proxies.is_empty() {
         registry.routes("default", &mut cfg.routes, ownership)?;
@@ -287,7 +288,6 @@ impl<'a> Registry<'a> {
     /// 返回：有效安装和绑定逐一入索引；未绑定实例只出现在管理目录。
     fn prepare(&mut self, spec: &Extensions, ownership: &OwnershipCatalog) -> Result<()> {
         let mut installations = Index::new();
-        let mut capacities = Index::new();
         for item in &spec.installations {
             identifier(&item.id)?;
             check_owner(ownership, &item.workspace)?;
@@ -350,14 +350,9 @@ impl<'a> Registry<'a> {
             );
             let key = (binding.workspace.clone(), binding.grant.clone());
             let grant = self.grants.get(&key).context("missing binding grant")?;
-            // 多个绑定或安装共用一份授权时共享总在途额度，不能靠复制绑定放大容量。
-            let capacity = capacities.entry(key.clone()).or_insert_with(|| {
-                Arc::new(tokio::sync::Semaphore::new(grant.limits.max_in_flight))
-            });
             let bound = bind(
                 installed,
                 grant,
-                capacity.clone(),
                 binding,
                 self.revoked.contains(&key),
                 spec.diagnostics.warn_on_err,
@@ -432,6 +427,7 @@ impl<'a> Registry<'a> {
             let plan = Arc::new(
                 plan(
                     &self.bindings,
+                    self.catalog.generation.clone(),
                     workspace,
                     proxy,
                     route,
@@ -474,7 +470,7 @@ impl<'a> Registry<'a> {
         for route in &self.catalog.routes {
             for step in &route.plan.steps {
                 let bound = &step.binding;
-                if bound.revoked || bound.worker.get().is_some() {
+                if bound.revoked || bound.slot.get().is_some() {
                     continue;
                 }
                 capacity += bound.grant.limits.max_in_flight;
@@ -493,10 +489,7 @@ impl<'a> Registry<'a> {
                     &bound.grant.limits,
                     bound.binding.timeout_ms,
                 )?;
-                ensure!(
-                    bound.worker.set(pool).is_ok(),
-                    "duplicate worker activation"
-                );
+                self.catalog.generation.register(bound, pool)?;
             }
         }
         Ok(())
@@ -633,7 +626,6 @@ fn methods(raw: &[String]) -> Result<()> {
 /// 参数说明:
 /// - `installed`：已选精确版本和安装参数。
 /// - `grant`：当前入口唯一批准。
-/// - `capacity`：相同工作区和 Grant 下共用的并发许可。
 /// - `binding`：本次执行的声明。
 /// - `revoked`：是否已被工作区撤销。
 /// - `warn`：宿主默认的低敏故障日志策略。
@@ -642,7 +634,6 @@ fn methods(raw: &[String]) -> Result<()> {
 fn bind(
     installed: &Installed<'_>,
     grant: &Arc<Grant>,
-    capacity: Arc<tokio::sync::Semaphore>,
     binding: &Binding,
     revoked: bool,
     warn: bool,
@@ -727,7 +718,7 @@ fn bind(
     Ok(Bound {
         binding: binding.clone(),
         grant: grant.clone(),
-        capacity,
+        slot: std::sync::OnceLock::new(),
         plugin: installed.spec.plugin.clone(),
         artifact: installed.spec.artifact.clone(),
         methods: selected.iter().cloned().collect(),
@@ -739,8 +730,6 @@ fn bind(
         warn_on_err,
         revoked,
         identity,
-        #[cfg(feature = "lua-scripts")]
-        worker: std::sync::OnceLock::new(),
     })
 }
 
@@ -748,6 +737,7 @@ fn bind(
 ///
 /// 参数说明:
 /// - `bindings`：已验证的工作区绑定索引。
+/// - `generation`：发布后签发请求租约的同代注册表。
 /// - `workspace`：命中路由所属工作区。
 /// - `proxy`：本路由唯一入口。
 /// - `route`：实际路由和静态方法覆盖。
@@ -757,6 +747,7 @@ fn bind(
 /// 返回：可直接执行的有序入口；歧义、循环、越权或保护不完整均阻断整条路由。
 fn plan(
     bindings: &Index<Arc<Bound>>,
+    generation: Arc<super::lifecycle::Generation>,
     workspace: &str,
     proxy: &str,
     route: &RouteCfg,
@@ -901,6 +892,7 @@ fn plan(
         requirement,
     ))?);
     Ok(Plan {
+        generation,
         digest,
         references: records,
         steps,

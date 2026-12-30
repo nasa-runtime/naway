@@ -827,6 +827,32 @@ export function mount(root, session, openReviews, focus = {}) {
           "subtle",
         ),
       );
+      if (step.executor) {
+        const current = step.executor;
+        const pool = current.pool;
+        row.append(
+          element(
+            "p",
+            `授权在途 ${current.in_flight} / ${current.limit}`,
+            "subtle",
+          ),
+        );
+        if (pool) {
+          row.append(
+            element(
+              "p",
+              `已启动 ${pool.created} 个进程 · 空闲通道 ${pool.idle_channels} · 未分配 ${pool.unallocated} · 连续故障 ${pool.consecutive_failures} · 冷却 ${pool.backoff_ms} ms`,
+              "subtle",
+            ),
+          );
+        }
+      }
+      const faults = Object.entries(step.faults ?? {})
+        .filter(([, count]) => count > 0)
+        .map(([name, count]) => `${name} × ${count}`);
+      if (faults.length) {
+        row.append(element("p", faults.join(" · "), "status-pill warning"));
+      }
       if (definition) {
         row.append(
           element(
@@ -1082,6 +1108,17 @@ export function mount(root, session, openReviews, focus = {}) {
         ),
         element("p", "授权引用 · " + (item.grants.join("、") || "无")),
       );
+      for (const old of rows("draining").filter(
+        (entry) => entry.installation === item.id,
+      )) {
+        parent.append(
+          element(
+            "p",
+            `${old.revoked ? "已撤权，等待回收" : "旧代排空中"} · ${old.binding} · ${old.artifact}`,
+            "subtle",
+          ),
+        );
+      }
       if (canEdit && artifact) {
         if (Object.keys(artifact.schema?.properties ?? {}).length) {
           actions.append(

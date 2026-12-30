@@ -1,6 +1,8 @@
 //! 请求独占的属性与阶段提交。每个入口只收到已授权的视图，业务正文始终保留在网关。
 
+use super::lifecycle::{Lease, Slot};
 use super::model::FailureMode;
+use super::supervision::Fault;
 use super::{Plan, Step, MAX_HEADER_BYTES};
 use anyhow::{ensure, Context, Result};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
@@ -13,6 +15,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// 仅在路由有启用入口时创建，跨同一请求的上游重试保留输出，不进连接或共享缓存。
 pub(crate) struct Call {
     plan: Arc<Plan>,
+    lease: Lease,
+    used: Vec<bool>,
     method: Method,
     outputs: Vec<BTreeMap<String, String>>,
 }
@@ -31,8 +35,11 @@ impl Call {
         method: &Method,
         headers: &mut HeaderMap,
     ) -> Result<Self> {
+        // 在任何插件投影之前取得同代租约，防止旧连接在换代后重新占用已经回收的进程槽。
         let mut call = Self {
             plan: plan.clone(),
+            lease: plan.generation.acquire(plan, method)?,
+            used: vec![false; plan.steps.len()],
             method: method.clone(),
             outputs: vec![BTreeMap::new(); plan.steps.len()],
         };
@@ -89,31 +96,52 @@ impl Call {
                 step.metrics.denied.fetch_add(1, Ordering::Relaxed);
                 anyhow::bail!("plugin grant revoked");
             }
-            let input = step
-                .encode(status, staged.as_ref().unwrap_or(headers), &self.outputs)
-                .inspect_err(|_| {
+            self.used[position] = true;
+            let slot = self.lease.slots[position]
+                .as_ref()
+                .context("plugin slot unavailable")?;
+            let input = {
+                // 同一同步边界保护授权读取和受限字段复制，异步调用不持有发布读锁。
+                let _gate = self.lease.validate(&self.used).inspect_err(|_| {
                     step.metrics.denied.fetch_add(1, Ordering::Relaxed);
                 })?;
+                step.encode(status, staged.as_ref().unwrap_or(headers), &self.outputs)
+                    .inspect_err(|_| {
+                        step.metrics.denied.fetch_add(1, Ordering::Relaxed);
+                    })?
+            };
             step.metrics.calls.fetch_add(1, Ordering::Relaxed);
-            let outcome = tokio::time::timeout(
-                Duration::from_millis(entry.binding.timeout_ms),
-                step.invoke(&input),
-            )
-            .await
-            .context("plugin timeout")
-            .and_then(|value| value);
+            let outcome = tokio::select! {
+                biased;
+                _ = slot.revoked() => {
+                    // 撤权优先于同一轮到达的正常回包，取消工作租约，禁止按可选依赖故障继续。
+                    step.metrics.denied.fetch_add(1, Ordering::Relaxed);
+                    anyhow::bail!("plugin grant revoked");
+                }
+                result = tokio::time::timeout(
+                    Duration::from_millis(entry.binding.timeout_ms),
+                    step.invoke(slot,&input),
+                ) => result.unwrap_or(Err(Fault::Timeout)),
+            };
+            // 已完成的插件结果在宿主验证和应用前仍可能遇到更高优先级的撤权。
+            let _gate = self.lease.validate(&self.used).inspect_err(|_| {
+                step.metrics.denied.fetch_add(1, Ordering::Relaxed);
+            })?;
             let reply = match outcome {
                 Ok(reply) => reply,
-                Err(error) => {
+                Err(fault) => {
                     step.metrics.errors.fetch_add(1, Ordering::Relaxed);
-                    if entry.warn_on_err && step.log_slot() {
-                        tracing::warn!(workspace=%entry.binding.workspace,binding=%entry.binding.id,phase=%entry.binding.phase,"plugin invocation failed");
+                    step.metrics.faults.record(fault);
+                    if !fault.recoverable() && step.log_slot() {
+                        tracing::error!(workspace=%entry.binding.workspace,binding=%entry.binding.id,phase=%entry.binding.phase,event=fault.name(),"plugin executor unavailable");
+                    } else if entry.warn_on_err && step.log_slot() {
+                        tracing::warn!(workspace=%entry.binding.workspace,binding=%entry.binding.id,phase=%entry.binding.phase,event=fault.name(),"plugin invocation failed");
                     }
-                    // 仅显式可选、不会为其他入口提供必需输入的步骤可以在依赖故障后继续。
-                    if entry.binding.failure_mode == FailureMode::Open {
+                    // 进程退出、协议故障与失权不能作为普通依赖失败跳过，只有显式可选入口允许继续。
+                    if entry.binding.failure_mode == FailureMode::Open && fault.recoverable() {
                         continue;
                     }
-                    return Err(error);
+                    anyhow::bail!(fault.name());
                 }
             };
             step.diagnostics(&reply);
@@ -141,7 +169,8 @@ impl Call {
             self.outputs[position] = outputs;
             step.metrics.continued.fetch_add(1, Ordering::Relaxed);
         }
-        // 所有入口已完整通过，此前的头部变更不会在中途错误时泄漏。
+        // 响应阶段没有新入口时也须重新核对请求阶段的许可，不能交付已撤权的派生结果。
+        let _gate = self.lease.validate(&self.used)?;
         if let Some(staged) = staged {
             *headers = staged;
         }
@@ -204,30 +233,25 @@ impl Step {
     /// 业务作用：只允许准备完成的执行器接单，宿主独立验证整份动作。
     ///
     /// 参数说明:
+    /// - `slot`：请求进入时取得的跨代执行器与授权计量。
     /// - `input`：已通过当前入口数据预算与授权的调用消息。
     ///
     /// 返回：合法动作与单独的诊断；无执行器、通道故障或无权输出均失败。
-    async fn invoke(&self, input: &[u8]) -> Result<Reply> {
+    async fn invoke(&self, slot: &Slot, input: &[u8]) -> Result<Reply, Fault> {
         // 绑定专用池之外再获取共享上限，任务取消和超时均随借用自动释放。
-        let _permit = self
-            .binding
-            .capacity
-            .try_acquire()
-            .context("grant capacity exhausted")?;
+        let _permit = slot.permit().map_err(|_| Fault::Capacity)?;
         #[cfg(feature = "lua-scripts")]
         {
             let entry = &self.binding;
-            let worker = entry.worker.get().context("worker not ready")?;
-            let reply = worker
+            let worker = slot.worker.load_full().ok_or(Fault::Unavailable)?;
+            worker
                 .invoke(input, entry.grant.limits.max_output_bytes)
-                .await?;
-            entry.contract.validate_action(&reply.action)?;
-            Ok(reply)
+                .await
         }
         #[cfg(not(feature = "lua-scripts"))]
         {
             let _ = input;
-            anyhow::bail!("worker unavailable");
+            Err(Fault::Unavailable)
         }
     }
 

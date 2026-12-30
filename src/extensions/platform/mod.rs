@@ -3,7 +3,9 @@
 mod compile;
 mod execute;
 mod inventory;
+mod lifecycle;
 pub mod model;
+mod supervision;
 #[cfg(feature = "lua-scripts")]
 mod worker;
 
@@ -26,6 +28,7 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 #[derive(Default)]
 pub(crate) struct Catalog {
     inventory: inventory::Inventory,
+    generation: Arc<lifecycle::Generation>,
     unified: bool,
     artifacts: Vec<Value>,
     installations: Vec<Value>,
@@ -43,6 +46,7 @@ struct RouteRecord {
 
 /// 已验证且按数据依赖顺序排列的入口。未启用引用只保留来源关系。
 pub(crate) struct Plan {
+    generation: Arc<lifecycle::Generation>,
     pub(crate) digest: String,
     references: Vec<Value>,
     steps: Vec<Step>,
@@ -57,6 +61,7 @@ struct Step {
 
 #[derive(Default)]
 struct Stats {
+    faults: supervision::Counters,
     calls: AtomicU64,
     continued: AtomicU64,
     errors: AtomicU64,
@@ -70,7 +75,7 @@ struct Stats {
 struct Bound {
     binding: Binding,
     grant: Arc<Grant>,
-    capacity: Arc<tokio::sync::Semaphore>,
+    slot: std::sync::OnceLock<usize>,
     plugin: String,
     artifact: String,
     methods: BTreeSet<String>,
@@ -82,8 +87,6 @@ struct Bound {
     warn_on_err: bool,
     revoked: bool,
     identity: String,
-    #[cfg(feature = "lua-scripts")]
-    worker: std::sync::OnceLock<worker::Pool>,
 }
 
 impl std::fmt::Debug for Plan {
@@ -200,6 +203,7 @@ impl Catalog {
                         let entry = &step.binding;
                         json!({
                             "binding":entry.binding.id,
+                            "grant":entry.grant.id,
                             "installation":entry.binding.installation,
                             "entry":entry.binding.entry,
                             "phase":entry.binding.phase,
@@ -213,6 +217,8 @@ impl Catalog {
                             "errors":counts.errors.load(Ordering::Relaxed),
                             "skipped":counts.skipped.load(Ordering::Relaxed),
                             "denied":counts.denied.load(Ordering::Relaxed),
+                            "faults":counts.faults.describe(),
+                            "executor":self.generation.describe(entry),
                             "logs":counts.logs.load(Ordering::Relaxed),
                             "dropped_logs":counts.dropped_logs.load(Ordering::Relaxed),
                         })
@@ -231,6 +237,7 @@ impl Catalog {
         json!({
             "generation":generation,
             "scope":"local",
+            "draining":self.generation.draining(),
             "unified":self.unified,
             "capabilities":{"lua":cfg!(feature="lua-scripts")},
             "artifacts":self.artifacts,
