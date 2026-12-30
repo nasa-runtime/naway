@@ -5866,6 +5866,10 @@ fn collect_secret_dependencies(cfg: &model::GatewayConfig, config_dir: &Path) ->
             .any(|item| item.service_ref.is_some())
         {
             paths.push(config_dir.join("naway-processors.json"));
+            #[cfg(feature = "plugin-processor")]
+            paths.extend(crate::extensions::platform::signing_dependencies(
+                config_dir,
+            ));
         }
     }
     paths.extend(crate::security::blacklist::notification::dependencies(

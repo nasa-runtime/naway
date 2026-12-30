@@ -125,6 +125,8 @@ pub(crate) fn compile(
     registry.catalog.inventory.collect(spec)?;
     #[cfg(feature = "plugin-processor")]
     super::processor::validate_quotas(&registry.catalog, &cfg.runtime_state.rate_limiter)?;
+    #[cfg(feature = "plugin-processor")]
+    super::processor::validate_targets(&registry.catalog, &cfg.upstreams)?;
     // 所有路由结构和依赖边通过后才为可接流入口准备资源。未启用安装永远不收到业务调用。
     #[cfg(feature = "lua-scripts")]
     registry.start_workers()?;
@@ -262,6 +264,7 @@ impl<'a> Registry<'a> {
                 "services":grant.services,"prepare":grant.prepare,"target_fields":grant.target_fields,
                 "audiences":grant.audiences,"principal":grant.principal,"principal_read":grant.principal_read,
                 "admission":grant.admission,
+                "signing_templates":grant.signing_templates,
                 "inputs":grant.inputs,"outputs":grant.outputs,"log_templates":grant.log_templates
             }));
         }
@@ -280,6 +283,7 @@ impl<'a> Registry<'a> {
                         && rule.upstream_identity.is_none()
                         && rule.authorization.is_none()
                         && rule.quota.is_none()
+                        && rule.signing.is_none()
                         && rule.resource.is_none()),
                 "identity policies require plugin-processor and authentication"
             );
@@ -683,6 +687,7 @@ fn check_grant(grant: &Grant, package: &Package, entry: &Hook) -> Result<()> {
                 && grant.audiences.is_empty()
                 && grant.principal.is_none()
                 && grant.admission.is_none()
+                && grant.signing_templates.is_empty()
                 && grant.principal_read.is_none(),
             "unexpected processor grant on header entry"
         );
@@ -875,7 +880,10 @@ fn plan(
         ensure!(
             matches!(phase.as_str(), "request_headers" | "response_headers")
                 || cfg!(feature = "plugin-processor")
-                    && matches!(phase.as_str(), "authenticate" | "authorize" | "admit"),
+                    && matches!(
+                        phase.as_str(),
+                        "authenticate" | "authorize" | "admit" | "sign_attempt"
+                    ),
             "unsupported phase {phase}"
         );
         for selection in selections {
@@ -986,6 +994,7 @@ fn plan(
         "authorize",
         "admit",
         "request_headers",
+        "sign_attempt",
         "response_headers",
     ] {
         let count = active

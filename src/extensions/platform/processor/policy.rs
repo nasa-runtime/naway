@@ -26,9 +26,11 @@ pub(in crate::extensions::platform) struct Protection {
     pub(super) proxy: String,
     pub(super) route: String,
     pub(super) service: String,
+    pub(super) destination: String,
     pub(super) requirement: RouteRequirement,
     pub(super) header: Option<HeaderName>,
     pub(super) usage: super::quota::Usage,
+    pub(in crate::extensions::platform) attempts: Arc<super::invoke::Attempts>,
 }
 
 /// 业务作用：为裁决入口只构建已批准的诊断合同，不授予任何请求头或响应头变更能力。
@@ -116,9 +118,11 @@ pub(in crate::extensions::platform) fn check_grant(
         grant.capabilities.iter().all(|cap| match cap.as_str() {
             "config.read" | "request.target.read" | "log.emit" => true,
             "credential.bearer.read" | "principal.propose" => authenticate,
-            "principal.read" => matches!(entry.phase.as_str(), "authorize" | "admit"),
+            "principal.read" =>
+                matches!(entry.phase.as_str(), "authorize" | "admit" | "sign_attempt"),
             "authorization.decide" => entry.phase == "authorize",
             "admission.propose" => entry.phase == "admit",
+            "signature.select" => entry.phase == "sign_attempt",
             _ => false,
         }),
         "capability not available for processor phase"
@@ -127,6 +131,14 @@ pub(in crate::extensions::platform) fn check_grant(
         (entry.phase == "admit") == grant.admission.is_some(),
         "admission grant phase mismatch"
     );
+    unique(&grant.signing_templates, 16)?;
+    ensure!(
+        (entry.phase == "sign_attempt") != grant.signing_templates.is_empty(),
+        "signature template grant phase mismatch"
+    );
+    for id in &grant.signing_templates {
+        identifier(id)?;
+    }
     if let Some(admission) = &grant.admission {
         identifier(&admission.policy)?;
         ensure!(
@@ -165,7 +177,8 @@ pub(in crate::extensions::platform) fn check_grant(
     } else {
         ensure!(
             (entry.phase == "authorize" && has("authorization.decide")
-                || entry.phase == "admit" && has("admission.propose"))
+                || entry.phase == "admit" && has("admission.propose")
+                || entry.phase == "sign_attempt" && has("signature.select"))
                 && grant.principal.is_none()
                 && grant.audiences.is_empty()
                 && entry.reads.principal.is_some() == grant.principal_read.is_some(),
@@ -252,7 +265,7 @@ impl Decision {
 /// - `path`：路由或保护规则中的绝对路径。
 ///
 /// 返回：可逐段比较且不含编码、父级引用或空段歧义时成立。
-fn literal(path: &str) -> bool {
+pub(super) fn literal(path: &str) -> bool {
     path.starts_with('/')
         && !path.contains("//")
         && !path.split('/').any(|part| matches!(part, "." | ".."))
@@ -442,7 +455,35 @@ impl Protection {
             .as_ref()
             .context("principal contract missing")?;
         let mut priced = false;
+        let mut signer = false;
         for bound in decisions {
+            if bound.binding.phase == "sign_attempt" {
+                let signing = rule
+                    .signing
+                    .as_ref()
+                    .context("missing mandatory signing policy")?;
+                // 输出槽只允许一个决定者。删掉入口或将同名绑定改作其他阶段都不能降级为无签名发送。
+                ensure!(
+                    !signer
+                        && signing.binding == bound.binding.id
+                        && rule.required_bindings.contains(&signing.binding)
+                        && signing.templates == bound.grant.signing_templates
+                        && rule.upstream_identity.is_some()
+                        && !route.preserve_host,
+                    "ambiguous or unapproved request signing"
+                );
+                let path = route
+                    .predicates
+                    .iter()
+                    .find_map(|item| item.strip_prefix("PathExact="))
+                    .context("signing requires an exact path")?;
+                bound
+                    .decision
+                    .as_ref()
+                    .context("missing signature decision")?
+                    .check_templates(&bound.grant, &service, path)?;
+                signer = true;
+            }
             if let Some(admission) = &bound.grant.admission {
                 // 每个强制策略只有一个成本来源，移除该绑定不能隐式改成固定单次成本。
                 ensure!(
@@ -469,6 +510,10 @@ impl Protection {
                 }
             }
         }
+        ensure!(
+            rule.signing.is_some() == signer,
+            "mandatory request signing unavailable"
+        );
         if let Some(check) = &rule.authorization {
             unique(&check.contains_all, 64)?;
             let definition = schema::at(&proposal.schema, &check.path)?;
@@ -523,9 +568,11 @@ impl Protection {
             proxy: proxy.to_owned(),
             route: route.id.clone(),
             service,
+            destination: route.uri.clone(),
             requirement: rule.clone(),
             header,
             usage: Default::default(),
+            attempts: Arc::default(),
         }))
     }
 }

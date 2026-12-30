@@ -840,6 +840,20 @@ export function mount(root, session, openReviews, focus = {}) {
    */
   function routeInfo(box, item) {
     box.append(element("code", item.plan_digest));
+    if (item.attempts) {
+      const counts = item.attempts;
+      box.append(
+        element(
+          "p",
+          `回源预留 ${counts.reserved} 次 · 已签名 ${counts.signed} 次 · 进入传输等待 ${counts.queued} 次 · 提交发送 ${counts.submitted} 次`,
+        ),
+        element(
+          "p",
+          `收到响应头 ${counts.responses} 次 · 确认未发送 ${counts.not_sent} 次 · 交付后结果未知 ${counts.uncertain} 次`,
+          "subtle",
+        ),
+      );
+    }
     if (item.principal_traffic) {
       box.append(
         element(
@@ -1062,6 +1076,12 @@ export function mount(root, session, openReviews, focus = {}) {
               read_headers: item.read_headers,
               write_headers: item.write_headers,
               config_read: item.config_read,
+              services: item.services,
+              target_fields: item.target_fields,
+              principal: item.principal,
+              principal_read: item.principal_read,
+              admission: item.admission,
+              signing_templates: item.signing_templates,
               inputs: item.inputs,
               outputs: item.outputs,
             },

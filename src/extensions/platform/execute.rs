@@ -70,6 +70,10 @@ impl Call {
         call.phase(None, &mut parts.headers)
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        #[cfg(feature = "plugin-processor")]
+        if let Some(guard) = parts.extensions.get_mut::<super::SendGuard>() {
+            guard.include_headers(&call.used);
+        }
         Ok(call)
     }
 

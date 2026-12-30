@@ -1,10 +1,12 @@
 //! 每次请求建立独立的可信主体，裁决只消费声明的字段。服务端错误文本不进入日志或响应。
 
+mod attempt;
 use super::super::{
     lifecycle::{Lease, Slot},
     supervision::Fault,
 };
 use super::{Decision, Plan, Protection, Remote, Step};
+pub(crate) use attempt::{Attempt, Attempts};
 use http::{request::Parts, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use naway_plugin::{
     empty_object,
@@ -40,9 +42,21 @@ pub(crate) struct SendGuard {
     expires: Instant,
     principal: Arc<str>,
     subject: Option<(HeaderName, HeaderValue)>,
+    signer: Option<Arc<attempt::Signer>>,
+    attempts: Arc<Attempts>,
 }
 
 impl SendGuard {
+    /// 业务作用：将一般请求阶段实际消费的授权纳入稍后每次发送的复验范围。
+    ///
+    /// 参数说明:
+    /// - `used`：本次请求已参与处理的固定计划位置。
+    ///
+    /// 返回：替换请求副本所携的已用授权集合，后续丧失任一许可都会阻断发送。
+    pub(in crate::extensions::platform) fn include_headers(&mut self, used: &[bool]) {
+        self.used = Arc::from(used);
+    }
+
     /// 业务作用：向共享账本借出已授权主体的稳定指纹，忽略所有来自头表的身份字段。
     ///
     /// 参数说明: 无。
@@ -68,6 +82,7 @@ impl SendGuard {
             "processor identity expired before send"
         );
         headers.remove(http::header::AUTHORIZATION);
+        headers.remove(super::signing::SIGNATURE);
         if let Some((name, value)) = &self.subject {
             headers.try_insert(name.clone(), value.clone())?;
         }
@@ -81,6 +96,7 @@ struct Request<'a> {
     path: &'a str,
     request_id: &'a str,
     generation: u64,
+    deadline: Option<Instant>,
 }
 
 impl Request<'_> {
@@ -271,9 +287,11 @@ pub(in crate::extensions::platform) async fn authorize(
         path: parts.uri.path(),
         request_id,
         generation,
+        deadline: None,
     };
     let mut principal: Option<Principal> = None;
     let mut pricing = None;
+    let mut signer = None;
     for (position, step) in plan.steps.iter().enumerate() {
         let Some(entry) = &step.binding.decision else {
             continue;
@@ -286,6 +304,23 @@ pub(in crate::extensions::platform) async fn authorize(
         let input = {
             // 验证全部先前使用的授权，已撤销的发行者不能继续为下一个入口提供身份数据。
             let _gate = lease.validate(used).map_err(|_| FAILED)?;
+            if entry.hook.phase == "sign_attempt" {
+                // 此处只冻结目标入口的最小主体投影。必须等到每次选址和最后一次头处理完成后再发起签名裁决。
+                let identity = principal
+                    .as_ref()
+                    .ok_or(FAILED)?
+                    .view(entry)
+                    .map_err(|_| FAILED)?;
+                signer = Some(Arc::new(attempt::Signer {
+                    plan: plan.clone(),
+                    position,
+                    identity,
+                    request: request_id.to_owned(),
+                    generation,
+                    path: ctx.path.to_owned(),
+                }));
+                continue;
+            }
             match entry.hook.phase.as_str() {
                 "authenticate" => {
                     let bytes = bearer(&mut parts.headers).inspect_err(|_| {
@@ -386,6 +421,10 @@ pub(in crate::extensions::platform) async fn authorize(
         step.metrics.continued.fetch_add(1, Ordering::Relaxed);
     }
     let principal = principal.ok_or(FAILED)?;
+    if signer.is_some() != policy.requirement.signing.is_some() {
+        // 缺少强制步骤时不能先扣减或生成无签名发送许可。
+        return Err(FAILED);
+    }
     let key = super::quota::principal_key(policy, &principal.subject).map_err(|_| FAILED)?;
     if let Some(quota) = policy.requirement.quota.as_ref() {
         // 认证授权链全部成功后按本次逻辑请求计量。共享后端超时不能回退到本地新桶或重新提交。
@@ -414,6 +453,8 @@ pub(in crate::extensions::platform) async fn authorize(
         expires: principal.expires,
         principal: Arc::from(key),
         subject: policy.header.clone().map(|name| (name, principal.subject)),
+        signer,
+        attempts: policy.attempts.clone(),
     });
     Ok(())
 }
@@ -442,8 +483,14 @@ impl Request<'_> {
         let _permit = slot.permit().map_err(|_| Fault::Capacity)?;
         let remote = slot.remote.load_full().ok_or(Fault::Unavailable)?;
         let binding = &step.binding;
-        let deadline = started + Duration::from_millis(binding.binding.timeout_ms);
-        let call_id = format!("{}-{}-{}", self.generation, self.request_id, position);
+        let budget = started + Duration::from_millis(binding.binding.timeout_ms);
+        let deadline = self.deadline.map_or(budget, |limit| limit.min(budget));
+        let mut call_id = format!("{}-{}-{}", self.generation, self.request_id, position);
+        if let Input::SignAttempt(sign) = &input {
+            // 同一请求的不同发送尝试不得互相认领签名选择结果。
+            call_id.push('-');
+            call_id.push_str(&sign.attempt_id);
+        }
         let mut request = v1::InvokeRequest {
             call_id: call_id.clone(),
             request_id: self.request_id.to_owned(),

@@ -2,6 +2,8 @@
 
 #[cfg(feature = "upstream-orca")]
 mod orca;
+#[cfg(feature = "plugin-processor")]
+mod protected;
 mod retirement;
 use retirement::Retirement;
 
@@ -2006,6 +2008,11 @@ impl std::error::Error for ForwardError {}
 fn map_client_error(context: &'static str, error: BoxError) -> ForwardError {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error.as_ref());
     while let Some(current) = source {
+        #[cfg(feature = "plugin-processor")]
+        if current.downcast_ref::<protected::Closed>().is_some() {
+            // 身份或签名排队期间失效属于本地拒绝，不对业务实例摘除或重试。
+            return ForwardError::PluginDecision;
+        }
         // 下游在响应头前取消上传时，Hyper 会向上游发送 CANCEL，响应等待方也会收到这次重置。
         // 仅排除本端主动取消，远端同码重置和协议栈报告的异常仍须进入上游健康判定。
         if current.downcast_ref::<h2::Error>().is_some_and(|reset| {
@@ -2975,17 +2982,6 @@ impl super::GatewayProxy {
                 "upstream TLS client identity is no longer valid"
             )));
         }
-        #[cfg(feature = "plugin-processor")]
-        if let Some(guard) = parts
-            .extensions
-            .remove::<crate::extensions::platform::SendGuard>()
-        {
-            // 每个重试副本在头部变换后单独复验，已过期或已撤销的身份不能触发新的业务发送。
-            guard
-                .apply(&mut parts.headers)
-                .map_err(|_| ForwardError::PluginDecision)?;
-        }
-        self.metrics.inc_upstream_attempt();
         // 在用户 request-header 规则之后创建 client span：传播头由网关最终盖章，避免 retry
         // 复用 server span-id。只修改几个 header，不 clone HeaderMap 或请求 body。
         let client_trace = ctx
@@ -3003,6 +2999,37 @@ impl super::GatewayProxy {
             // 客户端与请求插件都不能把同名字段带给上游再通过回显取得响应计费权威。
             capture.strip_request(&mut parts.headers);
         }
+        #[cfg(feature = "plugin-processor")]
+        let protected = if let Some(guard) = parts
+            .extensions
+            .remove::<crate::extensions::platform::SendGuard>()
+        {
+            // 签名必须看到所有受管字段的最终值。签名失败不能算作业务尝试或影响上游健康。
+            let mut attempt = crate::extensions::platform::Attempt::new(guard);
+            if reservation.protocol.is_cgi()
+                || reservation.protocol == UpstreamProtocol::H3
+                || Box::pin(attempt.prepare(
+                    &mut parts,
+                    &reservation.base,
+                    upload.body.is_end_stream(),
+                    backend_deadline.map(TokioInstant::into_std),
+                ))
+                .await
+                .is_err()
+            {
+                if let Some(trace) = client_trace {
+                    trace.finish_error(ForwardError::PluginDecision.message());
+                }
+                return Err(ForwardError::PluginDecision);
+            }
+            Some(attempt)
+        } else {
+            None
+        };
+        #[cfg(feature = "plugin-processor")]
+        let dedicated = protected.is_some();
+        #[cfg(not(feature = "plugin-processor"))]
+        let dedicated = false;
         #[cfg(any(feature = "fastcgi", feature = "uwsgi", feature = "scgi"))]
         let cgi = parts.extensions.remove::<crate::protocols::cgi::Input>();
         let RequestUpload {
@@ -3025,12 +3052,13 @@ impl super::GatewayProxy {
         } else {
             0
         };
-        let client = if use_h2c || use_h3 || reservation.protocol.is_cgi() {
+        let client = if dedicated || use_h2c || use_h3 || reservation.protocol.is_cgi() {
             None
         } else {
             Some(self.http_client_for(&reservation, h2_request, Some(shard_hint)))
         };
-        let h2c_client = use_h2c.then(|| self.h2c_client_for(&reservation, Some(shard_hint)));
+        let h2c_client =
+            (use_h2c && !dedicated).then(|| self.h2c_client_for(&reservation, Some(shard_hint)));
         #[cfg(feature = "http3")]
         let h3_client = if use_h3 {
             Some(
@@ -3048,6 +3076,19 @@ impl super::GatewayProxy {
         // 在构造协议任务前取得固定存储，避免先在栈上组装再复制。各层期限只持有句柄，撤销仍释放本次 I/O。
         let storage = Box::new_uninit();
         let fut = Box::into_pin(Box::write(storage, async {
+            #[cfg(feature = "plugin-processor")]
+            if let Some(attempt) = protected {
+                // 受保护副本不能交给可能隐式重派的连接池。等待实际发送端就绪后只提交一次。
+                return Box::pin(protected::dispatch(
+                    ureq,
+                    &reservation,
+                    self.physical_connection_budget_for(&reservation),
+                    attempt,
+                    &self.metrics,
+                ))
+                .await;
+            }
+            self.metrics.inc_upstream_attempt();
             #[cfg(any(feature = "fastcgi", feature = "uwsgi", feature = "scgi"))]
             if let Some(input) = cgi {
                 return crate::protocols::cgi::send(

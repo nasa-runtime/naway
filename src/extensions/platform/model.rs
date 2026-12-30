@@ -76,6 +76,8 @@ pub struct Grant {
     #[serde(default)]
     pub admission: Option<AdmissionGrant>,
     #[serde(default)]
+    pub signing_templates: Vec<String>,
+    #[serde(default)]
     pub read_headers: Vec<String>,
     #[serde(default)]
     pub write_headers: Vec<String>,
@@ -209,7 +211,16 @@ pub struct RouteRequirement {
     #[serde(default)]
     pub quota: Option<Quota>,
     #[serde(default)]
+    pub signing: Option<Signing>,
+    #[serde(default)]
     pub upstream_identity: Option<UpstreamIdentity>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Signing {
+    pub binding: String,
+    pub templates: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

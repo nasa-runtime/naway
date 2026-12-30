@@ -19,7 +19,7 @@ pub(crate) use inventory::{Difference, Kind};
 use model::{Binding, Grant};
 use naway_plugin::headers::Contract;
 #[cfg(feature = "plugin-processor")]
-pub(crate) use processor::SendGuard;
+pub(crate) use processor::{signing_dependencies, Attempt, SendGuard};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -251,6 +251,14 @@ impl Catalog {
                     .and_then(processor::Protection::quota_report);
                 #[cfg(not(feature = "plugin-processor"))]
                 let quota = Option::<Value>::None;
+                #[cfg(feature = "plugin-processor")]
+                let attempts = route
+                    .plan
+                    .protection
+                    .as_ref()
+                    .map(|policy| policy.attempts.describe());
+                #[cfg(not(feature = "plugin-processor"))]
+                let attempts = Option::<Value>::None;
                 json!({
                     "workspace":route.workspace,
                     "proxy":route.proxy,
@@ -258,6 +266,7 @@ impl Catalog {
                     "plan_digest":route.plan.digest,
                     "principal_traffic":route.principal_traffic,
                     "quota":quota,
+                    "attempts":attempts,
                     "references":route.plan.references,
                     "steps":steps
                 })

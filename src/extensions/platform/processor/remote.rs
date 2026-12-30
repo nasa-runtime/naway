@@ -31,6 +31,33 @@ pub(in crate::extensions::platform) struct Deployment {
     address: SocketAddr,
     server_name: String,
     ca_pem: String,
+    #[serde(default)]
+    pub(super) signing_templates: Vec<super::signing::Template>,
+}
+
+/// 业务作用：将部署锁引用的独立签名密钥纳入同一代变更观察，密钥变化也须经过完整候选验证。
+///
+/// 参数说明:
+/// - `directory`：节点本地部署根目录。
+///
+/// 返回：可解析的部署依赖路径。部署记录损坏时由构建流程拒绝候选，观察列表仍保留部署文件本身。
+pub(crate) fn signing_dependencies(directory: &Path) -> Vec<std::path::PathBuf> {
+    let Ok(bytes) = crate::io::bounded_io::read_file(
+        &directory.join("naway-processors.json"),
+        1024 * 1024,
+        "processor deployments",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(entries) = serde_json::from_slice::<Vec<Deployment>>(&bytes) else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .take(128)
+        .flat_map(|entry| entry.signing_templates.iter().take(16))
+        .filter_map(|template| template.path(directory).ok())
+        .collect()
 }
 
 #[derive(Default)]
@@ -80,7 +107,7 @@ impl Deployments {
         let entries: Vec<Deployment> =
             serde_json::from_slice(&bytes).context("invalid processor deployments")?;
         ensure!(entries.len() <= 128, "too many processor deployments");
-        for entry in entries {
+        for mut entry in entries {
             identifier(&entry.id)?;
             identifier(&entry.release)?;
             ensure!(
@@ -101,6 +128,7 @@ impl Deployments {
             );
             // 即使尚无流量，也要验证 TLS 名称与信任材料。这里不建立网络连接。
             entry.endpoint()?;
+            super::signing::prepare(&mut entry.signing_templates, directory)?;
             ensure!(
                 records
                     .0
