@@ -24,6 +24,7 @@ pub(crate) struct Plan {
     pub(crate) material_installations_enabled: bool,
     pub(crate) material_actions_enabled: bool,
     pub(super) report_metrics: bool,
+    pub(super) report_plugins: bool,
     pub(super) authority: [u8; 32],
     pub(in crate::admin) node_id: String,
     pub(in crate::admin) receiver: Option<Receiver>,
@@ -31,6 +32,7 @@ pub(crate) struct Plan {
 }
 
 pub(in crate::admin) struct Receiver {
+    pub plugins: bool,
     pub metrics: bool,
     pub sources: bool,
     pub diagnostics: bool,
@@ -201,11 +203,20 @@ impl Plan {
                 }
                 let identity = GrpcTlsIdentity::mutual(certificate, key, ca)?;
                 let issuer = issuer::Signer::build(&receiver.issuer, root, &mut authority)?;
+                if receiver.plugins {
+                    // 清单读取和节点动作独立授权，变更读取开关也必须轮换管理会话。
+                    ensure!(
+                        issuer.is_some(),
+                        "management plugin receiver requires issuer"
+                    );
+                    stamp(&mut authority, b"plugin-inventory-receiver");
+                }
                 ensure!(
                     !(receiver.sources || receiver.diagnostics) || issuer.is_some(),
                     "management console receiver requires issuer"
                 );
                 Ok::<_, anyhow::Error>(Receiver {
+                    plugins: receiver.plugins,
                     metrics: receiver.metrics,
                     sources: receiver.sources,
                     diagnostics: receiver.diagnostics,
@@ -273,6 +284,9 @@ impl Plan {
             if reporter.material_actions {
                 stamp(&mut authority, b"material_actions");
             }
+            if reporter.plugins {
+                stamp(&mut authority, b"plugin-inventory-reporter");
+            }
             if reporter.runtime_actions {
                 stamp(&mut authority, b"runtime_actions");
             }
@@ -311,6 +325,7 @@ impl Plan {
                 let issuer = issuer::Verifier::build(&target.issuer, root, &mut authority)?;
                 ensure!(
                     !(reporter.actions
+                        || reporter.plugins
                         || reporter.previews
                         || reporter.material_previews
                         || reporter.material_installations
@@ -319,7 +334,7 @@ impl Plan {
                         || reporter.sources
                         || reporter.diagnostics)
                         || issuer.is_some(),
-                    "management reporter actions and previews require trusted issuers"
+                    "management reporter actions, previews and plugin inventory require trusted issuers"
                 );
                 ensure!(
                     !target.authority.is_empty()
@@ -382,6 +397,10 @@ impl Plan {
                 .reporter
                 .as_ref()
                 .is_some_and(|reporter| reporter.material_actions),
+            report_plugins: cfg
+                .reporter
+                .as_ref()
+                .is_some_and(|reporter| reporter.plugins),
             report_metrics: cfg
                 .reporter
                 .as_ref()

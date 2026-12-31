@@ -16,6 +16,9 @@ pub struct Config {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Receiver {
+    /// 允许经当前管理会话接收插件摘要并按需读取清单。
+    #[serde(default)]
+    pub plugins: bool,
     #[serde(default)]
     pub metrics: bool,
     #[serde(default)]
@@ -43,6 +46,9 @@ pub struct Member {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reporter {
+    /// 仅向配置了受信签发方的管理端提供插件清单证据。
+    #[serde(default)]
+    pub plugins: bool,
     #[serde(default)]
     /// 独立同意受信发行者访问本节点来源；不允许发布候选或改写事实源，默认关闭。
     pub sources: bool,

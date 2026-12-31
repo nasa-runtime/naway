@@ -3,6 +3,8 @@
 pub(super) mod approval;
 mod drafts;
 mod edit;
+#[cfg(feature = "admin-grpc")]
+mod fleet;
 mod impact;
 mod imports;
 mod inventory;
@@ -123,6 +125,17 @@ async fn handle(request: AdminRequest, state: Arc<AdminState>) -> Response<BoxBo
     };
     if !identity.allows(permission, AdminAction::Read) {
         return plain(StatusCode::FORBIDDEN, "forbidden\n");
+    }
+    #[cfg(feature = "admin-grpc")]
+    if parts.method == Method::GET && path == "/api/plugins/nodes" {
+        // 节点成员和启动信息属于集群视图，插件目录读取权不能扩大成节点发现权限。
+        if !identity.allows(AdminResource::Cluster, AdminAction::Read) {
+            return plain(StatusCode::FORBIDDEN, "cluster read permission required\n");
+        }
+        if parts.uri.query().is_some() {
+            return plain(StatusCode::BAD_REQUEST, "unsupported plugin query\n");
+        }
+        return fleet::nodes(&state, generation);
     }
     let impact = path.starts_with("/api/plugins/installations/")
         || ((artifact_read || path.starts_with("/api/plugins/grants/"))
@@ -273,6 +286,17 @@ fn read(
         && identity.allows(AdminResource::Plugins, AdminAction::DryRun)
         && identity.allows(AdminResource::Plugins, AdminAction::Write);
     report["capabilities"]["reviewed_writes"] = Value::Bool(can_edit);
+    #[cfg(feature = "admin-grpc")]
+    {
+        report["capabilities"]["node_inventory"] = Value::Bool(
+            identity.allows(AdminResource::Cluster, AdminAction::Read)
+                && active
+                    .admin_management
+                    .as_ref()
+                    .and_then(|plan| plan.receiver.as_ref())
+                    .is_some_and(|receiver| receiver.plugins),
+        );
+    }
     report["capabilities"]["emergency_kill"] =
         Value::Bool(revocations::available(active, identity));
     report["capabilities"]["explain"] =

@@ -154,6 +154,35 @@ message ReportRequest {
   // 运行态执行独立协商，配置和材料能力不能隐式授予本领域写权。
   bool runtime_actions_supported = 24;
   bool runtime_actions_enabled = 25;
+  // 旧节点缺少能力位，未启用与采样不稳定也要分别表达。
+  bool plugins_supported = 26;
+  bool plugins_enabled = 27;
+  PluginEvidence plugins = 28;
+}
+
+// 只通报同一运行快照的固定长度摘要。计数和逐路由内容留给按需查询。
+message PluginEvidence {
+  uint32 schema = 1;
+  bool unified = 2;
+  bytes inventory_sha256 = 3;
+  bytes plan_sha256 = 4;
+  bytes grants_sha256 = 5;
+  bytes readiness_sha256 = 6;
+  bytes revocations_sha256 = 7;
+  uint64 revocation_watermark = 8;
+  uint32 installations = 9;
+  uint32 bindings = 10;
+  uint32 routes = 11;
+  uint32 unavailable = 12;
+  uint32 draining = 13;
+  bool lua = 14;
+  bool grpc = 15;
+  bool native = 16;
+  bool native_compiled = 17;
+  bool inventory_query = 18;
+  bool preview = 19;
+  bool execution = 20;
+  bool revocation = 21;
 }
 
 // 当前本地文件决定与业务就绪分开；没有历史、路径或恢复命令令牌。
@@ -191,6 +220,8 @@ message NodeBaseline {
   string store_id = 3;
   uint64 node_admission_epoch = 4;
   bytes documents_sha256 = 5;
+  // 空闲基线与同次插件观察的关联，不能替代文档基线或动作许可。
+  bytes plugin_plan_sha256 = 6;
 }
 
 message ReportResponse {

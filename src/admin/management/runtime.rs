@@ -376,6 +376,7 @@ impl Manager {
             for observation in &mut observations {
                 observation.availability = "receiver_unavailable";
                 observation.facts = None;
+                observation.plugins = None;
                 observation.at = None;
                 observation.catalog = None;
                 observation.action_baseline.withdraw("receiver_unavailable");

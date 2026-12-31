@@ -31,7 +31,7 @@ pub(crate) struct Object {
 
 #[derive(Default, PartialEq, Eq)]
 pub(super) struct Inventory {
-    hashes: BTreeMap<Object, String>,
+    pub(super) hashes: BTreeMap<Object, String>,
     installations: BTreeMap<(String, String), (String, semver::Version)>,
 }
 

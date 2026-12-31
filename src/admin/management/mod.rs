@@ -17,6 +17,7 @@ pub(in crate::admin) mod material_actions;
 pub(in crate::admin) mod material_preview;
 pub(in crate::admin) mod metrics;
 mod plan;
+mod plugins;
 #[cfg(feature = "node-actions")]
 pub(in crate::admin) mod preview;
 mod protocol;
@@ -35,7 +36,7 @@ pub use runtime::Manager;
 #[cfg(feature = "node-journal")]
 pub(crate) use security::identifier as valid_node_id;
 
-const FRESHNESS: std::time::Duration = std::time::Duration::from_secs(6);
+pub(in crate::admin) const FRESHNESS: std::time::Duration = std::time::Duration::from_secs(6);
 const RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 const MAX_MESSAGE: usize = 32 * 1024;
 

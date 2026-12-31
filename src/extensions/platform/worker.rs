@@ -67,6 +67,15 @@ impl Supervisor {
 }
 
 impl Pool {
+    /// 业务作用：采集会改变 Lua 依赖状态的进程创建与连续失败信息，避免普通调用使清单失效。
+    /// 参数说明: 无。
+    /// 返回：进程创建序号及当前是否没有未恢复的调用故障。
+    #[cfg(feature = "admin-grpc")]
+    pub(super) fn evidence(&self) -> (u64, bool) {
+        let state = self.supervision.lock();
+        (state.created, state.failures == 0)
+    }
+
     /// 业务作用：在候选阶段启动受控工作进程并检查脚本工厂，未确认成功的程序不得发布。
     ///
     /// 参数说明:

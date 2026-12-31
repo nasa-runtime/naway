@@ -170,6 +170,7 @@ pub(in crate::admin::management) fn encode_baseline(value: NodeBaseline) -> prot
             .parse()
             .expect("validated node epoch"),
         documents_sha256,
+        plugin_plan_sha256: Vec::new(),
     }
 }
 
@@ -182,7 +183,8 @@ pub(in crate::admin::management) fn encode_baseline(value: NodeBaseline) -> prot
 pub(in crate::admin::management) fn decode_baseline(
     value: protocol::NodeBaseline,
 ) -> Result<NodeBaseline, Status> {
-    if value.schema != 1 {
+    // 心跳中的插件摘要没有授予动作权限，普通文档动作不接收未签入其命令的附加基线。
+    if value.schema != 1 || !value.plugin_plan_sha256.is_empty() {
         return Err(Status::invalid_argument("invalid node baseline schema"));
     }
     Ok(NodeBaseline::from_parts(

@@ -38,6 +38,7 @@ struct Entry {
     at: Instant,
     conflict: Option<Instant>,
     facts: Option<Arc<Facts>>,
+    plugins: super::plugins::Observation,
     #[cfg(any(feature = "config-providers", feature = "telemetry-otlp"))]
     console: Option<super::console::runtime::Capabilities>,
     catalog: catalog::State,
@@ -81,6 +82,7 @@ pub(in crate::admin) struct Observation {
     pub id: String,
     pub availability: &'static str,
     pub facts: Option<Arc<Facts>>,
+    pub plugins: Option<super::plugins::Observation>,
     pub at: Option<Instant>,
     pub catalog: Option<Arc<crate::admin::catalog::Catalog>>,
     pub consumers: Option<Arc<crate::admin::consumers::Directory>>,
@@ -123,17 +125,29 @@ impl Store {
     /// - `boot`：经过长度和字符验证的启动身份。
     /// - `now`：接收端单调时刻。
     ///
-    /// 返回：当前启动的随机会话；不同活跃boot返回冲突且不延长原样本有效期。
+    /// 返回：当前启动的随机会话。启用插件观察时重新握手即轮换会话，活跃同名进程冲突保留原样本时限。
     fn open(&mut self, id: String, boot: String, now: Instant) -> Result<Vec<u8>, Status> {
+        let mut conflict = None;
         if let Some(entry) = self.entries.get_mut(&id) {
-            if entry.boot == boot {
+            if entry.boot == boot
+                && !self.plan.upgrade().is_some_and(|plan| {
+                    plan.receiver
+                        .as_ref()
+                        .is_some_and(|receiver| receiver.plugins)
+                })
+            {
                 return Ok(entry.session.to_vec());
             }
-            if now.saturating_duration_since(entry.at) <= FRESHNESS {
+            // 开启插件清单后，同次启动重开管理会话也要撤下旧证据，避免复用此前的明细游标。
+            if entry.boot != boot && now.saturating_duration_since(entry.at) <= FRESHNESS {
                 // 第二个活跃进程不能借重连夺取同名节点；冲突单独保留，不篡改原节点采样时刻。
                 entry.conflict = Some(now);
                 return Err(Status::already_exists("node boot conflict"));
             }
+            // 已有身份冲突只能在观察窗口自然结束后解除，原节点重连不能替另一进程证明离线。
+            conflict = entry
+                .conflict
+                .filter(|at| now.saturating_duration_since(*at) <= FRESHNESS);
         }
         let mut session = [0u8; 32];
         getrandom::getrandom(&mut session)
@@ -145,8 +159,9 @@ impl Store {
                 session,
                 sequence: 0,
                 at: now,
-                conflict: None,
+                conflict,
                 facts: None,
+                plugins: super::plugins::Observation::default(),
                 #[cfg(any(feature = "config-providers", feature = "telemetry-otlp"))]
                 console: None,
                 catalog: catalog::State::default(),
@@ -226,6 +241,7 @@ impl Store {
         // 新事实本身不能继承旧的持久基线；接收入口只在同一锁内补入本次已验证的证明。
         entry.baseline = None;
         entry.baseline_supported = false;
+        entry.plugins = super::plugins::Observation::default();
         entry.publication =
             Arc::new(crate::control::publication_status::PublicationStatus::empty("unsupported"));
         if entry.facts.as_ref().is_none_or(|old| {
@@ -423,6 +439,9 @@ impl Store {
                     entry.filter(|entry| now.saturating_duration_since(entry.at) <= FRESHNESS);
                 let facts = fresh.and_then(|entry| entry.facts.clone());
                 Observation {
+                    plugins: fresh
+                        .filter(|entry| !conflict && receiver.plugins && entry.facts.is_some())
+                        .map(|entry| entry.plugins.clone()),
                     action_baseline: crate::admin::cluster::baseline::Observation {
                         availability: if conflict {
                             "identity_conflict"
@@ -896,7 +915,7 @@ impl protocol::node_management_server::NodeManagement for Service {
             &node.node_id,
             request.extensions().get::<PeerIdentity>(),
         )?;
-        let value = request.into_inner();
+        let mut value = request.into_inner();
         if value.actions_enabled && !value.actions_supported
             || value.runtime_actions_enabled && !value.runtime_actions_supported
             || value.material_actions_enabled && !value.material_actions_supported
@@ -908,7 +927,14 @@ impl protocol::node_management_server::NodeManagement for Service {
         {
             return Err(Status::invalid_argument("node action capability differs"));
         }
-        let facts = protocol::decode(value.facts.expect("checked facts"))?;
+        let facts = protocol::decode(value.facts.take().expect("checked facts"))?;
+        let plugins = super::plugins::Observation::decode(
+            &facts,
+            &value,
+            plan.receiver
+                .as_ref()
+                .is_some_and(|receiver| receiver.plugins),
+        )?;
         let cluster = plan
             .receiver
             .as_ref()
@@ -961,6 +987,7 @@ impl protocol::node_management_server::NodeManagement for Service {
             .expect("accepted node report");
         // 同次报告原子替换基线，缺席或能力关闭也必须撤销旧证明，不能跨新事实继续保留。
         entry.baseline_supported = value.baseline_supported;
+        entry.plugins = plugins;
         entry.baseline = baseline;
         entry.publication = publication;
         if entry.certificates_digest != certificates_digest

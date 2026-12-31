@@ -52,6 +52,7 @@ struct Round<'a> {
     state: &'a Arc<AdminState>,
     plan: &'a Arc<Plan>,
     facts: &'a protocol::NodeFacts,
+    plugins: Option<protocol::PluginEvidence>,
     baseline: &'a crate::admin::cluster::baseline::Observation,
     catalog: &'a Catalog,
     consumers: &'a crate::admin::consumers::Directory,
@@ -211,7 +212,16 @@ pub(super) async fn run(owner: Weak<AdminState>) {
             } else {
                 None
             };
+        let plugins = (plan.report_plugins && state.mode.runs_data())
+            .then(|| snapshot.plugins.fleet_evidence())
+            .flatten()
+            .map(super::plugins::encode);
+        // 文件取证和池状态观察期间可能换代，不能把上一代的清单绑定到新一代的节点事实。
+        if !Arc::ptr_eq(&state.snap.load_full(), &snapshot) {
+            continue;
+        }
         let round = Round {
+            plugins,
             state: &state,
             plan: &plan,
             facts: &facts,
@@ -682,6 +692,28 @@ async fn exchange(
         )?;
         target.session = session;
     }
+    // 会话建立需要网络往返。发送前再次检查池和撤权事实，变化时只撤下本轮插件证据。
+    let plugins = round
+        .plugins
+        .as_ref()
+        .filter(|proof| {
+            round
+                .snapshot
+                .plugins
+                .fleet_evidence()
+                .map(super::plugins::encode)
+                .as_ref()
+                == Some(*proof)
+                && Arc::ptr_eq(&state.snap.load_full(), round.snapshot)
+        })
+        .cloned();
+    let mut node_baseline = baseline
+        .node_baseline
+        .as_deref()
+        .and_then(super::baseline::encode);
+    if let (Some(base), Some(proof)) = (&mut node_baseline, &plugins) {
+        base.plugin_plan_sha256.clone_from(&proof.plan_sha256);
+    }
     let request = timed_request(
         protocol::ReportRequest {
             session: target.session.clone(),
@@ -696,10 +728,10 @@ async fn exchange(
                 .map(|value| value.to_vec()),
             metrics_enabled,
             baseline_supported: baseline.availability != "unsupported",
-            node_baseline: baseline
-                .node_baseline
-                .as_deref()
-                .and_then(super::baseline::encode),
+            node_baseline,
+            plugins_supported: true,
+            plugins_enabled: plan.report_plugins && state.mode.runs_data(),
+            plugins,
             local_publication: super::publication::encode(&baseline.local_publication),
             runtime_actions_supported: cfg!(feature = "node-actions"),
             runtime_actions_enabled: cfg!(feature = "node-actions")

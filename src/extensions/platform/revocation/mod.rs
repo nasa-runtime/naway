@@ -245,6 +245,15 @@ impl From<anyhow::Error> for Refusal {
 }
 
 impl super::Catalog {
+    /// 业务作用：在同一账本读点取得已生效的水位及有序撤权对象摘要。
+    /// 参数说明: 无。
+    /// 返回：同次观察的序号和摘要，不包含签名、操作人或理由。
+    #[cfg(feature = "admin-grpc")]
+    pub(super) fn revocation_evidence(&self) -> (u64, [u8; 32]) {
+        let memory = self.control.memory.lock();
+        (memory.journal.watermark(), memory.journal.observation)
+    }
+
     /// 业务作用：在独立的撤权顺序中确认原操作或提交新阻断，不排队等待配置审批或外部审计接收。
     ///
     /// 参数说明:

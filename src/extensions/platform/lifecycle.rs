@@ -66,6 +66,62 @@ struct Authority {
 
 pub(super) struct Permit<'a>(&'a Authority);
 
+#[cfg(feature = "admin-grpc")]
+#[derive(Eq, PartialEq, serde::Serialize)]
+pub(super) struct PoolMark {
+    created: u64,
+    retired: u64,
+    pub(super) ready: bool,
+}
+
+#[cfg(feature = "admin-grpc")]
+impl Slot {
+    /// 业务作用：在持有执行槽位时查询实际运行句柄，区分正常并发和不可用依赖。
+    /// 参数说明: 无。
+    /// 返回：进程池的生命周期序号与可用标记，缺失或已撤权的句柄一律不可用。
+    fn mark(&self) -> PoolMark {
+        let unavailable = PoolMark {
+            created: 0,
+            retired: 0,
+            ready: false,
+        };
+        // 撤权先关闭接流，异步销毁前仍能看到句柄，不能凭句柄把接流状态改回可用。
+        if self.access.blocked() {
+            return unavailable;
+        }
+        #[cfg(feature = "lua-scripts")]
+        if let Some(worker) = self.channels.worker.load_full() {
+            let (created, ready) = worker.evidence();
+            return PoolMark {
+                created,
+                retired: 0,
+                ready,
+            };
+        }
+        #[cfg(feature = "plugin-processor")]
+        if let Some(client) = self.channels.processor.load_full() {
+            return match client.as_ref() {
+                // 这里只证明已完成协商并持有客户端，远端即时健康由调用结果单独表达。
+                super::processor::Client::Grpc(_) => PoolMark {
+                    created: 1,
+                    retired: 0,
+                    ready: true,
+                },
+                #[cfg(feature = "native-plugins")]
+                super::processor::Client::Native(pool) => {
+                    let (created, retired, ready) = pool.evidence();
+                    PoolMark {
+                        created,
+                        retired,
+                        ready,
+                    }
+                }
+            };
+        }
+        unavailable
+    }
+}
+
 /// 仅持有当前请求可能用到的工作进程，空闲连接即便仍保存旧监听快照也不占用这些进程。
 pub(super) struct Lease {
     plan: Arc<Plan>,
@@ -76,6 +132,43 @@ pub(super) struct Lease {
 }
 
 impl Generation {
+    /// 业务作用：把执行槽位与仍有请求持有的旧代路由固定在同一次代际观察中。
+    /// 参数说明: 无。
+    /// 返回：当前池标记、排空槽位数与旧代引用摘要，已让出接流权的代际没有观察资格。
+    #[cfg(feature = "admin-grpc")]
+    pub(super) fn evidence(&self) -> Option<(Vec<PoolMark>, u32, [u8; 32])> {
+        use sha2::{Digest, Sha256};
+        let state = self.registry.read();
+        // 旧代仍可能有请求在运行，只有当前接流代可以代表节点上报。
+        if state.closed {
+            return None;
+        }
+        let pools = state.active.iter().map(|slot| slot.mark()).collect();
+        let mut draining = 0_u32;
+        let mut digest = Sha256::new();
+        for slot in state.draining.iter().filter_map(Weak::upgrade) {
+            let mut held = false;
+            for origin in &slot.routes {
+                if origin.reservations.load(Ordering::Acquire) > 0 {
+                    held = true;
+                    // 只在旧路由最后一个租约离开时改变清单，实时的持有数量随明细另行采样。
+                    let key = (
+                        &slot.grant,
+                        &slot.binding,
+                        &slot.artifact,
+                        &origin.proxy,
+                        &origin.route,
+                        &origin.plan_digest,
+                        slot.access.blocked(),
+                    );
+                    digest.update(serde_json::to_vec(&key).ok()?);
+                }
+            }
+            draining = draining.checked_add(u32::from(held))?;
+        }
+        Some((pools, draining, digest.finalize().into()))
+    }
+
     /// 业务作用：展示当前执行槽的授权占用与执行器健康，不读取工作进程环境或业务数据。
     ///
     /// 参数说明:

@@ -250,6 +250,19 @@ impl Core {
 }
 
 impl Pool {
+    /// 业务作用：区分已有工作进程正常忙碌和进程退出后正在补充容量。
+    /// 参数说明: 无。
+    /// 返回：进程创建序号、退出槽位序号及整个池当前是否具备接流能力。
+    #[cfg(feature = "admin-grpc")]
+    pub(in crate::extensions::platform) fn evidence(&self) -> (u64, u64, bool) {
+        let state = self.core.state.lock();
+        let ready = !state.rebuilding
+            && state.failures == 0
+            && state.busy + state.idle.iter().filter(|worker| worker.ready()).count()
+                == self.core.size;
+        (state.created, state.retired, ready)
+    }
+
     /// 业务作用：在候选接流前实际预热所需进程，所有通道必须就同一个入口预算达成一致。
     ///
     /// 参数说明:

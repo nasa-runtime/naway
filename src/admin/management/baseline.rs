@@ -30,6 +30,7 @@ pub(super) fn encode(value: &NodeBaseline) -> Option<protocol::NodeBaseline> {
         store_id: value.store_id.clone(),
         node_admission_epoch: value.node_admission_epoch.parse().expect("validated epoch"),
         documents_sha256,
+        plugin_plan_sha256: Vec::new(),
     })
 }
 

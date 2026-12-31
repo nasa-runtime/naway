@@ -3,6 +3,8 @@
 mod compile;
 pub(crate) mod distribution;
 mod execute;
+#[cfg(feature = "admin-grpc")]
+mod fleet;
 mod inventory;
 mod lifecycle;
 pub mod model;
@@ -19,6 +21,8 @@ use super::condition::ResponseCondition;
 use anyhow::{ensure, Result};
 pub(crate) use compile::compile;
 pub(crate) use execute::Call;
+#[cfg(feature = "admin-grpc")]
+pub(crate) use fleet::Evidence;
 pub(crate) use inventory::{Difference, Kind};
 use model::{Binding, Grant};
 use naway_plugin::headers::Contract;
@@ -87,6 +91,8 @@ pub(crate) fn compilation_error(error: anyhow::Error) -> anyhow::Error {
 /// 管理目录只持有脱敏展示材料、计数和运行关系，原包与服务凭据不进入响应。
 #[derive(Default)]
 pub(crate) struct Catalog {
+    #[cfg(feature = "admin-grpc")]
+    layout: std::sync::OnceLock<fleet::Layout>,
     inventory: inventory::Inventory,
     control: Arc<revocation::Control>,
     accesses: BTreeMap<(String, String), Arc<revocation::Access>>,

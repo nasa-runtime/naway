@@ -39,6 +39,8 @@ pub(super) struct Journal {
     denied: BTreeSet<(Option<crate::control::ownership::Owner>, Target)>,
     reported: BTreeSet<u64>,
     head: String,
+    #[cfg(feature = "admin-grpc")]
+    pub(super) observation: [u8; 32],
     confirmed: u64,
 }
 
@@ -185,6 +187,18 @@ impl Journal {
     ///
     /// 返回：更新最近签名、阻断集合和可查询的原操作。
     pub(super) fn append(&mut self, record: Receipt) {
+        #[cfg(feature = "admin-grpc")]
+        {
+            use sha2::{Digest, Sha256};
+            // 各节点使用自己的凭据持久化。对外仅比较按序生效的作用域和拒绝对象，不暴露本机签名。
+            let target = (
+                self.observation,
+                record.command.binding.as_ref().map(|scope| &scope.owner),
+                &record.command.target,
+            );
+            self.observation =
+                Sha256::digest(serde_json::to_vec(&target).expect("revocation identity")).into();
+        }
         self.denied.insert((
             record
                 .command
