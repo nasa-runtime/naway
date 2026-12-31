@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use nasa::log::{LogConfig, LogContext, LogGuard};
 
+pub(crate) mod delivery;
 pub mod scoped;
 mod scoped_files;
 mod scoped_writer;

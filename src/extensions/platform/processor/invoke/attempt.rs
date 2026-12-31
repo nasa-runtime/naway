@@ -213,6 +213,12 @@ impl Signer {
         base: &str,
         ordinal: Option<u32>,
     ) -> Result<Instant> {
+        let log_context = super::super::super::diagnostics::Context {
+            request: &self.request,
+            generation: self.generation,
+            position: self.position,
+            attempt: ordinal,
+        };
         let event = guard.trace.span("binding", Some(self.position), ordinal);
         let started = Instant::now();
         let policy = self
@@ -281,10 +287,10 @@ impl Signer {
         ensure!(Instant::now() < guard.expires, "expired signing result");
         let (result, logs) = reply.map_err(|fault| {
             event.finish(fault.name());
-            step.processor_fault(fault);
+            step.processor_fault(fault, log_context);
             anyhow::anyhow!("signature decision failed")
         })?;
-        step.diagnostics(&logs);
+        step.diagnostics(&logs, log_context);
         let template = match result {
             Verdict::SignPlan(plan) => choices
                 .templates
@@ -299,18 +305,21 @@ impl Signer {
             }
             Verdict::Failure(failure) => {
                 event.finish("processor_failure");
-                step.processor_fault(match failure.code() {
-                    v1::failure::Code::Unavailable => Fault::Unavailable,
-                    v1::failure::Code::Capacity => Fault::Capacity,
-                    _ => Fault::InvalidReply,
-                });
+                step.processor_fault(
+                    match failure.code() {
+                        v1::failure::Code::Unavailable => Fault::Unavailable,
+                        v1::failure::Code::Capacity => Fault::Capacity,
+                        _ => Fault::InvalidReply,
+                    },
+                    log_context,
+                );
                 anyhow::bail!("signature processor failure");
             }
             _ => None,
         };
         let Some(template) = template else {
             event.finish("invalid_reply");
-            step.processor_fault(Fault::InvalidReply);
+            step.processor_fault(Fault::InvalidReply, log_context);
             anyhow::bail!("unapproved signature selection");
         };
         let expires = template.seal(Facts {

@@ -11,11 +11,13 @@ use naway_plugin::headers::{Action, Reply, View};
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// 仅在路由有启用入口时创建，跨同一请求的上游重试保留输出，不进连接或共享缓存。
 pub(crate) struct Call {
     trace: Trace,
+    request: String,
+    generation: u64,
     plan: Arc<Plan>,
     lease: Arc<Lease>,
     used: Vec<bool>,
@@ -50,6 +52,8 @@ impl Call {
         })?;
         let mut call = Self {
             trace,
+            request: request_id.to_owned(),
+            generation,
             plan: plan.clone(),
             lease: Arc::new(lease),
             used: vec![false; plan.steps.len()],
@@ -71,7 +75,7 @@ impl Call {
             .await?;
         }
         #[cfg(not(feature = "plugin-processor"))]
-        let _ = (request_id, generation, limiter);
+        let _ = limiter;
         call.phase(None, &mut parts.headers)
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -144,6 +148,12 @@ impl Call {
                 anyhow::bail!("plugin grant revoked");
             }
             self.used[position] = true;
+            let context = super::diagnostics::Context {
+                request: &self.request,
+                generation: self.generation,
+                position,
+                attempt: None,
+            };
             let event = self.trace.span("binding", Some(position), None);
             let slot = self.lease.slots[position]
                 .as_ref()
@@ -187,11 +197,7 @@ impl Call {
                     event.finish(fault.name());
                     step.metrics.errors.fetch_add(1, Ordering::Relaxed);
                     step.metrics.faults.record(fault);
-                    if !fault.recoverable() && step.log_slot() {
-                        tracing::error!(workspace=%entry.binding.workspace,binding=%entry.binding.id,phase=%entry.binding.phase,event=fault.name(),"plugin executor unavailable");
-                    } else if entry.warn_on_err && step.log_slot() {
-                        tracing::warn!(workspace=%entry.binding.workspace,binding=%entry.binding.id,phase=%entry.binding.phase,event=fault.name(),"plugin invocation failed");
-                    }
+                    step.runtime(fault, context);
                     // 进程退出、协议故障与失权不能作为普通依赖失败跳过，只有显式可选入口允许继续。
                     if entry.binding.failure_mode == FailureMode::Open && fault.recoverable() {
                         continue;
@@ -199,7 +205,7 @@ impl Call {
                     anyhow::bail!(fault.name());
                 }
             };
-            step.diagnostics(&reply);
+            step.diagnostics(&reply, context);
             let Action {
                 set_headers,
                 outputs,
@@ -336,61 +342,5 @@ impl Step {
             let _ = (input, event);
             Err(Fault::Unavailable)
         }
-    }
-
-    /// 业务作用：按绑定限制日志频率，故障高峰时不无限占用日志处理能力。
-    ///
-    /// 参数说明: 无。
-    ///
-    /// 返回：本秒首次获得记录资格时为真；其他调用只累计抑制数。
-    pub(super) fn log_slot(&self) -> bool {
-        let second = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        self.metrics.last_log.fetch_max(second, Ordering::Relaxed) < second
-    }
-
-    /// 业务作用：逐项验证已批准的模板和受限参数，诊断不得改变已验证的业务动作。
-    ///
-    /// 参数说明:
-    /// - `reply`：已确认归属并通过动作检查的完整回包。
-    ///
-    /// 返回：按级别提交允许的事件，单独累计拒绝或受限的条数。
-    pub(super) fn diagnostics(&self, reply: &Reply) {
-        let entry = &self.binding;
-        let mut dropped = u64::from(reply.dropped_events);
-        let granted = !reply.events.is_empty() && reply.events.len() <= 8 && self.log_slot();
-        for event in &reply.events {
-            let Ok(template) = entry.contract.event(event) else {
-                dropped += 1;
-                continue;
-            };
-            if !granted {
-                dropped += 1;
-                continue;
-            }
-            macro_rules! record {
-                ($level:expr) => {
-                    tracing::event!($level,workspace=%entry.binding.workspace,binding=%entry.binding.id,
-                        plugin=%entry.plugin,template=%event.template,parameters=?event.fields,message=%template.message)
-                };
-            }
-            match template.level.as_str() {
-                "trace" => record!(tracing::Level::TRACE),
-                "debug" => record!(tracing::Level::DEBUG),
-                "info" => record!(tracing::Level::INFO),
-                "warn" => record!(tracing::Level::WARN),
-                "error" => record!(tracing::Level::ERROR),
-                _ => {
-                    dropped += 1;
-                    continue;
-                }
-            }
-            self.metrics.logs.fetch_add(1, Ordering::Relaxed);
-        }
-        self.metrics
-            .dropped_logs
-            .fetch_add(dropped, Ordering::Relaxed);
     }
 }

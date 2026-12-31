@@ -312,6 +312,12 @@ pub(in crate::extensions::platform) async fn authorize(
             step.metrics.denied.fetch_add(1, Ordering::Relaxed);
             return Err(FAILED);
         };
+        let log_context = super::super::diagnostics::Context {
+            request: request_id,
+            generation,
+            position,
+            attempt: None,
+        };
         let event = if entry.hook.phase == "sign_attempt" {
             // 逐次签名只在实际预留目标后记录，投影准备不计作调用。
             Span::default()
@@ -396,19 +402,19 @@ pub(in crate::extensions::platform) async fn authorize(
         })?;
         let (verdict, logs) = response.map_err(|fault| {
             event.finish(fault.name());
-            step.processor_fault(fault)
+            step.processor_fault(fault, log_context)
         })?;
-        step.diagnostics(&logs);
+        step.diagnostics(&logs, log_context);
         match (entry.hook.phase.as_str(), verdict) {
             ("authenticate", Verdict::Principal(proposal)) => {
                 let accepted = Principal::accept(policy, step, entry, proposal, started)
-                    .map_err(|_| step.processor_fault(Fault::InvalidReply))?;
+                    .map_err(|_| step.processor_fault(Fault::InvalidReply, log_context))?;
                 if let Some(check) = &policy.requirement.authorization {
                     let values = accepted
                         .data
                         .pointer(&check.path)
                         .and_then(Value::as_array)
-                        .ok_or_else(|| step.processor_fault(Fault::InvalidReply))?;
+                        .ok_or_else(|| step.processor_fault(Fault::InvalidReply, log_context))?;
                     if !check
                         .contains_all
                         .iter()
@@ -443,7 +449,7 @@ pub(in crate::extensions::platform) async fn authorize(
                         .is_some_and(|value| value == 0 || value > quota.limit)
                 {
                     event.finish("invalid_reply");
-                    return Err(step.processor_fault(Fault::InvalidReply));
+                    return Err(step.processor_fault(Fault::InvalidReply, log_context));
                 }
                 pricing = Some(proposal);
             }
@@ -463,11 +469,11 @@ pub(in crate::extensions::platform) async fn authorize(
                     _ => Fault::InvalidReply,
                 };
                 event.finish(fault.name());
-                return Err(step.processor_fault(fault));
+                return Err(step.processor_fault(fault, log_context));
             }
             _ => {
                 event.finish("invalid_reply");
-                return Err(step.processor_fault(Fault::InvalidReply));
+                return Err(step.processor_fault(Fault::InvalidReply, log_context));
             }
         }
         event.finish("allowed");
@@ -754,14 +760,17 @@ impl Step {
     ///
     /// 参数说明:
     /// - `fault`：本次调用的唯一故障类别。
+    /// - `context`：宿主分配的请求和步骤归属。
     ///
     /// 返回：累加计数，按开关限频输出固定字段，并终止受保护业务。
-    fn processor_fault(&self, fault: Fault) -> StatusCode {
+    fn processor_fault(
+        &self,
+        fault: Fault,
+        context: super::super::diagnostics::Context<'_>,
+    ) -> StatusCode {
         self.metrics.errors.fetch_add(1, Ordering::Relaxed);
         self.metrics.faults.record(fault);
-        if self.binding.warn_on_err && self.log_slot() {
-            tracing::warn!(workspace=%self.binding.binding.workspace,binding=%self.binding.binding.id,phase=%self.binding.binding.phase,event=fault.name(),"processor invocation failed");
-        }
+        self.runtime(fault, context);
         FAILED
     }
 }

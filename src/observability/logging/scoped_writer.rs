@@ -12,9 +12,10 @@ use parking_lot::Mutex;
 use tracing::{Level, Metadata};
 use tracing_subscriber::fmt::MakeWriter;
 
+use super::delivery::{Pending, Stage};
 use super::scoped_files::Files;
 
-const MAX_PENDING_LOG_RECORDS: usize = 256;
+pub(super) const MAX_PENDING_LOG_RECORDS: usize = 256;
 const MAX_LOG_RECORD_BYTES: usize = 64 * 1024;
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -37,6 +38,7 @@ enum Work {
         dispatch: Arc<Dispatch>,
         level: Level,
         text: Vec<u8>,
+        pending: Option<Pending>,
     },
     Prune(Arc<Dispatch>),
     Flush(mpsc::Sender<()>),
@@ -73,10 +75,26 @@ impl Worker {
                             dispatch,
                             level,
                             text,
-                        } => dispatch
-                            .files
-                            .lock()
-                            .append(&dispatch.options, level, &text),
+                            pending,
+                        } => {
+                            let mut files = dispatch.files.lock();
+                            // 目录等待期间也可能发生撤权，尚未交付的记录不得再进入文件。
+                            if let Some(ticket) = &pending {
+                                if !ticket.receipt.permitted() {
+                                    ticket.receipt.observe(Stage::Revoked);
+                                    continue;
+                                }
+                            }
+                            let result = files.append(&dispatch.options, level, &text);
+                            if let Some(ticket) = pending {
+                                ticket.receipt.observe(if result.is_ok() {
+                                    Stage::Written
+                                } else {
+                                    Stage::Failed
+                                });
+                            }
+                            result
+                        }
                         Work::Prune(dispatch) => dispatch.files.lock().prune(&dispatch.options),
                         Work::Flush(done) => {
                             let _ = done.send(());
@@ -147,10 +165,25 @@ impl Writer {
     ///
     /// 返回：无；队列已满或关闭时计数并释放候选字节。
     fn enqueue(&self, work: Work) {
-        if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) =
-            self.sender.try_send(work)
-        {
-            self.pending_errors.fetch_add(1, Ordering::Relaxed);
+        let receipt = match &work {
+            Work::Record {
+                pending: Some(ticket),
+                ..
+            } => Some(ticket.receipt.clone()),
+            _ => None,
+        };
+        let stage = match self.sender.try_send(work) {
+            Ok(()) => Stage::Queued,
+            Err(error) => {
+                self.pending_errors.fetch_add(1, Ordering::Relaxed);
+                match error {
+                    TrySendError::Full(_) => Stage::Full,
+                    TrySendError::Disconnected(_) => Stage::Closed,
+                }
+            }
+        };
+        if let Some(receipt) = receipt {
+            receipt.observe(stage);
         }
     }
 }
@@ -212,6 +245,7 @@ impl Write for Record<'_> {
                 record.extend_from_slice(bytes);
             } else {
                 self.text = None;
+                Pending::oversize();
                 self.output
                     .writer
                     .pending_errors
@@ -239,10 +273,15 @@ impl Drop for Record<'_> {
     /// 返回：完整且非空的记录提交后台，丢弃的记录不会被部分提交。
     fn drop(&mut self) {
         if let Some(text) = self.text.take().filter(|text| !text.is_empty()) {
+            // 单独限制受控记录，拥塞时不能抢占预留给平台运行状态的容量。
+            let Ok(pending) = Pending::reserve() else {
+                return;
+            };
             self.output.writer.enqueue(Work::Record {
                 dispatch: self.output.dispatch.clone(),
                 level: self.level,
                 text,
+                pending,
             });
         }
     }

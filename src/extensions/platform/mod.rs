@@ -1,6 +1,7 @@
 //! 路由插件的签名安装、逐入口授权与不可变执行计划。
 
 mod compile;
+mod diagnostics;
 pub(crate) mod distribution;
 mod execute;
 mod explanation;
@@ -177,7 +178,7 @@ struct Stats {
     denied: AtomicU64,
     logs: AtomicU64,
     dropped_logs: AtomicU64,
-    last_log: AtomicU64,
+    delivery: Arc<diagnostics::Report>,
 }
 
 struct Bound {
@@ -388,6 +389,8 @@ impl Catalog {
                             "faults":counts.faults.describe(),
                             "executor":self.generation.describe(entry),
                             "logs":counts.logs.load(Ordering::Relaxed),
+                            "diagnostics":counts.delivery.describe(),
+                            "warn_on_err":entry.warn_on_err,
                             "dropped_logs":counts.dropped_logs.load(Ordering::Relaxed),
                         })
                     })
