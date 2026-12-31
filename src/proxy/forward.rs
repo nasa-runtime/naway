@@ -1,5 +1,8 @@
 //! 上游流式转发:StripPrefix + hop-by-hop 头处理 + body 流式直通(不全量 buffer,少拷贝)。
 
+mod h2_end;
+#[cfg(feature = "plugin-processor")]
+mod http_pool;
 #[cfg(feature = "upstream-orca")]
 mod orca;
 #[cfg(feature = "plugin-processor")]
@@ -56,8 +59,15 @@ use crate::tls::UpstreamTlsProfile;
 use crate::upstream::{HttpOrigin, NextUpstreamPolicy, PassiveHealthPolicy, UpstreamProtocol};
 use crate::{full_body, BoxBody, BoxError};
 
-type RawUpstreamHttpClient =
-    Client<BudgetedConnector<FixedDestinationConnector<PooledConnector>>, BoxBody>;
+type HttpDialer = BudgetedConnector<FixedDestinationConnector<PooledConnector>>;
+
+type RawUpstreamHttpClient = Client<HttpDialer, BoxBody>;
+
+#[cfg(not(feature = "plugin-processor"))]
+type PooledHttpClient = RawUpstreamHttpClient;
+
+#[cfg(feature = "plugin-processor")]
+use http_pool::PooledHttpClient;
 
 /// 连接池按固定实例的协议选择拨号器。物理预算和实例地址在两条路径外统一约束。
 #[derive(Clone)]
@@ -232,7 +242,7 @@ impl Drop for H2ColdStartLeader<'_> {
 #[derive(Clone)]
 enum UpstreamHttpTransport {
     // 同一分片共享池句柄，避免在每个挂起的请求内保留完整的拨号和协议配置。
-    Pooled(Arc<RawUpstreamHttpClient>),
+    Pooled(Arc<PooledHttpClient>),
     Direct(DirectH2Client),
 }
 
@@ -247,6 +257,21 @@ pub(crate) struct UpstreamHttpClient {
 }
 
 impl UpstreamHttpClient {
+    /// 业务作用：把直连 HTTP/2 分片纳入同一响应末帧交接路径，保留已经附带的轮换观察者。
+    ///
+    /// 参数说明：
+    /// - `client`：本次分配的 TLS 或明文 HTTP/2 分片。
+    ///
+    /// 返回：拥有本次连接池额度的统一句柄。
+    fn direct(mut client: DirectH2Client) -> Self {
+        Self {
+            retirement: client.retirement.take(),
+            inner: UpstreamHttpTransport::Direct(client),
+            h2_gate: None,
+            reject_non_http: false,
+        }
+    }
+
     /// 业务作用：分派本次 HTTP 请求，在用尽请求额度后将轮换交给实际排空的响应。
     ///
     /// 参数说明：
@@ -281,7 +306,16 @@ impl UpstreamHttpClient {
         }
         let inner = match &self.inner {
             UpstreamHttpTransport::Direct(client) => return client.request(request).await,
+            #[cfg(not(feature = "plugin-processor"))]
             UpstreamHttpTransport::Pooled(inner) => inner,
+            #[cfg(feature = "plugin-processor")]
+            UpstreamHttpTransport::Pooled(inner) => {
+                if let Some(client) = inner.ordinary.load_full() {
+                    client
+                } else {
+                    return Box::pin(inner.ordinary_request(request)).await;
+                }
+            }
         };
         let Some(gate) = &self.h2_gate else {
             return inner
@@ -444,6 +478,27 @@ struct H2ActiveStreamGuard {
 }
 
 impl H2ActiveStreamGuard {
+    /// 业务作用：将已取得的响应占位移交给流式正文，按连接池轮换策略在末帧排空。
+    ///
+    /// 参数说明：
+    /// - `response`：已收到头部的协议响应。
+    /// - `rotating`：本代是否按请求数轮换。
+    ///
+    /// 返回：携带原始正文和活动占位的响应。
+    fn wrap(self, response: Response<Incoming>, rotating: bool) -> Response<UpstreamResponseBody> {
+        response.map(|inner| {
+            let body = DirectH2Body {
+                inner,
+                active: self,
+            };
+            if rotating {
+                UpstreamResponseBody::RotatingH2(body)
+            } else {
+                UpstreamResponseBody::DirectH2(body)
+            }
+        })
+    }
+
     /// 业务作用：幂等释放响应方向的活动占位，保留仍在发送正文的上传方向。
     ///
     /// 参数说明: 无。
@@ -613,12 +668,25 @@ impl Body for UpstreamResponseBody {
 
 /// 上传由 Hyper 独立驱动，可能在响应 EOF 后继续等待数据或流控窗口。
 /// 只持有空闲状态，避免发送队列中的请求反向持有自身的发送端。
-struct DirectH2RequestBody {
+struct DirectRequestBody {
     inner: BoxBody,
     upload: Option<Arc<H2ConnectionActivity>>,
 }
 
-impl DirectH2RequestBody {
+impl DirectRequestBody {
+    /// 业务作用：在选择发送端前持有原始正文，取得流时再登记上传方向。
+    ///
+    /// 参数说明：
+    /// - `inner`：未经聚合的原始请求正文。
+    ///
+    /// 返回：尚未绑定连接的流式上传。
+    fn new(inner: BoxBody) -> Self {
+        Self {
+            inner,
+            upload: None,
+        }
+    }
+
     /// 业务作用：解除正文与当前连接的关联，使未发出的正文可以安全移交给另一条连接。
     ///
     /// 参数说明: 无。
@@ -631,7 +699,7 @@ impl DirectH2RequestBody {
     }
 }
 
-impl Drop for DirectH2RequestBody {
+impl Drop for DirectRequestBody {
     /// 业务作用：在传输层结束或取消上传时归还请求方向占位。
     ///
     /// 参数说明: 无。
@@ -642,7 +710,7 @@ impl Drop for DirectH2RequestBody {
     }
 }
 
-impl Body for DirectH2RequestBody {
+impl Body for DirectRequestBody {
     type Data = Bytes;
     type Error = BoxError;
 
@@ -659,7 +727,7 @@ impl Body for DirectH2RequestBody {
         Pin::new(&mut self.inner).poll_frame(cx)
     }
 
-    /// 业务作用：让 HTTP/2 按原正文状态确定是否可直接结束请求。
+    /// 业务作用：让直连发送端按原正文状态确定是否可直接结束请求。
     ///
     /// 参数说明: 无。
     ///
@@ -678,7 +746,7 @@ impl Body for DirectH2RequestBody {
     }
 }
 
-type DirectH2Sender = hyper::client::conn::http2::SendRequest<DirectH2RequestBody>;
+type DirectH2Sender = hyper::client::conn::http2::SendRequest<DirectRequestBody>;
 
 /// 直连 HTTP/2 握手产生连接驱动，握手后的发送和上传任务各自独立。
 #[derive(Clone, Debug, Default)]
@@ -820,6 +888,52 @@ impl DirectH2State {
                 io
             }
         };
+        let connection =
+            DirectH2Connection::start(io, self.policy, self.idle_slots.clone()).await?;
+        self.current.store(Some(connection));
+        Ok(())
+    }
+
+    /// 业务作用：只预留直连流，不向协议队列交付请求。普通请求与受保护请求共用冷启动和活动计数。
+    ///
+    /// 参数说明：
+    /// - `request`：准备中的请求，上传占位交由正文保管。
+    ///
+    /// 返回：已登记响应方向的分片发送端。拨号或握手失败时原样返回错误。
+    async fn reserve(
+        &self,
+        request: &mut Request<DirectRequestBody>,
+    ) -> Result<(DirectH2Sender, H2ActiveStreamGuard), BoxError> {
+        let uploading = (self.policy.keepalive_requests != 0
+            || self.policy.idle_timeout_ms != 0
+            || self.idle_slots.is_some())
+            && !request.body().is_end_stream();
+        loop {
+            if let Some(current) = self.current.load_full() {
+                if let Some(stream) = current.try_reserve(request.body_mut(), uploading) {
+                    return Ok(stream);
+                }
+            }
+            // 冷启动只允许一个拨号者。连接关闭与占位并发时，锁内再次检查当前代。
+            Box::pin(self.connect(request.uri().clone())).await?;
+        }
+    }
+}
+
+impl DirectH2Connection {
+    /// 业务作用：在固定目标完成协商后启动 HTTP/2 驱动，显式 h2、h2c 与自动协商共用流回收规则。
+    ///
+    /// 参数说明：
+    /// - `io`：已通过协议检查并持有物理名额的传输。
+    /// - `policy`：本代窗口和空闲期限。
+    /// - `idle_slots`：跨分片共享的空闲额度。
+    ///
+    /// 返回：握手成功且驱动已启动的连接。
+    async fn start(
+        io: BudgetedIo<<PooledConnector as Service<http::Uri>>::Response>,
+        policy: HttpPoolPolicy,
+        idle_slots: Option<Arc<tokio::sync::Semaphore>>,
+    ) -> Result<Arc<Self>, BoxError> {
         // 若使用 TLS，此时已完成身份和协议校验。只为直连 HTTP/2 启用等待时的快速确认，
         // 同时移交原物理连接占位，避免对仍在排空的连接提前归还容量。
         #[cfg(target_os = "linux")]
@@ -833,22 +947,22 @@ impl DirectH2State {
             handshake: Arc::downgrade(&handshake),
         });
         builder
-            .initial_stream_window_size(Some(self.policy.h2_initial_stream_window_bytes))
-            .initial_connection_window_size(Some(self.policy.h2_initial_connection_window_bytes));
+            .initial_stream_window_size(Some(policy.h2_initial_stream_window_bytes))
+            .initial_connection_window_size(Some(policy.h2_initial_connection_window_bytes));
         let (sender, connection) = builder
-            .handshake::<_, DirectH2RequestBody>(io)
+            .handshake::<_, DirectRequestBody>(io)
             .await
             .map_err(|error| Box::new(error) as BoxError)?;
         // 在发布 sender 前结束握手范围，后续每条流无需监听分派任务。
         drop(handshake);
-        let activity = H2ConnectionActivity::new(self.idle_slots.clone());
+        let activity = H2ConnectionActivity::new(idle_slots.clone());
         // 仅在握手成功后整体发布发送端和同一条连接的空闲状态。
-        self.current.store(Some(Arc::new(DirectH2Connection {
+        let current = Arc::new(DirectH2Connection {
             sender,
             activity: activity.clone(),
-        })));
-        let idle_timeout_ms = self.policy.idle_timeout_ms;
-        let bounded = self.idle_slots.is_some();
+        });
+        let idle_timeout_ms = policy.idle_timeout_ms;
+        let bounded = idle_slots.is_some();
         tokio::spawn(async move {
             if idle_timeout_ms == 0 && !bounded {
                 let _ = connection.await;
@@ -867,7 +981,32 @@ impl DirectH2State {
                 usage.idle_permit = None;
             }
         });
-        Ok(())
+        Ok(current)
+    }
+
+    /// 业务作用：一次登记上传和响应的归还责任，防止已关闭或排空中的连接重新接流。
+    ///
+    /// 参数说明：
+    /// - `body`：当前尝试独有的上传正文。
+    /// - `uploading`：是否需要跟踪响应结束后仍可能进行的上传。
+    ///
+    /// 返回：本流专用的发送句柄和响应占位，无法继续使用时返回空。
+    fn try_reserve(
+        self: Arc<Self>,
+        body: &mut DirectRequestBody,
+        uploading: bool,
+    ) -> Option<(DirectH2Sender, H2ActiveStreamGuard)> {
+        if self.sender.is_closed() || !self.activity.try_begin(uploading) {
+            return None;
+        }
+        body.upload = uploading.then(|| self.activity.clone());
+        let sender = self.sender.clone();
+        Some((
+            sender,
+            H2ActiveStreamGuard {
+                connection: Some(self),
+            },
+        ))
     }
 }
 
@@ -982,51 +1121,17 @@ impl DirectH2Client {
         &self,
         request: Request<BoxBody>,
     ) -> Result<Response<UpstreamResponseBody>, BoxError> {
-        // 在发送前登记上传。收到完整响应并不代表上游已经读完请求，两个方向可以独立结束。
         let rotating = self.state.policy.keepalive_requests != 0;
-        let uploading =
-            (rotating || self.state.policy.idle_timeout_ms != 0 || self.state.idle_slots.is_some())
-                && !request.body().is_end_stream();
-        let mut request = request.map(|inner| DirectH2RequestBody {
-            inner,
-            upload: None,
-        });
+        let mut request = request.map(DirectRequestBody::new);
         let mut transferred = false;
         loop {
-            let connection = loop {
-                if let Some(current) = self.state.current.load_full() {
-                    // GOAWAY、断连和空闲回收都可能与选片并发。只有原子取得活动占位才能复用。
-                    if !current.sender.is_closed() && current.activity.try_begin(uploading) {
-                        break current;
-                    }
-                }
-                // 所有等待者共用分片建连锁，锁内复验新连接。交接仍受原响应头期限和物理上限约束。
-                Box::pin(self.state.connect(request.uri().clone())).await?;
-            };
-            let mut sender = connection.sender.clone();
-            // 两个方向在下一次挂起前取得各自的归还责任，响应先结束也不能提前回收上传中的连接。
-            request.body_mut().upload = uploading.then(|| connection.activity.clone());
-            let active = H2ActiveStreamGuard {
-                connection: Some(connection),
-            };
+            let (mut sender, active) = self.state.reserve(&mut request).await?;
             let head_probe = self.state.sample_head_wait();
             let result = sender.try_send_request(request).await;
             drop(head_probe);
 
             let mut error = match result {
-                Ok(response) => {
-                    return Ok(response.map(|inner| {
-                        let body = DirectH2Body {
-                            inner,
-                            active,
-                        };
-                        if rotating {
-                            UpstreamResponseBody::RotatingH2(body)
-                        } else {
-                            UpstreamResponseBody::DirectH2(body)
-                        }
-                    }));
-                }
+                Ok(response) => return Ok(active.wrap(response, rotating)),
                 Err(error) => error,
             };
             // 旧连接收到 GOAWAY 后仍可服务已有流。仅当分派队列关闭且 Hyper 交还未序列化的
@@ -1072,14 +1177,16 @@ impl super::CachedUpstreamH2cClient {
     /// 返回：选中的分片。需要转入写路径或本代已分配完毕时返回空。
     fn reserve_shard(
         &self,
-        shard_hint: Option<u64>,
+        shard_hint: Option<ShardHint>,
         now_ms: u64,
         access: PoolAccess,
     ) -> Option<DirectH2Client> {
         let limit = self.key.pool.keepalive_requests;
         let request_no = reserve_client_request(&self.requests_served, limit, shard_hint, access)?;
         record_pool_use(&self.last_used_ms, now_ms);
-        let preferred_index = client_shard_index(request_no, self.clients.len());
+        let preferred_index = client_shard_index(request_no, self.clients.len(), shard_hint, |i| {
+            Some(&self.clients[i].state)
+        });
         let preferred = &self.clients[preferred_index];
         if limit == 0
             && shard_hint.is_some()
@@ -1106,7 +1213,7 @@ pub(crate) struct PhysicalConnectionBudget {
     active: AtomicU64,
     /// 当前配置上限；0 表示不限制但仍记账，便于热调小后收敛。
     limit: AtomicU64,
-    /// 只在请求次数轮换需要协调时创建，归还信号不能代替实际的拨号准入。
+    /// 只在连接池轮换或首次交接需要协调时创建，归还信号不能代替实际的拨号准入。
     released: OnceLock<tokio::sync::watch::Sender<()>>,
 }
 
@@ -1116,7 +1223,7 @@ impl PhysicalConnectionBudget {
     /// 参数说明：
     /// - `limit`: 物理 socket 上限；0 表示不限制。
     ///
-    /// 返回：同一上游身份跨代共享的计数器，归还通知仅在按请求数轮换时按需创建。
+    /// 返回：同一上游身份跨代共享的计数器，归还通知在连接池交接时按需创建。
     fn new(limit: usize) -> Arc<Self> {
         Arc::new(Self {
             active: AtomicU64::new(0),
@@ -3027,9 +3134,9 @@ impl super::GatewayProxy {
             None
         };
         #[cfg(feature = "plugin-processor")]
-        let dedicated = protected.is_some();
+        let guarded = protected.is_some();
         #[cfg(not(feature = "plugin-processor"))]
-        let dedicated = false;
+        let guarded = false;
         #[cfg(any(feature = "fastcgi", feature = "uwsgi", feature = "scgi"))]
         let cgi = parts.extensions.remove::<crate::protocols::cgi::Input>();
         let RequestUpload {
@@ -3044,7 +3151,7 @@ impl super::GatewayProxy {
         let use_h3 = false;
         let h2_request = ureq.version() == http::Version::HTTP_2;
         // 有请求数上限的池按预留序号轮换。只有不限次数的多分片 H2 池需要请求标识。
-        let shard_hint = if (use_h2c || h2_request)
+        let shard_id = if (use_h2c || h2_request)
             && reservation.pool_policy.keepalive_requests == 0
             && reservation.pool_policy.h2_connection_shards_per_upstream > 1
         {
@@ -3052,13 +3159,17 @@ impl super::GatewayProxy {
         } else {
             0
         };
-        let client = if dedicated || use_h2c || use_h3 || reservation.protocol.is_cgi() {
+        let shard_hint = ShardHint {
+            id: shard_id,
+            prefer_idle: guarded,
+        };
+        let client = if guarded || use_h2c || use_h3 || reservation.protocol.is_cgi() {
             None
         } else {
             Some(self.http_client_for(&reservation, h2_request, Some(shard_hint)))
         };
         let h2c_client =
-            (use_h2c && !dedicated).then(|| self.h2c_client_for(&reservation, Some(shard_hint)));
+            (use_h2c && !guarded).then(|| self.h2c_client_for(&reservation, Some(shard_hint)));
         #[cfg(feature = "http3")]
         let h3_client = if use_h3 {
             Some(
@@ -3078,13 +3189,13 @@ impl super::GatewayProxy {
         let fut = Box::into_pin(Box::write(storage, async {
             #[cfg(feature = "plugin-processor")]
             if let Some(attempt) = protected {
-                // 受保护副本不能交给可能隐式重派的连接池。等待实际发送端就绪后只提交一次。
+                // 只复用传输；本次受保护副本必须在协议就绪后经独立的同步授权门提交。
                 return Box::pin(protected::dispatch(
+                    self,
                     ureq,
                     &reservation,
-                    self.physical_connection_budget_for(&reservation),
+                    shard_hint,
                     attempt,
-                    &self.metrics,
                 ))
                 .await;
             }
@@ -3206,13 +3317,29 @@ impl super::GatewayProxy {
             let captured = capture.headers(resp.headers());
             resp.extensions_mut().insert(captured);
         }
+        // HTTP/1 定长编码写满就会丢弃正文。此时 H2 仍可能有单独的结束帧，必须先读到它。
+        let wait_for_h2_end = resp.version() == http::Version::HTTP_2
+            && matches!(
+                ctx.downstream_version,
+                http::Version::HTTP_10 | http::Version::HTTP_11
+            )
+            && resp.body().size_hint().exact().is_some_and(|len| len > 0);
         // 响应版本跟随下游请求，不透传上游版本；h2 下游忽略该字段，故安全。
         *resp.version_mut() = ctx.downstream_version;
         if grpc_drain.is_some() {
             resp.extensions_mut().insert(GrpcDrainAttached);
         }
-        let response =
-            resp.map(|body| reservation.wrap_body(body, ctx.stream_idle_timeout_ms, grpc_drain));
+        let response = resp.map(|body| {
+            if wait_for_h2_end {
+                reservation.wrap_body(
+                    h2_end::FixedLength::new(body),
+                    ctx.stream_idle_timeout_ms,
+                    grpc_drain,
+                )
+            } else {
+                reservation.wrap_body(body, ctx.stream_idle_timeout_ms, grpc_drain)
+            }
+        });
         let mut response = if let Some(protocol) = ctx.browser_grpc.as_ref() {
             // Connect unary 只有消费最终 grpc-status 后才能确定 HTTP 状态；转换必须留在
             // upstream attempt 内完成，不能先把 200 response head 发布给浏览器再尝试改写。
@@ -6673,7 +6800,7 @@ impl super::GatewayProxy {
         &self,
         reservation: &UpstreamReservation,
         h2_request: bool,
-        shard_hint: Option<u64>,
+        shard_hint: Option<ShardHint>,
     ) -> super::UpstreamHttpClient {
         let pool = reservation.pool_policy.generation(h2_request);
         let shard_count = pool.shards;
@@ -6708,7 +6835,7 @@ impl super::GatewayProxy {
                     PoolAccess::Shared,
                 ) {
                     record_pool_use(&entry.last_used_ms, now_ms);
-                    let shard = client_shard_index(request_no, entry.clients.len());
+                    let shard = entry.shard_index(request_no, shard_hint);
                     return entry.clients[shard].clone();
                 }
             }
@@ -6727,7 +6854,7 @@ impl super::GatewayProxy {
                 PoolAccess::Exclusive,
             ) {
                 record_pool_use(&entry.last_used_ms, now_ms);
-                let shard = client_shard_index(request_no, entry.clients.len());
+                let shard = entry.shard_index(request_no, shard_hint);
                 let mut client = entry.clients[shard].clone();
                 if pool.keepalive_requests != 0 && request_no + 1 == pool.keepalive_requests {
                     // 最后一次分配后立即放开缓存持有的连接。已分配请求仍持有自己的句柄，
@@ -6901,7 +7028,7 @@ impl super::GatewayProxy {
     fn h2c_client_for(
         &self,
         reservation: &UpstreamReservation,
-        shard_hint: Option<u64>,
+        shard_hint: Option<ShardHint>,
     ) -> super::UpstreamH2cClient {
         let pool = reservation.pool_policy.generation(true);
         let cache_key = super::UpstreamH2cClientCacheKey {
@@ -7447,6 +7574,19 @@ impl super::GatewayProxy {
     }
 }
 
+/// 业务作用：建池与发送前按相同规则匹配已校验的实例协议，不改变地址中的其它字段。
+///
+/// 参数说明：
+/// - `destination`：预留的固定实例地址。
+/// - `prefix`：包含分隔符的 `http://` 或 `https://`。
+///
+/// 返回：地址具有对应的协议前缀，协议名不区分大小写。
+fn has_origin_prefix(destination: &str, prefix: &str) -> bool {
+    destination
+        .get(..prefix.len())
+        .is_some_and(|actual| actual.eq_ignore_ascii_case(prefix))
+}
+
 /// 业务作用：按实际实例的协议构建上游连接池，将 TLS 身份和物理连接预算固定到当前代。
 ///
 /// 参数说明：
@@ -7471,11 +7611,7 @@ fn build_upstream_http_client(
 ) -> super::UpstreamHttpClient {
     // 只以固定回源地址决定传输协议。请求的 Host 和下游协议都不能触发降级，
     // 显式 TLS 身份始终交给对应的配置分支处理。
-    let connector = if profile.is_none()
-        && destination
-            .get(..7)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
-    {
+    let connector = if profile.is_none() && has_origin_prefix(destination, "http://") {
         // 默认连接沿用 Hyper 的 TCP 选项，带拨号时限的实例保留其独立的超时设置。
         PooledConnector::Http(if connect_timeout_ms == 0 {
             HttpConnector::new()
@@ -7484,25 +7620,16 @@ fn build_upstream_http_client(
         })
     } else {
         let https = upstream_https_connector(profile, connect_timeout_ms);
-        if h2_request
-            && destination
-                .get(..8)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
-        {
+        if h2_request && has_origin_prefix(destination, "https://") {
             // 共享发送端可同时承载多条流。按最后一次借出时间回收会提前撤下仍有上传或响应的连接。
-            return UpstreamHttpClient {
-                inner: UpstreamHttpTransport::Direct(DirectH2Client::new(
-                    DirectH2Connector::Tls(BudgetedConnector::new(
-                        FixedDestinationConnector::new(https, destination),
-                        physical_budget,
-                    )),
-                    policy,
-                    idle_slots,
+            return UpstreamHttpClient::direct(DirectH2Client::new(
+                DirectH2Connector::Tls(BudgetedConnector::new(
+                    FixedDestinationConnector::new(https, destination),
+                    physical_budget,
                 )),
-                h2_gate: None,
-                reject_non_http: false,
-                retirement: None,
-            };
+                policy,
+                idle_slots,
+            ));
         }
         PooledConnector::Https(https)
     };
@@ -7521,10 +7648,13 @@ fn build_upstream_http_client(
             (policy.idle_timeout_ms > 0).then(|| Duration::from_millis(policy.idle_timeout_ms)),
         )
         .pool_timer(TokioTimer::new());
+    #[cfg(not(feature = "plugin-processor"))]
+    let client = builder.build(connector);
+    #[cfg(feature = "plugin-processor")]
+    let client = PooledHttpClient::new(builder.build(connector.clone()), connector, policy);
     UpstreamHttpClient {
-        inner: UpstreamHttpTransport::Pooled(Arc::new(builder.build(connector))),
-        // protocol=auto 的 H1 与 H2 cache key 已分离；只有明确按 H2 建立的 generation 才需
-        // 冷启动单飞。H1 保持 Hyper 原生的多连接并发拨号能力。
+        inner: UpstreamHttpTransport::Pooled(Arc::new(client)),
+        // 仅对明确要求 H2 的分片协调冷启动，H1 可并发拨号。
         h2_gate: h2_request.then(H2ColdStartGate::new),
         retirement: None,
         reject_non_http: false,
@@ -7976,11 +8106,14 @@ enum PoolAccess {
 fn reserve_client_request(
     requests_served: &AtomicU64,
     limit: u64,
-    shard_hint: Option<u64>,
+    shard_hint: Option<ShardHint>,
     access: PoolAccess,
 ) -> Option<u64> {
     if limit == 0 {
-        return Some(shard_hint.unwrap_or_else(|| requests_served.fetch_add(1, Ordering::Relaxed)));
+        return Some(shard_hint.map_or_else(
+            || requests_served.fetch_add(1, Ordering::Relaxed),
+            |hint| hint.id,
+        ));
     }
     // 共享查找与写方可能同时持有同一个分片表。把最后一次留给写方，避免已耗尽的池继续被缓存。
     let available = limit - u64::from(matches!(access, PoolAccess::Shared));
@@ -8019,12 +8152,78 @@ fn retain_recent_h2c_clients(
     });
 }
 
-/// 业务作用：选择当前 generation 的 client shard。
+/// 只影响同实例同代内的连接选择。预热和普通分流保持原有的分片顺序。
+#[derive(Clone, Copy, Default)]
+struct ShardHint {
+    id: u64,
+    prefer_idle: bool,
+}
+
+impl super::CachedUpstreamHttpClient {
+    /// 业务作用：仅为直连 HTTP/2 提供连接活动提示，单分片的 HTTP/1.1 直接返回首项。
+    ///
+    /// 参数说明：
+    /// - `request_no`：本代已分配的序号或稳定散列。
+    /// - `hint`：本次请求的分流偏好。
+    ///
+    /// 返回：同一实例内可使用的分片下标。
+    fn shard_index(&self, request_no: u64, hint: Option<ShardHint>) -> usize {
+        client_shard_index(request_no, self.clients.len(), hint, |i| {
+            match &self.clients[i].inner {
+                UpstreamHttpTransport::Direct(client) => Some(&client.state),
+                UpstreamHttpTransport::Pooled(_) => None,
+            }
+        })
+    }
+}
+
+/// 业务作用：低并发受保护请求优先复用首条空闲连接，避免串行请求逐个拨满所有分片。
 ///
-/// 请求序号在 entry 原子中递增；取模只在 request head 选择阶段执行，body/消息帧热路径不访问
-/// client cache。`shard_count` 由配置构建期保证非零。
-fn client_shard_index(requests_served: u64, shard_count: usize) -> usize {
-    (requests_served % shard_count as u64) as usize
+/// 参数说明：
+/// - `request_no`：已计入本代请求预算的序号。
+/// - `shard_count`：本代非零分片数。
+/// - `hint`：为受保护流量开启空闲复用，普通请求及预热维持原分布。
+/// - `state`：按下标借用直连分片，仅检查原选片和首片，不扫描连接池。
+///
+/// 返回：首片正在拨号、有活动流或发生锁竞争时沿用原选片。真正交付前仍须原子取得流占位。
+#[inline]
+fn client_shard_index<'a>(
+    request_no: u64,
+    shard_count: usize,
+    hint: Option<ShardHint>,
+    state: impl Fn(usize) -> Option<&'a DirectH2State>,
+) -> usize {
+    let index = (request_no % shard_count as u64) as usize;
+    if index == 0 || !hint.is_some_and(|hint| hint.prefer_idle) {
+        return index;
+    }
+    // 已经建好的分片按原顺序复用。仅在即将冷拨号时观察首片，避免稳态流量争用同一把锁。
+    if state(index).is_some_and(|shard| {
+        shard
+            .current
+            .load()
+            .as_ref()
+            .is_some_and(|c| !c.sender.is_closed())
+    }) {
+        return index;
+    }
+    let Some(first) = state(0) else {
+        return index;
+    };
+    let current = first.current.load();
+    let available = match current.as_ref() {
+        Some(conn) if !conn.sender.is_closed() => conn
+            .activity
+            .usage
+            .try_lock()
+            .is_some_and(|usage| usage.active_parts == 0),
+        _ => first.connecting.try_lock().is_ok(),
+    };
+    if available {
+        0
+    } else {
+        index
+    }
 }
 
 /// 一次上游选择的 RAII 预留。

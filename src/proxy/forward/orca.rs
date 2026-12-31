@@ -261,12 +261,12 @@ async fn open(
     let send = async {
         if instance.protocol == UpstreamProtocol::H2c {
             proxy
-                .h2c_client_for(&reservation, Some(0))
+                .h2c_client_for(&reservation, Some(ShardHint::default()))
                 .request(request)
                 .await
         } else {
             proxy
-                .http_client_for(&reservation, true, Some(0))
+                .http_client_for(&reservation, true, Some(ShardHint::default()))
                 .request(request)
                 .await
         }
