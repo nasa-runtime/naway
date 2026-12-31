@@ -7,7 +7,7 @@ use super::trace::Trace;
 use super::{MatchedTarget, Plan, Step, MAX_HEADER_BYTES};
 use anyhow::{ensure, Context, Result};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
-use naway_plugin::headers::{Action, Reply, View};
+use naway_plugin::headers::{Action, Reply, TerminalView, View};
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -17,6 +17,7 @@ use std::time::Duration;
 mod attempt;
 #[cfg(feature = "plugin-processor")]
 pub(super) use attempt::BeforeAttempt;
+pub(super) mod complete;
 
 #[derive(Clone, Copy)]
 struct AttemptFacts {
@@ -219,6 +220,7 @@ impl Call {
                         .as_ref()
                         .map(|target| (target, self.method.as_str())),
                     self.attempt.map(|facts| facts.ordinal),
+                    None,
                 )
                 .inspect_err(|_| {
                     event.finish("projection_failed");
@@ -332,6 +334,7 @@ impl Step {
     /// - `outputs`：前驱在本请求内提交的具名结果。
     /// - `target`：宿主固定的路由坐标与实际方法。
     /// - `attempt`：本次上游尝试的宿主编号。
+    /// - `terminal`：请求正文结束、取消或移交后冻结的终态。
     ///
     /// 返回：按入口预算编码的完整视图；头部非法、输入缺失或超限均在外呼前拒绝。
     pub(super) fn encode(
@@ -341,6 +344,7 @@ impl Step {
         outputs: &[BTreeMap<String, String>],
         target: Option<(&MatchedTarget, &str)>,
         attempt: Option<u32>,
+        terminal: Option<TerminalView>,
     ) -> Result<Vec<u8>> {
         let entry = &self.binding;
         let max = entry.grant.limits.max_input_bytes;
@@ -354,6 +358,7 @@ impl Step {
             headers: BTreeMap::new(),
             target: BTreeMap::new(),
             attempt: attempt.filter(|_| entry.contract.read_attempt),
+            terminal: terminal.filter(|_| entry.contract.read_terminal),
         };
         if !entry.contract.read_target.is_empty() {
             let (target, method) = target.context("missing matched route facts")?;

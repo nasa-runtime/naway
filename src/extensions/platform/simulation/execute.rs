@@ -4,6 +4,7 @@ use super::super::{execute::stage_headers, explanation::displayable, model::Fail
 use super::sample::{headers, Expected, Fields, Sample};
 use super::{Control, Ledger, Suite, Trial};
 use http::{HeaderMap, StatusCode};
+use naway_plugin::headers::{TerminalOutcome, TerminalView};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -24,6 +25,7 @@ struct Run<'a> {
     simulated_calls: usize,
     partially_hidden: bool,
     attempt: Option<u32>,
+    observed_terminal: Option<TerminalView>,
 }
 
 /// 业务作用：只显示可公开的投影字段，省略不可交付的返回值。
@@ -134,7 +136,7 @@ impl Run<'_> {
                 continue;
             }
             control.check()?;
-            if self.terminal.is_some() {
+            if self.terminal.is_some() && phase != "complete" {
                 self.record(index, step, "earlier_terminal", "host");
                 continue;
             }
@@ -144,6 +146,9 @@ impl Run<'_> {
                 })
             {
                 self.record(index, step, "condition_false", "host");
+                if phase == "complete" {
+                    continue;
+                }
                 if trial.plan.required.contains(&spec.id) {
                     self.terminal = Some("denied");
                     self.status = Some(StatusCode::SERVICE_UNAVAILABLE);
@@ -185,8 +190,12 @@ impl Run<'_> {
                     .as_ref()
                     .map(|target| (target, self.sample.method.as_str())),
                 self.attempt,
+                self.observed_terminal,
             ) else {
                 self.record(index, step, "projection_failed", "host");
+                if phase == "complete" {
+                    continue;
+                }
                 self.terminal = Some("failed");
                 self.status = Some(StatusCode::SERVICE_UNAVAILABLE);
                 continue;
@@ -238,10 +247,16 @@ impl Run<'_> {
             if let Some(attempt) = view.attempt {
                 event["projection"]["attempt"] = json!(attempt);
             }
+            if let Some(terminal) = view.terminal {
+                event["projection"]["terminal"] = json!(terminal);
+            }
             let reply = match result {
                 Ok(reply) => reply,
                 Err(fault) => {
                     event["result"] = json!(fault.name());
+                    if phase == "complete" {
+                        continue;
+                    }
                     if !sent {
                         self.terminal = Some("uncovered");
                     } else if spec.failure_mode != FailureMode::Open || !fault.recoverable() {
@@ -327,6 +342,7 @@ impl Trial {
             simulated_calls: 0,
             partially_hidden: false,
             attempt: None,
+            observed_terminal: None,
         };
         for reference in &self.plan.references {
             if selected.is_none() && reference["enabled"] == false {
@@ -408,6 +424,24 @@ impl Trial {
             }
         }
         run.phase(self, "response_headers", control).await?;
+        if self.plan.complete && run.terminal != Some("uncovered") {
+            let status = run
+                .status
+                .map(|status| status.as_u16())
+                .or_else(|| selected.and_then(|_| sample.upstream.last().copied()));
+            if let Some(status) = status {
+                // 试跑使用样本的有限响应，不假装产生真实连接或流式取消。
+                run.observed_terminal = Some(TerminalView {
+                    status: Some(status),
+                    outcome: if status == 101 {
+                        TerminalOutcome::Handoff
+                    } else {
+                        TerminalOutcome::Completed
+                    },
+                });
+                run.phase(self, "complete", control).await?;
+            }
+        }
         control.check()?;
         if !self.available() {
             return Err("grant_unavailable");

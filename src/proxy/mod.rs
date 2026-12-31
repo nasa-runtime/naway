@@ -1467,6 +1467,7 @@ impl GatewayProxy {
         // 只为命中且启用的路由固定执行计划，普通连接与后续请求不继承业务属性。
         let mut plugin_call = None;
         let mut plugin_trace = None;
+        let mut plugin_complete = None;
         let mut plugin_cache_hit = false;
         let mut plugin_upstream_attempts = None;
         // 每个显式 ext_proc route 只建立一条双向流，request/response phase 共用同一协议状态。
@@ -1710,6 +1711,15 @@ impl GatewayProxy {
             );
             if let Some(scope) = &plugin_trace {
                 parts.extensions.insert(scope.trace());
+            }
+            if let Some(plan) = route.plugin_plan.as_ref() {
+                // 与命中的快照一起冻结终态观察权，后续短路拒绝或取消仍可独立收尾。
+                plugin_complete = crate::extensions::platform::CompleteScope::start(
+                    plan,
+                    &parts.method,
+                    request_id.as_str(),
+                    snap.version,
+                );
             }
             #[cfg(feature = "webdav")]
             let webdav_request = route.webdav.is_some();
@@ -2005,7 +2015,11 @@ impl GatewayProxy {
             {
                 break 'dispatch resp;
             }
-            if let Some(plan) = route.plugin_plan.as_ref().filter(|plan| plan.enabled()) {
+            if let Some(plan) = route
+                .plugin_plan
+                .as_ref()
+                .filter(|plan| plan.enabled_for_request())
+            {
                 // 在创建业务发送副本前提交整组请求变更。失败时原始请求不能发送到业务上游。
                 match crate::extensions::platform::Call::begin(
                     plan,
@@ -3260,6 +3274,9 @@ impl GatewayProxy {
         });
         if let Some(meter) = request_meter {
             resp = resp.map(|body| meter.response_body(status.as_u16(), body));
+        }
+        if let Some(scope) = plugin_complete {
+            resp = scope.response(resp);
         }
         Ok(resp)
     }

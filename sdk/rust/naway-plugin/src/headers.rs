@@ -21,6 +21,25 @@ pub struct View {
     pub target: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<TerminalView>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalOutcome {
+    Completed,
+    BodyError,
+    Cancelled,
+    Handoff,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalView {
+    pub outcome: TerminalOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +85,8 @@ pub struct Contract {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_attempt: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_terminal: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reject: bool,
 }
 
@@ -81,9 +102,11 @@ impl Contract {
     pub fn compile(manifest: &Manifest, hook: &Hook, enabled_logs: &[String]) -> Result<Self> {
         let matched = hook.phase == "route_matched";
         let before_attempt = hook.phase == "before_attempt";
+        let complete = hook.phase == "complete";
         ensure!(
             matched
                 || before_attempt
+                || complete
                 || matches!(hook.phase.as_str(), "request_headers" | "response_headers"),
             "unsupported HTTP hook phase"
         );
@@ -105,6 +128,7 @@ impl Contract {
                         | "route.reject"
                         | "request.target.read"
                         | "attempt.index.read"
+                        | "terminal.read"
                 ),
                 "unsupported header capability"
             );
@@ -120,7 +144,15 @@ impl Contract {
             !has("attempt.index.read") || before_attempt,
             "attempt index requires before_attempt"
         );
-        if matched {
+        ensure!(
+            !has("terminal.read") || complete,
+            "terminal facts require complete"
+        );
+        ensure!(
+            !has("route.reject") || matched,
+            "route reject requires route_matched"
+        );
+        if matched || complete {
             ensure!(
                 hook.reads.headers.is_empty()
                     && hook.writes.headers.is_empty()
@@ -129,7 +161,7 @@ impl Contract {
                     && hook.reads.target.iter().all(|field| {
                         matches!(field.as_str(), "workspace" | "proxy" | "route" | "method")
                     }),
-                "unsupported route match projection"
+                "unsupported route or completion projection"
             );
         } else {
             ensure!(
@@ -183,6 +215,7 @@ impl Contract {
             diagnostics,
             read_target: hook.reads.target.iter().cloned().collect(),
             read_attempt: before_attempt && has("attempt.index.read"),
+            read_terminal: complete && has("terminal.read"),
             reject: matched && has("route.reject"),
         })
     }
@@ -209,6 +242,24 @@ impl Contract {
             view.attempt.is_some() == self.read_attempt && view.attempt != Some(0),
             "attempt index outside view"
         );
+        ensure!(
+            view.terminal.is_some() == self.read_terminal,
+            "terminal facts outside view"
+        );
+        if let Some(terminal) = view.terminal {
+            ensure!(
+                terminal
+                    .status
+                    .is_none_or(|status| (100..=599).contains(&status))
+                    && match terminal.outcome {
+                        TerminalOutcome::Completed | TerminalOutcome::BodyError =>
+                            terminal.status.is_some(),
+                        TerminalOutcome::Handoff => terminal.status == Some(101),
+                        TerminalOutcome::Cancelled => true,
+                    },
+                "invalid terminal facts"
+            );
+        }
         for value in view.target.values() {
             text(value)?;
         }

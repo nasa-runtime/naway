@@ -97,6 +97,12 @@ return { reject = true }
 
 宿主在该阶段之后完成受管头和逐次签名。本次用过的授权会在签名和业务提交时复验。重试从同一逻辑请求的已验证属性开始，每次独立处理，前一次的逐次头或输出不进入下一次尝试及最终响应。该阶段失败时，本次业务尚未发送。
 
+### 观察 HTTP 请求终态
+
+在路由上绑定 `complete` 可为普通 HTTP 请求接收一次隔离 Lua 通知。入口声明 `effects: [read_only]` 和 `terminal.read`，绑定使用 `failure_mode: open`。通过 `ctx.terminal.outcome` 可区分 `completed`、`body_error`、`cancelled` 和 `handoff`。已经形成最终响应时可读取 `ctx.terminal.status`。正文完成表示网关确认本次正文结束，交接表示后续连接由协议独立管理。
+
+通知在正文结束或取消后安排，并复验原请求的观察授权。观察通道满载或失权时记录跳过，子进程异常记录在对应入口。通过授权的诊断模板可报告结果。终态回调不会改变已经形成的响应。
+
 * `config_defaults`、安装配置和获准的绑定覆盖依次合成。对象按键合并，数组整体替换。绑定只能写入包与 Grant 都明确列出的 `overridable_paths`。入口只读到 `reads.config` 在 `config_read` 内的投影。
 * `request_headers` 在生成上游发送副本前执行，`response_headers` 在业务重试完成后执行。`when` 只在响应阶段接受 `response.status` 的 `eq`、`in`、闭区间 `range` 与 `all`、`any`、`not` 组合。不命中时不编码、不调用，后续入口仍可执行。
 * 生产者在清单声明 `outputs: { selected: content/language@1 }`，消费者声明 `inputs: { locale: content/language@1 }`。两份清单的 `contracts` 必须登记相同的枚举。Grant 分别授予 `property.write` 和 `property.read` 并列出 `outputs: [selected]` 和 `inputs: [locale]`。消费者绑定通过 `inputs: { locale: { installation: languages, entry: choose, output: selected } }` 连接生产者。有多个候选时再指定 `binding`。

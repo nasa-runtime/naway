@@ -1106,6 +1106,10 @@ fn bind(
         binding.phase != "route_matched" || binding.failure_mode == FailureMode::Closed,
         "route match hook cannot fail open"
     );
+    ensure!(
+        binding.phase != "complete" || binding.failure_mode == FailureMode::Open,
+        "completion hook must not gate delivery"
+    );
     let when = binding
         .when
         .as_ref()
@@ -1255,7 +1259,7 @@ fn plan(
         ensure!(
             matches!(
                 phase.as_str(),
-                "route_matched" | "request_headers" | "response_headers"
+                "route_matched" | "request_headers" | "response_headers" | "complete"
             ) || cfg!(feature = "plugin-processor")
                 && matches!(
                     phase.as_str(),
@@ -1301,6 +1305,9 @@ fn plan(
         !before_attempt || protection.is_some(),
         "before_attempt requires a protected HTTP route"
     );
+    let complete = active
+        .values()
+        .any(|entry| entry.binding.phase == "complete");
     #[cfg(feature = "plugin-processor")]
     let required = required
         .into_iter()
@@ -1388,6 +1395,7 @@ fn plan(
         "before_attempt",
         "sign_attempt",
         "response_headers",
+        "complete",
     ] {
         let count = active
             .values()
@@ -1432,7 +1440,12 @@ fn plan(
     ))?);
     let matched_target = steps
         .iter()
-        .any(|step| step.binding.binding.phase == "route_matched")
+        .any(|step| {
+            matches!(
+                step.binding.binding.phase.as_str(),
+                "route_matched" | "complete"
+            )
+        })
         .then(|| MatchedTarget {
             workspace: workspace.to_owned(),
             proxy: proxy.to_owned(),
@@ -1447,6 +1460,7 @@ fn plan(
         required,
         matched_target,
         before_attempt,
+        complete,
         #[cfg(feature = "plugin-processor")]
         protection,
     })

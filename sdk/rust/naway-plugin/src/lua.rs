@@ -171,6 +171,12 @@ impl Program {
         if let Some(attempt) = view.attempt {
             ctx.raw_set("attempt", attempt)?;
         }
+        if let Some(terminal) = &view.terminal {
+            ctx.raw_set(
+                "terminal",
+                json_value(&lua, &serde_json::to_value(terminal)?, 0)?,
+            )?;
+        }
         ctx.raw_set("config", json_value(&lua, &view.config, 0)?)?;
         if !view.target.is_empty() {
             ctx.raw_set(

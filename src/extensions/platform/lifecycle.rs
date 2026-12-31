@@ -165,7 +165,7 @@ impl Slot {
 
 /// 仅持有当前请求可能用到的工作进程，空闲连接即便仍保存旧监听快照也不占用这些进程。
 pub(super) struct Lease {
-    plan: Arc<Plan>,
+    pub(super) plan: Arc<Plan>,
     #[cfg(feature = "plugin-processor")]
     pub(super) book: Arc<super::processor::Book>,
     pub(super) slots: Vec<Option<Granted>>,
@@ -562,6 +562,38 @@ impl Generation {
     ///
     /// 返回：按计划位置排列的独占请求视图，换代已经封闭或槽位不完整时整组拒绝。
     pub(super) fn acquire(&self, plan: &Arc<Plan>, method: &http::Method) -> Result<Lease> {
+        self.acquire_for(plan, method, false)
+    }
+
+    /// 业务作用: 为终态观察单独冻结入口，观察权失效不阻断业务链。
+    ///
+    /// 参数说明:
+    /// - `plan`：已命中的路由计划。
+    /// - `method`：本次请求的可信方法。
+    ///
+    /// 返回: 只含本次终态观察可用槽位的租约。
+    pub(super) fn acquire_complete(
+        &self,
+        plan: &Arc<Plan>,
+        method: &http::Method,
+    ) -> Result<Lease> {
+        self.acquire_for(plan, method, true)
+    }
+
+    /// 业务作用: 按调用所处的生命周期冻结槽位，并让发布及撤权与租约签发互斥。
+    ///
+    /// 参数说明:
+    /// - `plan`：已命中的路由计划。
+    /// - `method`：本次请求的可信方法。
+    /// - `complete`：只冻结终态观察入口。
+    ///
+    /// 返回: 位置固定的可用槽位；必需请求入口失权时整组拒绝。
+    fn acquire_for(
+        &self,
+        plan: &Arc<Plan>,
+        method: &http::Method,
+        complete: bool,
+    ) -> Result<Lease> {
         let state = self.registry.read();
         ensure!(!state.closed, "plugin generation retired");
         // 获取和登记请求占用必须与撤权互斥，避免回收已确认后又出现新租约。
@@ -569,7 +601,10 @@ impl Generation {
         let mut slots = Vec::with_capacity(plan.steps.len());
         for step in &plan.steps {
             let bound = &step.binding;
-            if !bound.methods.contains(method.as_str()) {
+            if (bound.binding.phase == "complete") != complete
+                || !bound.methods.contains(method.as_str())
+                || complete && bound.access.blocked()
+            {
                 slots.push(None);
                 continue;
             }
