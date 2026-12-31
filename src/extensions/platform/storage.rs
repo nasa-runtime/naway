@@ -9,6 +9,20 @@ use std::{
 };
 
 pub(super) const CHECKPOINT: &str = "naway-plugin-watermark.json";
+pub(super) const CLUSTER: &str = "naway-plugin-cluster.json";
+
+/// 业务作用：识别既有集群身份，即使根水位单独丢失也不能作为未接入的普通节点运行。
+///
+/// 参数说明:
+/// - `root`：本机独占的配置目录。
+///
+/// 返回：根水位或权威子目录任一保留接入证据即为真，无法确认时拒绝降级。
+pub(super) fn clustered(root: &Path) -> Result<bool> {
+    Ok(root.join(CLUSTER).try_exists()?
+        || root
+            .join("naway-plugin-authority/cluster.pin")
+            .try_exists()?)
+}
 
 pub(crate) struct Files {
     directory: Dir,
@@ -109,6 +123,61 @@ pub(crate) fn fetch(root: &Path, repository: &str, digest: &str) -> Result<Vec<u
 }
 
 impl Files {
+    /// 业务作用：启动时读取独立的集群撤权前缀，不能以配置历史替代该持久事实。
+    ///
+    /// 参数说明:
+    /// - `root`：节点独占的配置目录。
+    ///
+    /// 返回：不存在时为空，超长或非普通文件时中止接流。
+    #[cfg(feature = "admin-grpc")]
+    pub(super) fn cluster(root: &Path) -> Result<Option<Vec<u8>>> {
+        let directory = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
+        read(&directory, CLUSTER, 2 * 1024 * 1024)
+    }
+
+    /// 业务作用：在独占权威目录另存同步来源，根水位单独被移除时也不能绕开集群阻断。
+    ///
+    /// 参数说明:
+    /// - `source`：已验证连续前缀的持久发行来源。
+    ///
+    /// 返回：已有标记必须与水位一致，首次写入或中断恢复时按同一来源补齐。
+    #[cfg(feature = "admin-grpc")]
+    pub(super) fn pin_cluster(&self, source: &str) -> Result<()> {
+        if let Some(value) = self.read("cluster.pin", 32)? {
+            ensure!(
+                value == source.as_bytes(),
+                "plugin revocation source differs"
+            );
+        } else {
+            // 首份根水位已同步，只有子目录也确认同一来源后才能对外回执。
+            self.stage("source.pending", source.as_bytes())?;
+            self.directory
+                .rename("source.pending", &self.directory, "cluster.pin")?;
+            self.sync()?;
+        }
+        Ok(())
+    }
+
+    /// 业务作用：使用本节点独占的写入权原子保存已验签的连续前缀，不落盘短期接流许可。
+    ///
+    /// 参数说明:
+    /// - `root`：节点独占的配置目录。
+    /// - `data`：包含源身份、全部阻断事实和本机确认摘要的记录。
+    ///
+    /// 返回：正文及父目录均已同步后才可向权威声明确认。短写或同步失败保留保护态。
+    #[cfg(feature = "admin-grpc")]
+    pub(super) fn commit_cluster(&self, root: &Path, data: &[u8]) -> Result<()> {
+        ensure!(
+            self.writer.is_some() && data.len() <= 2 * 1024 * 1024,
+            "invalid plugin revocation checkpoint"
+        );
+        let base = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
+        self.stage("cluster.pending", data)?;
+        self.directory.rename("cluster.pending", &base, CLUSTER)?;
+        self.sync()?;
+        sync_parent(&base)
+    }
+
     /// 业务作用：将目录与写入权绑定到同一打开对象，避免多个导入者覆盖版本锁和任务记录。
     ///
     /// 参数说明:
@@ -139,7 +208,9 @@ impl Files {
         } else {
             // 启动后若另一实例已经写入撤权事实，必须从持久顺序重建，禁止用空内存覆盖已有水位。
             ensure!(
-                Self::checkpoint(root)?.is_none() && files.read("op-1.json", 8192)?.is_none(),
+                Self::checkpoint(root)?.is_none()
+                    && files.read("op-1.json", 8192)?.is_none()
+                    && !clustered(root)?,
                 "plugin authority changed since startup"
             );
         }

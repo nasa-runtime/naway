@@ -1,5 +1,7 @@
 //! 配置持有执行计划，当前代持有接流资格。只有已进入计划的请求能在普通换代后继续使用资源。
 
+#[cfg(feature = "admin-grpc")]
+use super::revocation::clock::{Clock, Epoch};
 use super::revocation::Access;
 #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
 use super::revocation::Channels;
@@ -15,6 +17,8 @@ type Key = (String, String);
 
 #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
 pub(super) enum Executor {
+    #[cfg(feature = "admin-grpc")]
+    Waiting,
     #[cfg(feature = "lua-scripts")]
     Lua(super::worker::Pool),
     #[cfg(feature = "plugin-processor")]
@@ -28,6 +32,10 @@ pub(super) struct Generation {
 
 #[derive(Default)]
 struct Registry {
+    #[cfg(feature = "admin-grpc")]
+    clock: Option<Arc<Clock>>,
+    #[cfg(feature = "admin-grpc")]
+    waiting: bool,
     #[cfg(feature = "plugin-processor")]
     book: Arc<super::processor::Book>,
     closed: bool,
@@ -65,6 +73,39 @@ struct Authority {
 }
 
 pub(super) struct Permit<'a>(&'a Authority);
+
+#[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
+impl Slot {
+    /// 业务作用：让首次装载和取得集群许可后的延迟装载共用同一组通道与容量。
+    ///
+    /// 参数说明:
+    /// - `executor`：已完成准备的执行器，或尚无运行权限的空槽。
+    ///
+    /// 返回：同一槽仅可交付一次实际执行器，空槽不启动进程或外呼。
+    fn install(&self, executor: Executor) -> Result<()> {
+        match executor {
+            #[cfg(feature = "admin-grpc")]
+            Executor::Waiting => {}
+            #[cfg(feature = "lua-scripts")]
+            Executor::Lua(pool) => {
+                ensure!(
+                    self.channels.worker.load().is_none(),
+                    "duplicate plugin worker"
+                );
+                self.channels.worker.store(Some(Arc::new(pool)));
+            }
+            #[cfg(feature = "plugin-processor")]
+            Executor::Processor(client) => {
+                ensure!(
+                    self.channels.processor.load().is_none(),
+                    "duplicate plugin channel"
+                );
+                self.channels.processor.store(Some(Arc::new(client)));
+            }
+        }
+        Ok(())
+    }
+}
 
 #[cfg(feature = "admin-grpc")]
 #[derive(Eq, PartialEq, serde::Serialize)]
@@ -127,11 +168,101 @@ pub(super) struct Lease {
     plan: Arc<Plan>,
     #[cfg(feature = "plugin-processor")]
     pub(super) book: Arc<super::processor::Book>,
-    pub(super) slots: Vec<Option<Arc<Slot>>>,
+    pub(super) slots: Vec<Option<Granted>>,
     commit: Arc<RwLock<()>>,
 }
 
+pub(super) struct Granted {
+    slot: Arc<Slot>,
+    #[cfg(feature = "admin-grpc")]
+    epoch: Option<Arc<Epoch>>,
+}
+
+impl std::ops::Deref for Granted {
+    type Target = Slot;
+
+    /// 业务作用：持有原执行槽直至请求结束，普通换代不能替换请求已绑定的通道。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：仅供本次调用访问的同代执行槽。
+    fn deref(&self) -> &Self::Target {
+        &self.slot
+    }
+}
+
 impl Generation {
+    /// 业务作用：确认当前代仍需初次准备，旧代与失权节点不再派发预热任务。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：等待中的当前代只有取得新鲜租约后才能开始准备。
+    #[cfg(all(
+        feature = "admin-grpc",
+        any(feature = "lua-scripts", feature = "plugin-processor")
+    ))]
+    pub(super) fn pending(&self) -> Option<Arc<Epoch>> {
+        let state = self.registry.read();
+        if !state.waiting || state.closed {
+            return None;
+        }
+        state.clock.as_ref()?.ticket().ok()
+    }
+
+    /// 业务作用：在同一连续租期内完成整代准备后开放接流，禁止迟到的预热结果替代新代。
+    ///
+    /// 参数说明:
+    /// - `epoch`：启动本轮准备时取得的许可。
+    ///
+    /// 返回：所有未撤权槽均有就绪执行器时允许请求进入，否则仍保持关闭。
+    #[cfg(all(
+        feature = "admin-grpc",
+        any(feature = "lua-scripts", feature = "plugin-processor")
+    ))]
+    pub(super) fn activate(&self, epoch: &Epoch) -> Result<()> {
+        let mut state = self.registry.write();
+        let commit = state.commit.clone();
+        let _gate = commit.read();
+        // 准备时可能经历了换代、撤权或断线，最后一次检查和准入开放必须不可分割。
+        ensure!(
+            state.waiting
+                && !state.closed
+                && epoch.valid()
+                && state
+                    .active
+                    .iter()
+                    .all(|slot| slot.access.blocked() || slot.mark().ready),
+            "plugin deferred preparation incomplete"
+        );
+        state.waiting = false;
+        Ok(())
+    }
+
+    /// 业务作用：释放未能在同一许可内交付的整组执行器，后续重试不叠加占用。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：保持待准备状态；进程清理在准入锁之外完成。
+    #[cfg(all(
+        feature = "admin-grpc",
+        any(feature = "lua-scripts", feature = "plugin-processor")
+    ))]
+    pub(super) fn discard_pending(&self) {
+        let slots = {
+            let state = self.registry.read();
+            if !state.waiting {
+                return;
+            }
+            state.active.clone()
+        };
+        for slot in slots {
+            #[cfg(feature = "lua-scripts")]
+            slot.channels.worker.store(None);
+            #[cfg(feature = "plugin-processor")]
+            slot.channels.processor.store(None);
+        }
+    }
+
     /// 业务作用：为单个工作区收集仍有请求持有的旧代租约，保留旧计划而不套用新路由归属。
     ///
     /// 参数说明:
@@ -197,7 +328,13 @@ impl Generation {
         use sha2::{Digest, Sha256};
         let state = self.registry.read();
         // 旧代仍可能有请求在运行，只有当前接流代可以代表节点上报。
-        if state.closed {
+        if state.closed
+            || state.waiting
+            || state
+                .clock
+                .as_ref()
+                .is_some_and(|clock| clock.ticket().is_err())
+        {
             return None;
         }
         let pools = state.active.iter().map(|slot| slot.mark()).collect();
@@ -281,13 +418,24 @@ impl Generation {
     ///
     /// 参数说明:
     /// - `revoked`：本次候选已经验证存在的工作区和授权 ID。
-    /// - `commit`：当前权威与所有执行代共用的提交门。
+    /// - `control`：当前权威与所有执行代共用的提交门和可选集群租约。
     ///
     /// 返回：只改变未发布候选，不会在预检时影响活动请求。
-    pub(super) fn revocations(&self, revoked: &BTreeSet<Key>, commit: Arc<RwLock<()>>) {
+    pub(super) fn revocations(
+        &self,
+        revoked: &BTreeSet<Key>,
+        control: &super::revocation::Control,
+    ) {
         let mut state = self.registry.write();
         state.revoked.clone_from(revoked);
-        state.commit = commit;
+        state.commit = control.commit.clone();
+        #[cfg(feature = "admin-grpc")]
+        {
+            state.clock = control
+                .replica
+                .as_ref()
+                .map(|replica| replica.clock.clone());
+        }
     }
 
     /// 业务作用：隔离只供审阅的候选代，所有路由都不能从未准备的目录获取业务租约。
@@ -312,6 +460,33 @@ impl Generation {
             !state.closed && !bound.blocked(),
             "plugin generation closed"
         );
+        #[cfg(feature = "admin-grpc")]
+        if let Some(index) = bound.slot.get() {
+            let _gate = state.commit.read();
+            // 预留槽只在首次授权后的准备期接受通道，失权或撤权后到达的结果必须丢弃。
+            ensure!(
+                state.waiting
+                    && !bound.blocked()
+                    && state
+                        .clock
+                        .as_ref()
+                        .is_some_and(|clock| clock.ticket().is_ok()),
+                "plugin deferred preparation closed"
+            );
+            let slot = state
+                .active
+                .get(*index)
+                .context("missing plugin reservation")?;
+            ensure!(
+                Arc::ptr_eq(&slot.access, &bound.access),
+                "plugin preparation identity differs"
+            );
+            return slot.install(executor);
+        }
+        #[cfg(feature = "admin-grpc")]
+        if matches!(executor, Executor::Waiting) {
+            state.waiting = true;
+        }
         let key = (bound.grant.workspace.clone(), bound.grant.id.clone());
         let limit = bound.grant.limits.max_in_flight;
         let authority = state
@@ -341,12 +516,7 @@ impl Generation {
             access: bound.access.clone(),
             channels: Arc::default(),
         };
-        match executor {
-            #[cfg(feature = "lua-scripts")]
-            Executor::Lua(pool) => slot.channels.worker.store(Some(Arc::new(pool))),
-            #[cfg(feature = "plugin-processor")]
-            Executor::Processor(client) => slot.channels.processor.store(Some(Arc::new(client))),
-        }
+        slot.install(executor)?;
         // 预热完成后复验独立阻断信号，失权时不能把迟到的执行器装入候选。
         slot.access.attach(&slot.channels)?;
         state.active.push(Arc::new(slot));
@@ -409,14 +579,23 @@ impl Generation {
                 slots.push(None);
                 continue;
             }
+            // 离线只关闭实际命中插件的方法，静态路由和不涉及该插件的请求仍能处理。
+            #[cfg(feature = "admin-grpc")]
+            ensure!(!state.waiting, "plugin preparation pending");
             let index = *bound.slot.get().context("missing plugin slot")?;
-            slots.push(Some(
-                state
+            slots.push(Some(Granted {
+                #[cfg(feature = "admin-grpc")]
+                epoch: state
+                    .clock
+                    .as_ref()
+                    .map(|clock| clock.ticket())
+                    .transpose()?,
+                slot: state
                     .active
                     .get(index)
                     .context("inactive plugin slot")?
                     .clone(),
-            ));
+            }));
         }
         // 全部资源都能取得后才计入排空凭据，避免部分失败留下无人释放的占用。
         for (slot, step) in slots.iter().zip(&plan.steps) {
@@ -499,14 +678,27 @@ impl Lease {
         for (slot, accessed) in self.slots.iter().zip(used) {
             if *accessed {
                 let slot = slot.as_ref().context("plugin grant revoked")?;
-                ensure!(!slot.access.blocked(), "plugin grant revoked");
+                ensure!(slot.valid(), "plugin grant revoked");
             }
         }
         Ok(guard)
     }
 }
 
-impl Slot {
+impl Granted {
+    /// 业务作用：同时复核不可恢复的目标撤权和本请求绑定的连续租约。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：本地授权未失效且原租期未中断时为真。
+    fn valid(&self) -> bool {
+        #[cfg(feature = "admin-grpc")]
+        if self.epoch.as_ref().is_some_and(|epoch| !epoch.valid()) {
+            return false;
+        }
+        !self.access.blocked()
+    }
+
     /// 业务作用：在旧代排空和新代接流期间共用同一授权的并发上限。
     ///
     /// 参数说明: 无。
@@ -515,7 +707,7 @@ impl Slot {
     pub(super) fn permit(&self) -> Result<Permit<'_>, Fault> {
         let auth = &self.authority;
         // 失权不能当作可选入口的容量不足处理，即使配置允许依赖过载时继续。
-        if self.access.blocked() {
+        if !self.valid() {
             return Err(Fault::Unavailable);
         }
         auth.used
@@ -532,6 +724,14 @@ impl Slot {
     ///
     /// 返回：仅在所属授权被撤销后完成，普通停用不会中断已经取得许可的请求。
     pub(super) async fn revoked(&self) {
+        #[cfg(feature = "admin-grpc")]
+        if let Some(epoch) = &self.epoch {
+            tokio::select! {
+                _=self.access.cancelled()=>{},
+                _=epoch.cancelled()=>{},
+            }
+            return;
+        }
         self.access.cancelled().await;
     }
 }

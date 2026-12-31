@@ -1,6 +1,6 @@
 //! 请求独占的属性与阶段提交。每个入口只收到已授权的视图，业务正文始终保留在网关。
 
-use super::lifecycle::{Lease, Slot};
+use super::lifecycle::{Granted, Lease};
 use super::model::FailureMode;
 use super::supervision::Fault;
 use super::{Plan, Step, MAX_HEADER_BYTES};
@@ -277,7 +277,7 @@ impl Step {
     /// - `input`：已通过当前入口数据预算与授权的调用消息。
     ///
     /// 返回：合法动作与单独的诊断；无执行器、通道故障或无权输出均失败。
-    async fn invoke(&self, slot: &Slot, input: &[u8]) -> Result<Reply, Fault> {
+    async fn invoke(&self, slot: &Granted, input: &[u8]) -> Result<Reply, Fault> {
         // 绑定专用池之外再获取共享上限，任务取消和超时均随借用自动释放。
         let _permit = slot.permit()?;
         #[cfg(feature = "lua-scripts")]

@@ -19,6 +19,9 @@ pub struct Receiver {
     /// 在受信管理成员之间签发插件撤权水位，独立于普通动作与提案受理开关。
     #[serde(default)]
     pub plugin_revocations: bool,
+    /// 仅接收插件撤权同步的独立 TLS 地址，不能与普通节点管理监听共用端口。
+    #[serde(default)]
+    pub plugin_revocation_listen: Option<std::net::SocketAddr>,
     /// 允许经当前管理会话接收插件摘要并按需读取清单。
     #[serde(default)]
     pub plugins: bool,
@@ -49,6 +52,9 @@ pub struct Member {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reporter {
+    /// 使用独立同步时的整机离线运行上限。必须不长于任一插件许可允许的窗口。
+    #[serde(default)]
+    pub plugin_lease_seconds: Option<u32>,
     /// 仅向配置了受信签发方的管理端提供插件清单证据。
     #[serde(default)]
     pub plugins: bool,
@@ -84,6 +90,9 @@ pub struct Reporter {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Target {
+    /// 该发行者的撤权专用地址，沿用同一 TLS 身份与固定发行公钥。
+    #[serde(default)]
+    pub plugin_revocation_address: Option<std::net::SocketAddr>,
     pub address: String,
     pub authority: String,
     #[serde(default)]

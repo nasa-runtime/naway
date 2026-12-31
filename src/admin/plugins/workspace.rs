@@ -80,10 +80,10 @@ fn overview(active: &GatewaySnapshot, who: &AdminIdentity, binding: &Binding, bo
     if let Some(retired) = report["draining"].as_array_mut() {
         retired.retain(|row| row["owner"] == owner);
     }
-    report
-        .as_object_mut()
-        .expect("plugin overview")
-        .remove("revocation_watermark");
+    // 同步进度与复合水位都包含跨项目活动，不能用作本域的版本或离线证据。
+    let overview = report.as_object_mut().expect("plugin overview");
+    overview.remove("revocation_watermark");
+    overview.remove("revocation_sync");
     if who.allows(AdminResource::PluginArtifacts, AdminAction::Read) {
         let visible = report["grants"]
             .as_array()

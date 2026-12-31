@@ -2,6 +2,7 @@
 
 mod audit;
 mod read;
+mod sync;
 
 use crate::{
     admin::GatewaySnapshot,
@@ -19,6 +20,7 @@ pub(in crate::admin) struct Authority {
     cluster: String,
     writer: PgPool,
     readers: PgPool,
+    sync: PgPool,
 }
 
 pub(in crate::admin) enum Decision {
@@ -64,12 +66,13 @@ impl Authority {
     /// - `pool`：同一数据库和 schema 的已验收连接。
     /// - `cluster`：管理存储绑定的集群。
     ///
-    /// 返回：独立的紧急写入及回执读取通道。
+    /// 返回：互不借用连接的紧急写入、回执与审计、节点同步通道。
     pub(super) fn new(pool: &PgPool, cluster: &str) -> Self {
         Self {
             cluster: cluster.into(),
             writer: reserved(pool, 2),
             readers: reserved(pool, 2),
+            sync: reserved(pool, 4),
         }
     }
 
@@ -77,9 +80,9 @@ impl Authority {
     ///
     /// 参数说明: 无。
     ///
-    /// 返回：读写通道均已关闭，不再取得新的数据库资格。
+    /// 返回：写入、查询和同步通道均已关闭，不再取得新的数据库资格。
     pub(super) async fn close(&self) {
-        tokio::join!(self.writer.close(), self.readers.close());
+        tokio::join!(self.writer.close(), self.readers.close(), self.sync.close());
     }
 
     /// 业务作用：按当前管理成员和被冻结的项目归属求出整组确认目标，离线成员也要保留。

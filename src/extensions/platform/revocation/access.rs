@@ -30,6 +30,13 @@ struct Deadline {
 }
 
 pub(in crate::extensions::platform) struct Access {
+    #[cfg(all(
+        feature = "admin-grpc",
+        any(feature = "lua-scripts", feature = "plugin-processor")
+    ))]
+    clock: Option<Arc<super::clock::Clock>>,
+    #[cfg(feature = "admin-grpc")]
+    pub(super) markers: Vec<String>,
     grant: Arc<Grant>,
     pub(in crate::extensions::platform) owner: Option<crate::control::ownership::Owner>,
     namespace: String,
@@ -42,7 +49,47 @@ pub(in crate::extensions::platform) struct Access {
 }
 
 #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
-pub(in crate::extensions::platform) struct Preparing(Arc<Access>);
+pub(in crate::extensions::platform) struct Preparing {
+    access: Arc<Access>,
+    #[cfg(feature = "admin-grpc")]
+    epoch: Option<Arc<super::clock::Epoch>>,
+}
+
+#[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
+impl Preparing {
+    /// 业务作用：在准备结束时核对开始时取得的许可，跨失权间隙的握手不能进入执行槽。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：原授权与原租约持续有效时允许交付，否则拒绝尚未发布的资源。
+    pub(in crate::extensions::platform) fn validate(&self) -> Result<()> {
+        #[cfg(feature = "admin-grpc")]
+        ensure!(
+            self.epoch.as_ref().is_none_or(|epoch| epoch.valid()),
+            "plugin preparation expired"
+        );
+        ensure!(!self.access.blocked(), "plugin grant revoked");
+        Ok(())
+    }
+
+    /// 业务作用：让等待远端和原生启动握手的任务在失权时立即退出。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：明确撤权、授权到期或租期中断任一发生时结束。
+    #[cfg(feature = "plugin-processor")]
+    pub(in crate::extensions::platform) async fn cancelled(&self) {
+        #[cfg(feature = "admin-grpc")]
+        if let Some(epoch) = &self.epoch {
+            tokio::select! {
+                _=self.access.cancelled()=>{},
+                _=epoch.cancelled()=>{},
+            }
+            return;
+        }
+        self.access.cancelled().await;
+    }
+}
 
 impl Access {
     /// 业务作用：把本次许可锁定到原制品与绝对截止时刻，时钟倒退不能延长已取得的执行资格。
@@ -53,6 +100,8 @@ impl Access {
     /// - `owner`：授权签发时的完整项目归属，平台授权不携带。
     /// - `blocked`：登记前已经命中的持久撤权。
     /// - `commit`：发送、结果提交与主动停用共用的同步边界。
+    /// - `markers`：当前授权在平台及所属项目中的撤权匹配摘要。
+    /// - `clock`：当前节点的短期接流许可，独立部署时为空。
     ///
     /// 返回：已撤销或过期的许可只保留拒绝状态，不授予准备资格。
     pub(super) fn new(
@@ -61,6 +110,12 @@ impl Access {
         owner: Option<crate::control::ownership::Owner>,
         blocked: bool,
         commit: Arc<RwLock<()>>,
+        #[cfg(feature = "admin-grpc")] markers: Vec<String>,
+        #[cfg(all(
+            feature = "admin-grpc",
+            any(feature = "lua-scripts", feature = "plugin-processor")
+        ))]
+        clock: Option<Arc<super::clock::Clock>>,
     ) -> Arc<Self> {
         let deadline = grant.expires_at_ms.map(|end| {
             let issued = now();
@@ -75,6 +130,13 @@ impl Access {
             }
         });
         let access = Arc::new(Self {
+            #[cfg(all(
+                feature = "admin-grpc",
+                any(feature = "lua-scripts", feature = "plugin-processor")
+            ))]
+            clock,
+            #[cfg(feature = "admin-grpc")]
+            markers,
             grant,
             owner,
             namespace: namespace.to_owned(),
@@ -222,9 +284,19 @@ impl Access {
     /// 返回：许可有效才可开始准备，守卫释放前不能声称所有资源均已退出。
     #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
     pub(in crate::extensions::platform) fn preparing(self: &Arc<Self>) -> Result<Preparing> {
+        #[cfg(feature = "admin-grpc")]
+        let epoch = self
+            .clock
+            .as_ref()
+            .map(|clock| clock.ticket())
+            .transpose()?;
         self.opening.fetch_add(1, Ordering::AcqRel);
-        let guard = Preparing(self.clone());
-        ensure!(!self.blocked(), "plugin grant revoked");
+        let guard = Preparing {
+            access: self.clone(),
+            #[cfg(feature = "admin-grpc")]
+            epoch,
+        };
+        guard.validate()?;
         Ok(guard)
     }
 
@@ -275,6 +347,6 @@ impl Drop for Preparing {
     ///
     /// 返回：仅释放本次准备占用。
     fn drop(&mut self) {
-        self.0.opening.fetch_sub(1, Ordering::AcqRel);
+        self.access.opening.fetch_sub(1, Ordering::AcqRel);
     }
 }

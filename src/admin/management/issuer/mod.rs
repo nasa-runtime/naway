@@ -16,6 +16,7 @@ mod preview;
 mod proof;
 #[cfg(feature = "node-actions")]
 mod release;
+mod revocations;
 #[cfg(feature = "node-actions")]
 mod runtime;
 

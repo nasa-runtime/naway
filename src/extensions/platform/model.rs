@@ -85,6 +85,13 @@ pub struct Grant {
         skip_serializing_if = "Option::is_none"
     )]
     pub expires_at_ms: Option<u64>,
+    /// 权威失联后仍可使用已签发许可的最长时间，独立于单次调用和绝对有效期。
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_offline_seconds: Option<u32>,
     pub phase: String,
     pub entry: String,
     pub scope: Scope,

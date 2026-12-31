@@ -1,9 +1,13 @@
 //! 节点撤权独立于配置代。管理事务、预热候选和实际接流都引用同一个阻断集合。
 
 mod access;
+#[cfg(feature = "admin-grpc")]
+pub(super) mod clock;
 mod journal;
-#[cfg(all(feature = "admin-grpc", feature = "admin-operations-pgsql"))]
+#[cfg(feature = "admin-grpc")]
 pub(crate) mod stream;
+#[cfg(feature = "admin-grpc")]
+pub(crate) mod sync;
 
 pub(super) use access::Access;
 #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
@@ -122,6 +126,8 @@ static DIRECTORIES: LazyLock<Mutex<DirectoryMap>> = LazyLock::new(Mutex::default
 
 #[derive(Default)]
 pub(super) struct Control {
+    #[cfg(feature = "admin-grpc")]
+    pub(super) replica: Option<sync::Replica>,
     pub(super) commit: Arc<RwLock<()>>,
     writer: Mutex<Writer>,
     memory: Mutex<Memory>,
@@ -129,6 +135,10 @@ pub(super) struct Control {
 
 #[derive(Default)]
 struct Memory {
+    #[cfg(feature = "admin-grpc")]
+    remote: Option<(u64, String)>,
+    #[cfg(feature = "admin-grpc")]
+    markers: BTreeMap<String, i64>,
     journal: Journal,
     issued: Vec<Arc<Access>>,
 }
@@ -146,9 +156,14 @@ impl Control {
     /// 参数说明:
     /// - `directory`：节点主配置的实际目录。
     /// - `signing_key`：本机管理审计的签名材料，仅用于确认记录和权威一致性。
+    /// - `deployment`：启用管理同步时必须保持一致的节点、发行域和离线期限。
     ///
     /// 返回：同一节点目录共享一个顺序源；已存在的撤权记录缺失、损坏或签名不可确认时拒绝启动。
-    pub(super) fn open(directory: &Path, signing_key: &str) -> Result<Arc<Self>> {
+    pub(super) fn open(
+        directory: &Path,
+        signing_key: &str,
+        #[cfg(feature = "admin-grpc")] deployment: Option<sync::Deployment>,
+    ) -> Result<Arc<Self>> {
         if !cfg!(unix) {
             return Ok(Arc::default());
         }
@@ -161,6 +176,12 @@ impl Control {
         let mut roots = DIRECTORIES.lock();
         roots.retain(|_, holder| holder.strong_count() > 0);
         if let Some(existing) = roots.get(&directory).and_then(Weak::upgrade) {
+            // 配置候选不可撤销强制同步、切换集群或扩大失联期限后沿用本进程的旧许可。
+            #[cfg(feature = "admin-grpc")]
+            ensure!(
+                existing.replica.as_ref().map(|replica| &replica.deployment) == deployment.as_ref(),
+                "plugin revocation deployment requires restart"
+            );
             // 审计密钥的替换不能把同一个撤权域拆成两个相互不可见的执行代。
             let writer = existing.writer.lock();
             if writer.key_id == key_id {
@@ -186,10 +207,21 @@ impl Control {
             journal = Journal::read(&directory, &files, signing_key)?;
             writer.files = Some(files);
         }
+        #[cfg(feature = "admin-grpc")]
+        let (replica, markers) =
+            sync::Replica::restore(&directory, writer.files.as_ref(), signing_key, deployment)?;
+        #[cfg(feature = "admin-grpc")]
+        let remote = replica.as_ref().and_then(sync::Replica::head);
         let control = Arc::new(Self {
+            #[cfg(feature = "admin-grpc")]
+            replica,
             commit: Arc::default(),
             writer: Mutex::new(writer),
             memory: Mutex::new(Memory {
+                #[cfg(feature = "admin-grpc")]
+                remote,
+                #[cfg(feature = "admin-grpc")]
+                markers,
                 journal,
                 issued: Vec::new(),
             }),
@@ -220,7 +252,31 @@ impl Control {
         }
         ensure!(memory.issued.len() < 16384, "plugin authority capacity");
         let blocked = memory.journal.denies(&grant, namespace, owner.as_ref());
-        let access = Access::new(grant, namespace, owner, blocked, self.commit.clone());
+        #[cfg(feature = "admin-grpc")]
+        let markers = if self.replica.is_some() {
+            sync::markers(&grant, namespace, owner.as_ref())?
+        } else {
+            Vec::new()
+        };
+        #[cfg(feature = "admin-grpc")]
+        let blocked = blocked
+            || markers
+                .iter()
+                .any(|target| memory.markers.contains_key(target));
+        let access = Access::new(
+            grant,
+            namespace,
+            owner,
+            blocked,
+            self.commit.clone(),
+            #[cfg(feature = "admin-grpc")]
+            markers,
+            #[cfg(all(
+                feature = "admin-grpc",
+                any(feature = "lua-scripts", feature = "plugin-processor")
+            ))]
+            self.replica.as_ref().map(|replica| replica.clock.clone()),
+        );
         memory.issued.push(access.clone());
         Ok(access)
     }
@@ -266,6 +322,17 @@ impl super::Catalog {
     #[cfg(feature = "admin-grpc")]
     pub(super) fn revocation_evidence(&self) -> (u64, [u8; 32]) {
         let memory = self.control.memory.lock();
+        if let Some((position, head)) = &memory.remote {
+            use sha2::{Digest, Sha256};
+            let mut hash = Sha256::new();
+            hash.update(b"naway.plugin.combined");
+            hash.update(memory.journal.observation);
+            hash.update(head.as_bytes());
+            return (
+                memory.journal.watermark() + position,
+                hash.finalize().into(),
+            );
+        }
         (memory.journal.watermark(), memory.journal.observation)
     }
 
@@ -472,6 +539,10 @@ impl super::Catalog {
     ///
     /// 返回：已阻断的最高顺序号。
     pub(crate) fn revocation_watermark(&self) -> u64 {
-        self.control.memory.lock().journal.watermark()
+        let memory = self.control.memory.lock();
+        let watermark = memory.journal.watermark();
+        #[cfg(feature = "admin-grpc")]
+        let watermark = watermark + memory.remote.as_ref().map_or(0, |entry| entry.0);
+        watermark
     }
 }

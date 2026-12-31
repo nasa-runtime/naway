@@ -1,6 +1,8 @@
 //! 跨节点仅传递可比较的阻断摘要。账号、撤权理由和其它项目的对象清单保留在管理端。
 
-use super::{Command, Target};
+#[cfg(feature = "admin-operations-pgsql")]
+use super::Command;
+use super::Target;
 use crate::control::ownership::Owner;
 use anyhow::Result;
 use naway_plugin::digest;

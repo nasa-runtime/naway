@@ -13,6 +13,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 pub struct Manager {
+    #[cfg(feature = "admin-operations-pgsql")]
+    pub(super) owner: OnceLock<std::sync::Weak<AdminState>>,
+    #[cfg(feature = "admin-operations-pgsql")]
+    revocations: parking_lot::Mutex<Option<Active>>,
     pub(super) snapshots: Arc<ArcSwap<GatewaySnapshot>>,
     pub(super) store: parking_lot::Mutex<receiver::Store>,
     pub(super) publication: parking_lot::RwLock<()>,
@@ -57,6 +61,7 @@ pub struct Manager {
     mode: AdminPlaneMode,
     active: parking_lot::Mutex<Option<Active>>,
     reporter: OnceLock<AbortOnDropHandle<()>>,
+    revocation_client: OnceLock<AbortOnDropHandle<()>>,
 }
 
 struct Active {
@@ -65,6 +70,10 @@ struct Active {
 }
 
 pub struct Prepared {
+    #[cfg(feature = "admin-operations-pgsql")]
+    revocations: Option<SocketAddr>,
+    #[cfg(feature = "admin-operations-pgsql")]
+    revocation_bound: Option<(GrpcServerHandle, GrpcServerActivation)>,
     manager: Arc<Manager>,
     address: Option<SocketAddr>,
     bound: Option<(GrpcServerHandle, GrpcServerActivation)>,
@@ -88,7 +97,13 @@ impl GrpcTlsAcceptorSource for TlsSource {
             .admin_management
             .as_ref()
             .and_then(|plan| plan.receiver.as_ref())
-            .filter(|receiver| receiver.listen == self.address)
+            .filter(|receiver| {
+                #[cfg(feature = "admin-operations-pgsql")]
+                if receiver.revocation_listen == Some(self.address) {
+                    return true;
+                }
+                receiver.listen == self.address
+            })
             .map(|receiver| receiver.acceptor.clone())
             .unwrap_or_else(|| self.prepared.clone())
     }
@@ -233,6 +248,10 @@ impl Manager {
         mode: AdminPlaneMode,
     ) -> Arc<Self> {
         Arc::new(Self {
+            #[cfg(feature = "admin-operations-pgsql")]
+            owner: OnceLock::new(),
+            #[cfg(feature = "admin-operations-pgsql")]
+            revocations: parking_lot::Mutex::new(None),
             file_sync: super::replication::Local::from_env(),
             snapshots,
             interest: parking_lot::Mutex::new(None),
@@ -271,6 +290,7 @@ impl Manager {
             stopping: CancellationToken::new(),
             active: parking_lot::Mutex::new(None),
             reporter: OnceLock::new(),
+            revocation_client: OnceLock::new(),
         })
     }
 
@@ -300,7 +320,27 @@ impl Manager {
         } else {
             None
         };
+        #[cfg(feature = "admin-operations-pgsql")]
+        let revocations = receiver.and_then(|receiver| receiver.revocation_listen);
+        #[cfg(feature = "admin-operations-pgsql")]
+        let revocation_bound = match (receiver, revocations) {
+            (Some(receiver), Some(address))
+                if self
+                    .revocations
+                    .lock()
+                    .as_ref()
+                    .is_none_or(|listener| listener.address != address) =>
+            {
+                // 普通监听即使已绑定，独立通道绑定失败也必须一起放弃，不能发布没有撤权入口的候选。
+                Some(bind_revocations(self, receiver, address).await?)
+            }
+            _ => None,
+        };
         Ok(Prepared {
+            #[cfg(feature = "admin-operations-pgsql")]
+            revocations,
+            #[cfg(feature = "admin-operations-pgsql")]
+            revocation_bound,
             manager: self.clone(),
             address,
             bound,
@@ -323,11 +363,19 @@ impl Manager {
     ///
     /// 返回：仅首次启动任务；任务等待时只保留弱引用，避免状态生命周期循环。
     pub fn start_reporter(&self, state: &Arc<AdminState>) {
+        #[cfg(feature = "admin-operations-pgsql")]
+        self.owner.get_or_init(|| Arc::downgrade(state));
         if let Some(sync) = &self.file_sync {
             sync.bind(state);
         }
         self.reporter.get_or_init(|| {
             AbortOnDropHandle::new(tokio::spawn(reporter::run(Arc::downgrade(state))))
+        });
+        // 独立驱动在业务接流前即可取得水位，普通心跳或动作队列阻塞不影响续租。
+        self.revocation_client.get_or_init(|| {
+            AbortOnDropHandle::new(tokio::spawn(super::revocations::client::run(
+                Arc::downgrade(state),
+            )))
         });
     }
 
@@ -409,9 +457,22 @@ impl Manager {
             if let Some(task) = self.reporter.get() {
                 task.abort();
             }
+            if let Some(task) = self.revocation_client.get() {
+                task.abort();
+            }
             *self.store.lock() = receiver::Store::default();
             self.active.lock().take()
         };
+        #[cfg(feature = "admin-operations-pgsql")]
+        {
+            let revoked = self.revocations.lock().take();
+            if let Some(listener) = revoked {
+                // 停止新许可先于关闭普通管理入口，已签发的许可只可用到其原截止点。
+                if listener.handle.shutdown().await.is_err() {
+                    tracing::warn!("plugin revocation receiver drain did not complete");
+                }
+            }
+        }
         if let Some(active) = active {
             if active.handle.shutdown().await.is_err() {
                 tracing::warn!("management receiver drain did not complete");
@@ -427,31 +488,51 @@ impl Prepared {
     ///
     /// 返回：候选激活完成；若受管owner丢失则保留明确不可用状态，不让旧地址恢复权限。
     pub async fn commit(self) {
-        if self
-            .manager
-            .active
-            .lock()
-            .as_ref()
-            .map(|active| active.address)
-            == self.address
-        {
-            return;
+        // 管理快照已生效，两个入口独立交接。普通连接排空不应延迟撤权签发。
+        #[cfg(feature = "admin-operations-pgsql")]
+        tokio::join!(
+            activate(
+                &self.manager.revocations,
+                self.revocations,
+                self.revocation_bound
+            ),
+            activate(&self.manager.active, self.address, self.bound)
+        );
+        #[cfg(not(feature = "admin-operations-pgsql"))]
+        activate(&self.manager.active, self.address, self.bound).await;
+    }
+}
+
+/// 业务作用：将已发布配置对应的独立管理监听激活，撤下旧入口后有界等待存量请求。
+///
+/// 参数说明:
+/// - `slot`：只属于当前业务通道的监听句柄。
+/// - `address`：本次实际发布的地址，缺省表示撤销该通道。
+/// - `bound`：地址变化时在发布前取得的绑定和一次性启用权。
+///
+/// 返回：本通道按新权限接收，激活失败时记录不可用，不能重新开放旧入口。
+async fn activate(
+    slot: &parking_lot::Mutex<Option<Active>>,
+    address: Option<SocketAddr>,
+    bound: Option<(GrpcServerHandle, GrpcServerActivation)>,
+) {
+    if slot.lock().as_ref().map(|active| active.address) == address {
+        return;
+    }
+    let old = slot.lock().take();
+    if let (Some(address), Some((handle, activation))) = (address, bound) {
+        // 入站授权读取的快照已经生效，不能用旧监听替代新配置要求的管理身份。
+        if activation.activate().await.is_err() {
+            tracing::error!(%address,"management receiver activation failed");
         }
-        let old = self.manager.active.lock().take();
-        if let (Some(address), Some((handle, activation))) = (self.address, self.bound) {
-            // 入站授权读取的快照已经生效；激活失败只能报告不可用，不能恢复已经撤销的旧监听。
-            if activation.activate().await.is_err() {
-                tracing::error!("management receiver activation failed");
-            }
-            *self.manager.active.lock() = Some(Active {
-                address,
-                handle,
-            });
-        }
-        if let Some(old) = old {
-            if old.handle.shutdown().await.is_err() {
-                tracing::warn!("previous management receiver drain did not complete");
-            }
+        *slot.lock() = Some(Active {
+            address,
+            handle,
+        });
+    }
+    if let Some(old) = old {
+        if old.handle.shutdown().await.is_err() {
+            tracing::warn!("previous management receiver drain did not complete");
         }
     }
 }
@@ -550,4 +631,68 @@ pub(super) fn unix_seconds() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+/// 业务作用：给撤权同步保留独立连接、RPC、消息内存和超时预算，不在该监听注册普通管理方法。
+///
+/// 参数说明:
+/// - `manager`：持有当前权限目录和管理代的运行态。
+/// - `receiver`：本次候选的双向 TLS 身份与信任域。
+/// - `address`：独立于普通管理监听的服务地址。
+///
+/// 返回：完成绑定但尚未接流的受管监听，证书、配额或地址异常时放弃整个候选。
+#[cfg(feature = "admin-operations-pgsql")]
+async fn bind_revocations(
+    manager: &Arc<Manager>,
+    receiver: &plan::Receiver,
+    address: SocketAddr,
+) -> Result<(GrpcServerHandle, GrpcServerActivation)> {
+    let mut config = GrpcServerConfig {
+        max_connections: 128,
+        concurrency_limit_per_connection: 1,
+        max_concurrent_streams: 1,
+        max_inflight_rpcs: 32,
+        max_inflight_message_bytes: 2 * 1024 * 1024,
+        managed_memory_budget_bytes: 64 * 1024 * 1024,
+        unary_timeout: super::RPC_TIMEOUT,
+        connection_handshake_timeout: Duration::from_secs(2),
+        first_request_timeout: Duration::from_secs(3),
+        idle_connection_timeout: Duration::from_secs(15),
+        initial_stream_window_size: 32 * 1024,
+        initial_connection_window_size: 64 * 1024,
+        max_send_buffer_size: 32 * 1024,
+        max_connection_age: Some(Duration::from_secs(300)),
+        connection_eviction_grace: Duration::from_secs(1),
+        drain_timeout: Duration::from_secs(2),
+        message_limits: nasa::grpc::GrpcMessageLimits {
+            max_decoding_bytes: 1024,
+            max_encoding_bytes: 24 * 1024,
+        },
+        ..GrpcServerConfig::default()
+    };
+    config.method_policies.insert(
+        "/naway.management.v1.PluginRevocations/Sync".into(),
+        GrpcMethodPolicy {
+            require_peer_identity: true,
+            max_inflight_rpcs: Some(32),
+            requests_per_second: Some(256),
+            burst: Some(512),
+        },
+    );
+    Ok(ServerPlan::with_config(config)
+        .add_service(
+            protocol::plugin_revocations_server::PluginRevocationsServer::new(
+                super::revocations::Service {
+                    manager: Arc::downgrade(manager),
+                    address,
+                },
+            ),
+        )?
+        .tls_source(Arc::new(TlsSource {
+            snapshots: manager.snapshots.clone(),
+            address,
+            prepared: receiver.acceptor.clone(),
+        }))
+        .bind(address)
+        .await?)
 }

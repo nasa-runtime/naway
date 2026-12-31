@@ -16,6 +16,11 @@ mod references;
 pub(crate) mod revocation;
 pub(crate) mod storage;
 mod supervision;
+#[cfg(all(
+    feature = "admin-grpc",
+    any(feature = "lua-scripts", feature = "plugin-processor")
+))]
+mod warmup;
 #[cfg(feature = "lua-scripts")]
 mod worker;
 
@@ -97,6 +102,11 @@ pub(crate) fn compilation_error(error: anyhow::Error) -> anyhow::Error {
 /// 管理目录只持有脱敏展示材料、计数和运行关系，原包与服务凭据不进入响应。
 #[derive(Default)]
 pub(crate) struct Catalog {
+    #[cfg(all(
+        feature = "admin-grpc",
+        any(feature = "lua-scripts", feature = "plugin-processor")
+    ))]
+    deferred: Option<Arc<tokio::sync::Mutex<warmup::Deferred>>>,
     #[cfg(feature = "admin-grpc")]
     layout: std::sync::OnceLock<fleet::Layout>,
     inventory: inventory::Inventory,
@@ -381,6 +391,10 @@ impl Catalog {
         let native = naway_plugin::native::supported();
         #[cfg(not(feature = "native-plugins"))]
         let native = false;
+        #[cfg(feature = "admin-grpc")]
+        let revocation_sync = self.sync_status();
+        #[cfg(not(feature = "admin-grpc"))]
+        let revocation_sync = Value::Null;
         json!({
             "generation":generation,
             "scope":"local",
@@ -393,6 +407,7 @@ impl Catalog {
             "grants":grants,
             "bindings":bindings,
             "revocation_watermark":self.revocation_watermark(),
+            "revocation_sync":revocation_sync,
             "routes":routes,
         })
     }

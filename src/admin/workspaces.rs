@@ -6,7 +6,7 @@ use http::HeaderValue;
 /// 业务作用：提供当前主体可见的工作区与对象归属，隐藏其它工作区的存在性和配置内容。
 ///
 /// 参数说明：
-/// - `req`：为管理请求
+/// - `req`：待认证并按工作区和操作类别分配容量的管理请求。
 /// - `state`：提供当前快照与认证目录。
 ///
 /// 返回：有界私有目录；未认证、未授权、禁用或非控制节点均不能读取租户对象。
@@ -63,11 +63,16 @@ pub(super) async fn handle(req: AdminRequest, state: Arc<AdminState>) -> Respons
             endpoint.as_str(),
             "plugins/revocations" | "plugins/revocations/cluster"
         );
+    let receipt = request.method == Method::GET
+        && (endpoint == "plugins/revocations" || endpoint.starts_with("plugins/revocations/"));
     let runtime = if watch {
         &state.workspace_watches
     } else if emergency {
         // 同一工作区的两个普通操作都在等待时，独立应急名额仍可阻断授权，读回执不能占用写名额。
         &state.workspace_revocations
+    } else if receipt {
+        // 普通提案被存储阻塞时仍须能核实撤权进度，轮询回执也不能挤占下一次紧急写入。
+        &state.workspace_revocation_reads
     } else {
         &state.workspace_operations
     };

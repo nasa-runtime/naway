@@ -80,6 +80,19 @@ pub(crate) fn compile(
     audit_key: &str,
 ) -> Result<Arc<Catalog>> {
     if cfg.schema_version != Some(5) {
+        // 旧配置不具备持久撤权和接流门禁，不能接受带离线期限的节点身份。
+        ensure!(
+            !cfg.admin
+                .management
+                .reporter
+                .as_ref()
+                .is_some_and(|reporter| reporter.plugin_lease_seconds.is_some()
+                    || reporter
+                        .targets
+                        .iter()
+                        .any(|target| target.plugin_revocation_address.is_some())),
+            "plugin leases require a unified configuration"
+        );
         #[cfg(feature = "node-actions")]
         // 插件文件决定不能通过缺失统一目录绕过已批准的执行计划。
         ensure!(
@@ -87,7 +100,9 @@ pub(crate) fn compile(
             "plugin action requires a unified configuration"
         );
         // 保有独立阻断记录的节点不得借旧配置切换到不认识该水位的执行路径。
-        if cfg!(unix) && directory.join(super::storage::CHECKPOINT).try_exists()? {
+        if (cfg!(unix) && directory.join(super::storage::CHECKPOINT).try_exists()?)
+            || super::storage::clustered(directory)?
+        {
             anyhow::bail!("plugin authority requires a unified configuration");
         }
         ensure!(
@@ -136,7 +151,34 @@ pub(crate) fn compile(
         "plugin inventory exceeds budget"
     );
     // 先接入独立于候选的阻断顺序，之后才允许签发本代任何许可。
-    let control = super::revocation::Control::open(directory, audit_key)?;
+    #[cfg(feature = "admin-grpc")]
+    let deployment = super::revocation::sync::Deployment::resolve(&cfg.admin.management, spec)?;
+    #[cfg(feature = "admin-grpc")]
+    ensure!(
+        deployment.is_none()
+            || (cfg.admin.audit.enabled && cfg.admin.audit.fsync && !audit_key.is_empty()),
+        "plugin leases require signed durable audit"
+    );
+    #[cfg(not(feature = "admin-grpc"))]
+    ensure!(
+        !super::storage::clustered(directory)?
+            && spec
+                .grants
+                .iter()
+                .all(|grant| grant.max_offline_seconds.is_none()),
+        "plugin cluster revocation requires admin-grpc"
+    );
+    #[cfg(feature = "admin-grpc")]
+    ensure!(
+        cfg!(unix) || !super::storage::clustered(directory)?,
+        "plugin revocation storage requires Unix"
+    );
+    let control = super::revocation::Control::open(
+        directory,
+        audit_key,
+        #[cfg(feature = "admin-grpc")]
+        deployment,
+    )?;
     let mut registry = Registry {
         packages: BTreeMap::new(),
         grants: BTreeMap::new(),
@@ -153,7 +195,7 @@ pub(crate) fn compile(
     registry
         .catalog
         .generation
-        .revocations(&registry.revoked, registry.catalog.control.commit.clone());
+        .revocations(&registry.revoked, &registry.catalog.control);
     registry.prepare(spec, ownership, directory)?;
     if cfg.proxies.is_empty() {
         registry.routes("default", &mut cfg.routes, ownership)?;
@@ -212,14 +254,58 @@ pub(crate) fn compile(
             true
         }
     };
+    // 管理端允许保管有离线期限的目标定义，但没有自己的同步通道时只能审阅，不可替数据面执行。
+    #[cfg(feature = "admin-grpc")]
+    let start = start
+        && (registry.catalog.control.replica.is_some()
+            || spec
+                .grants
+                .iter()
+                .all(|grant| grant.max_offline_seconds.is_none()));
+    #[cfg(all(
+        feature = "admin-grpc",
+        any(feature = "lua-scripts", feature = "plugin-processor")
+    ))]
+    let deferred = start
+        && registry
+            .catalog
+            .control
+            .replica
+            .as_ref()
+            .is_some_and(|replica| replica.clock.ticket().is_err());
+    #[cfg(all(
+        feature = "admin-grpc",
+        any(feature = "lua-scripts", feature = "plugin-processor")
+    ))]
+    let prepare = start && !deferred;
+    #[cfg(all(
+        not(feature = "admin-grpc"),
+        any(feature = "lua-scripts", feature = "plugin-processor")
+    ))]
+    let prepare = start;
     #[cfg(feature = "lua-scripts")]
-    registry.prepare_workers(start)?;
+    registry.prepare_workers(prepare)?;
     #[cfg(feature = "plugin-processor")]
-    super::processor::prepare(&registry.catalog, start)?;
+    super::processor::prepare(&registry.catalog, prepare)?;
     if !start {
         // 不分配任何执行槽位，避免只读快照在误用时以空链通过授权。
         registry.catalog.generation.restrict_to_review();
         return Ok(Arc::new(registry.catalog));
+    }
+    #[cfg(all(
+        feature = "admin-grpc",
+        any(feature = "lua-scripts", feature = "plugin-processor")
+    ))]
+    if deferred {
+        // 冷启动可先开放管理通道追赶水位，在线变更不得把未预热的计划作为批准成功交付。
+        ensure!(
+            !matches!(
+                authority,
+                Some(Authority::Active(_, Preparation::Approved(_)))
+            ),
+            "plugin revocation lease required for activation"
+        );
+        registry.catalog.reserve(&registry.packages)?;
     }
     // 同一绑定可以挂在不同路由，冻结逐路由的占用来源后才允许向请求签发租约。
     registry.catalog.generation.link(&registry.catalog)?;
@@ -360,6 +446,7 @@ impl<'a> Registry<'a> {
                 "workspace":grant.workspace,"id":grant.id,"artifact":grant.artifact,
                 "entry":grant.entry,"phase":grant.phase,"scope":grant.scope,"limits":grant.limits,
                 "capabilities":grant.capabilities,"revoked":self.revoked.contains(key),"expires_at_ms":grant.expires_at_ms,
+                "max_offline_seconds":grant.max_offline_seconds,
                 "read_headers":grant.read_headers,"write_headers":grant.write_headers,
                 "config_read":grant.config_read,"overridable_paths":grant.overridable_paths,
                 "services":grant.services,"prepare":grant.prepare,"target_fields":grant.target_fields,
@@ -713,7 +800,7 @@ impl<'a> Registry<'a> {
                     continue;
                 }
                 // 在创建进程前取得本授权的准备许可，撤权可唤醒并终止尚未交付的进程。
-                let _opening = bound.access.preparing()?;
+                let opening = bound.access.preparing()?;
                 let pool = super::worker::prepare(
                     &bound.access,
                     script,
@@ -721,6 +808,7 @@ impl<'a> Registry<'a> {
                     &bound.grant.limits,
                     bound.binding.timeout_ms,
                 )?;
+                opening.validate()?;
                 self.catalog
                     .generation
                     .register(bound, super::lifecycle::Executor::Lua(pool))?;
@@ -772,6 +860,12 @@ fn owner<'a>(catalog: &'a OwnershipCatalog, proxy: &str, route: &str) -> Result<
 ///
 /// 返回：授权完整覆盖声明且不含未知字段或无界预算时成功。
 fn check_grant(grant: &Grant, package: &Package, entry: &Hook) -> Result<()> {
+    ensure!(
+        grant
+            .max_offline_seconds
+            .is_none_or(|seconds| (3..=60).contains(&seconds)),
+        "invalid plugin grant offline window"
+    );
     // 截止时刻须能在管理界面和执行节点间无损往返。过去的有效时刻保留为已失效声明。
     ensure!(
         grant

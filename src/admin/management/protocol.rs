@@ -10,7 +10,10 @@ mod generated {
     nasa::grpc::include_proto!("naway.management.v1");
 }
 
+#[cfg(feature = "admin-operations-pgsql")]
+pub(in crate::admin) use generated::RevocationSyncEntry;
 pub(super) use generated::*;
+pub(crate) use generated::{RevocationSyncRequest, RevocationSyncResponse};
 
 /// 业务作用：将本进程的真实当前事实编码为固定管理协议，不从注册目录推测运行状态。
 ///

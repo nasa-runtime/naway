@@ -33,6 +33,8 @@ pub(crate) struct Plan {
 
 pub(in crate::admin) struct Receiver {
     #[cfg(feature = "admin-operations-pgsql")]
+    pub revocation_listen: Option<SocketAddr>,
+    #[cfg(feature = "admin-operations-pgsql")]
     pub plugin_revocations: bool,
     pub plugins: bool,
     pub metrics: bool,
@@ -48,6 +50,7 @@ pub(in crate::admin) struct Receiver {
 }
 
 pub(super) struct Target {
+    pub revocations: Option<Endpoint>,
     pub endpoint: Endpoint,
     pub expires_at: u64,
     pub issuer: Option<Arc<issuer::Verifier>>,
@@ -230,6 +233,16 @@ impl Plan {
                 }
                 let identity = GrpcTlsIdentity::mutual(certificate, key, ca)?;
                 let issuer = issuer::Signer::build(&receiver.issuer, root, &mut authority)?;
+                if let Some(address) = receiver.plugin_revocation_listen {
+                    ensure!(
+                        receiver.plugin_revocations
+                            && address.port() != 0
+                            && !address.ip().is_multicast()
+                            && address.port() != listen.port(),
+                        "plugin revocation listener requires a distinct management port"
+                    );
+                    stamp(&mut authority, address.to_string().as_bytes());
+                }
                 if receiver.plugin_revocations {
                     // 只有显式受信的发行者才能代表共享账本签发水位，普通采样能力不构成许可。
                     ensure!(
@@ -251,6 +264,8 @@ impl Plan {
                     "management console receiver requires issuer"
                 );
                 Ok::<_, anyhow::Error>(Receiver {
+                    #[cfg(feature = "admin-operations-pgsql")]
+                    revocation_listen: receiver.plugin_revocation_listen,
                     #[cfg(feature = "admin-operations-pgsql")]
                     plugin_revocations: receiver.plugin_revocations,
                     plugins: receiver.plugins,
@@ -345,6 +360,7 @@ impl Plan {
                 .ca_certificate(Certificate::from_pem(ca))
                 .identity(Identity::from_pem(certificate, key));
             let mut addresses = BTreeSet::new();
+            let mut revocation_cluster = None;
             for target in &reporter.targets {
                 let address: SocketAddr = target
                     .address
@@ -392,11 +408,52 @@ impl Plan {
                     .initial_connection_window_size(64 * 1024)
                     .tcp_nodelay(true)
                     .tcp_keepalive(Some(Duration::from_secs(10)));
+                let revocations = if let Some(service) = target.plugin_revocation_address {
+                    // 独立连接不复用普通动作队列，各入口必须属于同一可信发行域，不能选择落后的权威续租。
+                    let trusted = issuer
+                        .as_ref()
+                        .context("plugin revocation issuer required")?;
+                    ensure!(
+                        service.port() != 0
+                            && !service.ip().is_unspecified()
+                            && !service.ip().is_multicast()
+                            && addresses.insert(service)
+                            && revocation_cluster
+                                .as_deref()
+                                .is_none_or(|cluster| cluster == trusted.cluster()),
+                        "invalid plugin revocation target or issuer cluster"
+                    );
+                    revocation_cluster = Some(trusted.cluster().to_owned());
+                    stamp(&mut authority, b"plugin-revocation-target");
+                    stamp(&mut authority, service.to_string().as_bytes());
+                    Some(
+                        Endpoint::from_shared(format!("https://{service}"))?
+                            .tls_config(tls.clone().domain_name(target.authority.clone()))?
+                            .connect_timeout(super::RPC_TIMEOUT)
+                            .timeout(super::RPC_TIMEOUT)
+                            .concurrency_limit(1)
+                            .buffer_size(1)
+                            .initial_stream_window_size(32 * 1024)
+                            .initial_connection_window_size(64 * 1024)
+                            .tcp_nodelay(true)
+                            .tcp_keepalive(Some(Duration::from_secs(10))),
+                    )
+                } else {
+                    None
+                };
                 targets.push(Target {
+                    revocations,
                     endpoint,
                     expires_at,
                     issuer,
                 });
+            }
+            if let Some(seconds) = reporter.plugin_lease_seconds {
+                ensure!(
+                    revocation_cluster.is_some() && (3..=60).contains(&seconds),
+                    "plugin lease requires independent revocation target and 3..60 seconds"
+                );
+                stamp(&mut authority, &seconds.to_be_bytes());
             }
         }
         Ok(Some(Arc::new(Self {

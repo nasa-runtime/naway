@@ -25,6 +25,7 @@ mod publication;
 mod receiver;
 mod replication;
 mod reporter;
+mod revocations;
 mod runtime;
 #[cfg(feature = "node-actions")]
 pub(in crate::admin) mod runtime_actions;
@@ -32,6 +33,9 @@ mod security;
 mod telemetry;
 
 pub(crate) use plan::Plan;
+#[cfg(feature = "admin-operations-pgsql")]
+pub(in crate::admin) use protocol::RevocationSyncEntry;
+pub(crate) use protocol::{RevocationSyncRequest, RevocationSyncResponse};
 pub(in crate::admin) use receiver::plugin_views::Reader as PluginReader;
 pub use runtime::Manager;
 pub(crate) use security::identifier as valid_node_id;

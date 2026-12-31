@@ -376,7 +376,7 @@ pub(in crate::extensions::platform) fn prepare(catalog: &Catalog, start: bool) -
                 };
                 let client = tokio::select! {
                     biased;
-                    _ = bound.access.cancelled() => anyhow::bail!("plugin grant revoked during preparation"),
+                    _ = opening.cancelled() => anyhow::bail!("plugin grant revoked during preparation"),
                     result=tokio::time::timeout(Duration::from_secs(6),prepare)=>result.context("processor preparation timed out")??,
                 };
                 Ok::<_, anyhow::Error>((bound, client,opening))
@@ -390,7 +390,9 @@ pub(in crate::extensions::platform) fn prepare(catalog: &Catalog, start: bool) -
         .inspect_err(|_| task.abort())
         .context("processor preparation stopped")?
         .context("processor preparation deadline")??;
-    for (bound, client, _opening) in prepared {
+    for (bound, client, opening) in prepared {
+        // 批次内其它入口可能耗尽整个租期，不能仅凭本入口先前的握手结果登记。
+        opening.validate()?;
         catalog
             .generation
             .register(&bound, Executor::Processor(client))?;

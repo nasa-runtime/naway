@@ -2,7 +2,7 @@
 
 mod attempt;
 use super::super::{
-    lifecycle::{Lease, Slot},
+    lifecycle::{Granted, Lease},
     supervision::Fault,
 };
 use super::{Client, Decision, Plan, Protection, Remote, Step};
@@ -484,7 +484,7 @@ impl Request<'_> {
     async fn call(
         &self,
         step: &Step,
-        slot: &Slot,
+        slot: &Granted,
         entry: &Decision,
         position: usize,
         input: Input,
