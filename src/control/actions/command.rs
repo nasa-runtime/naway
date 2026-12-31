@@ -112,17 +112,46 @@ impl Intent {
         let Some(approval) = &self.plugin else {
             return Ok(());
         };
+        self.require_documents(snapshot, forward)?;
+        let revision = if forward {
+            approval.revision
+        } else {
+            approval.previous_revision
+        };
+        // 撤权推进后原文可以相同，但已不再拥有原计划的接流资格。
+        ensure!(
+            snapshot.plugins.unified() && snapshot.plugins.revision().digest() == revision,
+            "plugin action plan changed"
+        );
+        Ok(())
+    }
+
+    /// 业务作用：核实原文件方向与完整文档集合，仅用于区分可取证的计划失效和来源不明的文件。
+    ///
+    /// 参数说明:
+    /// - `snapshot`：从本节点持久文件读取的具体候选。
+    /// - `forward`：正向核对批准文档，逆向核对原登记基线。
+    ///
+    /// 返回：插件动作的文件与对应方向相符时成功，不授予预热、发布或回退权限。
+    pub(crate) fn require_documents(
+        &self,
+        snapshot: &crate::config::GatewaySnapshot,
+        forward: bool,
+    ) -> Result<()> {
+        let approval = self
+            .plugin
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("plugin action expected"))?;
         let docs = snapshot
             .document_identity
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("plugin action document identity unavailable"))?;
-        let revision = if forward {
+        if forward {
             ensure!(
                 docs.gateway() == (approval.document_bytes.into(), approval.document_sha256)
                     && docs.digest() == &approval.documents_sha256,
                 "plugin action documents differ"
             );
-            approval.revision
         } else {
             let baseline = NodeBaseline::from_parts(
                 self.baseline.cluster_id.clone(),
@@ -134,13 +163,7 @@ impl Intent {
                 baseline == self.baseline,
                 "plugin action original documents differ"
             );
-            approval.previous_revision
-        };
-        // 撤权推进后原文可以相同，但已不再拥有原计划的接流资格。
-        ensure!(
-            snapshot.plugins.unified() && snapshot.plugins.revision().digest() == revision,
-            "plugin action plan changed"
-        );
+        }
         Ok(())
     }
 

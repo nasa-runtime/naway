@@ -102,6 +102,10 @@ pub(crate) fn compilation_error(error: anyhow::Error) -> anyhow::Error {
 /// 管理目录只持有脱敏展示材料、计数和运行关系，原包与服务凭据不进入响应。
 #[derive(Default)]
 pub(crate) struct Catalog {
+    #[cfg(feature = "node-actions")]
+    decision: Option<[u8; 32]>,
+    #[cfg(feature = "node-actions")]
+    recovery_only: bool,
     #[cfg(all(
         feature = "admin-grpc",
         any(feature = "lua-scripts", feature = "plugin-processor")
@@ -408,6 +412,7 @@ impl Catalog {
             "bindings":bindings,
             "revocation_watermark":self.revocation_watermark(),
             "revocation_sync":revocation_sync,
+            "publication_blocked":self.publication_blocked(),
             "routes":routes,
         })
     }

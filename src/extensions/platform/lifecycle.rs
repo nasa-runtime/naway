@@ -754,11 +754,29 @@ impl Catalog {
     ///
     /// 返回：本机权威或本进程已核实初始发布时为真，进程重启后必须重新核实。
     pub(crate) fn startup_open(&self) -> bool {
+        #[cfg(feature = "node-actions")]
+        if self.recovery_only {
+            // 持久文件可证但原许可已变化的静态目录只能用于原操作取证。
+            return false;
+        }
         #[cfg(feature = "admin-grpc")]
         if let Some(replica) = &self.control.replica {
             return replica.clock.published.load(Ordering::Acquire);
         }
         true
+    }
+
+    /// 业务作用：在首次确认前复验原操作修订，追赶期间收到的撤权不能被启动时的旧计划覆盖。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：未完成首次发布且原决定不再符合当前权限与计划时为真，历史收据不因此失效。
+    pub(super) fn publication_blocked(&self) -> bool {
+        #[cfg(feature = "node-actions")]
+        if let Some(expected) = self.decision {
+            return !self.startup_open() && self.revision().digest() != expected;
+        }
+        false
     }
 
     /// 业务作用：核对首次预热、持久文件决定和原操作收据后，允许本进程分派业务。
@@ -806,6 +824,9 @@ impl Catalog {
     ///
     /// 返回：执行代未退役、同步和预热完成且所需原生执行池可用时为真。
     pub(crate) fn prepared(&self) -> bool {
+        if self.publication_blocked() {
+            return false;
+        }
         let state = self.generation.registry.read();
         if state.closed {
             return false;

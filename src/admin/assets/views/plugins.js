@@ -487,6 +487,9 @@ export function mount(root, session, openReviews, focus = {}) {
                 ? "同步完成，等待执行器和原发布确认"
                 : "等待同步，插件暂停接流");
       }
+      if (data.publication_blocked) {
+        status.textContent += " · 原发布计划与当前许可不一致，仅允许管理恢复";
+      }
       if (unresolved) {
         status.textContent += " · 上次提案回执待核实，请查看审批队列。";
       }

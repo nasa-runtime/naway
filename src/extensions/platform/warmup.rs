@@ -64,6 +64,10 @@ impl Catalog {
         let Some(deferred) = &self.deferred else {
             return;
         };
+        if self.publication_blocked() {
+            // 已决定的文件在离线期间失去执行资格，连未直接被撤权的同代插件也不提前装载。
+            return;
+        }
         let Some(epoch) = self.generation.pending() else {
             return;
         };

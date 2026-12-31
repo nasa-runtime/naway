@@ -104,7 +104,7 @@ impl Journal {
     /// 参数说明:
     /// - `build`：接受插件准备约束的完整语义构建器。
     ///
-    /// 返回：未决方向和受批计划需要重建前后证明均匹配；已失去普通文档覆盖权时先撤销该权利。
+    /// 返回：业务发布须重建前后均匹配。首次启动仅原插件修订失效时可保留封闭的取证目录。
     pub(crate) fn build_guarded_candidate(
         &self,
         mut build: impl FnMut(Option<Authority<'static>>) -> Result<GatewaySnapshot>,
@@ -115,6 +115,18 @@ impl Journal {
         // 静态检查时尚未获得运行资格，失败时不得将这份仅供审阅的快照作为可接流配置返回。
         let first = build(guard.authority(false))?;
         if !guard.matches(&first) {
+            if self.action_boot.get().is_none() && !first.startup_open() {
+                if let Some((intent, forward)) = &guard.goal {
+                    // 只允许在本次启动装配管理面。文件方向、依赖或原 head 无法证明时仍须停止。
+                    intent.require_documents(&first, *forward)?;
+                    ensure!(
+                        capture(&first)? == guard.dependencies,
+                        "node action recovery dependencies changed"
+                    );
+                    self.require_revision(guard.revision)?;
+                    return Ok(first);
+                }
+            }
             ensure!(
                 !guard.required && guard.goal.is_none(),
                 "node action dependencies differ before candidate build"

@@ -226,9 +226,11 @@ pub(crate) fn compile(
             revision,
             start,
         }) => {
-            // 已决定方向的实际加载不再持有原目录，按正向或回退修订逐次复核再给予启动资格。
+            // 首轮只允许对受信原文取证。修订失效时保留管理入口，不为该候选创建任何执行器。
+            registry.catalog.decision = Some(revision);
+            registry.catalog.recovery_only = registry.catalog.revision().digest() != revision;
             ensure!(
-                registry.catalog.revision().digest() == revision,
+                !start || !registry.catalog.recovery_only,
                 "plugin action no longer matches the committed plan"
             );
             start
