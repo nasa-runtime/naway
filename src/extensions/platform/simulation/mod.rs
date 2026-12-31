@@ -109,6 +109,7 @@ impl Catalog {
                         matched_target: None,
                         before_attempt: false,
                         attempt_result: false,
+                        on_error: false,
                         complete: false,
                         #[cfg(feature = "plugin-processor")]
                         protection: None,

@@ -1972,8 +1972,15 @@ impl Router {
                 "route plugins require a compiled plan"
             );
             if !c.script_plugins.is_empty() || c.plugin_plan.is_some() {
+                // 固定错误页可与独立的错误或终态入口共存。需要重新路由的动作仍会改变执行归属。
+                let fixed_error_pages_only = c.script_plugins.is_empty()
+                    && c.plugin_plan
+                        .as_ref()
+                        .is_some_and(|plan| !plan.enabled_for_request())
+                    && error_pages.iter().all(|page| !page.is_reroute());
                 // 扩展只属于普通公开代理路由；不允许绕过专用协议、层级身份、内部跳转及缓存的所有权边界。
-                anyhow::ensure!(!branch && c.layer.is_none() && !internal && !x_accel_redirect && error_pages.is_empty()
+                anyhow::ensure!(!branch && c.layer.is_none() && !internal && !x_accel_redirect
+                    && (error_pages.is_empty() || fixed_error_pages_only)
                     && c.cgi.is_none() && c.media.is_none() && c.webdav.is_none() && static_serve.is_none()
                     && gateway_redirect.is_none() && mock_response.is_none() && direct_response.is_none()
                     && conditional_returns.is_empty() && llm.is_none() && agent.is_none() && grpc_edge.is_none()

@@ -592,6 +592,17 @@ impl Generation {
         self.acquire_for(plan, method, Some("attempt_result"))
     }
 
+    /// 业务作用: 将宿主错误的映射许可与业务处理许可隔开，映射故障无需撤销原错误响应。
+    ///
+    /// 参数说明:
+    /// - `plan`：已命中的路由执行计划。
+    /// - `method`：本请求的可信方法。
+    ///
+    /// 返回: 仅含错误映射入口的请求快照。
+    pub(super) fn acquire_error(&self, plan: &Arc<Plan>, method: &http::Method) -> Result<Lease> {
+        self.acquire_for(plan, method, Some("on_error"))
+    }
+
     /// 业务作用: 按调用所处的生命周期冻结槽位，并让发布及撤权与租约签发互斥。
     ///
     /// 参数说明:
@@ -615,7 +626,7 @@ impl Generation {
             let bound = &step.binding;
             let phase = bound.binding.phase.as_str();
             let selected = observer.map_or_else(
-                || !matches!(phase, "complete" | "attempt_result"),
+                || !matches!(phase, "complete" | "attempt_result" | "on_error"),
                 |wanted| phase == wanted,
             );
             // 观察权单独撤销。受保护业务的必要权限不受只读槽位状态影响。

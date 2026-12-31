@@ -1107,9 +1107,11 @@ fn bind(
         "route match hook cannot fail open"
     );
     ensure!(
-        !matches!(binding.phase.as_str(), "complete" | "attempt_result")
-            || binding.failure_mode == FailureMode::Open,
-        "completion hook must not gate delivery"
+        !matches!(
+            binding.phase.as_str(),
+            "complete" | "attempt_result" | "on_error"
+        ) || binding.failure_mode == FailureMode::Open,
+        "observer and error hooks must not gate delivery"
     );
     let when = binding
         .when
@@ -1260,7 +1262,7 @@ fn plan(
         ensure!(
             matches!(
                 phase.as_str(),
-                "route_matched" | "request_headers" | "response_headers" | "complete"
+                "route_matched" | "request_headers" | "response_headers" | "on_error" | "complete"
             ) || cfg!(feature = "plugin-processor")
                 && matches!(
                     phase.as_str(),
@@ -1320,6 +1322,16 @@ fn plan(
         !attempt_result || protection.is_some(),
         "attempt_result requires a protected HTTP route"
     );
+    let error_mappers = active
+        .values()
+        .filter(|entry| entry.binding.phase == "on_error")
+        .count();
+    // 单一错误响应只能由本路由的一种合同决定。
+    ensure!(
+        error_mappers <= 1,
+        "multiple on_error bindings for one route"
+    );
+    let on_error = error_mappers == 1;
     let complete = active
         .values()
         .any(|entry| entry.binding.phase == "complete");
@@ -1410,6 +1422,7 @@ fn plan(
         "before_attempt",
         "sign_attempt",
         "attempt_result",
+        "on_error",
         "response_headers",
         "complete",
     ] {
@@ -1459,7 +1472,7 @@ fn plan(
         .any(|step| {
             matches!(
                 step.binding.binding.phase.as_str(),
-                "route_matched" | "complete" | "attempt_result"
+                "route_matched" | "complete" | "attempt_result" | "on_error"
             )
         })
         .then(|| MatchedTarget {
@@ -1477,6 +1490,7 @@ fn plan(
         matched_target,
         before_attempt,
         attempt_result,
+        on_error,
         complete,
         #[cfg(feature = "plugin-processor")]
         protection,

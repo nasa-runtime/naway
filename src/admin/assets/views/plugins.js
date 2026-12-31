@@ -12,6 +12,7 @@ const phases = {
   route_matched: "路由匹配后",
   before_attempt: "每次回源前",
   attempt_result: "单次回源结果",
+  on_error: "网关错误映射",
   complete: "请求终态",
   response_headers: "响应头",
   authenticate: "身份认证",

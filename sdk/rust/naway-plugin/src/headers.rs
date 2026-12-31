@@ -25,6 +25,8 @@ pub struct View {
     pub terminal: Option<TerminalView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<AttemptResultView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorView>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -43,6 +45,25 @@ pub struct AttemptResultView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
     pub cancelled: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorKind {
+    AuthenticationRequired,
+    AccessDenied,
+    QuotaExhausted,
+    PolicyUnavailable,
+    UpstreamFailure,
+    UpstreamTimeout,
+    InvalidBody,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ErrorView {
+    pub kind: ErrorKind,
+    pub status: u16,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -73,6 +94,8 @@ pub struct Action {
     pub reject: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stop_retry: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -111,6 +134,10 @@ pub struct Contract {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_result: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_error: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub error_codes: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stop_retry: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reject: bool,
@@ -130,11 +157,13 @@ impl Contract {
         let before_attempt = hook.phase == "before_attempt";
         let complete = hook.phase == "complete";
         let attempt_result = hook.phase == "attempt_result";
+        let on_error = hook.phase == "on_error";
         ensure!(
             matched
                 || before_attempt
                 || complete
                 || attempt_result
+                || on_error
                 || matches!(hook.phase.as_str(), "request_headers" | "response_headers"),
             "unsupported HTTP hook phase"
         );
@@ -159,6 +188,8 @@ impl Contract {
                         | "terminal.read"
                         | "attempt.result.read"
                         | "retry.stop"
+                        | "error.read"
+                        | "error.code.select"
                 ),
                 "unsupported header capability"
             );
@@ -186,7 +217,17 @@ impl Contract {
             !has("route.reject") || matched,
             "route reject requires route_matched"
         );
-        if matched || complete || attempt_result {
+        ensure!(
+            (!has("error.read") && !has("error.code.select")) || on_error,
+            "gateway error capabilities require on_error"
+        );
+        if on_error {
+            ensure!(
+                has("error.code.select") != hook.reason_codes.is_empty(),
+                "gateway error codes and selection capability disagree"
+            );
+        }
+        if matched || complete || attempt_result || on_error {
             ensure!(
                 hook.reads.headers.is_empty()
                     && hook.writes.headers.is_empty()
@@ -251,6 +292,12 @@ impl Contract {
             read_attempt: before_attempt && has("attempt.index.read"),
             read_terminal: complete && has("terminal.read"),
             read_result: attempt_result && has("attempt.result.read"),
+            read_error: on_error && has("error.read"),
+            error_codes: if on_error {
+                hook.reason_codes.iter().cloned().collect()
+            } else {
+                BTreeSet::new()
+            },
             stop_retry: attempt_result && has("retry.stop"),
             reject: matched && has("route.reject"),
         })
@@ -313,6 +360,16 @@ impl Contract {
                 "invalid attempt result"
             );
         }
+        ensure!(
+            view.error.is_some() == self.read_error,
+            "gateway error facts outside view"
+        );
+        if let Some(error) = view.error {
+            ensure!(
+                (400..=599).contains(&error.status),
+                "invalid gateway error status"
+            );
+        }
         for value in view.target.values() {
             text(value)?;
         }
@@ -339,6 +396,13 @@ impl Contract {
         ensure!(
             !action.stop_retry || self.stop_retry,
             "stop retry action outside grant"
+        );
+        ensure!(
+            action
+                .error_code
+                .as_ref()
+                .is_none_or(|code| self.error_codes.contains(code)),
+            "error code outside grant"
         );
         for (name, value) in &action.set_headers {
             ensure!(

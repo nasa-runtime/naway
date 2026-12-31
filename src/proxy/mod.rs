@@ -68,6 +68,7 @@ use crate::extensions::ext_proc::{
     ExtProcAction, ExtProcError, ExtProcPhase, SharedExtProcSession,
 };
 use crate::extensions::graphql::{GraphqlGuardResult, GraphqlOutcome};
+use crate::extensions::platform::{ErrorKind, ErrorScope};
 use crate::io::compression::{apply_response_compression, AcceptedEncodings};
 use crate::observability::access_log::{AccessLogger, AccessMethod, AccessPath, AccessRecord};
 #[cfg(feature = "proxy-wasm")]
@@ -1468,6 +1469,7 @@ impl GatewayProxy {
         let mut plugin_call = None;
         let mut plugin_trace = None;
         let mut plugin_complete = None;
+        let mut plugin_error = None;
         let mut plugin_cache_hit = false;
         let mut plugin_upstream_attempts = None;
         // 每个显式 ext_proc route 只建立一条双向流，request/response phase 共用同一协议状态。
@@ -1720,6 +1722,19 @@ impl GatewayProxy {
                     request_id.as_str(),
                     snap.version,
                 );
+                if !grpc_request && !websocket_upgrade && !connect_request && !sse_request {
+                    // 在请求开始时冻结映射资格，同代观察权只用于已确认的本地错误。
+                    plugin_error = ErrorScope::start(
+                        plan,
+                        &parts.method,
+                        &request_id,
+                        snap.version,
+                        plugin_trace
+                            .as_ref()
+                            .map(|scope| scope.trace())
+                            .unwrap_or_default(),
+                    );
+                }
             }
             #[cfg(feature = "webdav")]
             let webdav_request = route.webdav.is_some();
@@ -1810,10 +1825,16 @@ impl GatewayProxy {
                 break 'dispatch response;
             }
             if provider_expired {
-                break 'dispatch text_status(503, "configuration source unavailable");
+                break 'dispatch ErrorScope::classified(
+                    text_status(503, "configuration source unavailable"),
+                    ErrorKind::PolicyUnavailable,
+                );
             }
             if workspace_rejected {
-                break 'dispatch text_status(503, "workspace capacity unavailable");
+                break 'dispatch ErrorScope::classified(
+                    text_status(503, "workspace capacity unavailable"),
+                    ErrorKind::PolicyUnavailable,
+                );
             }
 
             // 先判定早期数据是否允许重放，再执行可能改变外部状态的策略。
@@ -1833,7 +1854,10 @@ impl GatewayProxy {
             // 入口访问范围先于正文处理，拒绝后不得消费业务配额或触发上游调用。
             if !route.permits_ip(client_ip) || !route.permits_referer(&parts) {
                 self.metrics.inc_acl_denied();
-                break 'dispatch text_status(403, "forbidden");
+                break 'dispatch ErrorScope::classified(
+                    text_status(403, "forbidden"),
+                    ErrorKind::AccessDenied,
+                );
             }
             if !route.permits_method(&parts) {
                 break 'dispatch text_status(405, "method not allowed");
@@ -1921,7 +1945,13 @@ impl GatewayProxy {
                 }
                 response
             } {
-                break 'dispatch resp;
+                let kind = match resp.status() {
+                    StatusCode::UNAUTHORIZED => ErrorKind::AuthenticationRequired,
+                    StatusCode::FORBIDDEN => ErrorKind::AccessDenied,
+                    StatusCode::TOO_MANY_REQUESTS => ErrorKind::QuotaExhausted,
+                    _ => ErrorKind::PolicyUnavailable,
+                };
+                break 'dispatch ErrorScope::classified(resp, kind);
             }
             if let Some(resp) = route.request_decompression.as_ref().and_then(|policy| {
                 // 原始签名字节已经认证；从此处开始正文检查和转发只能消费解码实体。
@@ -1932,7 +1962,7 @@ impl GatewayProxy {
                     &mut request_decompression,
                 )
             }) {
-                break 'dispatch resp;
+                break 'dispatch ErrorScope::classified(resp, ErrorKind::InvalidBody);
             }
 
             // 认证后的计量与策略使用同一消费者身份，任一拒绝都不能落入后续业务分派。
@@ -2040,16 +2070,28 @@ impl GatewayProxy {
                             http::header::WWW_AUTHENTICATE,
                             http::HeaderValue::from_static("Bearer"),
                         );
-                        break 'dispatch response;
+                        break 'dispatch ErrorScope::classified(
+                            response,
+                            ErrorKind::AuthenticationRequired,
+                        );
                     }
                     Err(StatusCode::FORBIDDEN) => {
-                        break 'dispatch text_status(403, "access denied");
+                        break 'dispatch ErrorScope::classified(
+                            text_status(403, "access denied"),
+                            ErrorKind::AccessDenied,
+                        );
                     }
                     Err(StatusCode::TOO_MANY_REQUESTS) => {
-                        break 'dispatch text_status(429, "principal quota exhausted");
+                        break 'dispatch ErrorScope::classified(
+                            text_status(429, "principal quota exhausted"),
+                            ErrorKind::QuotaExhausted,
+                        );
                     }
                     Err(_) => {
-                        break 'dispatch text_status(503, "plugin execution unavailable");
+                        break 'dispatch ErrorScope::classified(
+                            text_status(503, "plugin execution unavailable"),
+                            ErrorKind::PolicyUnavailable,
+                        );
                     }
                 }
             }
@@ -2734,7 +2776,24 @@ impl GatewayProxy {
                         if route.fallback_headers {
                             apply_fallback_headers(&mut resp, e.fallback_reason());
                         }
-                        resp
+                        let kind = match e {
+                            forward::ForwardError::UploadCanceled => None,
+                            forward::ForwardError::RequestBodyTooLarge
+                            | forward::ForwardError::RequestDecompression(_) => {
+                                Some(ErrorKind::InvalidBody)
+                            }
+                            forward::ForwardError::Timeout => Some(ErrorKind::UpstreamTimeout),
+                            forward::ForwardError::BadGateway(_)
+                            | forward::ForwardError::NoHealthyUpstream(_) => {
+                                Some(ErrorKind::UpstreamFailure)
+                            }
+                            _ => Some(ErrorKind::PolicyUnavailable),
+                        };
+                        if let Some(kind) = kind {
+                            ErrorScope::classified(resp, kind)
+                        } else {
+                            resp
+                        }
                     }
                 }
             }
@@ -2745,7 +2804,10 @@ impl GatewayProxy {
                 // 正文消费者可能把读取失败包装成其它响应；客户端坏实体不能污染上游健康或写后失效信号。
                 upstream_circuit_outcome = None;
                 upstream_write_status = None;
-                resp = text_status(error.status().as_u16(), error.message());
+                resp = ErrorScope::classified(
+                    text_status(error.status().as_u16(), error.message()),
+                    ErrorKind::InvalidBody,
+                );
             }
         }
         // 保留入口路由作为写失效和策略归属。只有内部跳转成功才持有另一份响应路由。
@@ -2784,6 +2846,10 @@ impl GatewayProxy {
             }
         }
         for _ in 0..MAX_INTERNAL_REROUTES {
+            // 受管拒绝只允许替换表示。插件或静态错误页都不能把拒绝重新路由为业务成功。
+            if plugin_error.is_some() && ErrorScope::protects(&resp) {
+                break;
+            }
             let Some(route) = redirected_route.as_ref().or(matched_route.as_ref()) else {
                 break;
             };
@@ -2837,6 +2903,9 @@ impl GatewayProxy {
                     .await;
             }
         }
+        if plugin_error.is_some() {
+            Box::pin(ErrorScope::apply(&mut plugin_error, &mut resp)).await;
+        }
         let response_route = redirected_route.as_ref().or(matched_route.as_ref());
         if let Some(route) = response_route {
             let cache_hit = resp.extensions().get::<HttpCacheHit>().is_some();
@@ -2886,7 +2955,14 @@ impl GatewayProxy {
                     .await
                     .is_err()
                 {
-                    resp = text_status(503, "plugin execution unavailable");
+                    resp = ErrorScope::classified(
+                        text_status(503, "plugin execution unavailable"),
+                        ErrorKind::PolicyUnavailable,
+                    );
+                    if plugin_error.is_some() {
+                        // 响应阶段产生新的宿主拒绝时，只能使用尚未消费的映射资格。
+                        Box::pin(ErrorScope::apply(&mut plugin_error, &mut resp)).await;
+                    }
                 }
             }
             if let (Some(matched), Some(request_head)) =

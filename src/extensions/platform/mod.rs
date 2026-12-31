@@ -33,6 +33,7 @@ use super::condition::ResponseCondition;
 use anyhow::{ensure, Result};
 pub(crate) use compile::{compile, Authority, Preparation};
 pub(crate) use execute::complete::CompleteScope;
+pub(crate) use execute::error::ErrorScope;
 pub(crate) use execute::Call;
 #[cfg(feature = "node-actions")]
 pub(crate) use fleet::revision;
@@ -41,6 +42,7 @@ pub(crate) use fleet::{details::Directory, Evidence};
 pub(crate) use inventory::{Difference, Kind};
 use model::{Binding, Grant};
 use naway_plugin::headers::Contract;
+pub(crate) use naway_plugin::headers::ErrorKind;
 #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
 pub(crate) use observation::Samples;
 #[cfg(feature = "plugin-processor")]
@@ -162,6 +164,7 @@ pub(crate) struct Plan {
     matched_target: Option<MatchedTarget>,
     before_attempt: bool,
     attempt_result: bool,
+    on_error: bool,
     complete: bool,
     #[cfg(feature = "plugin-processor")]
     protection: Option<processor::Protection>,
@@ -264,14 +267,13 @@ impl Plan {
 
     /// 业务作用: 只在有请求内入口时创建普通调用上下文。
     /// 参数说明: 无。
-    /// 返回: 至少有一个非终态观察的已启用步骤时为真。
+    /// 返回: 需要请求或响应执行上下文的步骤启用时为真。
     pub(crate) fn enabled_for_request(&self) -> bool {
         self.enabled()
-            && (!self.complete
-                || self
-                    .steps
-                    .iter()
-                    .any(|step| step.binding.binding.phase != "complete"))
+            && (!(self.complete || self.on_error)
+                || self.steps.iter().any(|step| {
+                    !matches!(step.binding.binding.phase.as_str(), "complete" | "on_error")
+                }))
     }
 }
 

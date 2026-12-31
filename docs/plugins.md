@@ -103,6 +103,12 @@ return { reject = true }
 
 单独授予 `retry.stop` 后，入口可返回 `{ stop_retry = true }`，保留当前响应或错误并停止后续重试。重试方法、预算和实例选择仍由宿主管理。观察入口失权或执行失败时保留宿主的重试判断。取消时在有观察容量的情况下安排只读通知，通知结果不影响已取消的请求。
 
+### 映射网关错误
+
+一条普通 HTTP 路由可以绑定一个隔离 Lua `on_error`。宿主在响应提交前投递自己确认的认证、保护、请求正文或回源错误。入口使用 `effects: [read_only]` 和 `failure_mode: open`。授予 `error.read` 后可读取 `ctx.error.kind` 和 `ctx.error.status`。入口接收稳定的类别和状态，业务凭据、正文及后端异常文本不进入调用视图。
+
+授予 `error.code.select` 后，入口可以返回 `{ error_code = "LOGIN_REQUIRED" }`。错误码必须在签名清单的 `reason_codes` 中声明。网关以 JSON 交付所选错误码，保留本次错误状态、`WWW-Authenticate` 和 `Retry-After` 等响应头。已启用错误映射的路由会保护宿主拒绝，使静态错误页不能改写其状态。仅配置错误和终态入口的普通路由可同时使用固定错误页。上游主动返回的错误继续按路由原有响应策略处理。映射超时、失权或返回未声明的错误码时，交付原来的宿主错误。
+
 ### 观察 HTTP 请求终态
 
 在路由上绑定 `complete` 可为普通 HTTP 请求接收一次隔离 Lua 通知。入口声明 `effects: [read_only]` 和 `terminal.read`，绑定使用 `failure_mode: open`。通过 `ctx.terminal.outcome` 可区分 `completed`、`body_error`、`cancelled` 和 `handoff`。已经形成最终响应时可读取 `ctx.terminal.status`。正文完成表示网关确认本次正文结束，交接表示后续连接由协议独立管理。

@@ -7,7 +7,7 @@ use super::trace::Trace;
 use super::{MatchedTarget, Plan, Step, MAX_HEADER_BYTES};
 use anyhow::{ensure, Context, Result};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
-use naway_plugin::headers::{Action, AttemptResultView, Reply, TerminalView, View};
+use naway_plugin::headers::{Action, AttemptResultView, ErrorView, Reply, TerminalView, View};
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -18,6 +18,7 @@ mod attempt;
 #[cfg(feature = "plugin-processor")]
 pub(super) use attempt::AttemptHooks;
 pub(super) mod complete;
+pub(super) mod error;
 
 #[derive(Clone, Copy)]
 struct AttemptFacts {
@@ -31,6 +32,7 @@ pub(super) struct InputFacts<'a> {
     pub(super) attempt: Option<u32>,
     pub(super) terminal: Option<TerminalView>,
     pub(super) result: Option<AttemptResultView>,
+    pub(super) error: Option<ErrorView>,
 }
 
 /// 仅在路由有启用入口时创建，跨同一请求的上游重试保留输出，不进连接或共享缓存。
@@ -47,6 +49,8 @@ pub(crate) struct Call {
     attempt: Option<AttemptFacts>,
     result: Option<AttemptResultView>,
     stop_retry: bool,
+    error: Option<ErrorView>,
+    error_code: Option<String>,
 }
 
 #[derive(Debug)]
@@ -103,6 +107,8 @@ impl Call {
             attempt: None,
             result: None,
             stop_retry: false,
+            error: None,
+            error_code: None,
         };
         if plan.matched_target.is_some() {
             // 仅向命中路由绑定投递固定坐标。门禁拒绝时不执行认证、准入或业务回源。
@@ -235,6 +241,7 @@ impl Call {
                             .map(|target| (target, self.method.as_str())),
                         attempt: self.attempt.map(|facts| facts.ordinal),
                         result: self.result,
+                        error: self.error,
                         ..InputFacts::default()
                     },
                 )
@@ -284,6 +291,7 @@ impl Call {
                 outputs,
                 reject,
                 stop_retry,
+                error_code,
             } = reply.action;
             if reject {
                 event.finish("denied");
@@ -295,6 +303,9 @@ impl Call {
             stage_headers(headers, &mut staged, set_headers)?;
             self.outputs[position] = outputs;
             self.stop_retry |= stop_retry;
+            if let Some(code) = error_code {
+                self.error_code = Some(code);
+            }
             event.finish(if stop_retry {
                 "stop_retry"
             } else {
@@ -378,6 +389,7 @@ impl Step {
             attempt: facts.attempt.filter(|_| entry.contract.read_attempt),
             terminal: facts.terminal.filter(|_| entry.contract.read_terminal),
             result: facts.result.filter(|_| entry.contract.read_result),
+            error: facts.error.filter(|_| entry.contract.read_error),
         };
         if !entry.contract.read_target.is_empty() {
             let (target, method) = facts.target.context("missing matched route facts")?;

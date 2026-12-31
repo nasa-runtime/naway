@@ -342,6 +342,7 @@ impl Step {
                 | "request_headers"
                 | "before_attempt"
                 | "attempt_result"
+                | "on_error"
                 | "response_headers"
                 | "complete"
         ) && !fault.recoverable();

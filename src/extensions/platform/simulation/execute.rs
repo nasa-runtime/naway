@@ -9,7 +9,9 @@ use super::super::{
 use super::sample::{headers, Expected, Fields, Sample};
 use super::{Control, Ledger, Suite, Trial};
 use http::{HeaderMap, StatusCode};
-use naway_plugin::headers::{AttemptOutcome, AttemptResultView, TerminalOutcome, TerminalView};
+use naway_plugin::headers::{
+    AttemptOutcome, AttemptResultView, ErrorView, TerminalOutcome, TerminalView,
+};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -33,6 +35,8 @@ struct Run<'a> {
     observed_terminal: Option<TerminalView>,
     observed_result: Option<AttemptResultView>,
     stop_retry: bool,
+    error: Option<ErrorView>,
+    error_code: Option<String>,
 }
 
 /// 业务作用：只显示可公开的投影字段，省略不可交付的返回值。
@@ -162,7 +166,7 @@ impl Run<'_> {
         control: &Control,
     ) -> Result<(), &'static str> {
         let response = phase == "response_headers";
-        let observer = matches!(phase, "complete" | "attempt_result");
+        let observer = matches!(phase, "complete" | "attempt_result" | "on_error");
         let mut staged = None;
         for (index, step) in trial.plan.steps.iter().enumerate() {
             let entry = &step.binding;
@@ -228,6 +232,7 @@ impl Run<'_> {
                     attempt: self.attempt,
                     terminal: self.observed_terminal,
                     result: self.observed_result,
+                    error: self.error,
                 },
             ) else {
                 self.record(index, step, "projection_failed", "host");
@@ -291,6 +296,9 @@ impl Run<'_> {
             if let Some(result) = view.result {
                 event["projection"]["result"] = json!(result);
             }
+            if let Some(error) = view.error {
+                event["projection"]["error"] = json!(error);
+            }
             let reply = match result {
                 Ok(reply) => reply,
                 Err(fault) => {
@@ -327,6 +335,10 @@ impl Run<'_> {
             event["set_headers"] = json!(written);
             event["events"] = json!(reply.events.len());
             event["dropped_events"] = json!(reply.dropped_events);
+            if let Some(code) = reply.action.error_code {
+                event["error_code"] = json!(code);
+                self.error_code = Some(code);
+            }
             self.stop_retry |= stop_retry;
             // 未展示的返回值无法证明相同，跨计划比较必须报告证据不完整。
             self.partially_hidden |= hidden;
@@ -392,6 +404,8 @@ impl Trial {
             observed_terminal: None,
             observed_result: None,
             stop_retry: false,
+            error: sample.gateway_error,
+            error_code: None,
         };
         for reference in &self.plan.references {
             if selected.is_none() && reference["enabled"] == false {
@@ -405,14 +419,20 @@ impl Trial {
         if !self.available() {
             return Err("grant_unavailable");
         }
-        run.phase(self, "route_matched", control).await?;
-        #[cfg(feature = "plugin-processor")]
-        if run.terminal.is_none() {
-            run.decisions(self, ledger, suite.now_ms + sample.elapsed_ms);
-        }
         #[cfg(not(feature = "plugin-processor"))]
         let _ = ledger;
-        run.phase(self, "request_headers", control).await?;
+        if let Some(error) = run.error {
+            // 样本直接在宿主错误出口开始。已确认的错误不能继续认证、签名或模拟业务发送。
+            run.status = Some(StatusCode::from_u16(error.status).map_err(|_| "invalid_sample")?);
+            run.phase(self, "on_error", control).await?;
+        } else {
+            run.phase(self, "route_matched", control).await?;
+            #[cfg(feature = "plugin-processor")]
+            if run.terminal.is_none() {
+                run.decisions(self, ledger, suite.now_ms + sample.elapsed_ms);
+            }
+            run.phase(self, "request_headers", control).await?;
+        }
         if selected.is_some_and(|id| {
             self.plan.steps.iter().any(|step| {
                 step.binding.binding.id == id && step.binding.binding.phase == "before_attempt"
@@ -437,7 +457,7 @@ impl Trial {
                 let spec = &step.binding.binding;
                 selected == Some(&spec.id) && spec.phase == "response_headers"
             });
-        if run.terminal.is_none() && wants_response {
+        if run.error.is_none() && run.terminal.is_none() && wants_response {
             if selected.is_none() {
                 for (attempt, &status) in sample.upstream.iter().enumerate() {
                     let original = self
@@ -533,6 +553,9 @@ impl Trial {
             "simulated_calls":run.simulated_calls,
             "now_ms":suite.now_ms+sample.elapsed_ms,
         });
+        if let Some(code) = run.error_code {
+            result["error_code"] = json!(code);
+        }
         let misses = sample.expect.misses(&result);
         let verdict = if terminal == "uncovered" {
             "uncovered"

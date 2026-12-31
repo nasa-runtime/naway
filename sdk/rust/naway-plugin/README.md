@@ -37,6 +37,8 @@ naway-plugin publish label.nwp --namespace team --public-key "$PUBLIC_KEY" --reg
 
 对声明 `attempt.result.read` 的 `attempt_result` 样本，`input.result` 包含 `attempt`、`outcome`、`cancelled` 和收到响应头时的 `status`。Lua 通过 `ctx.result` 读取。入口持有 `retry.stop` 时可以返回 `{ stop_retry = true }`，让网关保留这次尝试的结果。
 
+声明 `error.read` 的 `on_error` 入口可在独立样本中用 `input.error` 提供 `kind` 和 `status`。Lua 通过 `ctx.error` 读取。持有 `error.code.select` 时可选择清单 `reason_codes` 中的符号错误码，网关交付 `{"code":"…"}`，沿用宿主错误原有的 HTTP 状态和保护头。路由模拟用 `gateway_error` 提供显式的宿主错误样本。
+
 声明 `terminal.read` 的 `complete` 样本可用 `input.terminal` 提供 `outcome` 和可用的 `status`。实际终态来自宿主，入口通过 `ctx.terminal` 读取并可提交获准的诊断。
 
 Lua 源码返回一个接收 `ctx` 的函数。每次调用在独立工作进程内使用新的 Lua 状态，默认不提供文件、网络和动态装载。`ctx.status` 需要 `response.status.read`，`ctx.config` 是只读来源的局部副本，`ctx.null` 表示显式空值。`ctx.values` 保存每个获准头的完整值序列，`ctx.headers` 只保留单值字段。返回 `nil` 表示无变更，也可同时返回 `set_headers` 和 `outputs`。任一变更不合法，整个动作都不生效。

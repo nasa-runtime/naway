@@ -177,6 +177,9 @@ impl Program {
                 json_value(&lua, &serde_json::to_value(terminal)?, 0)?,
             )?;
         }
+        if let Some(error) = view.error {
+            ctx.raw_set("error", json_value(&lua, &serde_json::to_value(error)?, 0)?)?;
+        }
         if let Some(result) = view.result {
             ctx.raw_set(
                 "result",
@@ -277,6 +280,10 @@ impl Program {
                             action.stop_retry =
                                 value.as_boolean().context("stop_retry must be a boolean")?;
                             ensure!(self.contract.stop_retry, "stop retry field outside grant");
+                        }
+                        "error_code" => {
+                            let code = value.as_string().context("error_code must be a string")?;
+                            action.error_code = Some(code.to_str()?.to_string());
                         }
                         _ => bail!("unsupported result field"),
                     }

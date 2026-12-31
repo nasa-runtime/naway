@@ -127,6 +127,7 @@ impl Package {
                     | "attempt_result"
                     | "response_headers"
                     | "complete"
+                    | "on_error"
             ) {
                 let templates = if hook.requires.iter().any(|cap| cap == "log.emit") {
                     manifest.diagnostics.keys().cloned().collect()

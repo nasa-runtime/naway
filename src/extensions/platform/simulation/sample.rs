@@ -3,7 +3,10 @@
 use super::super::explanation::displayable;
 use anyhow::{ensure, Result};
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
-use naway_plugin::{headers::protected, identifier};
+use naway_plugin::{
+    headers::{protected, ErrorView},
+    identifier,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -36,6 +39,8 @@ pub(crate) struct Sample {
     pub(super) inputs: Fields,
     #[serde(default)]
     pub(super) upstream: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) gateway_error: Option<ErrorView>,
     #[serde(default)]
     pub(super) expect: Expected,
 }
@@ -209,6 +214,14 @@ impl Suite {
                         "completed" | "denied" | "failed" | "skipped"
                     ),
                     "unknown expected terminal"
+                );
+            }
+            if let Some(error) = sample.gateway_error {
+                ensure!(
+                    sample.upstream.is_empty()
+                        && sample.fixtures.is_empty()
+                        && (400..=599).contains(&error.status),
+                    "gateway error fixture cannot contain upstream or processor replies"
                 );
             }
             for binding in sample.expect.outputs.keys() {

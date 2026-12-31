@@ -308,7 +308,10 @@ impl Hook {
             } => {
                 headers
                     || before_attempt
-                    || matches!(phase, "route_matched" | "complete" | "attempt_result")
+                    || matches!(
+                        phase,
+                        "route_matched" | "complete" | "attempt_result" | "on_error"
+                    )
             }
             Runtime::Http {
                 ..
@@ -367,9 +370,11 @@ impl Hook {
             projection.validate()?;
         }
         ensure!(
-            !matches!(phase, "route_matched" | "complete" | "attempt_result")
-                || (self.reads.principal.is_none() && self.effects == ["read_only"]),
-            "route match and completion hooks must be read only"
+            !matches!(
+                phase,
+                "route_matched" | "complete" | "attempt_result" | "on_error"
+            ) || (self.reads.principal.is_none() && self.effects == ["read_only"]),
+            "route match, result and error hooks must be read only"
         );
         if let Some(projection) = &self.reads.config {
             projection.validate()?;
