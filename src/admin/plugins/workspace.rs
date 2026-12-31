@@ -139,6 +139,7 @@ fn overview(
         ));
     }
     report["capabilities"]["explain"] = json!(can_preview);
+    report["capabilities"]["traces"] = json!(super::traces::available(active, who));
     report["capabilities"]["route_write"] =
         json!(who.allows(AdminResource::Routes, AdminAction::Write));
     report["capabilities"]["rollback"] =
@@ -172,6 +173,7 @@ pub(in crate::admin) async fn handle(
         return plain(StatusCode::NOT_FOUND, "not found\n");
     };
     if (request.uri().query().is_some()
+        && endpoint != "plugins/traces"
         && !(cfg!(feature = "admin-grpc") && endpoint.starts_with("plugins/nodes/")))
         || !active.plugins.unified()
         || state.snap.load().version != active.version
@@ -212,6 +214,16 @@ pub(in crate::admin) async fn handle(
         }
     }
     match (request.method(), endpoint) {
+        (&Method::GET, "plugins/traces") => {
+            super::traces::read(
+                &state,
+                &who,
+                active.version,
+                Some(&scope.binding),
+                request.uri().query(),
+            )
+            .await
+        }
         (&Method::GET, "plugins") => {
             let report = overview(active, &who, &scope.binding, &state);
             if state.snap.load().version != active.version {

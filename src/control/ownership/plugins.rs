@@ -163,6 +163,7 @@ pub(super) fn validate_permissions(workspace: &WorkspaceCfg) -> Result<()> {
                         Resource::PluginGrants
                         | Resource::PluginArtifacts
                         | Resource::PluginRecovery
+                        | Resource::PluginTraces
                         | Resource::PluginReviews,
                         Operation::Read,
                     ) => Action::Read,
@@ -181,11 +182,13 @@ pub(super) fn validate_permissions(workspace: &WorkspaceCfg) -> Result<()> {
                 bits |= bit;
             }
         }
-        // 恢复证据含原提案的安装和授权摘要，不能借独立取证权跨过本项目插件可见范围。
+        // 恢复证据和请求轨迹含安装与绑定信息，不能借独立取证权跨过本项目插件可见范围。
         ensure!(
-            bits & permission_bit(Resource::PluginRecovery, Operation::Read) == 0
+            bits & (permission_bit(Resource::PluginRecovery, Operation::Read)
+                | permission_bit(Resource::PluginTraces, Operation::Read))
+                == 0
                 || bits & permission_bit(Resource::Plugins, Operation::Read) != 0,
-            "workspace plugin recovery requires plugin read access"
+            "workspace plugin evidence requires plugin read access"
         );
         for (resource, action) in [
             (Resource::Plugins, Operation::DryRun),

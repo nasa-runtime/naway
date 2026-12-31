@@ -1357,6 +1357,7 @@ fn plan(
         requirement,
     ))?);
     Ok(Plan {
+        trace_layout: Default::default(),
         generation,
         digest,
         references: records,

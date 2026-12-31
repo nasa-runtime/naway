@@ -3,6 +3,7 @@
 use super::lifecycle::{Granted, Lease};
 use super::model::FailureMode;
 use super::supervision::Fault;
+use super::trace::Trace;
 use super::{Plan, Step, MAX_HEADER_BYTES};
 use anyhow::{ensure, Context, Result};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
@@ -14,6 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// 仅在路由有启用入口时创建，跨同一请求的上游重试保留输出，不进连接或共享缓存。
 pub(crate) struct Call {
+    trace: Trace,
     plan: Arc<Plan>,
     lease: Arc<Lease>,
     used: Vec<bool>,
@@ -39,14 +41,17 @@ impl Call {
         generation: u64,
         limiter: &dyn crate::runtime::state::RateLimiter,
     ) -> Result<Self, StatusCode> {
+        let trace = parts.extensions.get::<Trace>().cloned().unwrap_or_default();
+        trace.enter();
         // 在任何插件投影之前取得同代租约，防止旧连接在换代后重新占用已经回收的进程槽。
+        let lease = plan.generation.acquire(plan, &parts.method).map_err(|_| {
+            trace.span("lease", None, None).finish("unavailable");
+            StatusCode::SERVICE_UNAVAILABLE
+        })?;
         let mut call = Self {
+            trace,
             plan: plan.clone(),
-            lease: Arc::new(
-                plan.generation
-                    .acquire(plan, &parts.method)
-                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
-            ),
+            lease: Arc::new(lease),
             used: vec![false; plan.steps.len()],
             method: parts.method.clone(),
             outputs: vec![BTreeMap::new(); plan.steps.len()],
@@ -120,6 +125,9 @@ impl Call {
                     .as_ref()
                     .is_some_and(|condition| !status.is_some_and(|code| condition.matches(code)))
             {
+                self.trace
+                    .span("binding", Some(position), None)
+                    .finish("condition_not_matched");
                 step.metrics.skipped.fetch_add(1, Ordering::Relaxed);
                 ensure!(
                     !self.plan.required.contains(&entry.binding.id),
@@ -129,20 +137,26 @@ impl Call {
             }
             // 撤权先于任何数据投影，失败开放也无权把数据交给已撤销的入口。
             if entry.blocked() {
+                self.trace
+                    .span("binding", Some(position), None)
+                    .finish("revoked");
                 step.metrics.denied.fetch_add(1, Ordering::Relaxed);
                 anyhow::bail!("plugin grant revoked");
             }
             self.used[position] = true;
+            let event = self.trace.span("binding", Some(position), None);
             let slot = self.lease.slots[position]
                 .as_ref()
                 .context("plugin slot unavailable")?;
             let input = {
                 // 同一同步边界保护授权读取和受限字段复制，异步调用不持有发布读锁。
                 let _gate = self.lease.validate(&self.used).inspect_err(|_| {
+                    event.finish("revoked");
                     step.metrics.denied.fetch_add(1, Ordering::Relaxed);
                 })?;
                 step.encode(status, staged.as_ref().unwrap_or(headers), &self.outputs)
                     .inspect_err(|_| {
+                        event.finish("projection_failed");
                         step.metrics.denied.fetch_add(1, Ordering::Relaxed);
                     })?
             };
@@ -152,22 +166,25 @@ impl Call {
             let outcome = tokio::select! {
                 biased;
                 _ = slot.revoked() => {
+                    event.finish("revoked");
                     // 撤权优先于同一轮到达的正常回包，取消工作租约，禁止按可选依赖故障继续。
                     step.metrics.denied.fetch_add(1, Ordering::Relaxed);
                     anyhow::bail!("plugin grant revoked");
                 }
                 result = tokio::time::timeout(
                     Duration::from_millis(entry.binding.timeout_ms),
-                    step.invoke(slot,&input),
+                    step.invoke(slot, &input, &event),
                 ) => result.unwrap_or(Err(Fault::Timeout)),
             };
             // 已完成的插件结果在宿主验证和应用前仍可能遇到更高优先级的撤权。
             let _gate = self.lease.validate(&self.used).inspect_err(|_| {
+                event.finish("revoked");
                 step.metrics.denied.fetch_add(1, Ordering::Relaxed);
             })?;
             let reply = match outcome {
                 Ok(reply) => reply,
                 Err(fault) => {
+                    event.finish(fault.name());
                     step.metrics.errors.fetch_add(1, Ordering::Relaxed);
                     step.metrics.faults.record(fault);
                     if !fault.recoverable() && step.log_slot() {
@@ -205,6 +222,7 @@ impl Call {
                 );
             }
             self.outputs[position] = outputs;
+            event.finish("continued");
             #[cfg(feature = "admin-grpc")]
             trial.pass();
             step.metrics.continued.fetch_add(1, Ordering::Relaxed);
@@ -275,22 +293,29 @@ impl Step {
     /// 参数说明:
     /// - `slot`：请求进入时取得的跨代执行器与授权计量。
     /// - `input`：已通过当前入口数据预算与授权的调用消息。
+    /// - `event`：当前绑定的观察位置，只有执行槽和实际工作池均可用才标记投递。
     ///
     /// 返回：合法动作与单独的诊断；无执行器、通道故障或无权输出均失败。
-    async fn invoke(&self, slot: &Granted, input: &[u8]) -> Result<Reply, Fault> {
+    async fn invoke(
+        &self,
+        slot: &Granted,
+        input: &[u8],
+        event: &super::trace::Span,
+    ) -> Result<Reply, Fault> {
         // 绑定专用池之外再获取共享上限，任务取消和超时均随借用自动释放。
         let _permit = slot.permit()?;
         #[cfg(feature = "lua-scripts")]
         {
             let entry = &self.binding;
             let worker = slot.channels.worker.load_full().ok_or(Fault::Unavailable)?;
+            event.dispatched();
             worker
                 .invoke(input, entry.grant.limits.max_output_bytes)
                 .await
         }
         #[cfg(not(feature = "lua-scripts"))]
         {
-            let _ = input;
+            let _ = (input, event);
             Err(Fault::Unavailable)
         }
     }

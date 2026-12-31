@@ -57,6 +57,25 @@ pub(super) struct Target {
 }
 
 impl Plan {
+    /// 业务作用：确定本机轨迹所属的唯一受信集群，不捏造多目标节点的归属。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：所有已配置发行身份一致时返回集群名，其余情形只能按本机查看。
+    pub(in crate::admin) fn trace_cluster(&self) -> Option<&str> {
+        let mut clusters = self
+            .receiver
+            .iter()
+            .filter_map(|receiver| receiver.issuer.as_ref().map(|issuer| issuer.cluster()))
+            .chain(
+                self.targets
+                    .iter()
+                    .filter_map(|target| target.issuer.as_ref().map(|issuer| issuer.cluster())),
+            );
+        let first = clusters.next()?;
+        clusters.all(|name| name == first).then_some(first)
+    }
+
     /// 业务作用：区分只观察插件清单的接收端和显式参与持久撤权的发行端。
     ///
     /// 参数说明: 无。

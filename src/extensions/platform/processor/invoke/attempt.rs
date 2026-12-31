@@ -55,6 +55,7 @@ enum Stage {
 }
 
 pub(crate) struct Attempt {
+    event: super::Span,
     guard: SendGuard,
     stage: Stage,
 }
@@ -67,11 +68,12 @@ impl Drop for Attempt {
     /// 返回：对本次尝试只追加一项终态计数，归还持有的授权引用。
     fn drop(&mut self) {
         let counts = &self.guard.attempts;
-        let outcome = match self.stage {
-            Stage::Reserved | Stage::Queued => &counts.not_sent,
-            Stage::Submitted => &counts.uncertain,
-            Stage::Response => &counts.responses,
+        let (outcome, label) = match self.stage {
+            Stage::Reserved | Stage::Queued => (&counts.not_sent, "not_sent"),
+            Stage::Submitted => (&counts.uncertain, "uncertain"),
+            Stage::Response => (&counts.responses, "responded"),
         };
+        self.event.finish(label);
         outcome.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -86,6 +88,7 @@ impl Attempt {
     pub(crate) fn new(guard: SendGuard) -> Self {
         guard.attempts.reserved.fetch_add(1, Ordering::Relaxed);
         Self {
+            event: guard.trace.span("attempt", None, None),
             guard,
             stage: Stage::Reserved,
         }
@@ -122,7 +125,7 @@ impl Attempt {
             let until = tokio::select! {
                 biased;
                 _ = self.closed() => anyhow::bail!("signing authority lost"),
-                result = signer.sign(&self.guard, parts, base) => result?,
+                result = signer.sign(&self.guard, parts, base, self.event.attempt()) => result?,
             };
             self.guard.expires = self.guard.expires.min(until);
             self.guard.attempts.signed.fetch_add(1, Ordering::Relaxed);
@@ -173,6 +176,7 @@ impl Attempt {
             "attempt authorization expired"
         );
         let result = dispatch();
+        self.event.dispatched();
         self.stage = Stage::Submitted;
         self.guard
             .attempts
@@ -199,9 +203,17 @@ impl Signer {
     /// - `guard`：冻结的身份、截止点和授予本次请求的运行租约。
     /// - `parts`：该次业务副本的最终请求数据。
     /// - `base`：发送方已持有的独立实例预留。
+    /// - `ordinal`：本次上游投递在观察记录中的顺序，无观察时为空。
     ///
     /// 返回：唯一有效模板已签发时给出失效时间，错误、拒绝、迟到或未知模板均不能产生发送许可。
-    async fn sign(&self, guard: &SendGuard, parts: &mut Parts, base: &str) -> Result<Instant> {
+    async fn sign(
+        &self,
+        guard: &SendGuard,
+        parts: &mut Parts,
+        base: &str,
+        ordinal: Option<u32>,
+    ) -> Result<Instant> {
+        let event = guard.trace.span("binding", Some(self.position), ordinal);
         let started = Instant::now();
         let policy = self
             .plan
@@ -251,12 +263,23 @@ impl Signer {
         #[cfg(feature = "admin-grpc")]
         let trial = step.metrics.recent.start();
         let reply = ctx
-            .call(step, slot, entry, self.position, input, started)
+            .call(
+                step,
+                slot,
+                entry,
+                self.position,
+                input,
+                super::Invocation {
+                    started,
+                    event: &event,
+                },
+            )
             .await;
         // 已经交出读视图并不意味着稍后仍能签发，撤权与过期优先于完成的裁决。
         let _gate = guard.lease.validate(&guard.used)?;
         ensure!(Instant::now() < guard.expires, "expired signing result");
         let (result, logs) = reply.map_err(|fault| {
+            event.finish(fault.name());
             step.processor_fault(fault);
             anyhow::anyhow!("signature decision failed")
         })?;
@@ -267,12 +290,14 @@ impl Signer {
                 .iter()
                 .find(|item| item.id == plan.template_id),
             Verdict::Deny(reason) if entry.hook.reason_codes.contains(&reason.reason_code) => {
+                event.finish("denied");
                 step.metrics.denied.fetch_add(1, Ordering::Relaxed);
                 #[cfg(feature = "admin-grpc")]
                 trial.deny();
                 anyhow::bail!("signature denied");
             }
             Verdict::Failure(failure) => {
+                event.finish("processor_failure");
                 step.processor_fault(match failure.code() {
                     v1::failure::Code::Unavailable => Fault::Unavailable,
                     v1::failure::Code::Capacity => Fault::Capacity,
@@ -283,6 +308,7 @@ impl Signer {
             _ => None,
         };
         let Some(template) = template else {
+            event.finish("invalid_reply");
             step.processor_fault(Fault::InvalidReply);
             anyhow::bail!("unapproved signature selection");
         };
@@ -294,6 +320,7 @@ impl Signer {
             attempt: &attempt,
             expires: guard.expires,
         })?;
+        event.finish("signed");
         #[cfg(feature = "admin-grpc")]
         trial.pass();
         step.metrics.continued.fetch_add(1, Ordering::Relaxed);

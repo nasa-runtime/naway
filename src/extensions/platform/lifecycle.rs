@@ -878,6 +878,12 @@ impl Catalog {
         }
         let mut old = self.generation.registry.write();
         let mut new = next.generation.registry.write();
+        if self.unified && next.unified {
+            // 只沿用当前进程的有限观察记录。记录不持有原计划，读取时仍须重查归属。
+            let _ = next
+                .traces
+                .set(self.traces.get_or_init(Default::default).clone());
+        }
         let commit = old.commit.clone();
         let barrier = commit.write();
         #[cfg(feature = "node-actions")]

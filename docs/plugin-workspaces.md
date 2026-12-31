@@ -55,6 +55,7 @@ ownership:
 | 查看运行计划、模拟条件 | viewer | `plugins/read`，模拟另需 `plugins/dry-run` |
 | 查看获批版本、授权字段 | viewer | 除插件读权外分别需要 `plugin-artifacts/read`、`plugin-grants/read` |
 | 查看原发布各节点的恢复证据 | viewer | `plugins/read` 和 `plugin-recovery/read`，撤销或审批职责均不会自动获得取证权 |
+| [查询短时请求轨迹](plugins.md#定位单次请求) | viewer | `plugins/read` 和 `plugin-traces/read`，启用持久审计，按请求所属项目和路由当前归属共同筛选 |
 | 申请或复核原操作封闭 | administrator | 两人均须 `plugins/read` 和 `plugin-recovery/read,write`，仅允许处置原受理代际 |
 | 预检并提交安装或绑定变更 | operator | `plugins/read,dry-run,write`。选择目标版本须能读取制品和授权。影响路由计划还须 `routes/write` |
 | 回滚到已批准的旧版本 | administrator | 在提交权限上增加 `plugins/rollback` |

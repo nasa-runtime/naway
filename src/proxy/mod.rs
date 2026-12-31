@@ -1466,6 +1466,9 @@ impl GatewayProxy {
         let mut external_response_request = None;
         // 只为命中且启用的路由固定执行计划，普通连接与后续请求不继承业务属性。
         let mut plugin_call = None;
+        let mut plugin_trace = None;
+        let mut plugin_cache_hit = false;
+        let mut plugin_upstream_attempts = None;
         // 每个显式 ext_proc route 只建立一条双向流，request/response phase 共用同一协议状态。
         let mut ext_proc_session: Option<crate::extensions::ext_proc::SharedExtProcSession> = None;
         // EPP 子集只在处理器完成完整请求裁决后生成，并借用到同一次上游转发结束。
@@ -1696,6 +1699,18 @@ impl GatewayProxy {
                 parts.headers.remove("x-gateway-destination-endpoint");
             }
             matched_route = Some(route.clone());
+            // 固定实际匹配的路由与宿主内部请求号，不能由客户端头指定诊断身份。
+            plugin_trace = snap.plugins.trace_request(
+                snap,
+                &proxy_runtime.id,
+                &route.id,
+                route.plugin_plan.as_deref(),
+                request_id.as_str(),
+                started,
+            );
+            if let Some(scope) = &plugin_trace {
+                parts.extensions.insert(scope.trace());
+            }
             #[cfg(feature = "webdav")]
             let webdav_request = route.webdav.is_some();
             #[cfg(not(feature = "webdav"))]
@@ -2811,6 +2826,14 @@ impl GatewayProxy {
         let response_route = redirected_route.as_ref().or(matched_route.as_ref());
         if let Some(route) = response_route {
             let cache_hit = resp.extensions().get::<HttpCacheHit>().is_some();
+            plugin_cache_hit = cache_hit;
+            // 响应插件可能用本地拒绝替换原响应，先冻结转发事实，禁止使用签名次数推断发送。
+            if plugin_trace.is_some() {
+                plugin_upstream_attempts = resp
+                    .extensions()
+                    .get::<forward::UpstreamTrace>()
+                    .map(|trace| trace.attempts);
+            }
             if !cache_hit {
                 apply_response_filters(
                     &mut resp,
@@ -3187,6 +3210,9 @@ impl GatewayProxy {
             forward::apply_session_affinity(&mut resp, snap, &trace);
         }
         let status = resp.status();
+        if let Some(scope) = &mut plugin_trace {
+            scope.complete(status, plugin_cache_hit, plugin_upstream_attempts);
+        }
         #[cfg(feature = "telemetry-otlp")]
         if let (Some(method), Some(route)) = (tap_method.as_ref(), matched_route.as_ref()) {
             self.telemetry.tap.record(

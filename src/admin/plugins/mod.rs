@@ -11,6 +11,7 @@ mod impact;
 mod imports;
 mod inventory;
 mod revocations;
+pub(super) mod traces;
 pub(super) mod workspace;
 
 pub(super) use revocations::Delivery;
@@ -127,6 +128,9 @@ async fn handle(request: AdminRequest, state: Arc<AdminState>) -> Response<BoxBo
     };
     if !identity.allows(permission, AdminAction::Read) {
         return plain(StatusCode::FORBIDDEN, "forbidden\n");
+    }
+    if parts.method == Method::GET && path == "/api/plugins/traces" {
+        return traces::read(&state, &identity, generation, None, parts.uri.query()).await;
     }
     #[cfg(feature = "admin-grpc")]
     if parts.method == Method::GET && path == "/api/plugins/nodes" {
@@ -335,6 +339,7 @@ fn read(
     }
     report["capabilities"]["explain"] =
         Value::Bool(identity.allows(AdminResource::Plugins, AdminAction::DryRun));
+    report["capabilities"]["traces"] = Value::Bool(traces::available(active, identity));
     report["etag"] = json!(active.config_fingerprint.map(config_etag));
     // 未分配目录或许可读取职责时仅保留当前实例与计划的引用，禁止交付完整字段范围和包 Schema。
     if !identity.allows(AdminResource::PluginArtifacts, AdminAction::Read) {

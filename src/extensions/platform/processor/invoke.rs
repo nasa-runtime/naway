@@ -4,6 +4,7 @@ mod attempt;
 use super::super::{
     lifecycle::{Granted, Lease},
     supervision::Fault,
+    trace::{Span, Trace},
 };
 use super::{Client, Decision, Plan, Protection, Remote, Step};
 pub(crate) use attempt::{Attempt, Attempts};
@@ -37,6 +38,7 @@ struct Principal {
 /// 仅携带上游发送需要的最小事实，不把整个业务主体或客户端凭据放入转发副本。
 #[derive(Clone)]
 pub(crate) struct SendGuard {
+    trace: Trace,
     lease: Arc<Lease>,
     used: Arc<[bool]>,
     expires: Instant,
@@ -88,6 +90,11 @@ impl SendGuard {
         }
         Ok(())
     }
+}
+
+struct Invocation<'a> {
+    started: Instant,
+    event: &'a Span,
 }
 
 struct Request<'a> {
@@ -289,6 +296,7 @@ pub(in crate::extensions::platform) async fn authorize(
         generation,
         deadline: None,
     };
+    let trace = parts.extensions.get::<Trace>().cloned().unwrap_or_default();
     let mut principal: Option<Principal> = None;
     let mut pricing = None;
     let mut signer = None;
@@ -298,8 +306,17 @@ pub(in crate::extensions::platform) async fn authorize(
         };
         used[position] = true;
         let Some(slot) = lease.slots[position].as_ref() else {
+            trace
+                .span("binding", Some(position), None)
+                .finish("unavailable");
             step.metrics.denied.fetch_add(1, Ordering::Relaxed);
             return Err(FAILED);
+        };
+        let event = if entry.hook.phase == "sign_attempt" {
+            // 逐次签名只在实际预留目标后记录，投影准备不计作调用。
+            Span::default()
+        } else {
+            trace.span("binding", Some(position), None)
         };
         let input = {
             // 验证全部先前使用的授权，已撤销的发行者不能继续为下一个入口提供身份数据。
@@ -324,6 +341,7 @@ pub(in crate::extensions::platform) async fn authorize(
             match entry.hook.phase.as_str() {
                 "authenticate" => {
                     let bytes = bearer(&mut parts.headers).inspect_err(|_| {
+                        event.finish("credential_unavailable");
                         step.metrics.denied.fetch_add(1, Ordering::Relaxed);
                     })?;
                     Input::Authenticate(v1::AuthenticateInput {
@@ -359,9 +377,27 @@ pub(in crate::extensions::platform) async fn authorize(
         let started = Instant::now();
         #[cfg(feature = "admin-grpc")]
         let trial = step.metrics.recent.start();
-        let response = ctx.call(step, slot, entry, position, input, started).await;
-        let _gate = lease.validate(used).map_err(|_| FAILED)?;
-        let (verdict, logs) = response.map_err(|fault| step.processor_fault(fault))?;
+        let response = ctx
+            .call(
+                step,
+                slot,
+                entry,
+                position,
+                input,
+                Invocation {
+                    started,
+                    event: &event,
+                },
+            )
+            .await;
+        let _gate = lease.validate(used).map_err(|_| {
+            event.finish("revoked");
+            FAILED
+        })?;
+        let (verdict, logs) = response.map_err(|fault| {
+            event.finish(fault.name());
+            step.processor_fault(fault)
+        })?;
         step.diagnostics(&logs);
         match (entry.hook.phase.as_str(), verdict) {
             ("authenticate", Verdict::Principal(proposal)) => {
@@ -381,6 +417,7 @@ pub(in crate::extensions::platform) async fn authorize(
                         step.metrics.denied.fetch_add(1, Ordering::Relaxed);
                         #[cfg(feature = "admin-grpc")]
                         trial.deny();
+                        event.finish("required_claim_denied");
                         return Err(StatusCode::FORBIDDEN);
                     }
                 }
@@ -388,6 +425,7 @@ pub(in crate::extensions::platform) async fn authorize(
             }
             // 凭据缺失已在本机判定。远端收到令牌后再声明缺失属于协议冲突，不得变成登录挑战。
             ("authenticate", Verdict::Invalid(_)) => {
+                event.finish("invalid");
                 step.metrics.denied.fetch_add(1, Ordering::Relaxed);
                 #[cfg(feature = "admin-grpc")]
                 trial.deny();
@@ -404,6 +442,7 @@ pub(in crate::extensions::platform) async fn authorize(
                         .tighter_limit
                         .is_some_and(|value| value == 0 || value > quota.limit)
                 {
+                    event.finish("invalid_reply");
                     return Err(step.processor_fault(Fault::InvalidReply));
                 }
                 pricing = Some(proposal);
@@ -411,6 +450,7 @@ pub(in crate::extensions::platform) async fn authorize(
             ("authorize" | "admit", Verdict::Deny(denial))
                 if entry.hook.reason_codes.contains(&denial.reason_code) =>
             {
+                event.finish("denied");
                 step.metrics.denied.fetch_add(1, Ordering::Relaxed);
                 #[cfg(feature = "admin-grpc")]
                 trial.deny();
@@ -422,10 +462,15 @@ pub(in crate::extensions::platform) async fn authorize(
                     v1::failure::Code::Capacity => Fault::Capacity,
                     _ => Fault::InvalidReply,
                 };
+                event.finish(fault.name());
                 return Err(step.processor_fault(fault));
             }
-            _ => return Err(step.processor_fault(Fault::InvalidReply)),
+            _ => {
+                event.finish("invalid_reply");
+                return Err(step.processor_fault(Fault::InvalidReply));
+            }
         }
+        event.finish("allowed");
         #[cfg(feature = "admin-grpc")]
         trial.pass();
         step.metrics.continued.fetch_add(1, Ordering::Relaxed);
@@ -450,7 +495,20 @@ pub(in crate::extensions::platform) async fn authorize(
                 .get::<crate::control::ownership::state::Budget>(),
             limiter,
         };
-        policy.usage.charge(lease, used, charge).await?;
+        let event = trace.span("quota", None, None);
+        event.dispatched();
+        policy
+            .usage
+            .charge(lease, used, charge)
+            .await
+            .inspect_err(|status| {
+                event.finish(if *status == StatusCode::TOO_MANY_REQUESTS {
+                    "exhausted"
+                } else {
+                    "unavailable"
+                });
+            })?;
+        event.finish("admitted");
     }
     // 所有授权器都已经作出肯定裁决，且原始发行期限仍然有效，才能为后续业务尝试生成发送许可。
     let _gate = lease.validate(used).map_err(|_| FAILED)?;
@@ -458,6 +516,7 @@ pub(in crate::extensions::platform) async fn authorize(
         return Err(FAILED);
     }
     parts.extensions.insert(SendGuard {
+        trace,
         lease: lease.clone(),
         used: Arc::from(&*used),
         expires: principal.expires,
@@ -478,7 +537,7 @@ impl Request<'_> {
     /// - `entry`：本次入口的最小字段清单。
     /// - `position`：请求内唯一的计划位置。
     /// - `input`：唯一阶段输入。
-    /// - `started`：调用开始时刻。
+    /// - `invocation`：单次裁决预算起点和实际投递观察位置。
     ///
     /// 返回：收到唯一且关联一致的裁决和独立诊断才成功，失权、超时和协议故障不允许重放。
     async fn call(
@@ -488,7 +547,7 @@ impl Request<'_> {
         entry: &Decision,
         position: usize,
         input: Input,
-        started: Instant,
+        invocation: Invocation<'_>,
     ) -> Result<(Verdict, Reply), Fault> {
         let _permit = slot.permit()?;
         let client = slot
@@ -497,7 +556,7 @@ impl Request<'_> {
             .load_full()
             .ok_or(Fault::Unavailable)?;
         let binding = &step.binding;
-        let budget = started + Duration::from_millis(binding.binding.timeout_ms);
+        let budget = invocation.started + Duration::from_millis(binding.binding.timeout_ms);
         let deadline = self.deadline.map_or(budget, |limit| limit.min(budget));
         let mut call_id = format!("{}-{}-{}", self.generation, self.request_id, position);
         if let Input::SignAttempt(sign) = &input {
@@ -538,7 +597,10 @@ impl Request<'_> {
         let result = tokio::select! {
             biased;
             _ = slot.revoked() => return Err(Fault::Unavailable),
-            result = tokio::time::timeout_at(deadline.into(),client.invoke(step,request)) => result.map_err(|_|Fault::Timeout)?,
+            result = tokio::time::timeout_at(deadline.into(),async {
+                invocation.event.dispatched();
+                client.invoke(step,request).await
+            }) => result.map_err(|_|Fault::Timeout)?,
         };
         if Instant::now() >= deadline {
             return Err(Fault::Timeout);

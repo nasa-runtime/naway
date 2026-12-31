@@ -16,6 +16,7 @@ mod references;
 pub(crate) mod revocation;
 pub(crate) mod storage;
 mod supervision;
+mod trace;
 #[cfg(all(
     feature = "admin-grpc",
     any(feature = "lua-scripts", feature = "plugin-processor")
@@ -102,6 +103,7 @@ pub(crate) fn compilation_error(error: anyhow::Error) -> anyhow::Error {
 /// 管理目录只持有脱敏展示材料、计数和运行关系，原包与服务凭据不进入响应。
 #[derive(Default)]
 pub(crate) struct Catalog {
+    traces: std::sync::OnceLock<Arc<trace::Book>>,
     #[cfg(feature = "node-actions")]
     decision: Option<[u8; 32]>,
     #[cfg(feature = "node-actions")]
@@ -138,6 +140,7 @@ struct RouteRecord {
 
 /// 已验证且按数据依赖顺序排列的入口。未启用引用只保留来源关系。
 pub(crate) struct Plan {
+    trace_layout: std::sync::OnceLock<Arc<trace::Layout>>,
     generation: Arc<lifecycle::Generation>,
     pub(crate) digest: String,
     references: Vec<Value>,
