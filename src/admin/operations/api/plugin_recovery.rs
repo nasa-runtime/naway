@@ -243,6 +243,13 @@ async fn collect<'a>(
     for group in frozen.targets.chunks(CONCURRENCY) {
         let mut work = FuturesOrdered::new();
         for intent in group {
+            let mut read = operator.clone();
+            read.origin = Some(
+                *frozen
+                    .origins
+                    .get(intent.target_index as usize)
+                    .ok_or(Error::Unavailable)?,
+            );
             work.push_back(async move {
                 // 已归还原槽的目标可以承接新提案，绝不向它重发旧操作。
                 let evidence = match status.closed.get(intent.target_index as usize) {
@@ -250,7 +257,7 @@ async fn collect<'a>(
                     // 超时只留下未知，不能以失联即时替代节点已关闭的证据。
                     _ => tokio::time::timeout(
                         wait,
-                        observe(state, context, operator, intent, definition),
+                        observe(state, context, &read, intent, definition),
                     )
                     .await
                     .ok()

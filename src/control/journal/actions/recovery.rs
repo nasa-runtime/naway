@@ -8,7 +8,7 @@ use crate::{
     control::{
         actions::{
             definition,
-            recovery::{hex, Evidence},
+            recovery::{hex, Baseline, Evidence},
             release::Release,
         },
         journal::{
@@ -26,6 +26,7 @@ impl Journal {
     /// 参数说明:
     /// - `release`：已经通过独立发行签名、当前会话和用途权限复验的有限请求。
     /// - `snapshot`：与本次文件事务同时固定的活动或受限管理快照。
+    /// - `original`：正向决定仍保留的反向正文静态重建结果及其依赖，不能用操作者提交的文档替代。
     /// - `authority`：本次项目权限的承诺，人员或委派调整后不能沿用旧证据。
     /// - `authorize`：在持久关闭前复验当前会话、租约窗口及双方资格。
     ///
@@ -34,6 +35,7 @@ impl Journal {
         &self,
         release: &Release,
         snapshot: &GatewaySnapshot,
+        original: Option<(&GatewaySnapshot, [u8; 32])>,
         authority: &[u8; 32],
         mut authorize: impl FnMut() -> Result<()>,
     ) -> Result<Evidence> {
@@ -122,6 +124,23 @@ impl Journal {
             },
         );
         let published = action.and_then(|record| record.publication.as_ref());
+        // 已经选定正向文件时，必须独立重建原代的材料，不能把当前文件误认成旧基线。
+        let previous = if forward {
+            original.filter(|(candidate, digest)| {
+                action.is_some_and(|record| *digest == record.baseline_dependencies_sha256)
+                    && crate::control::reload::shared_bootstrap_change(snapshot, candidate)
+                        .is_none()
+            })
+        } else {
+            Some((snapshot, actual))
+        };
+        let baseline = previous
+            .filter(|_| {
+                documents_match && dependencies_match && published.is_none_or(|value| value.owned)
+            })
+            .and_then(|(candidate, digest)| {
+                Baseline::prove(intent, request, candidate, digest).ok()
+            });
         let stage = match action {
             Some(record) => serde_json::to_value(record.stage)?
                 .as_str()
@@ -155,6 +174,7 @@ impl Journal {
             revision_sha256: hex(&revision),
             record_sha256: format!("{:x}", Sha256::digest(serde_json::to_vec(&action)?)),
             authority_sha256: hex(authority),
+            baseline,
             closed: None,
         };
         // 不拼接取证期间不同水位、手工替换过的文件或另一份持久记录。

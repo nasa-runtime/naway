@@ -336,6 +336,43 @@ impl super::Catalog {
         (memory.journal.watermark(), memory.journal.observation)
     }
 
+    /// 业务作用：在原基线重建后核对当前项目实际使用的入口，禁止把失联或失效的授权作为补偿方向。
+    ///
+    /// 参数说明:
+    /// - `workspace`：经原审批确认的唯一业务项目。
+    ///
+    /// 返回：本机撤权顺序已持久确认且所有原本启用的步骤仍可使用时为真，未绑定授权不参与接流。
+    #[cfg(feature = "node-actions")]
+    pub(crate) fn baseline_allowed(&self, workspace: &str) -> bool {
+        let replica = self.control.replica.as_ref();
+        let confirmed = replica.and_then(sync::Replica::head);
+        let memory = self.control.memory.lock();
+        // 不能从未同步的本地旧目录推断共享许可仍有效。
+        if !memory.journal.status(memory.journal.watermark()).0
+            || memory.remote != confirmed
+            || replica.is_some_and(|source| source.clock.ticket().is_err())
+        {
+            return false;
+        }
+        self.routes
+            .iter()
+            .filter(|route| route.workspace == workspace)
+            .flat_map(|route| &route.plan.steps)
+            .all(|step| {
+                let access = &step.binding.access;
+                !step.binding.blocked()
+                    && !memory.journal.denies(
+                        &access.grant,
+                        &access.namespace,
+                        access.owner.as_ref(),
+                    )
+                    && !access
+                        .markers
+                        .iter()
+                        .any(|key| memory.markers.contains_key(key))
+            })
+    }
+
     /// 业务作用：核实项目现有授权及在途旧代均已被不可回退的阻断记录覆盖。
     ///
     /// 参数说明:

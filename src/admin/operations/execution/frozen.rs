@@ -19,6 +19,7 @@ pub(in crate::admin::operations) struct Frozen {
     pub(in crate::admin::operations) body: Bytes,
     pub(in crate::admin::operations) review_deadline: Option<i64>,
     pub(in crate::admin::operations) targets: Vec<Intent>,
+    pub(in crate::admin::operations) origins: Vec<crate::control::actions::recovery::Origin>,
     pub(in crate::admin::operations) definition: Arc<WorkflowDefinition>,
 }
 
@@ -144,6 +145,7 @@ impl Frozen {
             .map_err(|_| Error::Unavailable)?;
         let reviewer = source.reviewer.expect("reviewer checked");
         let mut intents = Vec::with_capacity(targets.len());
+        let mut origins = Vec::new();
         for (index, target) in targets.into_iter().enumerate() {
             // 旧提案可只声明启动与配置版本；执行不能在此借当前目录为它补出原先没有批准的持久基线。
             let baseline = target.node_baseline.ok_or(Error::Conflict)?;
@@ -165,6 +167,14 @@ impl Frozen {
                 let seal =
                     crate::admin::plugins::change::execution::digest(&verified.seal.review_sha256)
                         .map_err(|_| Error::Unavailable)?;
+                // 原预检要求两侧撤权顺序相等。这里只保留重算原审批所需的公开承诺。
+                origins.push(crate::control::actions::recovery::Origin {
+                    revocations: crate::admin::plugins::change::execution::digest(
+                        &proof.revocations_sha256,
+                    )
+                    .map_err(|_| Error::Unavailable)?,
+                    watermark: proof.revocation_watermark,
+                });
                 Some(Box::new(
                     verified
                         .change
@@ -201,6 +211,7 @@ impl Frozen {
             body: source.body.into(),
             review_deadline: review.map(|item| item.seal.expires_at_ms),
             targets: intents,
+            origins,
             definition,
         })
     }

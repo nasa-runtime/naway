@@ -7,6 +7,7 @@ use crate::{
         actions::{
             command::{Command, Step},
             definition,
+            release::Release,
         },
         journal::{
             local::{self, Direction},
@@ -27,6 +28,41 @@ pub(crate) struct Materials {
 }
 
 impl Journal {
+    /// 业务作用：仅为重新核实原基线借出已持久的反向文档，不接受调用人提供替换文件。
+    ///
+    /// 参数说明:
+    /// - `release`：当前会话已验签的原操作恢复请求。
+    ///
+    /// 返回：具有正向决定且仍拥有原文件时返回三个只读正文，错代、丢失覆盖权或缺少材料时拒绝。
+    pub(crate) fn recovery_materials(&self, release: &Release) -> Result<[File; 3]> {
+        let intent = &release.intent;
+        let definition = definition::cached(intent.target_count as usize)?;
+        let checked = release.validate(&definition)?;
+        let storage = self.storage.lock();
+        self.verify_expected(storage.as_ref())?;
+        let current = storage.as_ref().context("node storage unavailable")?;
+        current.require_no_material()?;
+        let action = current.action().context("original action absent")?;
+        // 迟到的取证也不能访问下一代或其它意图的正文。
+        ensure!(
+            release.recovery().is_some_and(|read| read.origin.is_some())
+                && self.action_boot.get() == Some(&release.delivery.receiving_boot_id)
+                && current.admission_epoch().to_string() == intent.baseline.node_admission_epoch
+                && current.local().is_none()
+                && action.intent == *intent
+                && action.intent_sha256 == checked.intent_sha256
+                && matches!(action.stage, Stage::Forward | Stage::Applied)
+                && action
+                    .publication
+                    .as_ref()
+                    .is_none_or(|record| record.owned),
+            "original plugin documents unavailable"
+        );
+        let plan = action.files.as_ref().context("original plan absent")?;
+        let (_, files) = local::materials::open(&self.root, plan, Direction::Backward)?;
+        Ok(files)
+    }
+
     /// 业务作用：为已经验真且持真实任务许可的 apply/compensate 提供原正文，构建结束后仍须精确复验当前 head。
     ///
     /// 参数说明：

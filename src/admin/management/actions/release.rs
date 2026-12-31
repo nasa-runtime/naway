@@ -63,13 +63,29 @@ impl Work {
         tokio::task::spawn_blocking(move || {
             state.config_history.with_node_action(|journal| {
                 if let Some(authority) = self.admission.recheck_release(&state, &self.release)? {
+                    let snapshot = state.snap.load_full();
+                    // 反向材料不完整时仍须报告原操作事实，但绝不把缺失的重建结果当成补偿资格。
+                    let previous = journal
+                        .recovery_materials(&self.release)
+                        .and_then(|files| {
+                            crate::admin::candidate::node::recovery_baseline(
+                                &state, &snapshot, files,
+                            )
+                        })
+                        .ok();
+                    self.authorize(&state)?;
                     // 只有签名中的独立处置目的能改变受理代际，不能根据证据内容自动执行封闭。
-                    self.evidence = Some(journal.recover_plugin(
-                        &self.release,
-                        &state.snap.load(),
-                        &authority,
-                        || self.authorize(&state),
-                    )?);
+                    self.evidence = Some(
+                        journal.recover_plugin(
+                            &self.release,
+                            &snapshot,
+                            previous
+                                .as_ref()
+                                .map(|(candidate, digest)| (candidate, *digest)),
+                            &authority,
+                            || self.authorize(&state),
+                        )?,
+                    );
                     self.closed = self.release.closes_epoch();
                 } else {
                     journal.release_action(&self.release, || self.authorize(&state))?;

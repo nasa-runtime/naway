@@ -19,7 +19,28 @@ pub(crate) struct Request {
     pub owner: Option<Owner>,
     pub principal: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub close: Option<Approval>,
+}
+
+/// 原审批时的撤权观测只用于复算历史静态计划，不得替换当前撤权状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Origin {
+    pub revocations: [u8; 32],
+    pub watermark: u64,
+}
+
+/// 在当前撤权顺序上重新检查过的原基线。文档、依赖和执行修订必须同时一致。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Baseline {
+    pub origin: Origin,
+    pub documents: [u8; 32],
+    pub dependencies: [u8; 32],
+    pub revision: [u8; 32],
+    pub watermark: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,7 +63,61 @@ pub(crate) struct Evidence {
     pub record_sha256: String,
     pub authority_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<Baseline>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed: Option<closure::Closed>,
+}
+
+impl Baseline {
+    /// 业务作用：用原审批的撤权承诺重算静态身份，再单独冻结当前真实撤权顺序上的有效基线。
+    ///
+    /// 参数说明:
+    /// - `intent`：原目标的制品、文档与授权承诺。
+    /// - `request`：只读核实或已批准的逐目标恢复请求。
+    /// - `snapshot`：从节点保存的原文件重建的实际执行计划。
+    /// - `dependencies`：与重建使用的三份文档一起采集的依赖承诺。
+    ///
+    /// 返回：原文、制品、授权和计划均匹配且当前仍获准时给出可复验基线。撤权事实不会被历史值替换。
+    pub(crate) fn prove(
+        intent: &Intent,
+        request: &Request,
+        snapshot: &crate::config::GatewaySnapshot,
+        dependencies: [u8; 32],
+    ) -> Result<Self> {
+        use anyhow::Context;
+        let origin = request
+            .origin
+            .context("original grant observation missing")?;
+        let approved = intent.plugin.as_deref().context("plugin plan missing")?;
+        intent.require_documents(snapshot, false)?;
+        let layout = snapshot.plugins.revision();
+        // 旧撤权根只对原审批的静态身份有证明力。当前水位不能回退，任何失权步骤均禁止补偿。
+        ensure!(
+            snapshot.plugins.unified()
+                && layout.watermark >= origin.watermark
+                && crate::extensions::platform::revision(
+                    &layout.inventory,
+                    &layout.plan,
+                    &layout.grants,
+                    &origin.revocations,
+                    origin.watermark,
+                ) == approved.previous_revision
+                && snapshot.plugins.baseline_allowed(&request.workspace)
+                && snapshot.plugins.revision().digest() == layout.digest(),
+            "original plugin baseline is not eligible"
+        );
+        Ok(Self {
+            origin,
+            documents: *snapshot
+                .document_identity
+                .as_ref()
+                .context("original document identity missing")?
+                .digest(),
+            dependencies,
+            revision: layout.digest(),
+            watermark: layout.watermark,
+        })
+    }
 }
 
 impl Request {
@@ -115,6 +190,12 @@ impl Evidence {
     fn digest_for(&self, fingerprint: &[u8; 32]) -> Result<String> {
         ensure!(
             self.journal_revision > 0
+                && self.baseline.as_ref().is_none_or(|baseline| {
+                    baseline.watermark >= baseline.origin.watermark
+                        && self.documents_match
+                        && self.dependencies_match
+                        && (!self.published || self.owned)
+                })
                 && matches!(
                     self.stage.as_str(),
                     "vacant"

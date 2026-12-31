@@ -14,6 +14,46 @@ use bytes::Bytes;
 use nasa::saga::StepPhase;
 use std::sync::Arc;
 
+/// 业务作用：在候选容量内用节点原始反向正文重建静态基线，只核实依赖和计划，不启动执行器。
+///
+/// 参数说明:
+/// - `state`：持有本机配置目录和候选预算的管理实例。
+/// - `active`：独占文件事务中固定的真实运行代。
+/// - `files`：原动作仍拥有的三份只读文档。
+///
+/// 返回：可信基线和本文档对应的依赖承诺，容量不足、构建或清理失败均不能确认可补偿。
+pub(in crate::admin) fn recovery_baseline(
+    state: &AdminState,
+    active: &crate::config::GatewaySnapshot,
+    mut files: [std::fs::File; 3],
+) -> Result<(crate::config::GatewaySnapshot, [u8; 32])> {
+    let permit = state
+        .candidate_builds
+        .acquire()
+        .map_err(|_| anyhow::anyhow!("candidate build capacity unavailable"))?;
+    let version = active
+        .version
+        .checked_add(1)
+        .context("config version exhausted")?;
+    let mut workspace = Workspace::create(&state.cfg_path, &permit)?;
+    workspace.write_files(&mut files)?;
+    let result = (|| -> Result<_> {
+        let documents = workspace.documents();
+        let built = super::load_documents(
+            &state.cfg_path,
+            documents,
+            version,
+            active,
+            &state.config_history,
+            super::Preparation::Inspect,
+        )?;
+        let digest = dependencies::capture(&built, documents)?;
+        Ok((built, digest))
+    })();
+    workspace.cleanup()?;
+    result
+}
+
 /// 业务作用：在分配正文前查询持久效果，重投不重复下载且取消查询不能提前归还动作许可。
 ///
 /// 参数说明：

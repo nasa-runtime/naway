@@ -199,6 +199,7 @@ impl Decision {
             .ok_or(Error::Conflict)?;
         Ok(Request {
             principal: review.creator.clone(),
+            origin: evidence.baseline.as_ref().map(|baseline| baseline.origin),
             close: Some(Approval {
                 recovery_id: review.recovery_id.clone(),
                 reviewer: self.reviewer.clone().ok_or(Error::Denied)?,

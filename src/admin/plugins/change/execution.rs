@@ -201,6 +201,7 @@ impl Change {
             workspace: self.workspace().to_owned(),
             owner: self.binding.as_ref().map(|binding| binding.owner.clone()),
             principal: principal.to_owned(),
+            origin: None,
             close: None,
         }
     }
