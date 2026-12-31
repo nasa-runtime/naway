@@ -204,23 +204,7 @@ impl Call {
                 set_headers,
                 outputs,
             } = reply.action;
-            if !set_headers.is_empty() {
-                let target = staged.get_or_insert_with(|| headers.clone());
-                for (name, value) in set_headers {
-                    target.try_insert(
-                        HeaderName::from_bytes(name.as_bytes())?,
-                        HeaderValue::from_str(&value)?,
-                    )?;
-                }
-                ensure!(
-                    target
-                        .iter()
-                        .map(|(key, value)| key.as_str().len() + value.as_bytes().len() + 4)
-                        .sum::<usize>()
-                        <= MAX_HEADER_BYTES,
-                    "plugin header capacity"
-                );
-            }
+            stage_headers(headers, &mut staged, set_headers)?;
             self.outputs[position] = outputs;
             event.finish("continued");
             #[cfg(feature = "admin-grpc")]
@@ -236,6 +220,40 @@ impl Call {
     }
 }
 
+/// 业务作用：按同一头部预算暂存当前入口的修改，后继入口读取暂存值，整阶段成功后才提交。
+///
+/// 参数说明:
+/// - `headers`：进入阶段时不可变的头部。
+/// - `staged`：仅属于这一次请求或合成样本的暂存副本。
+/// - `changes`：通过入口返回合同检查的头部写入。
+///
+/// 返回：全部写入且总量合规时成功。失败时调用方必须丢弃本阶段暂存副本。
+pub(super) fn stage_headers(
+    headers: &HeaderMap,
+    staged: &mut Option<HeaderMap>,
+    changes: BTreeMap<String, String>,
+) -> Result<()> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let target = staged.get_or_insert_with(|| headers.clone());
+    for (name, value) in changes {
+        target.try_insert(
+            HeaderName::from_bytes(name.as_bytes())?,
+            HeaderValue::from_str(&value)?,
+        )?;
+    }
+    ensure!(
+        target
+            .iter()
+            .map(|(key, value)| key.as_str().len() + value.as_bytes().len() + 4)
+            .sum::<usize>()
+            <= MAX_HEADER_BYTES,
+        "plugin header capacity"
+    );
+    Ok(())
+}
+
 impl Step {
     /// 业务作用：按编译期已批准的字段与依赖构造视图，既不暴露未选中的头，也不回退到客户端字段。
     ///
@@ -245,7 +263,7 @@ impl Step {
     /// - `outputs`：前驱在本请求内提交的具名结果。
     ///
     /// 返回：按入口预算编码的完整视图；头部非法、输入缺失或超限均在外呼前拒绝。
-    fn encode(
+    pub(super) fn encode(
         &self,
         status: Option<StatusCode>,
         headers: &HeaderMap,

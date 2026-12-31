@@ -92,6 +92,17 @@ impl Pool {
         let capacity = Arc::new(tokio::sync::Semaphore::new(capacity));
         // 先关联实际进程额度，撤权必须等待子进程退出而不能只等待池对象被释放。
         access.watch(&capacity)?;
+        Self::start(program, capacity)
+    }
+
+    /// 业务作用：按调用方预留的独立进程额度打开执行通道，试算和业务流量不能共用容量。
+    ///
+    /// 参数说明:
+    /// - `program`：冻结的入口源码、授权范围和计算预算。
+    /// - `capacity`：当前执行域持有的许可，直到子进程被回收才释放。
+    ///
+    /// 返回：握手通过的工作池，无法取得许可或启动失败时不提供执行器。
+    pub(super) fn start(program: Program, capacity: Arc<tokio::sync::Semaphore>) -> Result<Self> {
         let first = Worker::spawn(&program, capacity.clone().try_acquire_owned()?)?;
         Ok(Self {
             program: Arc::new(program),
@@ -238,15 +249,33 @@ pub(super) fn prepare(
 ) -> Result<Pool> {
     Pool::prepare(
         access,
-        Program {
-            source: std::str::from_utf8(source)?.to_owned(),
-            contract: contract.clone(),
-            max_memory_bytes: limits.max_memory_bytes.unwrap_or(2 * 1024 * 1024),
-            max_instructions: limits.max_instructions.unwrap_or(100_000),
-            timeout_ms,
-        },
+        program(source, contract, limits, timeout_ms)?,
         limits.max_in_flight,
     )
+}
+
+/// 业务作用：给独立进程传递同一份最小入口合同，保持试算和请求使用相同限制。
+///
+/// 参数说明:
+/// - `source`：冻结且已验签的入口字节。
+/// - `contract`：当前阶段允许读取和修改的字段。
+/// - `limits`：授权允许的内存和指令上限。
+/// - `timeout_ms`：绑定收紧后的执行期限。
+///
+/// 返回：可提交给独立执行器的程序，非 UTF-8 源码不能执行。
+pub(super) fn program(
+    source: &[u8],
+    contract: &Contract,
+    limits: &super::model::Limits,
+    timeout_ms: u64,
+) -> Result<Program> {
+    Ok(Program {
+        source: std::str::from_utf8(source)?.to_owned(),
+        contract: contract.clone(),
+        max_memory_bytes: limits.max_memory_bytes.unwrap_or(2 * 1024 * 1024),
+        max_instructions: limits.max_instructions.unwrap_or(100_000),
+        timeout_ms,
+    })
 }
 
 impl Worker {

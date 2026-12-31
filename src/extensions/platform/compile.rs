@@ -786,7 +786,7 @@ impl<'a> Registry<'a> {
     ///
     /// 返回：容量或材料不满足时拒绝，正式准备还要求全部工作进程就绪。
     #[cfg(feature = "lua-scripts")]
-    fn prepare_workers(&self, start: bool) -> Result<()> {
+    fn prepare_workers(&mut self, start: bool) -> Result<()> {
         let mut capacity = 0;
         let mut seen = BTreeSet::new();
         for route in &self.catalog.routes {
@@ -810,6 +810,11 @@ impl<'a> Registry<'a> {
                     anyhow::bail!("unavailable plugin runtime");
                 };
                 let script = package.file(file)?;
+                // 试跑只用本次验签的入口字节，同一制品只保留一份，禁止按可变路径重新读取。
+                self.catalog
+                    .trial_sources
+                    .entry(bound.artifact.clone())
+                    .or_insert_with(|| Arc::from(script));
                 if !start {
                     continue;
                 }

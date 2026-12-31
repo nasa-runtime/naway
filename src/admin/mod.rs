@@ -124,6 +124,8 @@ pub struct AdminState {
     apply_coordinator: Arc<crate::control::reload::SnapshotApplyCoordinator>,
     /// 候选许可覆盖实际阻塞工作与清理，所有管理入口共用同一有界容量。
     candidate_builds: candidate::Admission,
+    /// 合成样本的本机任务、留存结果与执行额度，独立于正式发布和业务执行池。
+    plugin_simulations: plugins::simulations::Store,
     /// 启动期间绑定的 Nacos 具名配置权威，管理请求不能另选远端地址。
     named_nacos: std::sync::OnceLock<Arc<crate::config::named_nacos::NamedNacos>>,
     /// 运行态动作的进程身份与受理容量；HTTP取消不会重新开放实际工作仍占用的槽。
@@ -369,6 +371,7 @@ impl AdminState {
             config_history: runtime_state.config_history,
             apply_coordinator: runtime_state.apply_coordinator,
             candidate_builds: candidate::Admission::new(),
+            plugin_simulations: Default::default(),
             named_nacos: std::sync::OnceLock::new(),
             runtime_actions: runtime_actions::Runtime::new(),
             ready,

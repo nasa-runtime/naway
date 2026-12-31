@@ -1,0 +1,146 @@
+//! 合成样本使用冻结计划和独立进程。业务池、流量计数及真实上游不进入试跑执行路径。
+
+mod execute;
+#[cfg(feature = "lua-scripts")]
+mod lua;
+mod sample;
+
+use super::{Catalog, Plan};
+use anyhow::{ensure, Context, Result};
+pub(crate) use sample::Suite;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+pub(crate) struct Trial {
+    plan: Arc<Plan>,
+    #[cfg(feature = "lua-scripts")]
+    sources: Vec<Option<Arc<[u8]>>>,
+    pub(crate) manifest: Value,
+}
+
+pub(crate) struct Control {
+    pub(crate) cancel: CancellationToken,
+    pub(crate) deadline: Instant,
+    pub(crate) current: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl Control {
+    /// 业务作用：每次派发和结果提交前检查任务租期、显式取消和原授权代。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：许可还有效时成功，失效时返回不含样本内容的终止原因。
+    pub(crate) fn check(&self) -> Result<(), &'static str> {
+        if self.cancel.is_cancelled() {
+            return Err("cancelled");
+        }
+        if Instant::now() >= self.deadline {
+            return Err("deadline");
+        }
+        // 换代或撤权后旧输入不能沿用先前的授权。
+        if !(self.current)() {
+            return Err("authority_changed");
+        }
+        Ok(())
+    }
+
+    /// 业务作用：在入口未返回期间及时停止已失去许可的等待，不依赖下一条样本触发检查。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：需要终止执行的稳定原因，回收进程仍由调用者确认。
+    #[cfg(feature = "lua-scripts")]
+    async fn stopped(&self) -> &'static str {
+        loop {
+            if let Err(reason) = self.check() {
+                return reason;
+            }
+            tokio::select! {
+                _ = self.cancel.cancelled() => return "cancelled",
+                _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+            }
+        }
+    }
+}
+
+impl Catalog {
+    /// 业务作用：用完整路由坐标和精确计划摘要冻结试跑范围，禁止任务运行时换用新制品。
+    ///
+    /// 参数说明:
+    /// - `workspace`：已获得访问授权的工作区。
+    /// - `proxy`：目标代理。
+    /// - `route`：目标路由。
+    /// - `digest`：发起人查看的计划摘要。
+    /// - `suite`：锁定的样本和可选的单绑定选择。
+    ///
+    /// 返回：可用于独立执行的计划和来源说明，路由不匹配、许可失效或选择无效时拒绝。
+    pub(crate) fn trial(
+        &self,
+        workspace: &str,
+        proxy: &str,
+        route: &str,
+        digest: &str,
+        suite: &Suite,
+    ) -> Result<Trial> {
+        let record = self
+            .routes
+            .iter()
+            .find(|item| item.workspace == workspace && item.proxy == proxy && item.route == route)
+            .context("route missing")?;
+        let plan = &record.plan;
+        ensure!(plan.digest == digest, "plan changed");
+        if let Some(id) = &suite.binding {
+            let step = plan
+                .steps
+                .iter()
+                .find(|step| step.binding.binding.id == *id)
+                .context("entry missing")?;
+            ensure!(
+                suite.samples.iter().all(|sample| sample
+                    .inputs
+                    .keys()
+                    .all(|name| step.inputs.contains_key(name))),
+                "unexpected entry input"
+            );
+        }
+        // 即使是静态构建的候选，也不能用它执行已撤销或过期的入口。
+        ensure!(
+            plan.steps.iter().all(|step| !step.binding.blocked()),
+            "grant unavailable"
+        );
+        let steps = (0..plan.steps.len())
+            .map(|position| self.explain_step(plan, position, true, "pending"))
+            .collect::<Vec<_>>();
+        let manifest = json!({
+            "workspace":workspace,"proxy":proxy,"route":route,"plan_sha256":digest,
+            "steps":steps,"references":plan.references,
+        });
+        ensure!(
+            serde_json::to_vec(&manifest)?.len() <= 128 * 1024,
+            "plan description exceeds budget"
+        );
+        Ok(Trial {
+            #[cfg(feature = "lua-scripts")]
+            sources: plan
+                .steps
+                .iter()
+                .map(|step| self.trial_sources.get(&step.binding.artifact).cloned())
+                .collect(),
+            plan: plan.clone(),
+            manifest,
+        })
+    }
+}
+
+impl Trial {
+    /// 业务作用：试算进程与正式池分离，但不允许忽略任一选中入口的停用或期限信号。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：所有参与执行的授权仍有效时为真。
+    pub(crate) fn available(&self) -> bool {
+        self.plan.steps.iter().all(|step| !step.binding.blocked())
+    }
+}

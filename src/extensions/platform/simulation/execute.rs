@@ -1,0 +1,365 @@
+//! 合成请求按生产计划的顺序和阶段边界执行，应答来自样本，不分配真实上游。
+
+use super::super::{execute::stage_headers, explanation::displayable, model::FailureMode, Step};
+use super::sample::{headers, Expected, Fields, Sample};
+use super::{Control, Suite, Trial};
+use http::{HeaderMap, StatusCode};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+struct Run<'a> {
+    sample: &'a Sample,
+    selected: Option<&'a str>,
+    request: HeaderMap,
+    response: HeaderMap,
+    outputs: Vec<Fields>,
+    events: Vec<Value>,
+    attempts: Vec<Value>,
+    terminal: Option<&'static str>,
+    status: Option<StatusCode>,
+    calls: usize,
+}
+
+/// 业务作用：只显示可公开的投影字段，省略不可交付的返回值。
+///
+/// 参数说明:
+/// - `fields`：本次独立执行实际得到的输出或头部。
+///
+/// 返回：名称和内容都适合回显的字段映射。
+fn visible(fields: &Fields) -> Fields {
+    fields
+        .iter()
+        .filter(|(key, value)| displayable(key, &json!(value)))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+/// 业务作用：提取阶段实际提交的合成头部，失败时不会把暂存变化误当成最终结果。
+///
+/// 参数说明:
+/// - `headers`：当前阶段提交后的单值头。
+///
+/// 返回：经过展示范围限制的有序字段。
+fn observed(headers: &HeaderMap) -> Fields {
+    visible(
+        &headers
+            .iter()
+            .filter_map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.to_owned())))
+            .collect(),
+    )
+}
+
+impl Expected {
+    /// 业务作用：只核对样本明确给出的字段，按路径指出未满足的预期。
+    ///
+    /// 参数说明:
+    /// - `outcome`：已提交的终态、返回值、头部和调用次数。
+    ///
+    /// 返回：逐字段不符清单，缺失的输出同样视为不符。
+    fn misses(&self, outcome: &Value) -> Vec<String> {
+        let mut errors = Vec::new();
+        for (name, value) in [
+            ("terminal", json!(self.terminal)),
+            ("status", json!(self.status)),
+            ("calls", json!(self.calls)),
+        ] {
+            if !value.is_null() && outcome[name] != value {
+                errors.push(name.to_owned());
+            }
+        }
+        for (name, fields) in [
+            ("request_headers", &self.request_headers),
+            ("response_headers", &self.response_headers),
+        ] {
+            for (key, value) in fields {
+                if outcome[name][key] != *value {
+                    errors.push(format!("{name}/{key}"));
+                }
+            }
+        }
+        for (binding, fields) in &self.outputs {
+            for (key, value) in fields {
+                if outcome["outputs"][binding][key] != *value {
+                    errors.push(format!("outputs/{binding}/{key}"));
+                }
+            }
+        }
+        errors
+    }
+}
+
+impl Run<'_> {
+    /// 业务作用：记录单个入口的执行来源、条件和终止原因，不触碰业务统计。
+    ///
+    /// 参数说明:
+    /// - `index`：计划中的稳定位置。
+    /// - `step`：与该位置对应的冻结入口。
+    /// - `reason`：是否投递或跳过的稳定原因。
+    /// - `source`：实际进程、宿主判断或模拟依赖。
+    ///
+    /// 返回：向当前样本追加一行，并允许补充已脱敏的输入和结果。
+    fn record(&mut self, index: usize, step: &Step, reason: &str, source: &str) -> &mut Value {
+        let spec = &step.binding.binding;
+        self.events.push(json!({"position":index,"binding":spec.id,"phase":spec.phase,"entry":spec.entry,"reason":reason,"source":source}));
+        self.events.last_mut().expect("event appended")
+    }
+
+    /// 业务作用：执行一个 HTTP 头部阶段，按实际依赖读取先前输出，成功后一次提交头部。
+    ///
+    /// 参数说明:
+    /// - `trial`：已锁定的计划和制品。
+    /// - `response`：是否进入上游最终应答阶段。
+    /// - `control`：执行中持续复核的许可和取消信号。
+    ///
+    /// 返回：可继续时成功。失权或取消立即停止，执行异常则记录样本终态并丢弃暂存写入。
+    async fn phase(
+        &mut self,
+        trial: &Trial,
+        response: bool,
+        control: &Control,
+    ) -> Result<(), &'static str> {
+        let phase = if response {
+            "response_headers"
+        } else {
+            "request_headers"
+        };
+        let mut staged = None;
+        for (index, step) in trial.plan.steps.iter().enumerate() {
+            let entry = &step.binding;
+            let spec = &entry.binding;
+            if spec.phase != phase || self.selected.is_some_and(|id| id != spec.id) {
+                continue;
+            }
+            control.check()?;
+            if self.terminal.is_some() {
+                self.record(index, step, "earlier_terminal", "host");
+                continue;
+            }
+            if !entry.methods.contains(&self.sample.method)
+                || entry.when.as_ref().is_some_and(|condition| {
+                    !self.status.is_some_and(|code| condition.matches(code))
+                })
+            {
+                self.record(index, step, "condition_false", "host");
+                if trial.plan.required.contains(&spec.id) {
+                    self.terminal = Some("denied");
+                    self.status = Some(StatusCode::SERVICE_UNAVAILABLE);
+                } else if self.selected.is_some() {
+                    self.terminal = Some("skipped");
+                }
+                continue;
+            }
+            // 不能通过保留任务继续使用失效的入口，未确认投递时不增加调用次数。
+            if !trial.available() {
+                return Err("grant_unavailable");
+            }
+            if self.selected.is_some() {
+                for (name, (producer, key)) in &step.inputs {
+                    if let Some(value) = self.sample.inputs.get(name) {
+                        self.outputs[*producer].insert(key.clone(), value.clone());
+                    } else {
+                        self.record(index, step, "fixture_missing", "host")["input"] = json!(name);
+                        self.terminal = Some("uncovered");
+                        break;
+                    }
+                }
+                if self.terminal.is_some() {
+                    continue;
+                }
+            }
+            let base = if response {
+                &self.response
+            } else {
+                &self.request
+            };
+            let Ok(input) =
+                step.encode(self.status, staged.as_ref().unwrap_or(base), &self.outputs)
+            else {
+                self.record(index, step, "projection_failed", "host");
+                self.terminal = Some("failed");
+                self.status = Some(StatusCode::SERVICE_UNAVAILABLE);
+                continue;
+            };
+            #[cfg(feature = "lua-scripts")]
+            let (sent, result) = trial.lua(index, &input, control).await?;
+            #[cfg(not(feature = "lua-scripts"))]
+            let (sent, result): (_, Result<naway_plugin::headers::Reply, _>) =
+                (false, Err(super::super::supervision::Fault::Unavailable));
+            control.check()?;
+            if !trial.available() {
+                return Err("grant_unavailable");
+            }
+            self.calls += usize::from(sent);
+            let event = self.record(
+                index,
+                step,
+                if sent {
+                    "executed"
+                } else {
+                    "unavailable"
+                },
+                if sent {
+                    "isolated"
+                } else {
+                    "host"
+                },
+            );
+            let view: naway_plugin::headers::View =
+                serde_json::from_slice(&input).map_err(|_| "projection_failed")?;
+            let headers: BTreeMap<_, _> = view
+                .headers
+                .into_iter()
+                .filter(|(key, values)| displayable(key, &json!(values)))
+                .collect();
+            event["projection"] = json!({"headers":headers,"inputs":visible(&view.inputs),"status":view.status,"config_position":index});
+            let reply = match result {
+                Ok(reply) => reply,
+                Err(fault) => {
+                    event["result"] = json!(fault.name());
+                    if !sent {
+                        self.terminal = Some("uncovered");
+                    } else if spec.failure_mode != FailureMode::Open || !fault.recoverable() {
+                        self.terminal = Some("failed");
+                        self.status = Some(StatusCode::SERVICE_UNAVAILABLE);
+                    }
+                    continue;
+                }
+            };
+            event["result"] = json!("continued");
+            event["outputs"] = json!(visible(&reply.action.outputs));
+            event["set_headers"] = json!(visible(&reply.action.set_headers));
+            event["events"] = json!(reply.events.len());
+            event["dropped_events"] = json!(reply.dropped_events);
+            let base = if response {
+                &self.response
+            } else {
+                &self.request
+            };
+            if stage_headers(base, &mut staged, reply.action.set_headers).is_err() {
+                self.events.last_mut().expect("executed step")["result"] = json!("header_capacity");
+                self.terminal = Some("failed");
+                self.status = Some(StatusCode::SERVICE_UNAVAILABLE);
+                continue;
+            }
+            self.outputs[index] = reply.action.outputs;
+        }
+        // 只有完整成功的阶段才使修改对后续尝试或最终响应可见。
+        if let (None, Some(committed)) = (self.terminal, staged) {
+            if response {
+                self.response = committed;
+            } else {
+                self.request = committed;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Trial {
+    /// 业务作用：对单个合成样本执行指定入口或整条链，使用明确给出的尝试顺序，不调用上游。
+    ///
+    /// 参数说明:
+    /// - `suite`：固定时钟、依赖修订和样本的集合。
+    /// - `index`：本轮选择的样本位置。
+    /// - `control`：允许执行的配置代、授权和期限。
+    ///
+    /// 返回：包含实际调用、模拟尝试、终态和预期不符的独立结果。失权或取消时不发布半条样本。
+    pub(crate) async fn run(
+        &self,
+        suite: &Suite,
+        index: usize,
+        control: &Control,
+    ) -> Result<Value, &'static str> {
+        control.check()?;
+        let sample = &suite.samples[index];
+        let selected = suite.binding.as_deref();
+        let mut run = Run {
+            sample,
+            selected,
+            request: headers(&sample.request_headers).map_err(|_| "invalid_sample")?,
+            response: headers(&sample.response_headers).map_err(|_| "invalid_sample")?,
+            outputs: vec![Fields::new(); self.plan.steps.len()],
+            events: Vec::new(),
+            attempts: Vec::new(),
+            terminal: None,
+            status: None,
+            calls: 0,
+        };
+        for reference in &self.plan.references {
+            if selected.is_none() && reference["enabled"] == false {
+                run.events.push(json!({"binding":reference["binding"],"phase":reference["phase"],"reason":"disabled","source":"host"}));
+            }
+        }
+        if self.plan.steps.is_empty() {
+            run.events
+                .push(json!({"reason":"not_bound","source":"host"}));
+        }
+        for (position, step) in self.plan.steps.iter().enumerate() {
+            let spec = &step.binding.binding;
+            if selected.is_none_or(|id| id == spec.id)
+                && !matches!(spec.phase.as_str(), "request_headers" | "response_headers")
+            {
+                // 真实外部裁决不能由试跑调用，缺少相应模拟能力时不把它当成一次拒绝。
+                run.record(position, step, "fixture_missing", "host");
+                run.terminal = Some("uncovered");
+            }
+        }
+        run.phase(self, false, control).await?;
+        let wants_response = selected.is_none()
+            || self.plan.steps.iter().any(|step| {
+                let spec = &step.binding.binding;
+                selected == Some(&spec.id) && spec.phase == "response_headers"
+            });
+        if run.terminal.is_none() && wants_response {
+            if selected.is_none() {
+                for (attempt, status) in sample.upstream.iter().enumerate() {
+                    run.attempts
+                        .push(json!({"attempt":attempt+1,"status":status,"source":"fixture"}));
+                }
+            }
+            run.status = sample
+                .upstream
+                .last()
+                .and_then(|code| StatusCode::from_u16(*code).ok());
+            if run.status.is_none() {
+                run.events
+                    .push(json!({"phase":"upstream","reason":"fixture_missing","source":"host"}));
+                run.terminal = Some("uncovered");
+            }
+        }
+        run.phase(self, true, control).await?;
+        control.check()?;
+        if !self.available() {
+            return Err("grant_unavailable");
+        }
+        let outputs: BTreeMap<_, _> = self
+            .plan
+            .steps
+            .iter()
+            .zip(&run.outputs)
+            .filter(|(step, fields)| {
+                !fields.is_empty() && selected.is_none_or(|id| id == step.binding.binding.id)
+            })
+            .map(|(step, fields)| (&step.binding.binding.id, visible(fields)))
+            .collect();
+        let terminal = run.terminal.unwrap_or("completed");
+        let mut result = json!({
+            "terminal":terminal,"status":run.status.map(|code|code.as_u16()),"calls":run.calls,
+            "request_headers":observed(&run.request),"response_headers":observed(&run.response),
+            "outputs":outputs,"events":run.events,"attempts":run.attempts,
+        });
+        let misses = sample.expect.misses(&result);
+        let verdict = if terminal == "uncovered" {
+            "uncovered"
+        } else if !misses.is_empty()
+            || (sample.expect.terminal.is_none() && terminal != "completed")
+        {
+            "failed"
+        } else {
+            "passed"
+        };
+        result["verdict"] = json!(verdict);
+        result["expectation_misses"] = json!(misses);
+        Ok(result)
+    }
+}

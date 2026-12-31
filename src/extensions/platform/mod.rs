@@ -15,6 +15,7 @@ mod observation;
 mod processor;
 mod references;
 pub(crate) mod revocation;
+pub(crate) mod simulation;
 pub(crate) mod storage;
 mod supervision;
 mod trace;
@@ -105,6 +106,8 @@ pub(crate) fn compilation_error(error: anyhow::Error) -> anyhow::Error {
 #[derive(Default)]
 pub(crate) struct Catalog {
     layers: explanation::Layers,
+    #[cfg(feature = "lua-scripts")]
+    trial_sources: BTreeMap<String, Arc<[u8]>>,
     traces: std::sync::OnceLock<Arc<trace::Book>>,
     #[cfg(feature = "node-actions")]
     decision: Option<[u8; 32]>,

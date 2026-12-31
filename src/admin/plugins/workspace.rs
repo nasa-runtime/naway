@@ -141,6 +141,7 @@ fn overview(
     report["capabilities"]["explain"] = json!(can_preview);
     report["capabilities"]["traces"] = json!(super::traces::available(active, who));
     report["capabilities"]["parameters"] = json!(super::parameters_available(active, who));
+    report["capabilities"]["simulate"] = json!(super::simulations::available(active, who));
     report["capabilities"]["route_write"] =
         json!(who.allows(AdminResource::Routes, AdminAction::Write));
     report["capabilities"]["rollback"] =
@@ -175,6 +176,7 @@ pub(in crate::admin) async fn handle(
     };
     if (request.uri().query().is_some()
         && endpoint != "plugins/traces"
+        && !endpoint.starts_with("plugins/simulations/")
         && !(cfg!(feature = "admin-grpc") && endpoint.starts_with("plugins/nodes/")))
         || !active.plugins.unified()
         || state.snap.load().version != active.version
@@ -192,6 +194,10 @@ pub(in crate::admin) async fn handle(
     }
     if !who.allows(AdminResource::Plugins, AdminAction::Read) {
         return plain(StatusCode::FORBIDDEN, "workspace plugin read required\n");
+    }
+    if endpoint == "plugins/simulations" || endpoint.starts_with("plugins/simulations/") {
+        let (parts, body) = request.into_parts();
+        return super::simulations::handle(parts, body, &state, &who, active.version).await;
     }
     #[cfg(feature = "admin-grpc")]
     if request.method() == Method::GET {

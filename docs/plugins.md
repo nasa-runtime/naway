@@ -99,6 +99,41 @@ proxies:
 
 调用 `POST /api/plugins/explain` 或工作区内对应的 `plugins/explain`，将路由返回的 `plan_digest` 填入 `plan_sha256`。计划变更后返回 409，需要重新读取。默认只提供字段路径和来源。传入 `include_parameters: true` 时，在返回值之前持久记录操作者、配置代、请求摘要和工作区范围。缺少权限时返回 403，审计不可用时不交付参数值。
 
+### 在本机独立试跑
+
+查看投影值的授权同时适用于本人发起的试跑结果。启动和取消另需显式授予 `plugin-simulations/dry-run`。平台入口为 `/api/plugins/simulations`，项目入口为 `/api/workspaces/{workspace}/plugins/simulations`。请求只使用已获授权的工作区。用 `POST` 提交 JSON，设置唯一的 `Idempotency-Key`，并将路由详情的 `plan_digest` 填入 `plan_sha256`。
+
+```json
+{
+  "workspace": "platform",
+  "proxy": "public",
+  "route": "manual",
+  "plan_sha256": "sha256:<路由计划摘要的十六进制部分>",
+  "suite": {
+    "revision": "synthetic-orders",
+    "now_ms": 1700000000000,
+    "samples": [
+      {
+        "id": "manual-retry",
+        "method": "GET",
+        "request_headers": {"x-ui-language": "fr-FR"},
+        "upstream": [503, 200],
+        "expect": {
+          "status": 200,
+          "response_headers": {"content-language": "fr-FR"}
+        }
+      }
+    ]
+  }
+}
+```
+
+`suite.revision` 标识模拟依赖的修订，`now_ms` 固定样本时钟，任务和授权期限始终使用真实时钟。`upstream` 按次给出最多 8 个模拟状态，最后一个状态和 `response_headers` 作为最终上游响应。该序列不验证真实重试策略。仅使用合成内容和小写单值头，不要提供身份凭据或线上请求原文。单入口可在 `suite.binding` 指定已启用绑定，用每个样本的 `inputs` 提供其必需属性。预期可核对 `terminal`、`status`、`calls`、`request_headers`、`response_headers` 及以绑定名分组的 `outputs`。未提供必需应答或无法模拟的能力标记为 `uncovered`。
+
+受理返回 202 和本机任务 `id`。用 `GET .../simulations/{id}?offset=0&limit=4` 查看进度，每页最多 8 条。`finished` 表示执行结束，各条样本另有 `passed`、`failed` 或 `uncovered` 结论。`POST .../simulations/{id}/cancel` 停止派发，尚待进程退出的任务显示 `cancelling`，无法确认回收时保留额度并报告 `cleanup_pending`，其余未派发样本显示 `not_run`。换代或撤权使旧任务失去访问资格。
+
+每组最多 32 条样本、请求体 128 KiB、执行时间 30 秒，每个工作区同时执行 1 组，全机同时执行 4 组。每个 Lua 调用使用独立进程，按冻结制品、入口合同及其计算预算执行，不使用线上进程、上游服务或流量计数。每组保留至多 1 MiB 结果，单条至多 96 KiB，超过即停并显示 `result_limit`。自受理起保留 5 分钟，工作区最多保留 16 组，全机 32 组。满额返回 429，同键不同内容返回 409。进程重启不保留试跑结果。试跑记录不能证明部署成功或实际流量已命中。
+
 ## 资源、故障和观测
 
 普通公开 HTTP 转发路由每条最多引用 16 个绑定。当前执行范围排除共享缓存、内部改派、镜像、分层和专用协议终端。主配置须显式声明 `schema_version: 5`。具名业务模块如声明版本，必须与主入口一致。此合同拒绝 `script_plugins`、`wasm_plugins`、`external_plugins`、`ext_proc`、旧外部鉴权过滤器及旧 WebSocket 方向链。未具备所需执行器的节点拒绝安装。
