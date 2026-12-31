@@ -222,6 +222,7 @@ pub(super) async fn read(
         query.plan_sha256.as_deref(),
     );
     page["scope"] = Value::from("local");
+    page["as_of_ms"] = json!(super::super::approval_now_ms());
     page["cluster_id"] = json!(cluster);
     page["node_id"] = json!(node);
     page["boot_id"] = json!(boot);

@@ -3,6 +3,7 @@ import { request } from "../core/http.js";
 import { library, grantEditor } from "./plugin-library.js";
 import { emergency } from "./plugin-emergency.js";
 import { nodeInventory } from "./plugin-nodes.js";
+import { traceLookup } from "./plugin-traces.js";
 import { releaseEditor } from "./plugin-release.js";
 
 const phases = {
@@ -242,6 +243,7 @@ export function mount(root, session, openReviews, focus = {}) {
   let epoch = 0;
   let report = null;
   let closeNodes = null;
+  let tracePlan = "";
   let context = null;
   let stack = [];
   let approvedPreview = null;
@@ -348,6 +350,7 @@ export function mount(root, session, openReviews, focus = {}) {
    */
   function retire() {
     epoch += 1;
+    tracePlan = "";
     active?.abort();
     active = null;
     report = null;
@@ -996,6 +999,15 @@ export function mount(root, session, openReviews, focus = {}) {
    */
   function routeInfo(box, item) {
     box.append(element("code", item.plan_digest));
+    if (report.capabilities.traces && item.plan_digest) {
+      box.append(
+        button("查询同计划轨迹", () => {
+          tracePlan = item.plan_digest;
+          tab = "traces";
+          render();
+        }),
+      );
+    }
     if (
       canDraft() &&
       report.grants &&
@@ -1695,9 +1707,14 @@ export function mount(root, session, openReviews, focus = {}) {
     // 项目、筛选或页签改变后，原节点的迟到响应必须失去显示资格。
     closeNodes?.();
     closeNodes = null;
-    if (tab === "nodes" && !report.capabilities.node_inventory) {
+    if (
+      (tab === "nodes" && !report.capabilities.node_inventory) ||
+      (tab === "traces" && !report.capabilities.traces)
+    ) {
       tab = "routes";
     }
+    // 平台诊断涵盖全部已获准请求。不能让目录页的工作区筛选被误认成项目授权。
+    scope.hidden = query.hidden = info.hidden = tab === "traces";
     query.placeholder =
       tab === "nodes" ? "查找管理节点" : "查找插件、绑定或路由";
     query.setAttribute("aria-label", query.placeholder);
@@ -1729,6 +1746,7 @@ export function mount(root, session, openReviews, focus = {}) {
       ["artifacts", "插件库"],
       ["grants", "权限与范围"],
       ...(report.capabilities.node_inventory ? [["nodes", "节点实装"]] : []),
+      ...(report.capabilities.traces ? [["traces", "请求轨迹"]] : []),
     ]) {
       const choice = button(title, () => {
         tab = key;
@@ -1762,6 +1780,20 @@ export function mount(root, session, openReviews, focus = {}) {
     }
     list.replaceChildren();
     const needle = query.value.trim().toLowerCase();
+    if (tab === "traces") {
+      closeNodes = traceLookup(list, {
+        base,
+        project,
+        boot: report.boot_id,
+        nodeInventory: report.capabilities.node_inventory,
+        plan: tracePlan,
+        button,
+        field,
+        phases,
+      });
+      tracePlan = "";
+      return;
+    }
     if (tab === "nodes") {
       closeNodes = nodeInventory(list, {
         base,

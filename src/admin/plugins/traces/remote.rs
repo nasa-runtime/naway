@@ -174,6 +174,7 @@ impl Context<'_> {
             "boot_id",
             "generation",
             "sequence",
+            "as_of_ms",
             "expires_at_ms",
             "status",
         ] {

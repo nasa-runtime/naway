@@ -214,6 +214,10 @@ export async function request(path, options = {}) {
                         target.pathname,
                       )) ||
                     target.pathname === "/api/cluster/catalog" ||
+                    (method === "GET" &&
+                      /^\/api\/(?:workspaces\/[A-Za-z0-9_.-]+\/)?plugins(?:\/nodes\/[A-Za-z0-9_.-]+)?\/traces$/.test(
+                        target.pathname,
+                      )) ||
                     /^\/api\/(?:workspaces\/[A-Za-z0-9_.-]+\/)?plugins$/.test(target.pathname) ||
                     target.pathname === "/api/cluster/consumers" ||
                     target.pathname === "/api/cluster/certificates" ||
