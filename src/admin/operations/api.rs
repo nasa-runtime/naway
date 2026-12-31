@@ -590,6 +590,17 @@ fn failure(error: Error) -> Response<BoxBody> {
         Error::Expired => (StatusCode::GONE, "admission_epoch_expired"),
         Error::Invalid => (StatusCode::BAD_REQUEST, "invalid_proposal"),
         Error::Conflict => (StatusCode::CONFLICT, "proposal_conflict"),
+        #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+        Error::Rollout(reason, target) => {
+            // 仅报告原审批中的位置和固定原因，禁止把未投递节点的运行材料写进错误响应。
+            return private(admin::json(
+                StatusCode::CONFLICT,
+                serde_json::json!({
+                    "error":"rollout_blocked", "reason":reason, "target_index":target,
+                    "execution_supported":execution::supported()
+                }),
+            ));
+        }
         Error::Capacity => (StatusCode::TOO_MANY_REQUESTS, "proposal_capacity"),
         Error::Missing => (StatusCode::NOT_FOUND, "not_found"),
         Error::Denied => (StatusCode::FORBIDDEN, "forbidden"),

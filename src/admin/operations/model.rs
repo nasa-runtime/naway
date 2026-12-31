@@ -210,6 +210,8 @@ pub(super) enum Error {
     Expired,
     Invalid,
     Conflict,
+    #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+    Rollout(&'static str, Option<u16>),
     Capacity,
     Missing,
     Denied,

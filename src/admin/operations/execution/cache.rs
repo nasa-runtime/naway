@@ -83,7 +83,7 @@ impl Store {
             let mut connection = Reading::acquire(&self.pool).await?;
             let row = sqlx::query(
                 "SELECT e.operation_id AS id,e.admission_epoch,e.scope,e.domain,e.creator,e.reviewer,e.authority,\
-                e.candidate_digest,e.targets,e.target_count,e.definition_digest,e.candidate_bytes,p.candidate \
+                e.candidate_digest,e.targets,e.target_count,e.definition_digest,e.candidate_bytes,p.candidate,p.client_key \
                 FROM naway_delivery_executions e JOIN naway_operation_proposals p ON p.cluster_id=e.cluster_id AND p.id=e.operation_id \
                 WHERE e.cluster_id=$1 AND e.operation_id=$2 AND e.state<>'complete'"
             ).bind(&self.plan.config.cluster_id).bind(id).fetch_optional(connection.as_mut()).await?;

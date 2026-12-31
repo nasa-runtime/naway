@@ -47,6 +47,14 @@ impl Store {
                         "lifecycle": "not_started"
                     }));
                 }
+                if self.plugin_rollouts_installed && domain == Domain::Gateway {
+                    stage = "read_rollout";
+                    if let Some(progress) = super::super::rollout::view::read(
+                        connection.as_mut(), &self.plan.config.cluster_id, scope, id
+                    ).await? {
+                        return Ok(progress);
+                    }
+                }
                 stage = "read_execution";
                 if !self.delivery_installed || self.workflow.get().is_none() {
                     return Err(Error::Unavailable);

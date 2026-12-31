@@ -12,6 +12,8 @@ mod model;
 mod plugin_reviews;
 mod reading;
 mod retention;
+#[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+mod rollout;
 #[cfg(all(feature = "admin-operations-workflow-pgsql", feature = "node-actions"))]
 mod runtime_actions;
 mod schema;

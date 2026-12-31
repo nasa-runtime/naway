@@ -12,6 +12,7 @@ mod material_execution;
 mod material_impact;
 mod outbox_accounting;
 mod plugin_reviews;
+mod plugin_rollouts;
 pub(super) mod runtime_actions;
 mod runtime_identity;
 mod workflow;
@@ -19,6 +20,8 @@ mod workflow;
 pub(super) struct Installed {
     #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
     pub plugin_reviews: bool,
+    #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+    pub plugin_rollouts: bool,
     pub workflow: bool,
     pub delivery: bool,
     pub certificates: bool,
@@ -164,6 +167,7 @@ async fn gate_inner(
 ) -> anyhow::Result<Installed> {
     let installed = installed_tail(pool).await?;
     // 仅显式工作流迁移可以扩展旧库。既有文档提案仍能使用原合同，插件审阅单独检查安装状态。
+    let with_plugin_rollouts = installed >= 15 || (apply && with_workflow);
     let with_plugin_reviews = installed >= 14 || (apply && with_workflow);
     let with_identity = installed >= 13 || (apply && with_workflow);
     // 未升级的旧库只允许维护或关闭运行态执行后启动，不能受理无法持久保存的认证身份。
@@ -330,6 +334,15 @@ async fn gate_inner(
             false,
         ));
     }
+    if with_plugin_rollouts {
+        migrations.push(sqlx::migrate::Migration::new(
+            15,
+            "plugin rollout controls".into(),
+            sqlx::migrate::MigrationType::Simple,
+            plugin_rollouts::MIGRATION.into_sql_str(),
+            false,
+        ));
+    }
     let migrator = Migrator::with_migrations(migrations);
     let settings = MigrationSettings {
         mode: if apply {
@@ -344,7 +357,9 @@ async fn gate_inner(
         nasa::migration::pgsql::run_gate(pool, &plan.config.schema, &migrator, &settings).await
     {
         // 等待迁移锁期间另一入口可能已提交更长合同；只按已提交事实重新选择，未知尾部仍拒绝。
-        let selected = if with_plugin_reviews {
+        let selected = if with_plugin_rollouts {
+            15
+        } else if with_plugin_reviews {
             14
         } else if with_identity {
             13
@@ -368,7 +383,7 @@ async fn gate_inner(
             4
         };
         let committed = installed_tail(pool).await?;
-        if committed > selected && committed <= 14 {
+        if committed > selected && committed <= 15 {
             return Box::pin(gate_inner(pool, plan, apply, false, allow_legacy_workflow)).await;
         }
         return Err(error.into());
@@ -449,7 +464,17 @@ async fn gate_inner(
         )
         .await?;
     }
+    if with_plugin_rollouts {
+        verify_shape(
+            pool,
+            "SELECT shape::text FROM naway_plugin_rollout_schema WHERE singleton",
+            plugin_rollouts::SHAPE,
+        )
+        .await?;
+    }
     Ok(Installed {
+        #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+        plugin_rollouts: with_plugin_rollouts,
         #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
         plugin_reviews: with_plugin_reviews,
         workflow: with_workflow,

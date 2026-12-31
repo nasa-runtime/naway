@@ -115,6 +115,90 @@ impl<'a> Authority<'a> {
         Ok(())
     }
 
+    /// 业务作用：在每次分批放行前从同一管理快照复核全部节点，区分已发布目标和仍待执行的原基线。
+    ///
+    /// 参数说明:
+    /// - `review`：已校验的父提案全量证据。
+    /// - `batch`：即将创建的原批次序号。
+    ///
+    /// 返回：所有原节点仍新鲜、已释放节点精确接流且后续节点均未换代时通过。
+    pub(in crate::admin::operations) fn check_batches(
+        &self,
+        review: &crate::admin::operations::plugin_reviews::Verified,
+        batch: u16,
+    ) -> Result<(), Error> {
+        use crate::admin::{management::FRESHNESS, plugins::change::execution::digest};
+        let plan = self
+            .snapshot
+            .admin_management
+            .as_ref()
+            .ok_or(Error::Unavailable)?;
+        let observations = self.state.management.observations(plan);
+        for (index, row) in review.record.targets.iter().enumerate() {
+            let blocked = |reason| Error::Rollout(reason, Some(index as u16));
+            let target = &row.target;
+            let proof = row
+                .diff
+                .plugin_change
+                .as_deref()
+                .ok_or(Error::Unavailable)?;
+            let original = target.node_baseline.as_ref().ok_or(Error::Unavailable)?;
+            // 不拼接多次心跳，切换存储身份的同名目标不能继承已批准计划。
+            let item = observations
+                .iter()
+                .find(|item| {
+                    item.id == target.node_id
+                        && item.availability == "available"
+                        && item.at.is_some_and(|at| at.elapsed() < FRESHNESS)
+                        && item.action_baseline.availability == "available"
+                })
+                .ok_or(blocked("observation_unavailable"))?;
+            let current = item
+                .action_baseline
+                .node_baseline
+                .as_deref()
+                .ok_or(blocked("baseline_unavailable"))?;
+            let facts = item
+                .facts
+                .as_ref()
+                .filter(|facts| facts.ready)
+                .ok_or(blocked("node_not_ready"))?;
+            let revision = item
+                .plugins
+                .as_ref()
+                .and_then(|p| p.ready_revision())
+                .ok_or(blocked("plugins_not_ready"))?;
+            if proof.batch < batch {
+                // 释放必须刚好关闭原受理代际，不能把后来两次写入又改回相同文件视为本次连续发布。
+                let epoch = original
+                    .node_admission_epoch
+                    .parse::<u64>()
+                    .ok()
+                    .and_then(|v| v.checked_add(1))
+                    .ok_or(Error::Conflict)?;
+                if current.cluster_id != original.cluster_id
+                    || current.store_id != original.store_id
+                    || current.node_admission_epoch != epoch.to_string()
+                    || current.documents_sha256 != proof.documents_sha256
+                {
+                    return Err(blocked("applied_baseline_changed"));
+                }
+                if revision != digest(&proof.revision).map_err(|_| Error::Unavailable)? {
+                    return Err(blocked("applied_revision_changed"));
+                }
+            } else if current != original
+                || facts.boot_id != target.boot_id
+                || facts.config_version != target.base_version
+                || facts.config_fingerprint.as_ref() != Some(&target.base_fingerprint)
+                || revision != digest(&proof.previous_revision).map_err(|_| Error::Unavailable)?
+            {
+                // 未执行目标失去基线时必须停止，不能缩小分母或以当前现场替代原审批。
+                return Err(blocked("pending_baseline_changed"));
+            }
+        }
+        Ok(())
+    }
+
     /// 业务作用：将本机空闲基线限定到同一次有限观察，当前 readiness 与原快照缺一不可。
     ///
     /// 参数说明：

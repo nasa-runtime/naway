@@ -322,7 +322,7 @@ Outbox dispatcher 或节点动作；还须启用下面的执行能力并建立�
 `accept_proposals` 只控制新提案和审阅，不控制已有执行。
 
 显式提交 `POST /api/operations/proposals/{id}/execute?domain=sentinel`，工作区同时携带原
-`workspace`。请求要求 `Content-Type: application/json`，正文最多 256 字节。以下示例适用于完整文档，插件变更还必须携带 `plugin_review_sha256`。
+`workspace`。请求要求 `Content-Type: application/json`，正文最多 256 字节。以下示例适用于完整文档。插件变更还必须携带 `plugin_review_sha256`，[分批发布](plugin-proposals.md#分批发布)通过原提案控制每批独立工作流。
 
 ```json
 {"candidate_sha256":"原提案的完整小写 SHA-256"}

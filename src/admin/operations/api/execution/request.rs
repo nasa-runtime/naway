@@ -6,6 +6,7 @@ use crate::admin::{
     operations::{
         execution::authority::{self, Authority},
         model::{hex, Error},
+        rollout::{Directive, Gate},
         workflow::start::Request,
     },
 };
@@ -23,11 +24,14 @@ struct Confirmation {
     candidate_sha256: String,
     #[serde(default)]
     plugin_review_sha256: Option<String>,
+    #[serde(default)]
+    rollout: Option<Directive>,
 }
 
 struct Confirmed {
     candidate: [u8; 32],
     plugin_review: Option<[u8; 32]>,
+    rollout: Option<Directive>,
 }
 
 /// 业务作用：以原提案和原摘要创建唯一执行，并将当前请求主体纳入持久审计与提交门。
@@ -37,7 +41,7 @@ struct Confirmed {
 /// - id：已经过规范路径检查的原提案。
 /// - bytes：至多 256 字节的确认正文。
 ///
-/// 返回：已提交创建或原身份重放；提交后审计或授权变化返回未知结果，禁止生成替代执行。
+/// 返回：已提交的执行、分批控制修订或原身份重放。提交后审计或授权变化返回未知结果，只能回读原操作。
 pub(in crate::admin::operations::api) async fn execute(
     context: &Context<'_>,
     id: &str,
@@ -63,6 +67,13 @@ pub(in crate::admin::operations::api) async fn execute(
             .any(|target| target.plugin_batch.is_some() != confirmed.plugin_review.is_some())
     {
         return Err(Error::Conflict);
+    }
+    let multiple = record
+        .targets
+        .windows(2)
+        .any(|pair| pair[0].plugin_batch != pair[1].plugin_batch);
+    if !multiple && confirmed.rollout.is_some() {
+        return Err(Error::Invalid);
     }
     let workspace = context
         .query
@@ -117,6 +128,11 @@ pub(in crate::admin::operations::api) async fn execute(
                 domain: context.query.domain,
                 digest: &confirmed.candidate,
                 plugin_review: confirmed.plugin_review,
+                gate: multiple.then_some(Gate {
+                    principal: context.principal,
+                    authority: &authority,
+                    directive: confirmed.rollout,
+                }),
             },
             &authorize,
         )
@@ -133,17 +149,22 @@ pub(in crate::admin::operations::api) async fn execute(
         .await
         .map_err(|_| Error::OutcomeUnknown)?;
     authorize(&started.frozen, false).map_err(|_| Error::OutcomeUnknown)?;
-    Ok(serde_json::json!({
+    let mut value = serde_json::json!({
         "operation_id": id,
         "cluster_id": context.store.plan.config.cluster_id,
         "candidate_sha256": record.candidate_sha256,
         "created": started.created,
         "replayed": !started.created,
-        "target_count": started.frozen.targets.len()
-    }))
+        "target_count": record.targets.len()
+    });
+    if let Some(rollout) = started.rollout {
+        value["replayed"] = rollout.replayed.into();
+        value["rollout"] = serde_json::json!(rollout);
+    }
+    Ok(value)
 }
 
-/// 业务作用：限制执行确认只携带原候选与必要的审阅摘要，避免写入口接受新目标、正文或协议歧义。
+/// 业务作用：限制执行请求只能确认原摘要并按已知修订控制分批发布，禁止补选目标或改写候选。
 ///
 /// 参数说明：
 /// - request：实际请求头。
@@ -171,6 +192,7 @@ fn confirmation(request: &http::request::Parts, bytes: &[u8]) -> Result<Confirme
     };
     Ok(Confirmed {
         candidate: read(&confirmation.candidate_sha256)?,
+        rollout: confirmation.rollout,
         plugin_review: confirmation
             .plugin_review_sha256
             .as_deref()

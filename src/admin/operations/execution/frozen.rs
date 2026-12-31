@@ -3,7 +3,8 @@
 use crate::{
     admin::operations::{
         model::{Domain, Error, Target},
-        plugin_reviews::{self, Verified},
+        plugin_reviews::Verified,
+        rollout,
         workflow::dispatch::Pending,
     },
     control::actions::{command::Intent, definition},
@@ -65,7 +66,8 @@ impl Frozen {
         .map_err(|_| Error::Unavailable)?;
         let review = if source.body.first() == Some(&0) {
             // 节点文件只能取自原提案封存的整组证据，不允许按现有成员或在线状态补算。
-            let item = plugin_reviews::load(db, cluster, &source.scope, &source.id).await?;
+            let key: &str = row.try_get("client_key").map_err(|_| Error::Unavailable)?;
+            let item = rollout::approved(db, cluster, &source.scope, &source.id, key).await?;
             if item.seal.approved_at_ms.is_none()
                 || item.record.creator != source.creator
                 || item.record.admission_epoch != source.epoch as u64
@@ -107,7 +109,7 @@ impl Frozen {
         };
         let targets: Vec<Target> =
             serde_json::from_slice(&source.targets).map_err(|_| Error::Unavailable)?;
-        // 整份文档与类型化操作必须互斥。单批工作流没有放行下一批的权威。
+        // 当前执行只允许包含同一已放行批次，不能从父提案任选子集或跨批合并。
         if targets
             .iter()
             .any(|target| target.plugin_batch.is_some() != review.is_some())
@@ -120,7 +122,8 @@ impl Frozen {
                         .iter()
                         .zip(&targets)
                         .any(|(row, target)| {
-                            row.target != *target || row.target.plugin_batch != Some(1)
+                            row.target != *target
+                                || row.target.plugin_batch != targets[0].plugin_batch
                         })
             })
         {

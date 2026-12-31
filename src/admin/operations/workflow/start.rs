@@ -3,6 +3,7 @@
 use super::super::{
     execution::frozen::Frozen,
     model::{Domain, Error},
+    rollout::{self, Gate, Progress},
     store::DATASOURCE,
     Store,
 };
@@ -17,11 +18,13 @@ pub(in crate::admin::operations) struct Request<'a> {
     pub(in crate::admin::operations) domain: Domain,
     pub(in crate::admin::operations) digest: &'a [u8; 32],
     pub(in crate::admin::operations) plugin_review: Option<[u8; 32]>,
+    pub(in crate::admin::operations) gate: Option<Gate<'a>>,
 }
 
 pub(in crate::admin::operations) struct Started {
     pub(in crate::admin::operations) frozen: Arc<Frozen>,
     pub(in crate::admin::operations) created: bool,
+    pub(in crate::admin::operations) rollout: Option<Progress>,
 }
 
 impl Store {
@@ -39,17 +42,20 @@ impl Store {
     ) -> Result<Started, Error> {
         let workflow = self.workflow.get().ok_or(Error::Unavailable)?;
         self.workflow_transaction(Box::pin(async {
+            // 父修订、子提案、全部节点占位和首个工作流命令必须同一事务提交，暂停不能插入其间。
+            let selection = rollout::select(self, request).await?;
+            let operation = selection.operation.as_str();
             let (frozen, existing, started, state, expires, now) = {
                 let mut connection = nasa::tx::pgsql::mandatory_conn_for(DATASOURCE).await.map_err(|_| Error::Unavailable)?;
                 let row = sqlx::query(concat!(
-                    "SELECT p.id,p.admission_epoch,p.scope,p.domain,p.creator,p.reviewer,p.authority,p.candidate_digest,p.candidate,p.targets,",
+                    "SELECT p.id,p.admission_epoch,p.scope,p.domain,p.creator,p.reviewer,p.authority,p.candidate_digest,p.candidate,p.targets,p.client_key,",
                     "p.state,p.expires_at_ms,p.execution_started,e.definition_digest AS existing_definition,",
                     "(e.operation_id IS NULL OR ROW(e.admission_epoch,e.scope,e.domain,e.creator,e.reviewer,e.authority,e.candidate_digest,e.candidate_bytes,e.targets) ",
                     "= ROW(p.admission_epoch,p.scope,p.domain,p.creator,p.reviewer,p.authority,p.candidate_digest,octet_length(p.candidate),p.targets)) AS execution_matches,",
                     "floor(extract(epoch FROM clock_timestamp())*1000)::bigint AS now_ms ",
                     "FROM naway_operation_proposals p LEFT JOIN naway_delivery_executions e ON e.cluster_id=p.cluster_id AND e.operation_id=p.id ",
                     "WHERE p.cluster_id=$1 AND p.scope=$2 AND p.domain=$3 AND p.id=$4 FOR UPDATE OF p"
-                )).bind(&self.plan.config.cluster_id).bind(request.scope).bind(request.domain.identity().0).bind(request.id)
+                )).bind(&self.plan.config.cluster_id).bind(request.scope).bind(request.domain.identity().0).bind(operation)
                     .fetch_optional(connection.as_mut()).await.map_err(|_| Error::Unavailable)?.ok_or(Error::Missing)?;
                 // 同一提案锁内重算审阅与所有目标，仅以操作者提供的摘要作交叉确认。
                 let frozen = Frozen::from_row(connection.as_mut(), &row, &self.plan.config.cluster_id).await?;
@@ -69,21 +75,22 @@ impl Store {
                 return Err(Error::Conflict);
             }
             authorize(&frozen, false)?;
-            let saga = SagaId::new(request.id).map_err(|_| Error::Invalid)?;
+            let saga = SagaId::new(operation).map_err(|_| Error::Invalid)?;
             let tenant = TenantId::new(&self.plan.config.cluster_id).map_err(|_| Error::Unavailable)?;
             if let Some(digest) = existing {
                 // 重放只复核持久身份，不按当前在线集合重启旧操作，也不让审批 TTL 抹去已提交的执行。
                 let instance = workflow.engine.load_instance(&tenant, &saga).await.map_err(|_| Error::Unavailable)?.ok_or(Error::Unavailable)?;
                 if !started || digest != frozen.definition.digest() || instance.definition_digest != digest
                     || instance.workflow != *frozen.definition.name() || instance.definition_version != frozen.definition.version()
-                    || instance.business_key.as_str() != request.id
+                    || instance.business_key.as_str() != operation
                 {
                     return Err(Error::Unavailable);
                 }
                 authorize(&frozen, false)?;
                 return Ok(Started {
                     frozen,
-                    created: false
+                    created: false,
+                    rollout: selection.progress,
                 });
             }
             if started || state != "approved" {
@@ -96,8 +103,11 @@ impl Store {
             // 全部冻结目标必须在持久创建之前仍具原基线；这里不下发 Prepare 或等待任何网络动作。
             authorize(&frozen, true)?;
             reserve(self, &frozen).await?;
-            let business_key = BusinessKey::new(request.id).map_err(|_| Error::Invalid)?;
-            let authorization = || authorize(&frozen, true).map_err(|_| anyhow::anyhow!("execution authority changed"));
+            let business_key = BusinessKey::new(operation).map_err(|_| Error::Invalid)?;
+            let authorization = || {
+                selection.check(request).and_then(|()| authorize(&frozen, true))
+                    .map_err(|_| anyhow::anyhow!("execution authority changed"))
+            };
             let outcome = workflow.engine.start_saga_authorized_traced(&StartSagaRequest {
                 saga_id: &saga,
                     tenant: &tenant,
@@ -106,7 +116,7 @@ impl Store {
                 business_key: &business_key,
                     deadline_at_ms: None,
                     trigger_kind: TriggerKind::Admin,
-                trigger_id: request.id,
+                trigger_id: operation,
                     first_command_payload: None,
                     first_command_raw_payload: None,
                     now_ms: now,
@@ -115,10 +125,13 @@ impl Store {
             if !matches!(outcome, StartOutcome::Started(_)) {
                 return Err(Error::Conflict);
             }
+            // 等待工作流期间已有批次的观察也可能失效，不把旧证明延续到本次提交。
+            selection.check(request)?;
             authorize(&frozen, true)?;
             Ok(Started {
                 frozen,
-                created: true
+                created: true,
+                rollout: selection.progress,
             })
         })).await
     }

@@ -72,7 +72,7 @@
 
 ## 保存和批准审阅记录
 
-在共享 PostgreSQL 上执行 `--admin-operations-workflow-migrate` 安装审阅表后再启动发行 Admin。已有提案可继续读取。缺少审阅表时，不能用普通文档审批替代插件审批。
+在共享 PostgreSQL 上执行 `--admin-operations-workflow-migrate` 安装审阅表与分批发布记录后再启动发行 Admin。已有提案可继续读取。缺少审阅表时，不能用普通文档审批替代插件审批。
 
 待审批提案的全部原目标预检成功后，响应中的 `plugin_review` 给出整组证据摘要 `review_sha256`、签发时间与截止时间，时间均为 Unix 毫秒。证据最多有效五分钟，且不超过原提案的有效期。单份审阅记录至多 4 MiB，集群内审阅记录总量另按 `max_total_candidate_bytes` 限制。新预检可替换未批准的证据。若目标返回失败，管理端撤下不晚于本次预检的待审证据。响应中断后请回读当前记录。
 
@@ -90,7 +90,7 @@
 
 ## 执行、核实与补偿
 
-在[启用持久执行](admin-operations.md)后，目标还需开启 `admin.management.reporter.actions` 并上报 `capabilities.execution`。当前执行入口接收单批变更，多批草稿可以预检和审阅，执行时会拒绝。向原作用域的 `POST /api/operations/proposals/{id}/execute?domain=gateway&workspace=books` 提交操作人已核对的两份摘要。
+在[启用持久执行](admin-operations.md)后，目标还需开启 `admin.management.reporter.actions` 并上报 `capabilities.execution`。向原作用域的 `POST /api/operations/proposals/{id}/execute?domain=gateway&workspace=books` 提交操作人已核对的两份摘要。多批变更首次只启动第一批。
 
 ```json
 {
@@ -107,3 +107,33 @@
 4. 读取 `GET /api/operations/proposals/{id}/execution?domain=gateway&workspace=books`，核对 `business_status`、`lifecycle` 和全部目标的准备、应用、补偿、释放结果。中断后按原身份回读或以原摘要重试。已创建的操作在审阅期限届满后仍可核实。收到 `complete` 时还要区分业务已完成和已补偿。
 
 准备后重启的节点不能沿用旧启动资格正向应用。发生拒绝后，原工作流只在仍有覆盖权且原计划仍获准时补偿。补偿重新检查原文、依赖、受信制品及撤权顺序。无法证明安全方向时保留原占位和材料，禁止以新提案代替收尾。
+
+## 分批发布
+
+例如将三个节点分为 `[["shop-3"],["shop-1","shop-2"]]`。审批绑定完整集合、顺序和每台节点的原基线。每批单独占用一份提案容量、候选字节及工作流额度。父提案保留三台节点，首批只有 `shop-3` 取得执行占位。重复提交两份摘要只回读当前批次，绝不会顺带放行下一批。
+
+用父提案的 `GET .../{id}/execution` 读取 `rollout.revision`、`batch`、`batch_count` 和 `batches`。未启动目标保留原位置，`result` 为 `null`。用每批的 `operation_id` 代入相同的查询路径可读该批收据和工作流步骤。遇到超时先核对父修订与各批状态，避免将已提交的控制请求解释为未生效。
+
+仍向父提案的执行入口提交两份摘要，并带上刚读到的修订。示例在首批完成后请求推进。
+
+```json
+{
+  "candidate_sha256": "原提案的共享意图摘要",
+  "plugin_review_sha256": "已批准的整组审阅摘要",
+  "rollout": {
+    "action": "advance",
+    "revision": 1
+  }
+}
+```
+
+| 动作 | 生效条件和结果 |
+|---|---|
+| `pause` | 尚有未启动的批次。停止新批次，继续当前批次的执行、核实和释放，已生效的版本继续接流 |
+| `resume` | 仅从暂停恢复，审批仍须有效。该请求本身不会开新批次 |
+| `advance` | 所有已发目标都有准备和应用成功收据、无补偿且已释放。复查节点运行状态、原审批和权限后，一次只创建下一批 |
+| `freeze` | 永久封闭剩余批次，保留已创建工作流和收据。继续变更须按最新基线重新提案 |
+
+每个控制动作与当前修订串行核对，一次发布最多记录 1024 个修订。暂停和重启不会延长受理窗口或审批。已执行节点必须上报批准的原文与计划、原存储和紧邻的释放后代际。未启动节点必须仍在原启动、配置与原代际上。遇到漂移应冻结发布，不能删掉该节点继续。返回 `409 rollout_blocked` 时，`reason` 表示阻断原因，`target_index` 若非空则是父提案目标数组从零开始的位置。
+
+`running` 表示仍在执行或释放，`paused` 表示已暂停，`observing` 表示当前批次已完成且仍有后续批次。核对业务流量和指标后才可主动推进。失败、补偿或停顿会显示 `blocked`，原审批到期且尚有未开启批次或主动冻结时显示 `frozen`。全部目标都应用成功并释放才显示 `complete`。

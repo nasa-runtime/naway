@@ -90,6 +90,20 @@ impl Observation {
         ))
     }
 
+    /// 业务作用：为分批发布读取有执行能力且启用绑定全部可用的节点修订，缺席不能解释为就绪。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：同一报告包含完整执行资格且没有不可用绑定时给出当前计划身份。
+    #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+    pub(in crate::admin) fn ready_revision(&self) -> Option<[u8; 32]> {
+        let value = self.evidence.as_deref()?;
+        if !value.execution || value.unavailable != 0 {
+            return None;
+        }
+        self.revision()
+    }
+
     /// 业务作用：在接收端提交报告序号前验证证据边界，阻止残缺摘要或错配基线覆盖可用观察。
     /// 参数说明:
     /// - `node`：本次经管理身份校验的数据面节点事实。

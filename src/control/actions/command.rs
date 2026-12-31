@@ -205,7 +205,8 @@ impl Intent {
             // 插件证据只扩展网关命令的签名域。完整文档保留原编码，使持久收据跨启动可核验。
             ensure!(
                 self.domain == Domain::Gateway
-                    && (1..=self.target_count).contains(&u32::from(approval.batch))
+                    && (1..=crate::config::operations::MAX_TARGETS)
+                        .contains(&usize::from(approval.batch))
                     && (1..=crate::config::document::MAX_DOCUMENT_BYTES)
                         .contains(&(approval.document_bytes as usize)),
                 "invalid plugin action approval"

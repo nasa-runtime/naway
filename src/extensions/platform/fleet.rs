@@ -10,7 +10,7 @@ pub(super) struct Layout {
     inventory: [u8; 32],
     plan: [u8; 32],
     grants: [u8; 32],
-    absent: u32,
+    absent: std::sync::OnceLock<u32>,
 }
 
 /// 发布前后共用的静态计划凭据，进程健康和排空计数不参与批准。
@@ -58,7 +58,7 @@ impl Catalog {
 
     /// 业务作用：为不可变快照建立相互独立的目录、逐路由计划和授权摘要。
     /// 参数说明: 无。
-    /// 返回：按完整对象键确定性聚合的三份摘要，以及编译时已被禁止创建执行槽位的启用绑定数。
+    /// 返回：按完整对象键确定性聚合的三份摘要，执行槽位须在完成准备后单独核对。
     fn layout(&self) -> Layout {
         let mut inventory = Sha256::new();
         let mut plan = Sha256::new();
@@ -76,20 +76,11 @@ impl Catalog {
                 Kind::Diagnostics | Kind::Artifact => {}
             }
         }
-        // 同一绑定可被多条路由共用，拒绝创建的槽位按工作区和绑定去重。
-        let absent = self
-            .routes
-            .iter()
-            .flat_map(|route| &route.plan.steps)
-            .filter(|step| step.binding.slot.get().is_none())
-            .map(|step| (&step.binding.binding.workspace, &step.binding.binding.id))
-            .collect::<BTreeSet<_>>()
-            .len() as u32;
         Layout {
             inventory: inventory.finalize().into(),
             plan: plan.finalize().into(),
             grants: grants.finalize().into(),
-            absent,
+            absent: std::sync::OnceLock::new(),
         }
     }
 
@@ -98,6 +89,17 @@ impl Catalog {
     /// 返回：两次观察都稳定时返回有界摘要。换代、撤权、依赖或排空状态改变时放弃本次采样。
     pub(crate) fn fleet_evidence(&self) -> Option<Evidence> {
         let layout = self.layout.get_or_init(|| self.layout());
+        // 静态修订在启动执行器之前就须校验。只有已构建的目录才能按工作区和绑定去重缺席的槽位，
+        // 否则首次校验时尚未准备的槽位会在接流后持续上报为不可用。运行健康仍须逐次采样。
+        let absent = *layout.absent.get_or_init(|| {
+            self.routes
+                .iter()
+                .flat_map(|route| &route.plan.steps)
+                .filter(|step| step.binding.slot.get().is_none())
+                .map(|step| (&step.binding.binding.workspace, &step.binding.binding.id))
+                .collect::<BTreeSet<_>>()
+                .len() as u32
+        });
         let authority = self.revocation_evidence();
         let blocked = || {
             self.accesses
@@ -114,8 +116,7 @@ impl Catalog {
         {
             return None;
         }
-        let unavailable =
-            layout.absent + runtime.0.iter().filter(|pool| !pool.ready).count() as u32;
+        let unavailable = absent + runtime.0.iter().filter(|pool| !pool.ready).count() as u32;
         let readiness =
             Sha256::digest(serde_json::to_vec(&(&runtime, denied, unavailable)).ok()?).into();
         Some(Evidence {
