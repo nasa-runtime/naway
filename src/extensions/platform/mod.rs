@@ -62,6 +62,7 @@ pub(crate) fn preparation_reason(reason: &str) -> Option<&'static str> {
     const CODES: &[&str] = &[
         "artifact_version_conflict",
         "template_version_conflict",
+        "template_target_conflict",
         "blocked_plugin_change",
         "blocked_route_requires_replacement",
         "plugin_revocation_required",
@@ -138,6 +139,7 @@ pub(crate) struct Catalog {
     bindings: Vec<Value>,
     routes: Vec<RouteRecord>,
     pub(crate) templates: Vec<Value>,
+    pub(crate) template_links: Vec<Value>,
 }
 
 struct RouteRecord {

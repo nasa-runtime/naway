@@ -148,7 +148,8 @@ pub(crate) fn compile(
             && spec.bindings.len() <= 2048
             && spec.route_requirements.len() <= 4096
             && spec.revocations.len() <= 1024
-            && spec.templates.len() <= super::templates::MAX_TEMPLATES,
+            && spec.templates.len() <= super::templates::MAX_TEMPLATES
+            && spec.template_links.len() <= super::templates::MAX_LINKS,
         "plugin inventory exceeds budget"
     );
     // 先接入独立于候选的阻断顺序，之后才允许签发本代任何许可。
@@ -201,6 +202,10 @@ pub(crate) fn compile(
         );
         template.validate(&registry.packages)?;
         registry.catalog.templates.push(template.summary());
+    }
+    for link in &spec.template_links {
+        link.validate(&spec.templates)?;
+        registry.catalog.template_links.push(link.summary());
     }
     registry.authorize(spec, ownership)?;
     registry

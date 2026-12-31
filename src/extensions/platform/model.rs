@@ -21,6 +21,8 @@ pub struct Extensions {
     pub diagnostics: Diagnostics,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub templates: Vec<super::templates::Template>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub template_links: Vec<super::templates::Link>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

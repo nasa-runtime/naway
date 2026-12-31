@@ -19,6 +19,7 @@ pub(crate) enum Kind {
     Revocation,
     Diagnostics,
     Template,
+    TemplateLink,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -34,6 +35,7 @@ pub(crate) struct Object {
 pub(super) struct Inventory {
     pub(super) hashes: BTreeMap<Object, String>,
     installations: BTreeMap<(String, String), (String, semver::Version)>,
+    template_links: BTreeMap<(String, String), (String, semver::Version)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -115,6 +117,27 @@ impl Inventory {
                 &template.key(),
                 template,
             )?;
+        }
+        for link in &spec.template_links {
+            let targets = link
+                .placements
+                .iter()
+                .map(|item| {
+                    (
+                        (&item.placement.target.proxy, &item.placement.target.route),
+                        &item.route_fingerprint,
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            let fingerprint = digest(&serde_json::to_vec(&(
+                &link.template,
+                targets.into_iter().collect::<Vec<_>>(),
+            ))?);
+            self.template_links.insert(
+                (link.workspace.clone(), link.id.clone()),
+                (fingerprint, semver::Version::parse(&link.version)?),
+            );
+            self.record(Kind::TemplateLink, &link.workspace, "", &link.id, link)?;
         }
         if spec.diagnostics.warn_on_err {
             self.record(
@@ -303,6 +326,17 @@ impl Catalog {
                 );
             }
         }
+        // 同名关联的原目标和模板系列具有独立身份，整份原文编辑也不能静默转移。
+        for (key, (targets, _)) in &self.inventory.template_links {
+            anyhow::ensure!(
+                active
+                    .inventory
+                    .template_links
+                    .get(key)
+                    .is_none_or(|(previous, _)| previous == targets),
+                "template_target_conflict"
+            );
+        }
         // 手写原文、历史候选与结构化表单使用同一版本约束。移动文件不改变签名内容身份。
         let versions = active
             .artifacts
@@ -433,6 +467,19 @@ impl Catalog {
                     next_plugin = to.map(|item| item.0.clone());
                     // 回退动作按实际版本优先级裁决，不能由客户端选择的表单名称决定所需权限。
                     if let (Some((_, left)), Some((_, right))) = (from, to) {
+                        change = match right.cmp_precedence(left) {
+                            std::cmp::Ordering::Less => "rollback",
+                            std::cmp::Ordering::Greater => "upgrade",
+                            std::cmp::Ordering::Equal => "update",
+                        };
+                    }
+                }
+                if key.kind == Kind::TemplateLink {
+                    let id = (key.workspace.clone(), key.id.clone());
+                    if let (Some((_, left)), Some((_, right))) = (
+                        self.inventory.template_links.get(&id),
+                        next.inventory.template_links.get(&id),
+                    ) {
                         change = match right.cmp_precedence(left) {
                             std::cmp::Ordering::Less => "rollback",
                             std::cmp::Ordering::Greater => "upgrade",

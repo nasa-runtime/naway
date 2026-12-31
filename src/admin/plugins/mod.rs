@@ -469,7 +469,10 @@ fn read(
         }
         return json(
             StatusCode::OK,
-            json!({"generation": active.version, "templates": active.plugins.templates}),
+            json!({
+                "generation": active.version, "templates": active.plugins.templates,
+                "links": active.plugins.template_links,
+            }),
         );
     }
     let mut report = active.plugins.describe(active.version, &active.scoped_log);

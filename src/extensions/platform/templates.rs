@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod link;
+pub(super) use link::MAX_LINKS;
+pub use link::{Link, Placement, RecordedPlacement, Selection};
+
 pub(super) const MAX_TEMPLATES: usize = 128;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -46,7 +50,7 @@ pub struct Step {
     pub inputs: BTreeMap<String, Input>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackageLock {
     pub namespace: String,
@@ -54,7 +58,7 @@ pub struct PackageLock {
     pub artifact: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Input {
     pub step: String,

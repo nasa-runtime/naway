@@ -275,6 +275,18 @@ async fn inspect(
             "outside delegated plugin permissions\n",
         )));
     }
+    // 升级冲突包含原始参数，只有同时具备原文读取权的管理者可以取得这些值。
+    if intent
+        .actions
+        .iter()
+        .any(|action| matches!(action, edit::Action::UpdateTemplateLink { .. }))
+        && !who.allows(AdminResource::Config, AdminAction::Read)
+    {
+        return Err(Box::new(plain(
+            StatusCode::FORBIDDEN,
+            "configuration read permission required for template upgrade\n",
+        )));
+    }
     // 客户端不能利用被撤销的草稿上下文读取另一来源或用旧权限选择新版本。
     if active.version != prepared.base_version
         || !approval::available(&active)
@@ -300,11 +312,17 @@ async fn inspect(
         .await
     {
         Ok(Ok(edited)) => edited,
-        Ok(Err(_)) => {
+        Ok(Err(error)) => {
+            if let Some(conflict) = error.downcast_ref::<edit::TemplateConflict>() {
+                return Err(Box::new(json(
+                    StatusCode::CONFLICT,
+                    json!({"ok": false, "conflict": conflict}),
+                )));
+            }
             return Err(Box::new(plain(
                 StatusCode::BAD_REQUEST,
                 "plugin intent does not match the document\n",
-            )))
+            )));
         }
         Err(_) => {
             return Err(Box::new(plain(

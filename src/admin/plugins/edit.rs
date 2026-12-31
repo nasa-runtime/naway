@@ -2,6 +2,7 @@
 
 use crate::config::document;
 use crate::extensions::platform::model::{NativeInstallation, Target};
+use crate::extensions::platform::templates::{Link, Placement, Template};
 use anyhow::{ensure, Context, Result};
 use naway_plugin::{digest, empty_object, identifier, schema};
 use serde::Deserialize;
@@ -10,6 +11,7 @@ use std::collections::BTreeMap;
 
 mod fork;
 mod template;
+pub(super) use template::upgrade::Conflict as TemplateConflict;
 
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -25,13 +27,25 @@ pub(super) struct Intent {
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Action {
     PublishTemplate {
-        template: crate::extensions::platform::templates::Template,
+        template: Template,
     },
     CopyTemplate {
         template: String,
         version: String,
         id: String,
-        placements: Vec<template::Placement>,
+        placements: Vec<Placement>,
+    },
+    LinkTemplate {
+        template: String,
+        version: String,
+        id: String,
+        placements: Vec<Placement>,
+    },
+    UpdateTemplateLink {
+        id: String,
+        version: String,
+        #[serde(default)]
+        edits: Vec<template::upgrade::Edit>,
     },
     RegisterArtifact {
         namespace: String,
@@ -190,13 +204,50 @@ pub(super) fn apply(baseline: &str, intent: &Intent, limit: usize) -> Result<Edi
                 version,
                 id,
                 placements,
+            }
+            | Action::LinkTemplate {
+                template,
+                version,
+                id,
+                placements,
             } => {
-                ids.extend(template::materialize(
-                    &mut doc, intent, index, template, version, id, placements,
-                )?);
+                let created = if matches!(action, Action::LinkTemplate { .. }) {
+                    template::upgrade::attach(
+                        &mut doc,
+                        intent,
+                        index,
+                        Link {
+                            id: id.clone(),
+                            workspace: owner.to_owned(),
+                            template: template.clone(),
+                            version: version.clone(),
+                            placements: Vec::new(),
+                        },
+                        placements,
+                    )?
+                } else {
+                    template::materialize(
+                        &mut doc, intent, index, template, version, id, placements,
+                    )?
+                };
+                ids.extend(created);
                 ensure!(
                     serde_json::to_vec(&doc)?.len() <= limit,
                     "template expansion exceeds document capacity"
+                );
+            }
+            Action::UpdateTemplateLink {
+                id,
+                version,
+                edits,
+            } => {
+                let (bindings, downgrade) =
+                    template::upgrade::apply(&mut doc, intent, index, id, version, edits)?;
+                rollback |= downgrade;
+                ids.extend(bindings);
+                ensure!(
+                    serde_json::to_vec(&doc)?.len() <= limit,
+                    "template upgrade exceeds document capacity"
                 );
             }
             Action::RegisterArtifact {
@@ -821,6 +872,12 @@ impl Intent {
             | Action::CopyTemplate {
                 ..
             }
+            | Action::LinkTemplate {
+                ..
+            }
+            | Action::UpdateTemplateLink {
+                ..
+            }
             | Action::RequestGrant {
                 ..
             }
@@ -861,6 +918,14 @@ impl Intent {
                     id,
                     ..
                 } => json!(["template_copy", id]),
+                Action::LinkTemplate {
+                    id,
+                    ..
+                }
+                | Action::UpdateTemplateLink {
+                    id,
+                    ..
+                } => json!(["template_link", id]),
                 Action::Install {
                     id,
                     ..

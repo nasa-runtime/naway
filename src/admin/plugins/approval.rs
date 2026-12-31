@@ -89,9 +89,11 @@ pub(super) fn can_propose(
                 Kind::Artifact => AdminResource::PluginArtifacts,
                 Kind::Grant | Kind::Requirement | Kind::Revocation => AdminResource::PluginGrants,
                 Kind::Route => AdminResource::Routes,
-                Kind::Binding | Kind::Installation | Kind::Diagnostics | Kind::Template => {
-                    AdminResource::Plugins
-                }
+                Kind::Binding
+                | Kind::Installation
+                | Kind::Diagnostics
+                | Kind::Template
+                | Kind::TemplateLink => AdminResource::Plugins,
             };
             identity.allows(resource, AdminAction::Write)
         })
