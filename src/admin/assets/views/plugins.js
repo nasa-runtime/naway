@@ -9,6 +9,7 @@ import { releaseEditor } from "./plugin-release.js";
 
 const phases = {
   request_headers: "请求头",
+  route_matched: "路由匹配后",
   response_headers: "响应头",
   authenticate: "身份认证",
   authorize: "访问授权",

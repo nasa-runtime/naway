@@ -169,6 +169,16 @@ impl Program {
         let ctx = lua.create_table()?;
         ctx.raw_set("status", view.status)?;
         ctx.raw_set("config", json_value(&lua, &view.config, 0)?)?;
+        if !view.target.is_empty() {
+            ctx.raw_set(
+                "target",
+                lua.create_table_from(
+                    view.target
+                        .iter()
+                        .map(|(key, value)| (key.as_str(), value.as_str())),
+                )?,
+            )?;
+        }
         ctx.raw_set(
             "inputs",
             lua.create_table_from(
@@ -242,6 +252,11 @@ impl Program {
                         }
                         "outputs" => {
                             action.outputs = string_map(value, 16)?;
+                        }
+                        "reject" => {
+                            action.reject =
+                                value.as_boolean().context("reject must be a boolean")?;
+                            ensure!(self.contract.reject, "reject field outside grant");
                         }
                         _ => bail!("unsupported result field"),
                     }

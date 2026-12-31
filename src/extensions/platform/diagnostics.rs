@@ -338,7 +338,7 @@ impl Step {
         let report = &self.metrics.delivery;
         let severe = matches!(
             entry.binding.phase.as_str(),
-            "request_headers" | "response_headers"
+            "route_matched" | "request_headers" | "response_headers"
         ) && !fault.recoverable();
         if !severe
             && (!entry.warn_on_err

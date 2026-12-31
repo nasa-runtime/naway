@@ -17,6 +17,8 @@ pub struct View {
     pub inputs: BTreeMap<String, String>,
     #[serde(default = "empty_object")]
     pub config: Value,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub target: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +28,8 @@ pub struct Action {
     pub set_headers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub outputs: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reject: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -55,6 +59,10 @@ pub struct Contract {
     pub inputs: BTreeMap<String, Vec<String>>,
     pub outputs: BTreeMap<String, Vec<String>>,
     pub diagnostics: BTreeMap<String, Diagnostic>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub read_target: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reject: bool,
 }
 
 impl Contract {
@@ -67,9 +75,10 @@ impl Contract {
     ///
     /// 返回：可在进程间独立复核的有限合同；不适用的阶段与受保护头被拒绝。
     pub fn compile(manifest: &Manifest, hook: &Hook, enabled_logs: &[String]) -> Result<Self> {
+        let matched = hook.phase == "route_matched";
         ensure!(
-            matches!(hook.phase.as_str(), "request_headers" | "response_headers"),
-            "header phase required"
+            matched || matches!(hook.phase.as_str(), "request_headers" | "response_headers"),
+            "unsupported HTTP hook phase"
         );
         let has = |cap: &str| hook.requires.iter().any(|name| name == cap);
         let status = has("response.status.read");
@@ -86,13 +95,32 @@ impl Contract {
                         | "response.header.write"
                         | "property.read"
                         | "property.write"
+                        | "route.reject"
+                        | "request.target.read"
                 ),
                 "unsupported header capability"
             );
             ensure!(
-                !(capability.starts_with("request.") && hook.phase != "request_headers"
+                !(capability.starts_with("request.header.") && hook.phase != "request_headers"
                     || capability.starts_with("response.") && hook.phase != "response_headers"),
                 "header capability belongs to a different phase"
+            );
+        }
+        if matched {
+            ensure!(
+                hook.reads.headers.is_empty()
+                    && hook.writes.headers.is_empty()
+                    && hook.inputs.is_empty()
+                    && hook.outputs.is_empty()
+                    && hook.reads.target.iter().all(|field| {
+                        matches!(field.as_str(), "workspace" | "proxy" | "route" | "method")
+                    }),
+                "unsupported route match projection"
+            );
+        } else {
+            ensure!(
+                !has("request.target.read") && !has("route.reject"),
+                "route capabilities require route_matched"
             );
         }
         ensure!(
@@ -139,6 +167,8 @@ impl Contract {
             inputs: slots(&hook.inputs)?,
             outputs: slots(&hook.outputs)?,
             diagnostics,
+            read_target: hook.reads.target.iter().cloned().collect(),
+            reject: matched && has("route.reject"),
         })
     }
 
@@ -155,6 +185,13 @@ impl Contract {
         );
         if let Some(status) = view.status {
             ensure!((100..=599).contains(&status), "invalid HTTP status");
+        }
+        ensure!(
+            view.target.keys().eq(self.read_target.iter()),
+            "target fields outside view"
+        );
+        for value in view.target.values() {
+            text(value)?;
         }
         for (name, values) in &view.headers {
             ensure!(
@@ -175,6 +212,7 @@ impl Contract {
     ///
     /// 返回：全部动作及必需输出均通过校验时成功，任一越界则整组丢弃。
     pub fn validate_action(&self, action: &Action) -> Result<()> {
+        ensure!(!action.reject || self.reject, "reject action outside grant");
         for (name, value) in &action.set_headers {
             ensure!(
                 self.write_headers.contains(name),

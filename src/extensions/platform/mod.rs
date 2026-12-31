@@ -158,8 +158,15 @@ pub(crate) struct Plan {
     references: Vec<Value>,
     steps: Vec<Step>,
     required: BTreeSet<String>,
+    matched_target: Option<MatchedTarget>,
     #[cfg(feature = "plugin-processor")]
     protection: Option<processor::Protection>,
+}
+
+struct MatchedTarget {
+    workspace: String,
+    proxy: String,
+    route: String,
 }
 
 struct Step {

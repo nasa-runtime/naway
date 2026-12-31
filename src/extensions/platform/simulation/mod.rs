@@ -106,6 +106,7 @@ impl Catalog {
                         references: Vec::new(),
                         steps: Vec::new(),
                         required: Default::default(),
+                        matched_target: None,
                         #[cfg(feature = "plugin-processor")]
                         protection: None,
                     })

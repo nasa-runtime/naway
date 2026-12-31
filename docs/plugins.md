@@ -81,6 +81,16 @@ proxies:
 
 ## 参数、阶段和共享数据
 
+### 在认证前收窄已匹配路由
+
+路由的 `route_matched` 可以显式引用隔离 Lua 入口。在入口防护与归属检查通过后，该步骤先于插件认证、授权和准入执行。入口可以继续执行既定保护链，或在签名清单和本地授权都包含 `route.reject` 时返回下列拒绝结果。网关返回 403，认证处理器和业务上游均不会收到这次请求。
+
+```lua
+return { reject = true }
+```
+
+入口使用 `effects: [read_only]`，绑定使用 `failure_mode: closed`。可用 `config.read` 读取批准的配置路径。要读取 `ctx.target`，需声明 `request.target.read`，并让 `reads.target` 与授权的 `target_fields` 一致。可投影的字段为 `workspace`、`proxy`、`route` 和 `method`。该入口无法读取请求头、凭据、主体或上游地址，也无法更改路由和保护要求。异常、超时或未获准的动作按 503 结束。
+
 * `config_defaults`、安装配置和获准的绑定覆盖依次合成。对象按键合并，数组整体替换。绑定只能写入包与 Grant 都明确列出的 `overridable_paths`。入口只读到 `reads.config` 在 `config_read` 内的投影。
 * `request_headers` 在生成上游发送副本前执行，`response_headers` 在业务重试完成后执行。`when` 只在响应阶段接受 `response.status` 的 `eq`、`in`、闭区间 `range` 与 `all`、`any`、`not` 组合。不命中时不编码、不调用，后续入口仍可执行。
 * 生产者在清单声明 `outputs: { selected: content/language@1 }`，消费者声明 `inputs: { locale: content/language@1 }`。两份清单的 `contracts` 必须登记相同的枚举。Grant 分别授予 `property.write` 和 `property.read` 并列出 `outputs: [selected]` 和 `inputs: [locale]`。消费者绑定通过 `inputs: { locale: { installation: languages, entry: choose, output: selected } }` 连接生产者。有多个候选时再指定 `binding`。

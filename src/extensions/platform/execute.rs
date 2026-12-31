@@ -4,7 +4,7 @@ use super::lifecycle::{Granted, Lease};
 use super::model::FailureMode;
 use super::supervision::Fault;
 use super::trace::Trace;
-use super::{Plan, Step, MAX_HEADER_BYTES};
+use super::{MatchedTarget, Plan, Step, MAX_HEADER_BYTES};
 use anyhow::{ensure, Context, Result};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use naway_plugin::headers::{Action, Reply, View};
@@ -24,6 +24,23 @@ pub(crate) struct Call {
     method: Method,
     outputs: Vec<BTreeMap<String, String>>,
 }
+
+#[derive(Debug)]
+struct RouteRejected;
+
+impl std::fmt::Display for RouteRejected {
+    /// 业务作用: 将路由门禁拒绝映射为固定宿主结果。
+    ///
+    /// 参数说明:
+    /// - `out`：错误信息接收端。
+    ///
+    /// 返回: 写入固定错误描述，省略路由参数及业务输出。
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("route matched hook denied")
+    }
+}
+
+impl std::error::Error for RouteRejected {}
 
 impl Call {
     /// 业务作用：固定路由与方法，先完成请求阶段，再把同一组属性留给最终响应。
@@ -60,6 +77,18 @@ impl Call {
             method: parts.method.clone(),
             outputs: vec![BTreeMap::new(); plan.steps.len()],
         };
+        if plan.matched_target.is_some() {
+            // 仅向命中路由绑定投递固定坐标。门禁拒绝时不执行认证、准入或业务回源。
+            call.phase("route_matched", None, &mut parts.headers)
+                .await
+                .map_err(|error| {
+                    if error.is::<RouteRejected>() {
+                        StatusCode::FORBIDDEN
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                })?;
+        }
         #[cfg(feature = "plugin-processor")]
         if plan.protection.is_some() {
             // 决策先于普通头投影，原始凭据与客户端自报的身份不能流入后续步骤。
@@ -76,7 +105,7 @@ impl Call {
         }
         #[cfg(not(feature = "plugin-processor"))]
         let _ = limiter;
-        call.phase(None, &mut parts.headers)
+        call.phase("request_headers", None, &mut parts.headers)
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         #[cfg(feature = "plugin-processor")]
@@ -98,28 +127,27 @@ impl Call {
         status: StatusCode,
         headers: &mut HeaderMap,
     ) -> Result<()> {
-        self.phase(Some(status), headers).await
+        self.phase("response_headers", Some(status), headers).await
     }
 
     /// 业务作用：按顺序投影、调用和校验每一步，只允许已通过的暂存结果提供给同阶段后续入口。
     ///
     /// 参数说明:
+    /// - `phase`：宿主当前已到达的匹配或头部阶段。
     /// - `status`：仅响应阶段存在的实际状态。
     /// - `headers`：业务字段的阶段提交目标。
     ///
     /// 返回：整阶段成功才发布暂存头；任何拒绝都不会把部分修改交给上游或客户端。
-    async fn phase(&mut self, status: Option<StatusCode>, headers: &mut HeaderMap) -> Result<()> {
-        let response = status.is_some();
+    async fn phase(
+        &mut self,
+        phase: &str,
+        status: Option<StatusCode>,
+        headers: &mut HeaderMap,
+    ) -> Result<()> {
         let mut staged: Option<HeaderMap> = None;
         for (position, step) in self.plan.steps.iter().enumerate() {
             let entry = &step.binding;
-            if entry.binding.phase
-                != if response {
-                    "response_headers"
-                } else {
-                    "request_headers"
-                }
-            {
+            if entry.binding.phase != phase {
                 continue;
             }
             // 条件未命中时不读取头、不序列化也不占用执行器。必需步骤不能被配置为有条件。
@@ -164,11 +192,19 @@ impl Call {
                     event.finish("revoked");
                     step.metrics.denied.fetch_add(1, Ordering::Relaxed);
                 })?;
-                step.encode(status, staged.as_ref().unwrap_or(headers), &self.outputs)
-                    .inspect_err(|_| {
-                        event.finish("projection_failed");
-                        step.metrics.denied.fetch_add(1, Ordering::Relaxed);
-                    })?
+                step.encode(
+                    status,
+                    staged.as_ref().unwrap_or(headers),
+                    &self.outputs,
+                    self.plan
+                        .matched_target
+                        .as_ref()
+                        .map(|target| (target, self.method.as_str())),
+                )
+                .inspect_err(|_| {
+                    event.finish("projection_failed");
+                    step.metrics.denied.fetch_add(1, Ordering::Relaxed);
+                })?
             };
             step.metrics.calls.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "admin-grpc")]
@@ -209,7 +245,15 @@ impl Call {
             let Action {
                 set_headers,
                 outputs,
+                reject,
             } = reply.action;
+            if reject {
+                event.finish("denied");
+                step.metrics.denied.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "admin-grpc")]
+                trial.deny();
+                return Err(RouteRejected.into());
+            }
             stage_headers(headers, &mut staged, set_headers)?;
             self.outputs[position] = outputs;
             event.finish("continued");
@@ -267,6 +311,7 @@ impl Step {
     /// - `status`：本次响应状态，必须获得单独读取许可。
     /// - `headers`：本阶段当前的已验证字段。
     /// - `outputs`：前驱在本请求内提交的具名结果。
+    /// - `target`：宿主固定的路由坐标与实际方法。
     ///
     /// 返回：按入口预算编码的完整视图；头部非法、输入缺失或超限均在外呼前拒绝。
     pub(super) fn encode(
@@ -274,6 +319,7 @@ impl Step {
         status: Option<StatusCode>,
         headers: &HeaderMap,
         outputs: &[BTreeMap<String, String>],
+        target: Option<(&MatchedTarget, &str)>,
     ) -> Result<Vec<u8>> {
         let entry = &self.binding;
         let max = entry.grant.limits.max_input_bytes;
@@ -285,7 +331,21 @@ impl Step {
             config: entry.config.clone(),
             inputs: BTreeMap::new(),
             headers: BTreeMap::new(),
+            target: BTreeMap::new(),
         };
+        if !entry.contract.read_target.is_empty() {
+            let (target, method) = target.context("missing matched route facts")?;
+            for field in &entry.contract.read_target {
+                let value = match field.as_str() {
+                    "workspace" => target.workspace.as_str(),
+                    "proxy" => target.proxy.as_str(),
+                    "route" => target.route.as_str(),
+                    "method" => method,
+                    _ => anyhow::bail!("unknown matched route fact"),
+                };
+                view.target.insert(field.clone(), value.to_owned());
+            }
+        }
         for name in &entry.contract.read_headers {
             let mut group = Vec::new();
             for value in headers.get_all(name) {

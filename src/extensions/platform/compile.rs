@@ -3,7 +3,7 @@
 use super::model::{
     Binding, Extensions, FailureMode, Grant, Installation, References, RouteRequirement,
 };
-use super::{Bound, Catalog, Plan, RouteRecord, Stats, Step, MAX_REFERENCES};
+use super::{Bound, Catalog, MatchedTarget, Plan, RouteRecord, Stats, Step, MAX_REFERENCES};
 use crate::config::model::{GatewayConfig, RouteCfg};
 use crate::control::ownership::{OwnershipCatalog, PLATFORM};
 use crate::extensions::condition::ResponseCondition;
@@ -1009,10 +1009,19 @@ fn check_grant(grant: &Grant, package: &Package, entry: &Hook) -> Result<()> {
         #[cfg(not(feature = "plugin-processor"))]
         anyhow::bail!("decision grant requires plugin-processor");
     } else {
+        unique(&grant.target_fields, 4)?;
+        ensure!(
+            grant.target_fields.len() == entry.reads.target.len()
+                && entry
+                    .reads
+                    .target
+                    .iter()
+                    .all(|field| grant.target_fields.contains(field)),
+            "route match target fields not granted"
+        );
         ensure!(
             grant.services.is_empty()
                 && grant.prepare.is_none()
-                && grant.target_fields.is_empty()
                 && grant.audiences.is_empty()
                 && grant.principal.is_none()
                 && grant.admission.is_none()
@@ -1092,6 +1101,10 @@ fn bind(
     ensure!(
         binding.when.is_none() || binding.phase == "response_headers",
         "when requires the response phase"
+    );
+    ensure!(
+        binding.phase != "route_matched" || binding.failure_mode == FailureMode::Closed,
+        "route match hook cannot fail open"
     );
     let when = binding
         .when
@@ -1240,12 +1253,14 @@ fn plan(
     let mut identities = Vec::new();
     for (phase, selections) in references {
         ensure!(
-            matches!(phase.as_str(), "request_headers" | "response_headers")
-                || cfg!(feature = "plugin-processor")
-                    && matches!(
-                        phase.as_str(),
-                        "authenticate" | "authorize" | "admit" | "sign_attempt"
-                    ),
+            matches!(
+                phase.as_str(),
+                "route_matched" | "request_headers" | "response_headers"
+            ) || cfg!(feature = "plugin-processor")
+                && matches!(
+                    phase.as_str(),
+                    "authenticate" | "authorize" | "admit" | "sign_attempt"
+                ),
             "unsupported phase {phase}"
         );
         for selection in selections {
@@ -1355,6 +1370,7 @@ fn plan(
     let mut steps = Vec::new();
     let mut scheduled = BTreeMap::new();
     for phase in [
+        "route_matched",
         "authenticate",
         "authorize",
         "admit",
@@ -1403,6 +1419,14 @@ fn plan(
         identities,
         requirement,
     ))?);
+    let matched_target = steps
+        .iter()
+        .any(|step| step.binding.binding.phase == "route_matched")
+        .then(|| MatchedTarget {
+            workspace: workspace.to_owned(),
+            proxy: proxy.to_owned(),
+            route: route.id.clone(),
+        });
     Ok(Plan {
         trace_layout: Default::default(),
         generation,
@@ -1410,6 +1434,7 @@ fn plan(
         references: records,
         steps,
         required,
+        matched_target,
         #[cfg(feature = "plugin-processor")]
         protection,
     })

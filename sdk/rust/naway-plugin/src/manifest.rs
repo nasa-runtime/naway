@@ -304,8 +304,8 @@ impl Hook {
         let compatible = match &package.runtime {
             Runtime::Lua {
                 ..
-            }
-            | Runtime::Http {
+            } => headers || phase == "route_matched",
+            Runtime::Http {
                 ..
             } => headers,
             Runtime::Grpc {
@@ -361,6 +361,11 @@ impl Hook {
         if let Some(projection) = &self.reads.principal {
             projection.validate()?;
         }
+        ensure!(
+            phase != "route_matched"
+                || (self.reads.principal.is_none() && self.effects == ["read_only"]),
+            "route match hook must be read only"
+        );
         if let Some(projection) = &self.reads.config {
             projection.validate()?;
         }

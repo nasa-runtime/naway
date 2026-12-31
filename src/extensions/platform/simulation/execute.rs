@@ -114,21 +114,17 @@ impl Run<'_> {
     ///
     /// 参数说明:
     /// - `trial`：已锁定的计划和制品。
-    /// - `response`：是否进入上游最终应答阶段。
+    /// - `phase`：与实际网关一致的匹配或头部阶段。
     /// - `control`：执行中持续复核的许可和取消信号。
     ///
     /// 返回：可继续时成功。失权或取消立即停止，执行异常则记录样本终态并丢弃暂存写入。
     async fn phase(
         &mut self,
         trial: &Trial,
-        response: bool,
+        phase: &str,
         control: &Control,
     ) -> Result<(), &'static str> {
-        let phase = if response {
-            "response_headers"
-        } else {
-            "request_headers"
-        };
+        let response = phase == "response_headers";
         let mut staged = None;
         for (index, step) in trial.plan.steps.iter().enumerate() {
             let entry = &step.binding;
@@ -178,9 +174,16 @@ impl Run<'_> {
             } else {
                 &self.request
             };
-            let Ok(input) =
-                step.encode(self.status, staged.as_ref().unwrap_or(base), &self.outputs)
-            else {
+            let Ok(input) = step.encode(
+                self.status,
+                staged.as_ref().unwrap_or(base),
+                &self.outputs,
+                trial
+                    .plan
+                    .matched_target
+                    .as_ref()
+                    .map(|target| (target, self.sample.method.as_str())),
+            ) else {
                 self.record(index, step, "projection_failed", "host");
                 self.terminal = Some("failed");
                 self.status = Some(StatusCode::SERVICE_UNAVAILABLE);
@@ -210,14 +213,26 @@ impl Run<'_> {
                     "host"
                 },
             );
-            let view: naway_plugin::headers::View =
-                serde_json::from_slice(&input).map_err(|_| "projection_failed")?;
+            let view: naway_plugin::headers::View = match serde_json::from_slice(&input) {
+                Ok(view) => view,
+                #[cfg(feature = "lua-scripts")]
+                Err(_) => {
+                    serde_json::from_slice::<naway_plugin::lua::ScopedInvocation>(&input)
+                        .map_err(|_| "projection_failed")?
+                        .view
+                }
+                #[cfg(not(feature = "lua-scripts"))]
+                Err(_) => return Err("projection_failed"),
+            };
             let headers: BTreeMap<_, _> = view
                 .headers
                 .into_iter()
                 .filter(|(key, values)| displayable(key, &json!(values)))
                 .collect();
             event["projection"] = json!({"headers":headers,"inputs":visible(&view.inputs),"status":view.status,"config_position":index});
+            if !view.target.is_empty() {
+                event["projection"]["target"] = json!(visible(&view.target));
+            }
             let reply = match result {
                 Ok(reply) => reply,
                 Err(fault) => {
@@ -231,6 +246,12 @@ impl Run<'_> {
                     continue;
                 }
             };
+            if reply.action.reject {
+                event["result"] = json!("denied");
+                self.terminal = Some("denied");
+                self.status = Some(StatusCode::FORBIDDEN);
+                continue;
+            }
             event["result"] = json!("continued");
             let outputs = visible(&reply.action.outputs);
             let written = visible(&reply.action.set_headers);
@@ -313,11 +334,14 @@ impl Trial {
         if !self.available() {
             return Err("grant_unavailable");
         }
+        run.phase(self, "route_matched", control).await?;
         #[cfg(feature = "plugin-processor")]
-        run.decisions(self, ledger, suite.now_ms + sample.elapsed_ms);
+        if run.terminal.is_none() {
+            run.decisions(self, ledger, suite.now_ms + sample.elapsed_ms);
+        }
         #[cfg(not(feature = "plugin-processor"))]
         let _ = ledger;
-        run.phase(self, false, control).await?;
+        run.phase(self, "request_headers", control).await?;
         let wants_response = selected.is_none()
             || self.plan.steps.iter().any(|step| {
                 let spec = &step.binding.binding;
@@ -346,7 +370,7 @@ impl Trial {
                 run.terminal = Some("uncovered");
             }
         }
-        run.phase(self, true, control).await?;
+        run.phase(self, "response_headers", control).await?;
         control.check()?;
         if !self.available() {
             return Err("grant_unavailable");
