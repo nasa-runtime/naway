@@ -20,6 +20,8 @@ mod observation;
 pub use observation::HttpConnection;
 #[cfg(feature = "lua-scripts")]
 mod plugin_body;
+#[cfg(feature = "lua-scripts")]
+mod plugin_stream;
 pub(crate) mod request_validation;
 pub(crate) mod response_contract;
 #[cfg(feature = "lua-scripts")]

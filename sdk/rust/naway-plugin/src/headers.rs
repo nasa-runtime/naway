@@ -32,6 +32,15 @@ pub struct View {
     pub lifecycle: Option<LifecycleView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<FrameView>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrameView {
+    pub index: u32,
+    pub end_of_stream: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -183,6 +192,8 @@ pub struct Contract {
     pub read_body: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub write_body: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_frame: bool,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub error_codes: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -206,8 +217,15 @@ impl Contract {
         let complete = hook.phase == "complete";
         let attempt_result = hook.phase == "attempt_result";
         let on_error = hook.phase == "on_error";
-        let request_body = hook.phase == "request_body";
-        let response_body = hook.phase == "response_body";
+        let request_body = matches!(hook.phase.as_str(), "request_body" | "request_body_stream");
+        let response_body = matches!(
+            hook.phase.as_str(),
+            "response_body" | "response_body_stream"
+        );
+        let streaming = matches!(
+            hook.phase.as_str(),
+            "request_body_stream" | "response_body_stream"
+        );
         let prepare = hook.phase == "prepare";
         let notice = matches!(hook.phase.as_str(), "activate" | "drain" | "dispose");
         ensure!(
@@ -253,6 +271,7 @@ impl Contract {
                         | "request.body.reject"
                         | "response.body.read"
                         | "response.body.write"
+                        | "frame.read"
                 ),
                 "unsupported header capability"
             );
@@ -316,6 +335,10 @@ impl Contract {
                 "unsupported preparation projection"
             );
         }
+        ensure!(
+            !has("frame.read") || streaming,
+            "frame facts require streaming body"
+        );
         let read_body = has("request.body.read") || has("response.body.read");
         let write_body = has("request.body.write") || has("response.body.write");
         if request_body || response_body {
@@ -327,7 +350,7 @@ impl Contract {
                 "response_mutation"
             };
             ensure!(
-                (read_body || has("request.body.reject") && !write_body)
+                (read_body || (has("request.body.reject") || has("frame.read")) && !write_body)
                     && hook.effects == [effect]
                     && hook.reads.target.is_empty()
                     && hook.reads.principal.is_none(),
@@ -411,6 +434,7 @@ impl Contract {
             read_lifecycle: notice && has("generation.read"),
             read_body,
             write_body,
+            read_frame: streaming && has("frame.read"),
             error_codes: if on_error {
                 hook.reason_codes.iter().cloned().collect()
             } else {
@@ -501,6 +525,18 @@ impl Contract {
         );
         if let Some(body) = &view.body_base64 {
             decode_body(body)?;
+        }
+        ensure!(
+            view.frame.is_some() == self.read_frame,
+            "body frame outside view"
+        );
+        if let Some(frame) = view.frame {
+            ensure!(
+                frame.index > 0
+                    && (!frame.end_of_stream
+                        || view.body_base64.as_ref().is_none_or(String::is_empty)),
+                "invalid body frame"
+            );
         }
         for value in view.target.values() {
             text(value)?;

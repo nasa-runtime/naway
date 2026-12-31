@@ -106,9 +106,13 @@ pub(super) async fn request(
     body: &mut Option<BoxBody>,
     special_protocol: bool,
 ) -> Result<(), Rejected> {
-    let Some(limit) = call.entity_limit("request_body") else {
+    let limit = call.entity_limit("request_body");
+    let stream = call
+        .claim_entity_stream("request_body_stream")
+        .map_err(|_| Rejected::Unavailable)?;
+    if limit.is_none() && stream.is_none() {
         return Ok(());
-    };
+    }
     if special_protocol || super::has_native_grpc_content_type(&parts.headers) {
         // 普通正文保护不能因客户端声明专用协议而被绕过。
         return Err(Rejected::Representation);
@@ -116,8 +120,20 @@ pub(super) async fn request(
     let Some(original) = body.take() else {
         return Ok(());
     };
-    // 上游开始读取前必须完成完整实体判断，拒绝状态不会产生部分上传。
-    *body = Some(transform(call, "request_body", limit, &mut parts.headers, original).await?);
+    if let Some(limit) = limit {
+        // 上游开始读取前必须完成完整实体判断，拒绝状态不会产生部分上传。
+        *body = Some(transform(call, "request_body", limit, &mut parts.headers, original).await?);
+    } else if let Some(stream) = stream {
+        // 流式入口在头部交付前取得授权，正文帧随真实上传需求处理。
+        validate_representation(&parts.headers)?;
+        *body = Some(super::plugin_stream::attach(
+            call.clone(),
+            "request_body_stream",
+            stream,
+            &mut parts.headers,
+            original,
+        )?);
+    }
     call.include_entity_permissions(parts);
     Ok(())
 }
@@ -135,9 +151,13 @@ pub(super) async fn response(
     method: &Method,
     response: Response<BoxBody>,
 ) -> Result<Response<BoxBody>, Rejected> {
-    let Some(limit) = call.entity_limit("response_body") else {
+    let limit = call.entity_limit("response_body");
+    let stream = call
+        .claim_entity_stream("response_body_stream")
+        .map_err(|_| Rejected::Unavailable)?;
+    if limit.is_none() && stream.is_none() {
         return Ok(response);
-    };
+    }
     if response.status() == StatusCode::SWITCHING_PROTOCOLS
         || super::is_sse_response(&response)
         || super::has_native_grpc_content_type(response.headers())
@@ -155,7 +175,20 @@ pub(super) async fn response(
         return Ok(response);
     }
     let (mut parts, original) = response.into_parts();
-    let body = transform(call, "response_body", limit, &mut parts.headers, original).await?;
+    let body = if let Some(limit) = limit {
+        transform(call, "response_body", limit, &mut parts.headers, original).await?
+    } else if let Some(stream) = stream {
+        validate_representation(&parts.headers)?;
+        super::plugin_stream::attach(
+            call.clone(),
+            "response_body_stream",
+            stream,
+            &mut parts.headers,
+            original,
+        )?
+    } else {
+        original
+    };
     Ok(Response::from_parts(parts, body))
 }
 
@@ -179,15 +212,7 @@ async fn transform(
     if original.is_end_stream() {
         return Ok(original);
     }
-    // 编码、分段和范围响应不能作为完整原文交付给拥有正文修改权的入口。
-    if headers.contains_key(header::CONTENT_RANGE)
-        || headers
-            .get_all(header::CONTENT_ENCODING)
-            .iter()
-            .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
-    {
-        return Err(Rejected::Representation);
-    }
+    validate_representation(headers)?;
     if original.size_hint().lower() > limit as u64 {
         return Err(Rejected::Limit);
     }
@@ -222,4 +247,23 @@ async fn transform(
         _memory: memory,
     }
     .boxed())
+}
+
+/// 业务作用: 保证正文策略只收到完整、未编码的普通 HTTP 表示。
+///
+/// 参数说明:
+/// - `headers`：已经通过宿主解析的表示元数据。
+///
+/// 返回: 身份编码且无范围截断时继续，不能解释的表示按宿主协议错误处理。
+fn validate_representation(headers: &HeaderMap) -> Result<(), Rejected> {
+    // 编码、分段和范围响应不能作为完整原文交付给拥有正文修改权的入口。
+    if headers.contains_key(header::CONTENT_RANGE)
+        || headers
+            .get_all(header::CONTENT_ENCODING)
+            .iter()
+            .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
+    {
+        return Err(Rejected::Representation);
+    }
+    Ok(())
 }

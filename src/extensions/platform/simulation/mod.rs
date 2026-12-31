@@ -113,6 +113,8 @@ impl Catalog {
                         complete: false,
                         request_entity: false,
                         response_entity: false,
+                        request_stream: false,
+                        response_stream: false,
                         request_steps: false,
                         #[cfg(feature = "plugin-processor")]
                         protection: None,

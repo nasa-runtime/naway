@@ -74,6 +74,7 @@ pub(in crate::extensions::platform) fn diagnostic_contract(
         read_lifecycle: false,
         read_body: false,
         write_body: false,
+        read_frame: false,
         error_codes: Default::default(),
         stop_retry: false,
         reject: false,

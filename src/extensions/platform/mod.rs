@@ -36,6 +36,8 @@ pub(crate) use execute::complete::CompleteScope;
 #[cfg(feature = "lua-scripts")]
 pub(crate) use execute::entity::EntityActionError;
 pub(crate) use execute::error::ErrorScope;
+#[cfg(feature = "lua-scripts")]
+pub(crate) use execute::stream::StreamEntity;
 pub(crate) use execute::Call;
 #[cfg(feature = "node-actions")]
 pub(crate) use fleet::revision;
@@ -45,6 +47,8 @@ pub(crate) use inventory::{Difference, Kind};
 use model::{Binding, Grant};
 use naway_plugin::headers::Contract;
 pub(crate) use naway_plugin::headers::ErrorKind;
+#[cfg(feature = "lua-scripts")]
+pub(crate) use naway_plugin::headers::FrameView;
 #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
 pub(crate) use observation::Samples;
 #[cfg(feature = "plugin-processor")]
@@ -173,6 +177,8 @@ pub(crate) struct Plan {
     complete: bool,
     request_entity: bool,
     response_entity: bool,
+    request_stream: bool,
+    response_stream: bool,
     #[cfg(feature = "plugin-processor")]
     protection: Option<processor::Protection>,
 }
@@ -284,6 +290,20 @@ impl Plan {
     /// 返回: 路由启用了完整响应实体入口时为真。
     pub(crate) fn response_entity(&self) -> bool {
         self.response_entity
+    }
+
+    /// 业务作用: 标记普通请求是否启用了流式正文处理。
+    /// 参数说明: 无。
+    /// 返回: 开启流式请求正文入口时为真。
+    pub(crate) fn request_stream(&self) -> bool {
+        self.request_stream
+    }
+
+    /// 业务作用: 标记最终响应是否启用了流式正文处理。
+    /// 参数说明: 无。
+    /// 返回: 开启流式响应正文入口时为真。
+    pub(crate) fn response_stream(&self) -> bool {
+        self.response_stream
     }
 
     /// 业务作用: 只在有请求内入口时创建普通调用上下文。

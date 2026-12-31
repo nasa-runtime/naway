@@ -56,6 +56,7 @@ impl ErrorScope {
                     error: None,
                     error_code: None,
                     body: None,
+                    frame: None,
                 })
             });
         Some(Self {

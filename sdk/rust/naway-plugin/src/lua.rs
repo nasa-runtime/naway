@@ -195,6 +195,9 @@ impl Program {
                 json_value(&lua, &serde_json::to_value(lifecycle)?, 0)?,
             )?;
         }
+        if let Some(frame) = view.frame {
+            ctx.raw_set("frame", json_value(&lua, &serde_json::to_value(frame)?, 0)?)?;
+        }
         if let Some(body) = &view.body_base64 {
             ctx.raw_set("body", lua.create_string(decode_body(body)?)?)?;
         }

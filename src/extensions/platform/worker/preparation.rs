@@ -26,6 +26,7 @@ pub(super) fn startup_input(bound: &Bound) -> Result<Option<View>> {
         error: None,
         lifecycle: None,
         body_base64: None,
+        frame: None,
     };
     // 准备前重新检查输入合同和容量，失败的候选不能接替活动版本。
     bound.contract.validate_input(&view)?;

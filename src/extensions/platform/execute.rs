@@ -10,7 +10,8 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use naway_plugin::headers::{
-    decode_body, Action, AttemptResultView, ErrorView, LifecycleView, Reply, TerminalView, View,
+    decode_body, Action, AttemptResultView, ErrorView, FrameView, LifecycleView, Reply,
+    TerminalView, View,
 };
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
@@ -27,6 +28,8 @@ pub(super) mod entity;
 pub(super) mod error;
 #[cfg(feature = "lua-scripts")]
 pub(super) mod notices;
+#[cfg(feature = "lua-scripts")]
+pub(super) mod stream;
 
 #[derive(Clone, Copy)]
 struct AttemptFacts {
@@ -43,6 +46,7 @@ pub(super) struct InputFacts<'a> {
     pub(super) error: Option<ErrorView>,
     pub(super) lifecycle: Option<LifecycleView>,
     pub(super) body: Option<&'a [u8]>,
+    pub(super) frame: Option<FrameView>,
 }
 
 /// 仅在路由有启用入口时创建，跨同一请求的上游重试保留输出，不进连接或共享缓存。
@@ -62,6 +66,7 @@ pub(crate) struct Call {
     error: Option<ErrorView>,
     error_code: Option<String>,
     body: Option<Bytes>,
+    frame: Option<FrameView>,
 }
 
 #[derive(Debug)]
@@ -121,6 +126,7 @@ impl Call {
             error: None,
             error_code: None,
             body: None,
+            frame: None,
         };
         if plan.matched_target.is_some() {
             // 仅向命中路由绑定投递固定坐标。门禁拒绝时不执行认证、准入或业务回源。
@@ -266,6 +272,7 @@ impl Call {
                         result: self.result,
                         error: self.error,
                         body: self.body.as_deref(),
+                        frame: self.frame,
                         ..InputFacts::default()
                     },
                 )
@@ -420,6 +427,7 @@ impl Step {
             result: facts.result.filter(|_| entry.contract.read_result),
             error: facts.error.filter(|_| entry.contract.read_error),
             lifecycle: facts.lifecycle.filter(|_| entry.contract.read_lifecycle),
+            frame: facts.frame.filter(|_| entry.contract.read_frame),
             body_base64: facts
                 .body
                 .filter(|_| entry.contract.read_body)

@@ -129,6 +129,8 @@ impl Package {
                     | "request_headers"
                     | "request_body"
                     | "response_body"
+                    | "request_body_stream"
+                    | "response_body_stream"
                     | "before_attempt"
                     | "attempt_result"
                     | "response_headers"

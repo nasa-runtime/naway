@@ -1115,7 +1115,12 @@ fn bind(
     ensure!(
         !matches!(
             binding.phase.as_str(),
-            "prepare" | "route_matched" | "request_body" | "response_body"
+            "prepare"
+                | "route_matched"
+                | "request_body"
+                | "response_body"
+                | "request_body_stream"
+                | "response_body_stream"
         ) || binding.failure_mode == FailureMode::Closed,
         "preparation, route match and entity hooks cannot fail open"
     );
@@ -1282,8 +1287,10 @@ fn plan(
                     | "route_matched"
                     | "request_headers"
                     | "request_body"
+                    | "request_body_stream"
                     | "response_headers"
                     | "response_body"
+                    | "response_body_stream"
                     | "on_error"
                     | "complete"
             ) || cfg!(feature = "plugin-processor")
@@ -1373,7 +1380,11 @@ fn plan(
         bound.binding.failure_mode == FailureMode::Closed
             && !matches!(
                 bound.binding.phase.as_str(),
-                "prepare" | "request_body" | "response_body"
+                "prepare"
+                    | "request_body"
+                    | "response_body"
+                    | "request_body_stream"
+                    | "response_body_stream"
             )
             && bound.when.is_none()
             && route
@@ -1449,12 +1460,14 @@ fn plan(
         "admit",
         "request_headers",
         "request_body",
+        "request_body_stream",
         "before_attempt",
         "sign_attempt",
         "attempt_result",
         "on_error",
         "response_headers",
         "response_body",
+        "response_body_stream",
         "complete",
         "drain",
         "dispose",
@@ -1519,9 +1532,19 @@ fn plan(
     let response_entity = active
         .values()
         .any(|entry| entry.binding.phase == "response_body");
+    let request_stream = active
+        .values()
+        .any(|entry| entry.binding.phase == "request_body_stream");
+    let response_stream = active
+        .values()
+        .any(|entry| entry.binding.phase == "response_body_stream");
+    ensure!(
+        !(request_entity && request_stream || response_entity && response_stream),
+        "buffered and streaming entity hooks cannot share a direction"
+    );
     #[cfg(feature = "plugin-processor")]
     ensure!(
-        !request_entity
+        !(request_entity || request_stream)
             || protection
                 .as_ref()
                 .is_none_or(|policy| policy.requirement.signing.is_none()),
@@ -1548,6 +1571,8 @@ fn plan(
         complete,
         request_entity,
         response_entity,
+        request_stream,
+        response_stream,
         #[cfg(feature = "plugin-processor")]
         protection,
     })
