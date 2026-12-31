@@ -18,6 +18,7 @@ struct Run<'a> {
     terminal: Option<&'static str>,
     status: Option<StatusCode>,
     calls: usize,
+    partially_hidden: bool,
 }
 
 /// 业务作用：只显示可公开的投影字段，省略不可交付的返回值。
@@ -226,10 +227,16 @@ impl Run<'_> {
                 }
             };
             event["result"] = json!("continued");
-            event["outputs"] = json!(visible(&reply.action.outputs));
-            event["set_headers"] = json!(visible(&reply.action.set_headers));
+            let outputs = visible(&reply.action.outputs);
+            let written = visible(&reply.action.set_headers);
+            let hidden = outputs.len() != reply.action.outputs.len()
+                || written.len() != reply.action.set_headers.len();
+            event["outputs"] = json!(outputs);
+            event["set_headers"] = json!(written);
             event["events"] = json!(reply.events.len());
             event["dropped_events"] = json!(reply.dropped_events);
+            // 未展示的返回值无法证明相同，跨计划比较必须报告证据不完整。
+            self.partially_hidden |= hidden;
             let base = if response {
                 &self.response
             } else {
@@ -284,6 +291,7 @@ impl Trial {
             terminal: None,
             status: None,
             calls: 0,
+            partially_hidden: false,
         };
         for reference in &self.plan.references {
             if selected.is_none() && reference["enabled"] == false {
@@ -347,6 +355,7 @@ impl Trial {
             "terminal":terminal,"status":run.status.map(|code|code.as_u16()),"calls":run.calls,
             "request_headers":observed(&run.request),"response_headers":observed(&run.response),
             "outputs":outputs,"events":run.events,"attempts":run.attempts,
+            "partially_hidden":run.partially_hidden,
         });
         let misses = sample.expect.misses(&result);
         let verdict = if terminal == "uncovered" {

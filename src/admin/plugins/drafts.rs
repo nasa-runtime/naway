@@ -188,12 +188,78 @@ async fn execute(
     let Ok(intent) = serde_json::from_slice::<edit::Intent>(&bytes) else {
         return plain(StatusCode::BAD_REQUEST, "invalid plugin intent\n");
     };
+    let requested = intent.preview_digest.clone();
+    let workspace = intent.workspace.clone();
+    let Inspection {
+        active,
+        candidate,
+        review,
+        expiry,
+        binding_ids,
+    } = match inspect(state, parts, prepared, intent, commit).await {
+        Ok(inspection) => inspection,
+        Err(response) => return *response,
+    };
+    let binding = review.binding.as_ref();
+    let digest = approval::seal(&review);
+    if !commit {
+        let plans = super::simulations::available(&active, who)
+            .then(|| candidate.trial_plans(&active.plugins, &workspace));
+        return json(
+            StatusCode::OK,
+            json!({
+                "ok":true,"scope":"local","applied":false,"preview_digest":digest,
+                "inspection":"static","execution_verified":false,"trial_plans":plans,
+                "generation":active.version,"binding_ids":binding_ids,"changes":review.difference.as_ref(),
+                "can_submit":approval::can_propose(who,&review.difference,binding),
+                "expires_at_ms":expiry,"required_approvals":1,"comments_preserved":false
+            }),
+        );
+    }
+    if requested.as_deref() != Some(digest.as_str()) {
+        return plain(
+            StatusCode::CONFLICT,
+            "preflight is missing or no longer matches\n",
+        );
+    }
+    approval::submit(state, parts, who, &active, review)
+}
+
+struct Inspection {
+    active: Arc<GatewaySnapshot>,
+    candidate: Arc<crate::extensions::platform::Catalog>,
+    review: approval::Review,
+    expiry: u128,
+    binding_ids: Vec<String>,
+}
+
+/// 业务作用：让预检、隔离试跑和送审从同一强条件基线构建完整候选，检查归属与实际差异。
+///
+/// 参数说明:
+/// - `state`：本机候选容量、审计和当前配置权威。
+/// - `parts`：持有项目归属的认证请求。
+/// - `prepared`：通过配置基线和角色检查的原文及身份。
+/// - `intent`：待展开并验证的结构化动作。
+/// - `commit`：仅实际送审时使用写入动作登记工作区审计。
+///
+/// 返回：通过静态编译的只读候选目录及复核依据，不取得业务执行池和发布权。
+async fn inspect(
+    state: &Arc<AdminState>,
+    parts: &mut AdminRequestParts,
+    prepared: &PreparedConfigWrite,
+    intent: edit::Intent,
+    commit: bool,
+) -> Result<Inspection, Box<Response<BoxBody>>> {
+    let who = &prepared.identity;
     let Some(expiry) = intent
         .context_id
         .split_once('.')
         .and_then(|(value, _)| value.parse::<u128>().ok())
     else {
-        return plain(StatusCode::PRECONDITION_FAILED, "invalid plugin context\n");
+        return Err(Box::new(plain(
+            StatusCode::PRECONDITION_FAILED,
+            "invalid plugin context\n",
+        )));
     };
     let active = state.snap.load_full();
     let domain = parts.extensions.get::<Scope>().cloned();
@@ -204,10 +270,10 @@ async fn execute(
             || scope.owner.workspace != intent.workspace
             || !intent.delegated(&active, who)
     }) {
-        return plain(
+        return Err(Box::new(plain(
             StatusCode::FORBIDDEN,
             "outside delegated plugin permissions\n",
-        );
+        )));
     }
     // 客户端不能利用被撤销的草稿上下文读取另一来源或用旧权限选择新版本。
     if active.version != prepared.base_version
@@ -215,20 +281,19 @@ async fn execute(
         || expiry <= approval_now_ms()
         || scope(&active, who, expiry, binding).as_ref() != Some(&intent.context_id)
     {
-        return plain(
+        return Err(Box::new(plain(
             StatusCode::PRECONDITION_FAILED,
             "reload the plugin context\n",
-        );
+        )));
     }
     let limit = active.admin_max_config_body_bytes;
     let baseline = prepared.baseline.gateway.clone();
     let workspace = intent.workspace.clone();
-    let preview = intent.preview_digest.clone();
     let watermark = active.plugins.revocation_watermark();
     let context = intent.context_id.clone();
     let permit = match state.candidate_builds.acquire() {
         Ok(permit) => permit,
-        Err(error) => return error.response(),
+        Err(error) => return Err(Box::new(error.response())),
     };
     let edited = match permit
         .spawn(move |_permit| edit::apply(&baseline, &intent, limit))
@@ -236,18 +301,23 @@ async fn execute(
     {
         Ok(Ok(edited)) => edited,
         Ok(Err(_)) => {
-            return plain(
+            return Err(Box::new(plain(
                 StatusCode::BAD_REQUEST,
                 "plugin intent does not match the document\n",
-            )
+            )))
         }
-        Err(_) => return plain(StatusCode::SERVICE_UNAVAILABLE, "plugin edit unavailable\n"),
+        Err(_) => {
+            return Err(Box::new(plain(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "plugin edit unavailable\n",
+            )))
+        }
     };
     if edited.rollback && !who.allows(AdminResource::Plugins, AdminAction::Rollback) {
-        return plain(
+        return Err(Box::new(plain(
             StatusCode::FORBIDDEN,
             "plugin rollback permission required\n",
-        );
+        )));
     }
     let source = Bytes::from(edited.source);
     if let Some(binding) = binding {
@@ -276,15 +346,18 @@ async fn execute(
         .await
         .is_err()
         {
-            return plain(
+            return Err(Box::new(plain(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "workspace plugin audit unavailable\n",
-            );
+            )));
         }
         if state.snap.load().version != active.version
             || active.plugins.revocation_watermark() != watermark
         {
-            return plain(StatusCode::PRECONDITION_FAILED, "workspace changed\n");
+            return Err(Box::new(plain(
+                StatusCode::PRECONDITION_FAILED,
+                "workspace changed\n",
+            )));
         }
     }
     let candidate = match candidate::build_main(
@@ -298,29 +371,29 @@ async fn execute(
         Err(candidate::BuildError::Invalid(message)) => {
             // 仅发布稳定的准备失败类别，通用错误或来自制品的任意字符串均不回显。
             if let Some(code) = crate::extensions::platform::preparation_reason(&message) {
-                return json(
+                return Err(Box::new(json(
                     StatusCode::BAD_REQUEST,
                     json!({
                         "ok": false,
                         "error": code,
                     }),
-                );
+                )));
             }
-            return plain(
+            return Err(Box::new(plain(
                 StatusCode::BAD_REQUEST,
                 "plugin configuration, plan or grant rejected\n",
-            );
+            )));
         }
-        Err(error) => return error.response(),
+        Err(error) => return Err(Box::new(error.response())),
     };
     let changes = active.plugins.differences(&candidate.plugins);
     if changes.iter().any(|item| item.change == "rollback")
         && !who.allows(AdminResource::Plugins, AdminAction::Rollback)
     {
-        return plain(
+        return Err(Box::new(plain(
             StatusCode::FORBIDDEN,
             "plugin rollback permission required\n",
-        );
+        )));
     }
     // 实际展开后的变更不能夹带其他归属的同名对象，也不能接受没有业务效果的空提案。
     if !approval::authority_unchanged(&active, &candidate)
@@ -328,13 +401,16 @@ async fn execute(
             .iter()
             .any(|change| change.object.workspace != workspace)
     {
-        return plain(StatusCode::FORBIDDEN, "plugin scope changed\n");
+        return Err(Box::new(plain(
+            StatusCode::FORBIDDEN,
+            "plugin scope changed\n",
+        )));
     }
     if changes.is_empty() || changes.len() > 512 {
-        return plain(
+        return Err(Box::new(plain(
             StatusCode::CONFLICT,
             "requires 1 to 512 effective plugin changes\n",
-        );
+        )));
     }
     if !current_config_baseline_matches(state, prepared.base_version, prepared.base_fingerprint)
         .await
@@ -342,10 +418,10 @@ async fn execute(
         || scope(&active, who, expiry, binding).as_ref() != Some(&context)
         || active.plugins.revocation_watermark() != watermark
     {
-        return plain(
+        return Err(Box::new(plain(
             StatusCode::PRECONDITION_FAILED,
             "plugin baseline or context expired\n",
-        );
+        )));
     }
     let review = approval::Review {
         body: source,
@@ -357,24 +433,61 @@ async fn execute(
         watermark,
         fingerprint: prepared.base_fingerprint,
     };
-    let digest = approval::seal(&review);
-    if !commit {
-        return json(
-            StatusCode::OK,
-            json!({
-                "ok":true,"scope":"local","applied":false,"preview_digest":digest,
-                "inspection":"static","execution_verified":false,
-                "generation":active.version,"binding_ids":edited.binding_ids,"changes":review.difference.as_ref(),
-                "can_submit":approval::can_propose(who,&review.difference,binding),
-                "expires_at_ms":expiry,"required_approvals":1,"comments_preserved":false
-            }),
-        );
+    Ok(Inspection {
+        active,
+        candidate: candidate.plugins,
+        review,
+        expiry,
+        binding_ids: edited.binding_ids,
+    })
+}
+
+/// 业务作用：只为已预检的本域草稿重新构建试算候选，禁止将新授权或变更后的保护策略带入执行。
+///
+/// 参数说明:
+/// - `state`：原受理节点的配置权威与候选限额。
+/// - `parts`：携带原基线强条件和工作区范围的请求。
+/// - `intent`：与预检一致且含服务端摘要的草稿。
+/// - `generation`：申请独立试算许可时读取的配置代。
+///
+/// 返回：仅返回静态候选插件目录及授权截止时间，不创建审批项或业务进程。
+pub(super) async fn trial_catalog(
+    state: &Arc<AdminState>,
+    parts: &mut AdminRequestParts,
+    intent: edit::Intent,
+    generation: u64,
+) -> Result<(Arc<crate::extensions::platform::Catalog>, u128), Box<Response<BoxBody>>> {
+    use crate::extensions::platform::Kind;
+    let requested = intent.preview_digest.clone();
+    let prepared =
+        prepare_config_action(parts, state, AdminResource::Plugins, AdminAction::DryRun).await?;
+    if prepared.base_version != generation
+        || !super::simulations::available(&state.snap.load(), &prepared.identity)
+    {
+        return Err(Box::new(plain(
+            StatusCode::PRECONDITION_FAILED,
+            "trial baseline changed\n",
+        )));
     }
-    if preview.as_deref() != Some(digest.as_str()) {
-        return plain(
+    let inspection = inspect(state, parts, &prepared, intent, false).await?;
+    let review = &inspection.review;
+    // 预检与执行两次展开结果必须完全相同，不能允许借草稿自行签发执行权。
+    if requested.as_deref() != Some(approval::seal(review).as_str()) {
+        return Err(Box::new(plain(
             StatusCode::CONFLICT,
-            "preflight is missing or no longer matches\n",
-        );
+            "trial preflight changed\n",
+        )));
     }
-    approval::submit(state, parts, who, &active, review)
+    if !review.difference.iter().all(|item| {
+        matches!(
+            item.object.kind,
+            Kind::Installation | Kind::Binding | Kind::Route
+        )
+    }) {
+        return Err(Box::new(plain(
+            StatusCode::FORBIDDEN,
+            "trial requires existing grants and policy\n",
+        )));
+    }
+    Ok((inspection.candidate, inspection.expiry))
 }

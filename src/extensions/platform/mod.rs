@@ -106,6 +106,7 @@ pub(crate) fn compilation_error(error: anyhow::Error) -> anyhow::Error {
 #[derive(Default)]
 pub(crate) struct Catalog {
     layers: explanation::Layers,
+    unbound: BTreeMap<(String, String, String), String>,
     #[cfg(feature = "lua-scripts")]
     trial_sources: BTreeMap<String, Arc<[u8]>>,
     traces: std::sync::OnceLock<Arc<trace::Book>>,
@@ -275,9 +276,20 @@ impl Catalog {
         status: Option<http::StatusCode>,
         values: bool,
     ) -> Option<Value> {
-        let record = self.routes.iter().find(|item| {
-            item.workspace == workspace && item.proxy == proxy && item.route == route
-        })?;
+        let Some(record) = self
+            .routes
+            .iter()
+            .find(|item| item.workspace == workspace && item.proxy == proxy && item.route == route)
+        else {
+            let digest = self
+                .unbound
+                .get(&(workspace.into(), proxy.into(), route.into()))?;
+            return Some(json!({
+                "workspace":workspace,"proxy":proxy,"route":route,"executed":false,
+                "plan_digest":digest,"steps":[],"references":[],"reason":"not_bound",
+                "ordering":["phase","dependencies","order","binding"],
+            }));
+        };
         let mut blocked = false;
         let steps = record
             .plan

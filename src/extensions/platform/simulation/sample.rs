@@ -22,6 +22,7 @@ pub(crate) struct Suite {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Sample {
     pub(crate) id: String,
+    pub(crate) route: Option<String>,
     pub(super) method: String,
     #[serde(default)]
     pub(super) request_headers: Fields,

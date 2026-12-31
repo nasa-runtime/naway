@@ -84,12 +84,27 @@ impl Catalog {
         digest: &str,
         suite: &Suite,
     ) -> Result<Trial> {
-        let record = self
+        let plan = self
             .routes
             .iter()
             .find(|item| item.workspace == workspace && item.proxy == proxy && item.route == route)
+            .map(|record| record.plan.clone())
+            .or_else(|| {
+                let key = (workspace.into(), proxy.into(), route.into());
+                self.unbound.get(&key).map(|digest| {
+                    Arc::new(Plan {
+                        trace_layout: Default::default(),
+                        generation: self.generation.clone(),
+                        digest: digest.clone(),
+                        references: Vec::new(),
+                        steps: Vec::new(),
+                        required: Default::default(),
+                        #[cfg(feature = "plugin-processor")]
+                        protection: None,
+                    })
+                })
+            })
             .context("route missing")?;
-        let plan = &record.plan;
         ensure!(plan.digest == digest, "plan changed");
         if let Some(id) = &suite.binding {
             let step = plan
@@ -111,7 +126,7 @@ impl Catalog {
             "grant unavailable"
         );
         let steps = (0..plan.steps.len())
-            .map(|position| self.explain_step(plan, position, true, "pending"))
+            .map(|position| self.explain_step(&plan, position, true, "pending"))
             .collect::<Vec<_>>();
         let manifest = json!({
             "workspace":workspace,"proxy":proxy,"route":route,"plan_sha256":digest,
@@ -128,7 +143,7 @@ impl Catalog {
                 .iter()
                 .map(|step| self.trial_sources.get(&step.binding.artifact).cloned())
                 .collect(),
-            plan: plan.clone(),
+            plan,
             manifest,
         })
     }
@@ -142,5 +157,55 @@ impl Trial {
     /// 返回：所有参与执行的授权仍有效时为真。
     pub(crate) fn available(&self) -> bool {
         self.plan.steps.iter().all(|step| !step.binding.blocked())
+    }
+}
+
+impl Catalog {
+    /// 业务作用：让发起人选择此次预检真正改变的路由，随后用精确摘要锁定同一候选。
+    ///
+    /// 参数说明:
+    /// - `active`：静态预检对应的活动目录。
+    /// - `workspace`：本次草稿允许访问的工作区。
+    ///
+    /// 返回：同一工作区有变化的计划坐标和前后摘要，不交付其他工作区或配置原文。
+    pub(crate) fn trial_plans(&self, active: &Self, workspace: &str) -> Vec<Value> {
+        let previous = active.trial_index(workspace);
+        self.trial_index(workspace)
+            .into_iter()
+            .filter_map(|((proxy, route), digest)| {
+                let before = previous.get(&(proxy, route))?;
+                (*before != digest).then(|| {
+                    json!({
+                        "proxy":proxy,"route":route,"baseline":before,"candidate":digest,
+                    })
+                })
+            })
+            .collect()
+    }
+
+    /// 业务作用：按路由合并在用计划与零引用摘要，使首次挂载和最后一次解绑可参与比较。
+    ///
+    /// 参数说明:
+    /// - `workspace`：当前授权的工作区。
+    ///
+    /// 返回：同一工作区内，以代理和路由为键的稳定摘要索引。
+    fn trial_index(&self, workspace: &str) -> std::collections::BTreeMap<(&str, &str), &str> {
+        let mut index: std::collections::BTreeMap<_, _> = self
+            .routes
+            .iter()
+            .filter(|route| route.workspace == workspace)
+            .map(|route| {
+                (
+                    (route.proxy.as_str(), route.route.as_str()),
+                    route.plan.digest.as_str(),
+                )
+            })
+            .collect();
+        for ((owner, proxy, route), digest) in &self.unbound {
+            if owner == workspace {
+                index.insert((proxy, route), digest);
+            }
+        }
+        index
     }
 }

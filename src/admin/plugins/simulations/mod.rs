@@ -1,5 +1,6 @@
 //! 受限插件试跑。每次使用本机任务都复验主体、授权代和持久审计能力。
 
+mod compare;
 mod store;
 
 use super::{
@@ -8,8 +9,10 @@ use super::{
     AdminRequestParts, AdminResource, AdminState, BoxBody, GatewaySnapshot,
 };
 use crate::extensions::platform::simulation::{Suite, Trial};
+use compare::{Pair, Plans};
 use hyper::{Method, Response, StatusCode};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 pub(in crate::admin) use store::Store;
 use store::{Job, Owner};
@@ -22,6 +25,23 @@ struct Launch {
     route: String,
     plan_sha256: String,
     suite: Suite,
+    candidate: Option<Candidate>,
+    #[serde(default)]
+    other_routes: BTreeMap<String, RoutePlans>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoutePlans {
+    plan_sha256: String,
+    candidate_sha256: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Candidate {
+    plan_sha256: String,
+    intent: super::edit::Intent,
 }
 
 /// 业务作用：将试算执行权与静态解释、业务发布及普通读取权限分开。
@@ -77,7 +97,7 @@ fn pagination(query: Option<&str>) -> Option<(usize, usize)> {
 ///
 /// 返回：启动返回已受理的任务，读取和取消返回分页状态。未授权、审计失败或换代不运行代码。
 pub(super) async fn handle(
-    parts: AdminRequestParts,
+    mut parts: AdminRequestParts,
     body: axum::body::Body,
     state: &Arc<AdminState>,
     who: &AdminIdentity,
@@ -179,6 +199,10 @@ pub(super) async fn handle(
         let Some(key) = request_key(&parts, who) else {
             return plain(StatusCode::BAD_REQUEST, "idempotency key required\n");
         };
+        // 样本头部和草稿中的映射不能接受重复键，否则复核输入可能与实际执行内容不同。
+        if naway_plugin::document(&bytes).is_err() {
+            return plain(StatusCode::BAD_REQUEST, "invalid simulation document\n");
+        }
         let Ok(launch) = serde_json::from_slice::<Launch>(&bytes) else {
             return plain(StatusCode::BAD_REQUEST, "invalid simulation\n");
         };
@@ -189,7 +213,30 @@ pub(super) async fn handle(
         {
             return plain(StatusCode::NOT_FOUND, "plan not found\n");
         }
-        if launch.suite.validate().is_err() {
+        if launch.suite.validate().is_err()
+            || launch.other_routes.len() > 7
+            || launch.other_routes.contains_key(&launch.route)
+            || !launch.other_routes.is_empty() && launch.suite.binding.is_some()
+            || launch
+                .suite
+                .samples
+                .iter()
+                .filter_map(|sample| sample.route.as_ref())
+                .any(|name| name != &launch.route && !launch.other_routes.contains_key(name))
+            || launch.other_routes.keys().any(|name| {
+                !launch
+                    .suite
+                    .samples
+                    .iter()
+                    .any(|sample| sample.route.as_ref() == Some(name))
+            })
+            || !launch.suite.samples.iter().any(|sample| {
+                sample
+                    .route
+                    .as_ref()
+                    .is_none_or(|route| route == &launch.route)
+            })
+        {
             return plain(StatusCode::BAD_REQUEST, "invalid sample set\n");
         }
         let Ok(trial) = active.plugins.trial(
@@ -201,12 +248,94 @@ pub(super) async fn handle(
         ) else {
             return plain(StatusCode::CONFLICT, "simulation plan unavailable\n");
         };
+        let mut plans = Plans {
+            main: Pair {
+                baseline: trial,
+                candidate: None,
+            },
+            others: BTreeMap::new(),
+            expiry: None,
+        };
+        let mut inspected = None;
+        if let Some(candidate) = launch.candidate {
+            if candidate.intent.workspace != launch.workspace {
+                return plain(StatusCode::NOT_FOUND, "plan not found\n");
+            }
+            let (catalog, expiry) =
+                match super::drafts::trial_catalog(state, &mut parts, candidate.intent, generation)
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(response) => return *response,
+                };
+            let Ok(selected) = catalog.trial(
+                &launch.workspace,
+                &launch.proxy,
+                &launch.route,
+                &candidate.plan_sha256,
+                &launch.suite,
+            ) else {
+                return plain(StatusCode::CONFLICT, "candidate plan unavailable\n");
+            };
+            plans.main.candidate = Some(selected);
+            plans.expiry = Some(expiry);
+            inspected = Some(catalog);
+        }
+        // 样本只能选择同代理、同项目和同一份草稿中的显式计划，不能按样本重新指定权限范围。
+        for (route, digests) in launch.other_routes {
+            let Ok(baseline) = active.plugins.trial(
+                &launch.workspace,
+                &launch.proxy,
+                &route,
+                &digests.plan_sha256,
+                &launch.suite,
+            ) else {
+                return plain(StatusCode::CONFLICT, "simulation plan unavailable\n");
+            };
+            let candidate = match (&inspected, &digests.candidate_sha256) {
+                (Some(catalog), Some(digest)) => {
+                    let Ok(trial) = catalog.trial(
+                        &launch.workspace,
+                        &launch.proxy,
+                        &route,
+                        digest,
+                        &launch.suite,
+                    ) else {
+                        return plain(StatusCode::CONFLICT, "candidate plan unavailable\n");
+                    };
+                    Some(trial)
+                }
+                (None, None) => None,
+                _ => {
+                    return plain(
+                        StatusCode::BAD_REQUEST,
+                        "missing or unexpected candidate plan\n",
+                    )
+                }
+            };
+            plans.others.insert(
+                route,
+                Pair {
+                    baseline,
+                    candidate,
+                },
+            );
+        }
+        // 在耗时静态编译之后再核对同代权限，过时的试算申请不能进入队列。
+        if state.snap.load().version != generation
+            || active.plugins.revocation_watermark() != owner.watermark
+            || plans
+                .expiry
+                .is_some_and(|end| end <= crate::admin::approval_now_ms())
+        {
+            return plain(StatusCode::PRECONDITION_FAILED, "trial authority expired\n");
+        }
         let Some(job) = Job::new(
             owner,
             key,
             naway_plugin::digest(&bytes),
             launch.workspace,
-            &trial,
+            &plans,
             &launch.suite,
         ) else {
             return plain(StatusCode::SERVICE_UNAVAILABLE, "simulation unavailable\n");
@@ -219,7 +348,7 @@ pub(super) async fn handle(
             // 受理后由任务持有清理责任，HTTP 断开不会释放仍在运行的子进程额度。
             tokio::spawn(
                 job.clone()
-                    .execute(Arc::downgrade(state), launch.suite, trial),
+                    .execute(Arc::downgrade(state), launch.suite, plans),
             );
         }
         return json(StatusCode::ACCEPTED, job.page(offset, limit));

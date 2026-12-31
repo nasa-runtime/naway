@@ -737,6 +737,19 @@ impl<'a> Registry<'a> {
                     "required plugins missing on route {}",
                     route.id
                 );
+                // 未挂载插件的路由只登记受限查询所需的坐标和摘要，不向数据面增加执行计划。
+                if self.catalog.unbound.len() < 4096 {
+                    if let Ok(workspace) = owner(ownership, proxy, &route.id) {
+                        let key = (workspace.to_owned(), proxy.to_owned(), route.id.clone());
+                        let digest = digest(&serde_json::to_vec(&(
+                            "unbound",
+                            &key,
+                            &route.uri,
+                            &route.predicates,
+                        ))?);
+                        self.catalog.unbound.insert(key, digest);
+                    }
+                }
                 continue;
             };
             let workspace = owner(ownership, proxy, &route.id)?;

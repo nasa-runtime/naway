@@ -134,6 +134,34 @@ proxies:
 
 每组最多 32 条样本、请求体 128 KiB、执行时间 30 秒，每个工作区同时执行 1 组，全机同时执行 4 组。每个 Lua 调用使用独立进程，按冻结制品、入口合同及其计算预算执行，不使用线上进程、上游服务或流量计数。每组保留至多 1 MiB 结果，单条至多 96 KiB，超过即停并显示 `result_limit`。自受理起保留 5 分钟，工作区最多保留 16 组，全机 32 组。满额返回 429，同键不同内容返回 409。进程重启不保留试跑结果。试跑记录不能证明部署成功或实际流量已命中。
 
+### 比较活动计划与草稿
+
+先对结构化草稿执行完整预检。拥有试算权限时，`trial_plans` 列出发生变化的路由以及 `baseline` 和 `candidate` 两个计划摘要。在试跑请求顶层保留活动计划的 `plan_sha256`，同时传入 `candidate` 对象。
+
+```json
+{
+  "plan_sha256": "sha256:<预检返回的候选摘要>",
+  "intent": {
+    "context_id": "<草稿上下文>",
+    "workspace": "platform",
+    "actions": [
+      {
+        "operation": "configure_binding",
+        "binding_id": "pick-manual",
+        "config": {"fallback": "fr-FR"}
+      }
+    ],
+    "preview_digest": "<预检返回的完整差异摘要>"
+  }
+}
+```
+
+请求头 `If-Match` 使用草稿上下文的原始 ETag。系统重新静态构建候选并校验原始文档、差异摘要、作用域和精确计划。仅允许使用已存在的制品、授权和保护策略，草稿有效变化限于安装、绑定及路由引用。上下文过期后须重新预检。试跑不会创建审批项。
+
+整链试跑允许同一工作区和代理下最多 8 条路由。额外路由以路由名为键放在请求顶层 `other_routes`，例如 `{"guide":{"plan_sha256":"…","candidate_sha256":"…"}}`。每个样本用 `route` 选择路由，缺省使用主路由。仅跑活动版时省略 `candidate_sha256`。未变化的候选沿用基线摘要。没有引用的路由可用静态解释取得 `not_bound` 和零步骤计划摘要。
+
+两边依次执行相同的合成样本。`configuration_changes` 给出静态变化，`comparison.first_difference` 定位首先不同的执行事件，`changed_fields` 列出已提交的字段差异。`summary.behavior_changed` 与 `summary.calls_changed` 分开计数。缺少应答或必要输出受限时报告不可比较。显式语言不受默认值变更影响时，可以看到参数已变化而该样本的实际行为保持一致。
+
 ## 资源、故障和观测
 
 普通公开 HTTP 转发路由每条最多引用 16 个绑定。当前执行范围排除共享缓存、内部改派、镜像、分层和专用协议终端。主配置须显式声明 `schema_version: 5`。具名业务模块如声明版本，必须与主入口一致。此合同拒绝 `script_plugins`、`wasm_plugins`、`external_plugins`、`ext_proc`、旧外部鉴权过滤器及旧 WebSocket 方向链。未具备所需执行器的节点拒绝安装。
