@@ -139,7 +139,7 @@ impl Job {
     /// - `plans`：已核查摘要的基线和可选草稿。
     /// - `suite`：有序样本和模拟时钟。
     ///
-    /// 返回：尚未派发的独立任务，随机源不可用时不分配任务号。
+    /// 返回：尚未派发的独立任务，随机源不可用或说明超过分页预算时不分配任务号。
     pub(super) fn new(
         owner: Owner,
         key: String,
@@ -147,18 +147,30 @@ impl Job {
         workspace: String,
         plans: &Plans,
         suite: &Suite,
-    ) -> Option<Self> {
+    ) -> Result<Self, StatusCode> {
         let mut random = [0u8; 16];
-        getrandom::getrandom(&mut random).ok()?;
-        let id = digest(&random).strip_prefix("sha256:")?.to_owned();
+        getrandom::getrandom(&mut random).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let id = digest(&random)
+            .strip_prefix("sha256:")
+            .expect("sha256 label")
+            .to_owned();
         let now = approval_now_ms();
         let budget_ms = plans.expiry.map_or(DEADLINE.as_millis(), |expiry| {
             expiry.saturating_sub(now).min(DEADLINE.as_millis())
         });
         let budget = Duration::from_millis(budget_ms as u64);
-        let routes:BTreeMap<_,_>=plans.others.iter().map(|(name,pair)|(
-            name,json!({"baseline":pair.baseline.manifest,"candidate":pair.candidate.as_ref().map(|trial|&trial.manifest),"configuration_changes":pair.configuration()})
-        )).collect();
+        let routes: BTreeMap<_, _> = plans
+            .others
+            .iter()
+            .map(|(name, pair)| {
+                let metadata = json!({
+                    "baseline":pair.baseline.manifest,
+                    "candidate":pair.candidate.as_ref().map(|trial|&trial.manifest),
+                    "configuration_changes":pair.configuration(),
+                });
+                (name, metadata)
+            })
+            .collect();
         let changed_routes = std::iter::once(&plans.main)
             .chain(plans.others.values())
             .filter(|pair| {
@@ -173,11 +185,15 @@ impl Job {
             "candidate":plans.main.candidate.as_ref().map(|trial|&trial.manifest),
             "configuration_changes":plans.main.configuration(),
             "other_routes":routes,"changed_routes":changed_routes,
-            "now_ms":suite.now_ms,"suite_sha256":digest(&serde_json::to_vec(suite).ok()?),
+            "now_ms":suite.now_ms,"suite_sha256":digest(&serde_json::to_vec(suite).expect("bounded suite")),
             "input_sha256":input,"created_at_ms":now,"deadline_ms":now+budget_ms,
             "expires_at_ms":now+LIFETIME.as_millis(),
         });
-        Some(Self {
+        // 预留最大八条结果和分页元数据的空间，保证每页都可在管理台响应上限内读取。
+        if !serde_json::to_vec(&metadata).is_ok_and(|bytes| bytes.len() <= 192 * 1024) {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        Ok(Self {
             id,
             owner,
             key,
@@ -251,6 +267,7 @@ impl Job {
             })
             .collect::<Vec<_>>();
         let mut response = self.metadata.clone();
+        response["server_time_ms"] = json!(approval_now_ms());
         response["state"] = json!(progress.state);
         response["completed"] = json!(done);
         response["total"] = json!(self.names.len());

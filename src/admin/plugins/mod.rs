@@ -40,6 +40,8 @@ struct Explanation {
     plan_sha256: Option<String>,
     #[serde(default)]
     include_parameters: bool,
+    binding: Option<String>,
+    candidate: Option<edit::Intent>,
 }
 
 /// 业务作用：规范本机操作键，使另一个操作者或另一动作不能借同名键取走原收据。
@@ -254,15 +256,15 @@ async fn handle(request: AdminRequest, state: Arc<AdminState>) -> Response<BoxBo
 /// - `snapshot`：本次只读模拟依据的活动快照。
 /// - `identity`：已按平台或工作区裁剪的权限。
 /// - `parts`：带请求类型的管理请求头。
-/// - `body`：包含目标、方法、可选状态、计划锁和参数查看意图的模拟输入。
+/// - `body`：目标、方法、状态、计划摘要、绑定选择和可选的已预检草稿。
 /// - `workspace`：工作区路径强制限定的归属，平台调用不设置。
 ///
 /// 返回：只返回计划上的静态结论，越界或不存在的计划不交付。
 async fn explain(
-    state: &AdminState,
+    state: &Arc<AdminState>,
     snapshot: &GatewaySnapshot,
     identity: &AdminIdentity,
-    parts: AdminRequestParts,
+    mut parts: AdminRequestParts,
     body: axum::body::Body,
     workspace: Option<&str>,
 ) -> Response<BoxBody> {
@@ -275,7 +277,7 @@ async fn explain(
             "expected application/json\n",
         );
     }
-    let bytes = match collect_bounded_admin_body(&parts, body, 8192).await {
+    let bytes = match collect_bounded_admin_body(&parts, body, 128 * 1024).await {
         Ok(bytes) => bytes,
         Err(response) => return *response,
     };
@@ -285,7 +287,12 @@ async fn explain(
     if workspace.is_some_and(|id| id != input.workspace) {
         return plain(StatusCode::NOT_FOUND, "plan not found\n");
     }
-    if input.include_parameters {
+    if input.candidate.is_some()
+        && (input.plan_sha256.is_none() || naway_plugin::document(&bytes).is_err())
+    {
+        return plain(StatusCode::BAD_REQUEST, "invalid draft explanation\n");
+    }
+    if input.include_parameters || input.candidate.is_some() {
         // 配置来源可供静态解释。只有另获查看权并可持久追溯的请求才能读取投影值。
         if !parameters_available(snapshot, identity) {
             return plain(
@@ -312,17 +319,40 @@ async fn explain(
     if state.snap.load().version != snapshot.version {
         return plain(StatusCode::CONFLICT, "plugin generation changed\n");
     }
-    match snapshot.plugins.explain(
-        &input.workspace,
-        &input.proxy,
-        &input.route,
-        &method,
-        status,
-        input.include_parameters,
-    ) {
+    let draft = input.candidate.is_some();
+    let watermark = snapshot.plugins.revocation_watermark();
+    let (catalog, expiry) = if let Some(intent) = input.candidate {
+        if intent.workspace != input.workspace {
+            return plain(StatusCode::NOT_FOUND, "plan not found\n");
+        }
+        match drafts::trial_catalog(state, &mut parts, intent, snapshot.version).await {
+            Ok((catalog, expiry)) => (catalog, Some(expiry)),
+            Err(response) => return *response,
+        }
+    } else {
+        (snapshot.plugins.clone(), None)
+    };
+    let result = catalog
+        .explain(
+            &input.workspace,
+            &input.proxy,
+            &input.route,
+            &method,
+            status,
+            input.include_parameters,
+        )
+        .and_then(|mut plan| {
+            if let Some(binding) = input.binding.as_deref() {
+                plan["selection"] = catalog.binding_explanation(&plan, binding)?;
+            }
+            Some(plan)
+        });
+    match result {
         // 拒绝在过期页面中把新计划的条件解释误当成原版，生成解释期间换代也要重查。
         Some(ref result)
             if state.snap.load().version != snapshot.version
+                || snapshot.plugins.revocation_watermark() != watermark
+                || expiry.is_some_and(|end| super::approval_now_ms() >= end)
                 || input
                     .plan_sha256
                     .as_deref()
@@ -341,7 +371,7 @@ async fn explain(
         Some(result) => json(
             StatusCode::OK,
             json!({
-                "scope":"local","generation":snapshot.version,"simulation":result
+                "scope":"local","generation":snapshot.version,"draft":draft,"simulation":result
             }),
         ),
         None => plain(StatusCode::NOT_FOUND, "plan not found\n"),

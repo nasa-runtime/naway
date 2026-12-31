@@ -330,15 +330,16 @@ pub(super) async fn handle(
         {
             return plain(StatusCode::PRECONDITION_FAILED, "trial authority expired\n");
         }
-        let Some(job) = Job::new(
+        let job = match Job::new(
             owner,
             key,
             naway_plugin::digest(&bytes),
             launch.workspace,
             &plans,
             &launch.suite,
-        ) else {
-            return plain(StatusCode::SERVICE_UNAVAILABLE, "simulation unavailable\n");
+        ) {
+            Ok(job) => job,
+            Err(status) => return plain(status, "simulation unavailable\n"),
         };
         let (job, start) = match jobs.reserve(job) {
             Ok(reserved) => reserved,

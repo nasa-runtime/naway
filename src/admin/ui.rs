@@ -91,6 +91,10 @@ pub(super) fn asset(path: &str, state: &AdminState) -> Option<Response<BoxBody>>
             "application/javascript; charset=utf-8",
             include_bytes!("assets/views/plugin-traces.js"),
         ),
+        "/ui/views/plugin-simulations.js" => (
+            "application/javascript; charset=utf-8",
+            include_bytes!("assets/views/plugin-simulations.js"),
+        ),
         "/ui/views/plugin-nodes.js" => (
             "application/javascript; charset=utf-8",
             include_bytes!("assets/views/plugin-nodes.js"),

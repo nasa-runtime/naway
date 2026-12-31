@@ -4,6 +4,7 @@ import { library, grantEditor } from "./plugin-library.js";
 import { emergency } from "./plugin-emergency.js";
 import { nodeInventory } from "./plugin-nodes.js";
 import { traceLookup } from "./plugin-traces.js";
+import { simulations } from "./plugin-simulations.js";
 import { releaseEditor } from "./plugin-release.js";
 
 const phases = {
@@ -303,13 +304,17 @@ export function mount(root, session, openReviews, focus = {}) {
     toolbar.append(button("查看审批队列", openReviews));
   }
   header.append(toolbar, status, receipt);
-  root.append(header, info, work, tabs, packages, list);
+  const trial = element("section", "", "panel plugin-editor");
+  trial.hidden = true;
+  root.append(header, info, work, trial, tabs, packages, list);
   let active = null;
   let alive = true;
   let epoch = 0;
   let report = null;
   let closeNodes = null;
   let tracePlan = "";
+  let selectedRoute = focus;
+  let discardTrial = null;
   let context = null;
   let stack = [];
   let approvedPreview = null;
@@ -398,6 +403,7 @@ export function mount(root, session, openReviews, focus = {}) {
    * 返回：当前预检和作用域作废，已经登记的提案保持不变。
    */
   function clearDraft() {
+    closeTrial();
     release.reset();
     stack = [];
     approvedPreview = null;
@@ -572,6 +578,7 @@ export function mount(root, session, openReviews, focus = {}) {
    * 返回：本地待办清单只显示动作和业务标识。
    */
   function draftList() {
+    closeTrial();
     // 每次编辑都使原集群引用失效，不能把新动作和旧基线的摘要组合后提交。
     release.reset();
     work.hidden = false;
@@ -635,6 +642,7 @@ export function mount(root, session, openReviews, focus = {}) {
     }
     return run(async (fetchData) => {
       if (!commit) {
+        closeTrial();
         approvedPreview = null;
         preview.replaceChildren();
         context = await fetchData(base + "/drafts/context");
@@ -726,6 +734,22 @@ export function mount(root, session, openReviews, focus = {}) {
           element("p", "新绑定 ID · " + data.binding_ids.join("、")),
         );
       }
+      for (const plan of data.trial_plans ?? []) {
+        const item = rows("routes").find(
+          (route) => route.proxy === plan.proxy && route.route === plan.route,
+        ) ?? {
+          proxy: plan.proxy,
+          route: plan.route,
+          workspace: scope.value,
+          plan_digest: plan.baseline,
+          steps: [],
+        };
+        preview.append(
+          button(`对比草稿 · ${item.proxy} / ${item.route}`, () =>
+            openTrial(item),
+          ),
+        );
+      }
     });
   }
 
@@ -739,6 +763,57 @@ export function mount(root, session, openReviews, focus = {}) {
     return (report[section] ?? []).filter(
       (item) => section === "artifacts" || item.workspace === scope.value,
     );
+  }
+
+  /**
+   * 业务作用：草稿、配置代或工作区离开当前上下文时清除试算结果。
+   * 参数说明: 无。
+   * 返回：中止读取并移除样本，不将关闭页面当成服务端已取消。
+   */
+  function closeTrial() {
+    discardTrial?.();
+    discardTrial = null;
+  }
+
+  /**
+   * 业务作用：只把与当前基线完全一致的已预检草稿交给试跑面板。
+   * 参数说明:
+   * - `item`：从实际路由或预检差异选中的计划。
+   * 返回：打开当前工作区内的试算入口，无有效候选时仅可运行活动版。
+   */
+  function openTrial(item) {
+    closeTrial();
+    const plans = approvedPreview?.trial_plans ?? [];
+    const changed = plans.find(
+      (row) =>
+        row.proxy === item.proxy &&
+        row.route === item.route &&
+        row.baseline === item.plan_digest,
+    );
+    const draft =
+      changed && context
+        ? {
+            plans,
+            digest: changed.candidate,
+            etag: context.etag,
+            intent: {
+              workspace: item.workspace,
+              context_id: context.context_id,
+              actions: stack.map(({ action }) => action),
+              preview_digest: approvedPreview.preview_digest,
+            },
+          }
+        : null;
+    discardTrial = simulations(trial, {
+      base,
+      item,
+      generation: report.generation,
+      draft,
+      button,
+      field,
+      explainStep,
+      close: closeTrial,
+    });
   }
 
   /**
@@ -1110,6 +1185,9 @@ export function mount(root, session, openReviews, focus = {}) {
    */
   function routeInfo(box, item) {
     box.append(element("code", item.plan_digest));
+    if (report.capabilities.simulate && item.plan_digest) {
+      box.append(button("打开隔离试跑", () => openTrial(item)));
+    }
     if (report.capabilities.traces && item.plan_digest) {
       box.append(
         button("查询同计划轨迹", () => {
@@ -1716,6 +1794,22 @@ export function mount(root, session, openReviews, focus = {}) {
       const steps = rows("routes").flatMap((route) =>
         route.steps.filter((step) => step.installation === item.id),
       );
+      for (const route of rows("routes")) {
+        if (
+          route.references.some((ref) =>
+            bindings.some((entry) => entry.id === ref.binding),
+          )
+        ) {
+          actions.append(
+            button(`执行链 · ${route.proxy} / ${route.route}`, () => {
+              tab = "routes";
+              selectedRoute = route;
+              query.value = route.route;
+              render();
+            }),
+          );
+        }
+      }
       parent.append(
         element(
           "p",
@@ -1829,6 +1923,7 @@ export function mount(root, session, openReviews, focus = {}) {
     if (!report) {
       return;
     }
+    closeTrial();
     // 项目、筛选或页签改变后，原节点的迟到响应必须失去显示资格。
     closeNodes?.();
     closeNodes = null;
@@ -1982,8 +2077,8 @@ export function mount(root, session, openReviews, focus = {}) {
         matching.length === 1 ||
         (tab === "bindings" && item.id === query.value) ||
         (tab === "routes" &&
-          item.proxy === focus.proxy &&
-          item.route === focus.route)
+          item.proxy === selectedRoute.proxy &&
+          item.route === selectedRoute.route)
       ) {
         box.open = true;
         expand();

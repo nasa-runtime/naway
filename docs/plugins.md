@@ -101,7 +101,9 @@ proxies:
 
 ### 在本机独立试跑
 
-查看投影值的授权同时适用于本人发起的试跑结果。启动和取消另需显式授予 `plugin-simulations/dry-run`。平台入口为 `/api/plugins/simulations`，项目入口为 `/api/workspaces/{workspace}/plugins/simulations`。请求只使用已获授权的工作区。用 `POST` 提交 JSON，设置唯一的 `Idempotency-Key`，并将路由详情的 `plan_digest` 填入 `plan_sha256`。
+在“已安装”中选择实例引用的执行链，或从“路由执行链”展开目标路由，选择“打开隔离试跑”。可以运行整条链，也可选一个已启用入口。填写合成样本后，先用“解释选中计划”检查主路由的首条样本，再用“运行样本”启动。关闭面板只停止读取。需要停止后续派发时选择“取消试跑”。
+
+查看投影值的授权同时适用于本人发起的试跑结果。启动和取消另需显式授予 `plugin-simulations/dry-run`。平台入口为 `/api/plugins/simulations`，项目入口为 `/api/workspaces/{workspace}/plugins/simulations`。请求只使用已获授权的工作区。用 `POST` 提交 JSON，设置唯一的 `Idempotency-Key`，并将路由详情的 `plan_digest` 填入 `plan_sha256`。各路由计划及静态变化合计须留在 192 KiB 的分页元数据上限内，超过时减少同时选中的路由。
 
 ```json
 {
@@ -136,7 +138,7 @@ proxies:
 
 ### 比较活动计划与草稿
 
-先对结构化草稿执行完整预检。拥有试算权限时，`trial_plans` 列出发生变化的路由以及 `baseline` 和 `candidate` 两个计划摘要。在试跑请求顶层保留活动计划的 `plan_sha256`，同时传入 `candidate` 对象。
+先对结构化草稿执行完整预检，点击变更清单中的“对比草稿”选择路由。拥有试算权限时，`trial_plans` 列出发生变化的路由以及 `baseline` 和 `candidate` 两个计划摘要。在试跑请求顶层保留活动计划的 `plan_sha256`，同时传入 `candidate` 对象。
 
 ```json
 {
@@ -157,6 +159,8 @@ proxies:
 ```
 
 请求头 `If-Match` 使用草稿上下文的原始 ETag。系统重新静态构建候选并校验原始文档、差异摘要、作用域和精确计划。仅允许使用已存在的制品、授权和保护策略，草稿有效变化限于安装、绑定及路由引用。上下文过期后须重新预检。试跑不会创建审批项。
+
+只解释草稿时，向 `POST /api/plugins/explain` 提供同一 `If-Match`，用候选摘要作为 `plan_sha256`，并将上例的 `intent` 放入解释请求的 `candidate` 字段。传入 `binding` 可查询某个已登记绑定的执行位置、关闭或未挂载原因，以及本工作区内最多 256 条引用。未登记的绑定返回 404。
 
 整链试跑允许同一工作区和代理下最多 8 条路由。额外路由以路由名为键放在请求顶层 `other_routes`，例如 `{"guide":{"plan_sha256":"…","candidate_sha256":"…"}}`。每个样本用 `route` 选择路由，缺省使用主路由。仅跑活动版时省略 `candidate_sha256`。未变化的候选沿用基线摘要。没有引用的路由可用静态解释取得 `not_bound` 和零步骤计划摘要。
 

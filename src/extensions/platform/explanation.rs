@@ -182,3 +182,43 @@ impl Catalog {
         })
     }
 }
+
+impl Catalog {
+    /// 业务作用：解释指定绑定在目标路由上为何未出现，并列出同一工作区的可见引用。
+    ///
+    /// 参数说明:
+    /// - `plan`：本目录生成且已限定作用域的静态解释。
+    /// - `binding`：要定位的稳定绑定名。
+    ///
+    /// 返回：已挂载、关闭或未绑定的原因及有界引用列表，未登记或跨域的定义不交付。
+    pub(crate) fn binding_explanation(&self, plan: &Value, binding: &str) -> Option<Value> {
+        let workspace = plan["workspace"].as_str()?;
+        self.bindings
+            .iter()
+            .find(|row| row["workspace"] == workspace && row["id"] == binding)?;
+        let step = plan["steps"]
+            .as_array()?
+            .iter()
+            .find(|row| row["binding"] == binding);
+        let reason = if let Some(step) = step {
+            step["result"].as_str()?
+        } else if plan["references"]
+            .as_array()?
+            .iter()
+            .any(|row| row["binding"] == binding && row["enabled"] == false)
+        {
+            "disabled"
+        } else {
+            "not_bound"
+        };
+        let mut references=self.routes.iter().filter(|route| route.workspace==workspace).filter_map(|route| {
+            let reference=route.plan.references.iter().find(|row|row["binding"]==binding)?;
+            Some(json!({"proxy":route.proxy,"route":route.route,"phase":reference["phase"],"enabled":reference["enabled"]}))
+        });
+        let rows: Vec<_> = references.by_ref().take(256).collect();
+        Some(json!({
+            "binding":binding,"reason":reason,"position":step.map(|row|&row["position"]),
+            "references":rows,"more":references.next().is_some(),
+        }))
+    }
+}

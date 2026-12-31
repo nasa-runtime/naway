@@ -462,7 +462,7 @@ pub(super) async fn trial_catalog(
     let prepared =
         prepare_config_action(parts, state, AdminResource::Plugins, AdminAction::DryRun).await?;
     if prepared.base_version != generation
-        || !super::simulations::available(&state.snap.load(), &prepared.identity)
+        || !super::parameters_available(&state.snap.load(), &prepared.identity)
     {
         return Err(Box::new(plain(
             StatusCode::PRECONDITION_FAILED,
