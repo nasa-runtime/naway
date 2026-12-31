@@ -1567,12 +1567,29 @@ pub(crate) fn remote_bootstrap_change(
     current: &GatewaySnapshot,
     candidate: &GatewaySnapshot,
 ) -> Option<&'static str> {
+    // 普通远程文档没有逐节点插件批准，任何安装、授权、实际部署或路由计划改变都必须拒绝。
+    if !current.plugins.same_inventory(&candidate.plugins) {
+        return Some("plugins");
+    }
+    shared_bootstrap_change(current, candidate)
+}
+
+/// 业务作用：为普通远程文档和单独核准的插件动作检查共同的启动权威边界。
+///
+/// 参数说明:
+/// - `current`：当前节点已生效的启动配置。
+/// - `candidate`：仍在私有工作区中的本机候选。
+///
+/// 返回：首个不能远程更改的配置域。调用方还须单独验证插件清单不变或持有逐节点批准。
+pub(crate) fn shared_bootstrap_change(
+    current: &GatewaySnapshot,
+    candidate: &GatewaySnapshot,
+) -> Option<&'static str> {
     if current.admin_auth != candidate.admin_auth {
         return Some("admin.auth");
     }
-    // 普通远程配置与节点命令没有承载插件审批证据，不能直接改变本机的插件信任关系和活动计划。
+    // 即便已经批准插件变更，也不允许切换配置语义或审批权威。
     if current.plugins.unified() != candidate.plugins.unified()
-        || !current.plugins.same_inventory(&candidate.plugins)
         || (current.plugins.unified() && current.admin_approval != candidate.admin_approval)
     {
         return Some("plugins");

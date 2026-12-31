@@ -15,6 +15,8 @@ pub(super) struct Target {
     pub base_fingerprint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_baseline: Option<crate::control::baseline::NodeBaseline>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_batch: Option<u16>,
 }
 
 #[derive(Deserialize)]
@@ -29,6 +31,7 @@ pub(super) struct Submission {
 }
 
 /// 通过语法和长度门的原始候选；只有存储事务拥有提交决定权。
+#[derive(Clone)]
 pub(super) struct Candidate {
     pub admission_epoch: i64,
     pub domain: Domain,
@@ -46,7 +49,54 @@ impl Candidate {
     /// - `max_bytes`：当前权威允许的单候选上限。
     ///
     /// 返回：排序去重后的目标和原始候选；不执行插值、外呼、目标预检或配置发布。
-    pub(super) fn build(mut submission: Submission, max_bytes: usize) -> Result<Self, Error> {
+    pub(super) fn build(submission: Submission, max_bytes: usize) -> Result<Self, Error> {
+        // 普通文档不能声明插件批次或使用内部类型前缀，避免自行拼装已冻结的意图。
+        if submission.candidate.starts_with('\0')
+            || submission
+                .targets
+                .iter()
+                .any(|target| target.plugin_batch.is_some())
+        {
+            return Err(Error::Invalid);
+        }
+        let value = crate::config::document::parse(submission.candidate.as_bytes(), max_bytes)
+            .map_err(|_| Error::Invalid)?;
+        if !value.is_object() {
+            return Err(Error::Invalid);
+        }
+        Self::normalize(submission, max_bytes)
+    }
+
+    /// 业务作用：仅允许服务端生成的插件动作使用共享意图类型，所有原目标必须有持久基线和明确批次。
+    ///
+    /// 参数说明:
+    /// - `submission`：由管理端选取节点修订后生成的插件候选。
+    /// - `max_bytes`：共享意图的字节上限，不限制本机物化后的文档大小。
+    ///
+    /// 返回：不可变的共享意图及原目标集合，非网关领域或基线缺失时拒绝。
+    #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+    pub(super) fn plugin(submission: Submission, max_bytes: usize) -> Result<Self, Error> {
+        if submission.domain != Domain::Gateway
+            || !submission
+                .candidate
+                .starts_with(crate::admin::plugins::change::PREFIX)
+            || submission.targets.iter().any(|target| {
+                target.node_baseline.is_none() || target.plugin_batch.is_none_or(|batch| batch == 0)
+            })
+        {
+            return Err(Error::Invalid);
+        }
+        Self::normalize(submission, max_bytes)
+    }
+
+    /// 业务作用：对普通文档及插件变更统一核算容量与目标身份，为幂等和执行确定唯一排序。
+    ///
+    /// 参数说明:
+    /// - `submission`：已经过相应领域语法验证的候选。
+    /// - `max_bytes`：原始传输正文的字节预算。
+    ///
+    /// 返回：排序后的原目标字节与候选摘要，重复节点、超限或非法基线一律拒绝。
+    fn normalize(mut submission: Submission, max_bytes: usize) -> Result<Self, Error> {
         if submission.candidate.is_empty()
             || submission.candidate.len() > max_bytes
             || !(60..=86400).contains(&submission.ttl_seconds)
@@ -76,11 +126,6 @@ impl Candidate {
             {
                 return Err(Error::Invalid);
             }
-        }
-        let value = crate::config::document::parse(submission.candidate.as_bytes(), max_bytes)
-            .map_err(|_| Error::Invalid)?;
-        if !value.is_object() {
-            return Err(Error::Invalid);
         }
         let target_bytes = serde_json::to_vec(&submission.targets).map_err(|_| Error::Invalid)?;
         // 目标元数据沿用数据库的独立预算；原文仍在预算内也不能把超量目标交给存储层裁决为过期。

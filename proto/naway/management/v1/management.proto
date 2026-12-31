@@ -757,6 +757,8 @@ message PreviewSummary {
   PreviewChanges listeners = 5;
   PreviewChanges sentinel = 6;
   PreviewChanges interface_guard = 7;
+  // 逐节点插件变更的有界静态凭据，仅携带对象差异与原文、部署、执行计划摘要。
+  bytes plugin_change = 8;
 }
 
 enum PreviewStatus {

@@ -152,7 +152,7 @@ pub(in crate::admin) fn unchanged(active: &GatewaySnapshot, next: &GatewaySnapsh
 /// - `limit`：活动代允许的最大编辑字节数。
 ///
 /// 返回：可做原始语义比较的非插件配置，无法证明范围时拒绝。
-fn outside_plugins(source: &[u8], limit: usize) -> anyhow::Result<serde_json::Value> {
+pub(super) fn outside_plugins(source: &[u8], limit: usize) -> anyhow::Result<serde_json::Value> {
     let mut document = crate::config::document::parse(source, limit)?;
     let root = document
         .as_object_mut()

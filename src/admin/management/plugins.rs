@@ -34,9 +34,10 @@ pub(in crate::admin) struct Observation {
 /// 业务作用：把已复核的同代摘要和本机运行能力投影到固定大小的管理心跳。
 /// 参数说明:
 /// - `value`：只从当前接流快照取得的清单证据。
+/// - `plan`：同一配置代实际开启的报告和命令能力。
 ///
 /// 返回：不含参数原文、服务地址、文件路径或管理凭据的节点摘要。
-pub(super) fn encode(value: Evidence) -> PluginEvidence {
+pub(super) fn encode(value: Evidence, plan: &super::Plan) -> PluginEvidence {
     #[cfg(feature = "native-plugins")]
     let native = naway_plugin::native::supported();
     #[cfg(not(feature = "native-plugins"))]
@@ -60,13 +61,31 @@ pub(super) fn encode(value: Evidence) -> PluginEvidence {
         native,
         native_compiled: cfg!(feature = "native-plugins"),
         inventory_query: true,
-        preview: false,
+        preview: plan.report_plugins && plan.previews_enabled && value.unified,
         execution: false,
         revocation: false,
     }
 }
 
 impl Observation {
+    /// 业务作用：为插件提案提取同一报告内的稳定配置身份，避免把就绪计数或心跳序号当作配置版本。
+    /// 参数说明: 无。
+    /// 返回：只有显式上报且支持逐节点预检的统一目录才有可冻结的原修订。
+    #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+    pub(in crate::admin) fn revision(&self) -> Option<[u8; 32]> {
+        let value = self.evidence.as_deref()?;
+        if !self.enabled || !self.supported || !value.unified || !value.preview {
+            return None;
+        }
+        Some(crate::admin::plugins::change::revision(
+            &value.inventory_sha256,
+            &value.plan_sha256,
+            &value.grants_sha256,
+            &value.revocations_sha256,
+            value.revocation_watermark,
+        ))
+    }
+
     /// 业务作用：在接收端提交报告序号前验证证据边界，阻止残缺摘要或错配基线覆盖可用观察。
     /// 参数说明:
     /// - `node`：本次经管理身份校验的数据面节点事实。

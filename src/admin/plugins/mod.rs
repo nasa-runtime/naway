@@ -1,6 +1,8 @@
 //! 插件中心只使用本机已发布事实和同一套配置事务。所有响应均禁止缓存。
 
 pub(super) mod approval;
+#[cfg(feature = "node-actions")]
+pub(super) mod change;
 mod drafts;
 mod edit;
 #[cfg(feature = "admin-grpc")]

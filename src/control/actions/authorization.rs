@@ -47,7 +47,7 @@ impl<'a> Scope<'a> {
     /// - `key`：运行态原请求的平台或工作区范围。
     ///
     /// 返回：符合运行态身份合同的借用范围；非法输入拒绝，不对配置提案开放更长键。
-    #[cfg(any(feature = "admin-operations-pgsql", feature = "node-actions"))]
+    #[cfg(feature = "node-actions")]
     pub(crate) fn for_runtime(key: &'a str) -> Option<Self> {
         if !crate::control::runtime_actions::identity::scope(key) {
             return None;

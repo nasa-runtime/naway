@@ -13,6 +13,16 @@ pub(super) struct Layout {
     absent: u32,
 }
 
+/// 发布前后共用的静态计划凭据，进程健康和排空计数不参与批准。
+#[cfg(feature = "node-actions")]
+pub(crate) struct Revision {
+    pub inventory: [u8; 32],
+    pub plan: [u8; 32],
+    pub grants: [u8; 32],
+    pub revocations: [u8; 32],
+    pub watermark: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Evidence {
     pub(crate) unified: bool,
@@ -30,6 +40,22 @@ pub(crate) struct Evidence {
 }
 
 impl Catalog {
+    /// 业务作用：为尚未启动执行器的审阅计划和已接流计划取得相同口径的静态身份。
+    /// 参数说明: 无。
+    /// 返回：同一份不可变计划和一次撤权观察的摘要，不把未运行的进程描述为就绪。
+    #[cfg(feature = "node-actions")]
+    pub(crate) fn revision(&self) -> Revision {
+        let layout = self.layout.get_or_init(|| self.layout());
+        let (watermark, revocations) = self.revocation_evidence();
+        Revision {
+            inventory: layout.inventory,
+            plan: layout.plan,
+            grants: layout.grants,
+            revocations,
+            watermark,
+        }
+    }
+
     /// 业务作用：为不可变快照建立相互独立的目录、逐路由计划和授权摘要。
     /// 参数说明: 无。
     /// 返回：按完整对象键确定性聚合的三份摘要，以及编译时已被禁止创建执行槽位的启用绑定数。

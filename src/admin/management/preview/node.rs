@@ -5,6 +5,7 @@ use crate::{
     admin::{
         candidate::{self, BuildError, DocumentKind},
         diff::{model::Summary, snapshot},
+        plugins::change::Change,
         AdminState,
     },
     control::{actions::domain::Domain, history::ArchivedDocs},
@@ -42,15 +43,23 @@ pub(super) async fn inspect(
         body,
         (state.clone(), work.clone()),
         validate,
-        |(state, work), current, candidate| {
+        |(state, work), current, candidate, change| {
             work.authorize(state)?;
             // 依赖文件的变化可能尚未形成新快照；实际来源必须仍匹配原目标，才能交付这次比较。
             require_files(work)?;
             // 只读构建也不能接受改变本机控制权威的远程候选，否则预览与后续正式预检会给出矛盾结论。
-            if crate::control::reload::remote_bootstrap_change(current, candidate).is_some() {
+            let mut summary = snapshot::compare(current, candidate);
+            if let Some(change) = change {
+                let intent = &work.command.intent;
+                // 即使没有普通路由变化，安装、授权和选片的实际差异仍必须单独取证。
+                let proof = change
+                    .prove(current, candidate, &intent.node, &intent.creator)
+                    .map_err(|_| Reason::CandidateInvalid)?;
+                summary.plugin_change = Some(Box::new(proof));
+            } else if crate::control::reload::remote_bootstrap_change(current, candidate).is_some()
+            {
                 return Err(Reason::CandidateInvalid);
             }
-            let summary = snapshot::compare(current, candidate);
             if !within_budget(&summary) {
                 return Err(Reason::Capacity);
             }
@@ -80,7 +89,7 @@ fn validate(
     owner: &(Arc<AdminState>, Arc<Work>),
     docs: &ArchivedDocs,
     body: &[u8],
-) -> Result<(), BuildError> {
+) -> Result<(Option<String>, Option<Change>), BuildError> {
     let (state, work) = owner;
     work.authorize(state).map_err(|_| BuildError::Baseline)?;
     require_files(work).map_err(|_| BuildError::Baseline)?;
@@ -103,8 +112,37 @@ fn validate(
     {
         return Err(BuildError::Baseline);
     }
+    let invalid = || BuildError::Invalid("plugin preview candidate invalid".into());
+    if let Some(change) = Change::decode(body).map_err(|_| invalid())? {
+        // 签名绑定共享意图，目标只接受自己的原始位置，绝不把同一内容复制到未列入的节点。
+        if intent.domain != Domain::Gateway
+            || change.originals.len() != intent.count as usize
+            || change.originals.keys().nth(intent.index as usize) != Some(&intent.node)
+        {
+            return Err(invalid());
+        }
+        let viewer = change
+            .identity(&work.active, &intent.principal)
+            .map_err(|_| BuildError::Baseline)?;
+        use crate::config::model::{AdminAction, AdminResource};
+        if !viewer.allows(AdminResource::Plugins, AdminAction::Read)
+            || !viewer.allows(AdminResource::Plugins, AdminAction::DryRun)
+        {
+            return Err(invalid());
+        }
+        let source = change
+            .materialize(
+                &work.active,
+                &docs.gateway,
+                &intent.scope,
+                &intent.creator,
+                &intent.node,
+            )
+            .map_err(|_| invalid())?;
+        return Ok((Some(source), Some(change)));
+    }
     let Some(workspace) = intent.scope.strip_prefix("workspace.") else {
-        return Ok(());
+        return Ok((None, None));
     };
     // 两份规则文档是全局保护资源，工作区不能通过只读构建入口读取或求值平台候选依赖。
     if intent.domain != Domain::Gateway {
@@ -118,7 +156,8 @@ fn validate(
     work.active
         .ownership
         .validate_replacement(baseline, candidate, &intent.creator, workspace)
-        .map_err(|_| BuildError::Invalid("preview scope denied".into()))
+        .map_err(|_| BuildError::Invalid("preview scope denied".into()))?;
+    Ok((None, None))
 }
 
 /// 业务作用：在实际候选工作线程内复验原部署文件及声明依赖，未发布的磁盘变化不能借旧指纹构建。
@@ -143,6 +182,13 @@ fn require_files(work: &Work) -> Result<(), Reason> {
 ///
 /// 返回：最多256个身份、原文16KiB且JSON转义24KiB以内时为真；容量不足不得显示为零差异。
 pub(super) fn within_budget(summary: &Summary) -> bool {
+    if summary
+        .plugin_change
+        .as_ref()
+        .is_some_and(|proof| !proof.valid())
+    {
+        return false;
+    }
     let mut count = 0usize;
     let mut bytes = 0usize;
     let mut escaped = 0usize;

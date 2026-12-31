@@ -6,7 +6,7 @@ use naway_plugin::digest;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Kind {
     Publisher,
@@ -25,8 +25,8 @@ pub(crate) struct Object {
     pub(crate) kind: Kind,
     pub(crate) workspace: String,
     #[serde(skip_serializing_if = "str::is_empty")]
-    pub(super) proxy: String,
-    pub(super) id: String,
+    pub(crate) proxy: String,
+    pub(crate) id: String,
 }
 
 #[derive(Default, PartialEq, Eq)]

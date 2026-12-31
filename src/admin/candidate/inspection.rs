@@ -34,8 +34,8 @@ pub(in crate::admin) async fn inspect_archived<T: Send + 'static>(
         kind,
         body,
         (),
-        |_, _, _| Ok(()),
-        move |_, current, candidate| inspect(current, candidate),
+        |_, _, _| Ok((None, ())),
+        move |_, current, candidate, ()| inspect(current, candidate),
     )
     .await
 }
@@ -48,20 +48,28 @@ pub(in crate::admin) async fn inspect_archived<T: Send + 'static>(
 /// - `kind`：唯一替换的配置文档领域。
 /// - `body`：已获权的有界原始候选。
 /// - `owner`：必须保留到工作区清理结束的权限与容量 owner。
-/// - `validate`：在任何候选依赖读取前验证原文基线与允许变更范围。
-/// - `inspect`：完成构建后从实际快照生成有限只读结果。
+/// - `validate`：验证原文基线与变更范围，可交回按本机归档生成的目标原文和审阅上下文。
+/// - `inspect`：使用同一次物化的上下文和实际快照生成有限只读结果。
 ///
 /// 返回：构建、比较和清理全部完成后的结果；等待者取消不提前释放 owner 或真实构建许可。
-pub(in crate::admin) async fn inspect_guarded<C: Send + 'static, T: Send + 'static>(
+pub(in crate::admin) async fn inspect_guarded<
+    C: Send + 'static,
+    V: Send + 'static,
+    T: Send + 'static,
+>(
     state: &AdminState,
     active: Arc<GatewaySnapshot>,
     kind: DocumentKind,
     body: Bytes,
     owner: C,
-    validate: impl FnOnce(&C, &crate::control::history::ArchivedDocs, &[u8]) -> Result<(), BuildError>
+    validate: impl FnOnce(
+            &C,
+            &crate::control::history::ArchivedDocs,
+            &[u8],
+        ) -> Result<(Option<String>, V), BuildError>
         + Send
         + 'static,
-    inspect: impl FnOnce(&C, &GatewaySnapshot, &GatewaySnapshot) -> T + Send + 'static,
+    inspect: impl FnOnce(&C, &GatewaySnapshot, &GatewaySnapshot, V) -> T + Send + 'static,
 ) -> Result<T, BuildError> {
     let permit = state.candidate_builds.acquire()?;
     let version = active.version.checked_add(1).ok_or(BuildError::Exhausted)?;
@@ -74,9 +82,12 @@ pub(in crate::admin) async fn inspect_guarded<C: Send + 'static, T: Send + 'stat
                 .read_archived(active.version)
                 .map_err(|_| BuildError::Baseline)?;
             // 原文范围必须先于候选依赖加载成立；不能构建越权文档后再尝试隐藏其结果。
-            validate(&owner, &docs, &body)?;
-            let text = String::from_utf8(Vec::from(body))
-                .map_err(|_| BuildError::Invalid("candidate must be UTF-8".into()))?;
+            let (materialized, context) = validate(&owner, &docs, &body)?;
+            let text = match materialized {
+                Some(text) => text,
+                None => String::from_utf8(Vec::from(body))
+                    .map_err(|_| BuildError::Invalid("candidate must be UTF-8".into()))?,
+            };
             match kind {
                 DocumentKind::Gateway => docs.gateway = text,
                 DocumentKind::Sentinel => docs.sentinel_rules = text,
@@ -95,7 +106,7 @@ pub(in crate::admin) async fn inspect_guarded<C: Send + 'static, T: Send + 'stat
                 &history,
                 super::Preparation::Inspect,
             );
-            let inspected = built.map(|candidate| inspect(&owner, &active, &candidate));
+            let inspected = built.map(|candidate| inspect(&owner, &active, &candidate, context));
             // 即使候选构建失败也先完成真实清理；清理未确认会关闭该容量域，不继续积累候选原文。
             workspace.cleanup().map_err(|_| BuildError::Workspace)?;
             drop(owner);

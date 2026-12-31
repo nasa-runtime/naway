@@ -108,6 +108,10 @@ pub(super) async fn candidate(
     // 创建者身份与正文由同一行裁决；其它操作员不能通过自己的写权限读取别人的候选。
     let bytes: Option<Vec<u8>> = row.try_get("candidate").map_err(|_| Error::Unavailable)?;
     let bytes = bytes.ok_or(Error::Denied)?;
+    // 插件意图包含节点与权限承诺，没有可供下载的共享网关原文。审阅者只读取逐节点差异。
+    if bytes.first() == Some(&0) {
+        return Err(Error::Denied);
+    }
     let digest: Vec<u8> = row
         .try_get("candidate_digest")
         .map_err(|_| Error::Unavailable)?;

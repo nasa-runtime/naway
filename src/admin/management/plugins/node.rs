@@ -82,7 +82,17 @@ fn collect(
     query: &PluginInventoryQuery,
 ) -> Result<Vec<u8>, Outcome> {
     let current = || {
-        active.plugins.fleet_evidence().map(encode).as_ref() == Some(proof)
+        active
+            .admin_management
+            .as_ref()
+            .and_then(|plan| {
+                active
+                    .plugins
+                    .fleet_evidence()
+                    .map(|value| encode(value, plan))
+            })
+            .as_ref()
+            == Some(proof)
             && Arc::ptr_eq(&state.snap.load_full(), active)
             && !state.management.stopping.is_cancelled()
     };

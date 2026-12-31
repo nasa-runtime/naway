@@ -137,6 +137,9 @@ pub(super) fn summary(summary: Summary) -> protocol::PreviewSummary {
         listeners: Some(changes(summary.listeners)),
         sentinel: Some(changes(summary.sentinel)),
         interface_guard: Some(changes(summary.interface_guard)),
+        plugin_change: summary.plugin_change.map_or_else(Vec::new, |proof| {
+            serde_json::to_vec(&proof).expect("validated plugin preview")
+        }),
     }
 }
 
@@ -153,7 +156,21 @@ pub(super) fn decode_summary(
     version: u64,
 ) -> Result<Summary, Status> {
     let missing = || Status::invalid_argument("preview result incomplete");
+    // 编码和容量必须与本机直调相同，不能接受空白填充、缺字段或另一种编码的证明。
+    let plugin_change = if value.plugin_change.is_empty() {
+        None
+    } else {
+        if value.plugin_change.len() > 24 * 1024 {
+            return Err(missing());
+        }
+        let proof = serde_json::from_slice(&value.plugin_change).map_err(|_| missing())?;
+        if serde_json::to_vec(&proof).map_err(|_| missing())? != value.plugin_change {
+            return Err(missing());
+        }
+        Some(proof)
+    };
     let summary = Summary {
+        plugin_change,
         current_version: value.current_version,
         candidate_version: value.candidate_version,
         routes: native_changes(value.routes.ok_or_else(missing)?),

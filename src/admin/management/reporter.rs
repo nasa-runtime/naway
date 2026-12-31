@@ -217,7 +217,7 @@ pub(super) async fn run(owner: Weak<AdminState>) {
         let plugins = (plan.report_plugins && state.mode.runs_data())
             .then(|| snapshot.plugins.fleet_evidence())
             .flatten()
-            .map(super::plugins::encode);
+            .map(|value| super::plugins::encode(value, &plan));
         // 文件取证和池状态观察期间可能换代，不能把上一代的清单绑定到新一代的节点事实。
         if !Arc::ptr_eq(&state.snap.load_full(), &snapshot) {
             continue;
@@ -737,7 +737,7 @@ async fn exchange(
                 .snapshot
                 .plugins
                 .fleet_evidence()
-                .map(super::plugins::encode)
+                .map(|value| super::plugins::encode(value, plan))
                 .as_ref()
                 == Some(*proof)
                 && Arc::ptr_eq(&state.snap.load_full(), round.snapshot)

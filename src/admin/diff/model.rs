@@ -18,6 +18,9 @@ pub(in crate::admin) struct Summary {
     pub listeners: Changes,
     pub sentinel: Changes,
     pub interface_guard: Changes,
+    #[cfg(feature = "node-actions")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin_change: Option<Box<crate::admin::plugins::change::Proof>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

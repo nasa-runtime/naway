@@ -132,6 +132,15 @@ impl Identity {
         self.documents[0].length == bytes.len() as u64
             && self.documents[0].sha256 == <[u8; 32]>::from(Sha256::digest(bytes))
     }
+
+    /// 业务作用：将目标主文档与传输意图区分，使用语义构建实际读取的原文字节身份。
+    /// 参数说明: 无。
+    /// 返回：主配置原文的字节数与摘要，不重新读取可变的文件路径。
+    #[cfg(feature = "node-actions")]
+    pub(crate) fn gateway(&self) -> (u64, [u8; 32]) {
+        (self.documents[0].length, self.documents[0].sha256)
+    }
+
     /// 业务作用：验证归档或持久文件决定确实使用候选构建时冻结的原文。
     ///
     /// 参数说明：

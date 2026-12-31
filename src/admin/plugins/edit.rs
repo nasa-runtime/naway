@@ -8,19 +8,19 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Intent {
     pub(super) context_id: String,
     pub(super) workspace: String,
-    actions: Vec<Action>,
+    pub(super) actions: Vec<Action>,
     #[serde(default)]
     pub(super) preview_digest: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
-enum Action {
+pub(super) enum Action {
     RegisterArtifact {
         namespace: String,
         plugin: String,
@@ -732,5 +732,110 @@ impl Intent {
                 ..
             } => false,
         })
+    }
+}
+
+#[cfg(feature = "node-actions")]
+impl Intent {
+    /// 业务作用：给整组操作分配不依赖数组位置的变更目标，禁止用先删再建或多次覆盖掩盖原修订。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：每个安装、授权、绑定或逐路由引用最多被写入一次，目标标识缺失时拒绝。
+    pub(super) fn check_writes(&self) -> Result<()> {
+        use std::collections::BTreeSet;
+
+        ensure!(
+            (1..=64).contains(&self.actions.len()),
+            "invalid action count"
+        );
+        let mut keys = BTreeSet::new();
+        for action in &self.actions {
+            let object = match action {
+                Action::Install {
+                    id,
+                    ..
+                } => json!(["installation", id]),
+                Action::Configure {
+                    installation,
+                    ..
+                }
+                | Action::Upgrade {
+                    installation,
+                    ..
+                }
+                | Action::Rollback {
+                    installation,
+                    ..
+                }
+                | Action::Uninstall {
+                    installation,
+                } => json!(["installation", installation]),
+                Action::ConfigureBinding {
+                    binding_id,
+                    ..
+                }
+                | Action::RemoveBinding {
+                    binding_id,
+                } => json!(["binding", binding_id]),
+                Action::DefineBinding {
+                    binding,
+                } => json!(["binding", binding.get("id").unwrap_or(binding)]),
+                Action::Bind {
+                    target,
+                    binding_id,
+                    binding,
+                    ..
+                } => {
+                    let selected = binding_id
+                        .as_ref()
+                        .map(|id| json!(id))
+                        .or_else(|| {
+                            binding
+                                .as_ref()
+                                .map(|spec| spec.get("id").unwrap_or(spec).clone())
+                        })
+                        .context("binding missing")?;
+                    json!(["reference", target, selected])
+                }
+                Action::Enable {
+                    target,
+                    binding_id,
+                }
+                | Action::Disable {
+                    target,
+                    binding_id,
+                }
+                | Action::Unbind {
+                    target,
+                    binding_id,
+                } => json!(["reference", target, binding_id]),
+                Action::SetRequirement {
+                    requirement,
+                } => json!([
+                    "requirement",
+                    requirement.get("target").context("target missing")?
+                ]),
+                Action::RequireBindings {
+                    target,
+                    ..
+                } => json!(["requirement", target]),
+                Action::RequestGrant {
+                    grant,
+                } => json!(["grant", grant.get("id").context("grant missing")?]),
+                Action::Revoke {
+                    grant,
+                } => json!(["grant", grant]),
+                Action::RegisterArtifact {
+                    artifact,
+                    ..
+                } => json!(["artifact", artifact]),
+            };
+            ensure!(
+                keys.insert(serde_json::to_vec(&object)?),
+                "duplicate plugin change"
+            );
+        }
+        Ok(())
     }
 }

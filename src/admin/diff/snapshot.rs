@@ -23,6 +23,8 @@ pub(in crate::admin) fn compare(current: &GatewaySnapshot, candidate: &GatewaySn
         .interface_guard
         .configuration_changes(&candidate.interface_guard);
     Summary {
+        #[cfg(feature = "node-actions")]
+        plugin_change: None,
         current_version: current.version,
         candidate_version: candidate.version,
         routes: Changes {

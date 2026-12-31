@@ -1,6 +1,10 @@
 //! 有界持久提案接口；保存、批准和实际生效使用不同合同。
 
 mod execution;
+#[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+mod plugin;
+#[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+pub(super) use plugin::Drafts;
 mod preview;
 
 use super::{
@@ -245,15 +249,26 @@ pub(in crate::admin) async fn handle(
             return failure(Error::Conflict);
         }
         if draft {
-            super::draft::handle(
-                &state,
-                query.domain,
-                bytes,
-                plan.config.max_candidate_bytes as usize,
-                &store.plan.config.cluster_id,
-                &query.scope.key,
-            )
-            .await
+            #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+            let typed = plugin::draft(&execution_context, &bytes);
+            #[cfg(not(all(
+                feature = "node-actions",
+                feature = "admin-operations-workflow-pgsql"
+            )))]
+            let typed: Option<Result<Response<BoxBody>, Error>> = None;
+            if let Some(result) = typed {
+                result
+            } else {
+                super::draft::handle(
+                    &state,
+                    query.domain,
+                    bytes,
+                    plan.config.max_candidate_bytes as usize,
+                    &store.plan.config.cluster_id,
+                    &query.scope.key,
+                )
+                .await
+            }
         } else if let Some(id) = preview_id {
             tokio::time::timeout(
                 Duration::from_secs(20),
@@ -456,21 +471,32 @@ async fn write_proposal(
         if keys.next().is_some() {
             return Err(Error::Invalid);
         }
-        let submission: Submission = serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?;
-        if submission.domain != query.domain {
-            return Err(Error::Invalid);
-        }
-        // 冻结意图只能引用本提案的发行集群，不能把另一信任域的存储证明带入后续执行链。
-        if submission.targets.iter().any(|target| {
-            target
-                .node_baseline
-                .as_ref()
-                .is_some_and(|baseline| baseline.cluster_id != store.plan.config.cluster_id)
-        }) {
-            return Err(Error::Invalid);
-        }
-        let candidate =
-            Candidate::build(submission, store.plan.config.max_candidate_bytes as usize)?;
+        let candidate = match serde_json::from_slice::<Submission>(bytes) {
+            Ok(submission) => {
+                if submission.domain != query.domain {
+                    return Err(Error::Invalid);
+                }
+                // 冻结意图只能引用本提案的发行集群，不能把另一信任域的存储证明带入后续执行链。
+                if submission.targets.iter().any(|target| {
+                    target
+                        .node_baseline
+                        .as_ref()
+                        .is_some_and(|baseline| baseline.cluster_id != store.plan.config.cluster_id)
+                }) {
+                    return Err(Error::Invalid);
+                }
+                Candidate::build(submission, store.plan.config.max_candidate_bytes as usize)?
+            }
+            #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+            Err(_) => store
+                .plugin_drafts
+                .resolve(query, principal, snapshot, bytes)?,
+            #[cfg(not(all(
+                feature = "node-actions",
+                feature = "admin-operations-workflow-pgsql"
+            )))]
+            Err(_) => return Err(Error::Invalid),
+        };
         store
             .submit(&query.scope.key, principal, key, &authority, &candidate)
             .await?
@@ -492,6 +518,15 @@ async fn write_proposal(
         let record = store.read(&query.scope.key, id).await?;
         if record.domain != query.domain.identity().0 {
             return Err(Error::Missing);
+        }
+        // 插件批准须确认逐节点审阅记录，不能沿用只核对共享文档摘要的入口。
+        if matches!(review.decision, Decision::Approve)
+            && record
+                .targets
+                .iter()
+                .any(|target| target.plugin_batch.is_some())
+        {
+            return Err(Error::Conflict);
         }
         query
             .scope

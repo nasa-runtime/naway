@@ -32,6 +32,8 @@ pub struct Store {
         std::sync::OnceLock<tokio::sync::Mutex<Option<super::execution::runtime::Runtime>>>,
     #[cfg(all(feature = "admin-operations-workflow-pgsql", feature = "node-actions"))]
     pub(super) material_cache: super::certificates::execution::cache::Cache,
+    #[cfg(all(feature = "admin-operations-workflow-pgsql", feature = "node-actions"))]
+    pub(super) plugin_drafts: super::api::Drafts,
     pub(super) idempotency: PgIdempotencyStore,
     pub(super) admission: tokio::sync::Semaphore,
     pub(super) stopping: tokio_util::sync::CancellationToken,
@@ -160,6 +162,8 @@ impl Store {
             executor: std::sync::OnceLock::new(),
             #[cfg(all(feature = "admin-operations-workflow-pgsql", feature = "node-actions"))]
             material_cache: super::certificates::execution::cache::Cache::default(),
+            #[cfg(all(feature = "admin-operations-workflow-pgsql", feature = "node-actions"))]
+            plugin_drafts: super::api::Drafts::default(),
             idempotency,
             admission: tokio::sync::Semaphore::new(8),
             stopping: tokio_util::sync::CancellationToken::new(),
