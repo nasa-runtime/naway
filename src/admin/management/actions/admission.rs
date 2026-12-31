@@ -261,27 +261,7 @@ impl Admission {
         delivery: &Delivery,
         write: bool,
     ) -> Result<()> {
-        self.window.check()?;
-        let current = state.snap.load_full();
-        // 不能只比较权限摘要；已经发布过其它实例的 A→B→A 仍应撤销旧工作。
-        ensure!(
-            !state.management.stopping.is_cancelled()
-                && state.mode.runs_data()
-                && !self.session.revoked.is_cancelled()
-                && crate::admin::management::runtime::unix_seconds() < self.session.expires_at
-                && Arc::ptr_eq(&current, &self.active)
-                && current
-                    .admin_management
-                    .as_ref()
-                    .is_some_and(|plan| Arc::ptr_eq(plan, &self.session.plan))
-                && self.session.plan.actions_enabled
-                && self.session.plan.node_id == intent.node_id
-                && state.monitor.boot_id() == delivery.receiving_boot_id
-                && current.admin_auth.enabled
-                && current.admin_auth.rbac_enabled
-                && !current.config_source.nacos.enabled,
-            "node action current authority changed"
-        );
+        let current = self.current(state, intent, delivery)?;
         // 即使已有收据或已换会话，投递和释放也不能借原主体名继续使用已撤销的插件权限。
         crate::admin::plugins::change::execution::authorize(&current, intent, None)?;
         let scope = Scope::parse(&intent.scope).context("node action scope is unavailable")?;
@@ -310,6 +290,69 @@ impl Admission {
         Ok(())
     }
 
+    /// 业务作用：所有动作和恢复声明共用本次签名的启动身份、会话和有限时钟窗口。
+    ///
+    /// 参数说明:
+    /// - `state`：提供当前发布实例和停止信号。
+    /// - `intent`：已验证并固定原目标的意图。
+    /// - `delivery`：本次接收身份和有限期限。
+    ///
+    /// 返回：身份和当前实例始终一致时返回快照，仍须单独复验对应动作权限。
+    fn current(
+        &self,
+        state: &AdminState,
+        intent: &Intent,
+        delivery: &Delivery,
+    ) -> Result<Arc<GatewaySnapshot>> {
+        self.window.check()?;
+        let current = state.snap.load_full();
+        // 不能只比较权限摘要；已经发布过其它实例的 A→B→A 仍应撤销旧工作。
+        ensure!(
+            !state.management.stopping.is_cancelled()
+                && state.mode.runs_data()
+                && !self.session.revoked.is_cancelled()
+                && crate::admin::management::runtime::unix_seconds() < self.session.expires_at
+                && Arc::ptr_eq(&current, &self.active)
+                && current
+                    .admin_management
+                    .as_ref()
+                    .is_some_and(|plan| Arc::ptr_eq(plan, &self.session.plan))
+                && self.session.plan.actions_enabled
+                && self.session.plan.node_id == intent.node_id
+                && state.monitor.boot_id() == delivery.receiving_boot_id
+                && current.admin_auth.enabled
+                && current.admin_auth.rbac_enabled
+                && !current.config_source.nacos.enabled,
+            "node action current authority changed"
+        );
+        Ok(current)
+    }
+
+    /// 业务作用：只为已验签的独立恢复用途核实新授权，普通释放继续复验原审批双方。
+    ///
+    /// 参数说明:
+    /// - `state`：当前本机管理实例。
+    /// - `release`：带原节点身份的已验证声明。
+    ///
+    /// 返回：恢复取证返回独立的权限摘要，普通释放返回空，任一前提变化拒绝。
+    pub(super) fn recheck_release(
+        &self,
+        state: &AdminState,
+        release: &Release,
+    ) -> Result<Option<[u8; 32]>> {
+        if let Some(request) = release.recovery() {
+            let current = self.current(state, &release.intent, &release.delivery)?;
+            return crate::admin::plugins::change::execution::recover(
+                &current,
+                &release.intent.scope,
+                request,
+            )
+            .map(Some);
+        }
+        self.authorize(state, &release.intent, &release.delivery, true)?;
+        Ok(None)
+    }
+
     /// 业务作用：将独立释放签名复验与公共容量绑定，释放不能绕过仍在运行的业务动作。
     ///
     /// 参数说明：
@@ -331,7 +374,7 @@ impl Admission {
                 .issuer
                 .verify_release(release, signature, &session.token, &definition)?;
         let admission = Self::claim(state, session, &release.delivery, &checked.message)?;
-        admission.authorize(state, &release.intent, &release.delivery, true)?;
+        admission.recheck_release(state, release)?;
         Ok(admission)
     }
 }

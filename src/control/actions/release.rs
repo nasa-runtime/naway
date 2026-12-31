@@ -5,10 +5,11 @@ use anyhow::{ensure, Result};
 use nasa::saga::WorkflowDefinition;
 use sha2::{Digest, Sha256};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Terminal {
     Completed,
     Compensated,
+    Recovery(Box<super::recovery::Request>),
 }
 
 #[derive(Clone)]
@@ -26,6 +27,18 @@ pub(crate) struct Validated {
 }
 
 impl Release {
+    /// 业务作用：分离普通终态与独立恢复授权，查询用途不能按普通终态关闭节点代际。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：原操作专用的恢复声明，正常完成或补偿返回空。
+    pub(crate) fn recovery(&self) -> Option<&super::recovery::Request> {
+        match &self.terminal {
+            Terminal::Recovery(request) => Some(request),
+            _ => None,
+        }
+    }
+
     /// 业务作用：将原业务意图、安全终态和当前投递绑定到独立签名域，释放不能冒充业务执行结果。
     ///
     /// 参数说明：
@@ -34,27 +47,42 @@ impl Release {
     /// 返回：全部有限字段成立时返回规范摘要；不代替签名、时钟、当前权限或共享终态验证。
     pub(crate) fn validate(&self, definition: &WorkflowDefinition) -> Result<Validated> {
         let intent_sha256 = self.intent.fingerprint()?;
+        let mut digest = Sha256::new();
+        let terminal = match &self.terminal {
+            Terminal::Recovery(request) => {
+                // 使用独立用途和协议号。旧读者只认识普通终态，不能把恢复查询当作释放。
+                ensure!(self.schema == 2, "plugin recovery schema differs");
+                request.validate(&self.intent, &self.delivery)?;
+                digest.update(b"naway-plugin-recovery-query\0");
+                field_digest(&mut digest, &serde_json::to_vec(request)?);
+                3
+            }
+            terminal => {
+                ensure!(
+                    self.schema == 1 && (1..=i64::MAX as u64).contains(&self.delivery.fence),
+                    "invalid terminal fence"
+                );
+                digest.update(b"naway-node-terminal-release\0");
+                if *terminal == Terminal::Completed {
+                    1
+                } else {
+                    2
+                }
+            }
+        };
         ensure!(
-            self.schema == 1
-                && definition.name().as_str()
-                    == format!("naway-config-targets-{}", self.intent.target_count)
+            definition.name().as_str()
+                == format!("naway-config-targets-{}", self.intent.target_count)
                 && self.definition_digest == definition.digest()
                 && !self.delivery.resolve_compensation
                 && crate::admin::management::valid_node_id(&self.delivery.issuer_node_id)
                 && crate::admin::management::valid_node_id(&self.delivery.receiving_boot_id)
-                && (1..=i64::MAX as u64).contains(&self.delivery.fence)
                 && self.delivery.issued_at_ms > 0
                 && self.delivery.expires_at_ms > self.delivery.issued_at_ms
                 && self.delivery.expires_at_ms <= i64::MAX as u64,
             "invalid node terminal release"
         );
-        let mut digest = Sha256::new();
-        digest.update(b"naway-node-terminal-release\0");
         digest.update(self.schema.to_be_bytes());
-        let terminal = match self.terminal {
-            Terminal::Completed => 1,
-            Terminal::Compensated => 2,
-        };
         for field in [
             intent_sha256.as_slice(),
             definition.name().as_str().as_bytes(),

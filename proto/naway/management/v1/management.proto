@@ -973,6 +973,7 @@ enum ReleaseTerminal {
   RELEASE_TERMINAL_UNSPECIFIED = 0;
   RELEASE_TERMINAL_COMPLETED = 1;
   RELEASE_TERMINAL_COMPENSATED = 2;
+  RELEASE_TERMINAL_PLUGIN_RECOVERY = 3;
 }
 
 message ReleaseOffer {
@@ -982,9 +983,11 @@ message ReleaseOffer {
   ReleaseTerminal terminal = 4;
   ActionDelivery delivery = 5;
   string signature = 6;
+  // 原插件操作的专用声明，独立签名用途与时限。普通终态必须留空。
+  bytes plugin_recovery = 7;
 }
 
-// 关闭事实必须精确匹配原释放；缺失字段或 closed=false 不构成确认。
+// 关闭事实必须精确匹配原释放。取证回报不构成关闭确认。
 message ReleaseResultRequest {
   string node_id = 1;
   string boot_id = 2;
@@ -994,6 +997,7 @@ message ReleaseResultRequest {
   string store_id = 6;
   uint64 node_admission_epoch = 7;
   bool closed = 8;
+  bytes plugin_evidence = 9;
 }
 
 message ReleaseResultResponse {

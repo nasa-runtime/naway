@@ -13,4 +13,6 @@ pub(crate) mod effect;
 #[cfg(feature = "node-actions")]
 pub(crate) mod receipt;
 #[cfg(feature = "node-actions")]
+pub(crate) mod recovery;
+#[cfg(feature = "node-actions")]
 pub(crate) mod release;

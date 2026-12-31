@@ -37,9 +37,9 @@ pub(in crate::extensions::platform) struct Access {
     clock: Option<Arc<super::clock::Clock>>,
     #[cfg(feature = "admin-grpc")]
     pub(super) markers: Vec<String>,
-    grant: Arc<Grant>,
+    pub(super) grant: Arc<Grant>,
     pub(in crate::extensions::platform) owner: Option<crate::control::ownership::Owner>,
-    namespace: String,
+    pub(super) namespace: String,
     deadline: Option<Deadline>,
     stop: CancellationToken,
     pub(in crate::extensions::platform) held: AtomicUsize,

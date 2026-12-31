@@ -24,6 +24,28 @@ impl Manager {
         intent: &Intent,
         initial: bool,
     ) -> Result<ActionSession, Status> {
+        self.delivery_session(snapshot, intent, initial, false)
+    }
+
+    /// 业务作用：按原意图选择唯一远端会话，恢复取证与普通操作共用可信成员校验。
+    ///
+    /// 参数说明:
+    /// - `snapshot`：当前发行配置。
+    /// - `intent`：原审批已冻结的单个目标身份。
+    /// - `initial`：普通操作首次创建时要求原基线。
+    /// - `recovery`：只在原操作专用的管理通道上允许业务未就绪。
+    ///
+    /// 返回：当前受信节点的真实会话，不能借恢复用途创建首次执行。
+    pub(in crate::admin) fn delivery_session(
+        &self,
+        snapshot: &Arc<GatewaySnapshot>,
+        intent: &Intent,
+        initial: bool,
+        recovery: bool,
+    ) -> Result<ActionSession, Status> {
+        if recovery && (initial || intent.plugin.is_none()) {
+            return Err(Status::permission_denied("invalid recovery session"));
+        }
         let _gate = self.publication.read();
         let plan = self.action_plan(snapshot, &intent.baseline.cluster_id)?;
         let receiver = plan.receiver.as_ref().expect("validated receiver");
@@ -32,7 +54,9 @@ impl Manager {
                 "remote node membership unavailable",
             ));
         }
-        self.store.lock().action_session(&plan, intent, initial)
+        self.store
+            .lock()
+            .action_session(&plan, intent, initial, recovery)
     }
 }
 
@@ -43,6 +67,7 @@ impl Store {
     /// - plan：已经验证的当前发行计划。
     /// - intent：冻结目标及其审批基线。
     /// - initial：真时检查原始启动、配置及持久基线，假时只取得当前会话。
+    /// - `recovery`：限定到只依赖管理就绪的专用恢复投递。
     ///
     /// 返回：通过新鲜度和动作开关门的有限地址；不刷新报告年龄或建立新会话。
     fn action_session(
@@ -50,6 +75,7 @@ impl Store {
         plan: &Arc<Plan>,
         intent: &Intent,
         initial: bool,
+        recovery: bool,
     ) -> Result<ActionSession, Status> {
         self.reconcile(plan);
         let entry = self
@@ -60,7 +86,13 @@ impl Store {
             boot: entry.boot.clone(),
             token: entry.session,
         };
-        self.action_authority(plan, &intent.node_id, &address.boot, &address.token)?;
+        self.delivery_authority(
+            plan,
+            &intent.node_id,
+            &address.boot,
+            &address.token,
+            recovery,
+        )?;
         let entry = self.entries.get(&intent.node_id).expect("validated node");
         // 已开始的动作会撤下空闲基线；只在创建时要求原基线，后续仍由节点永久槽裁决原意图。
         if initial
@@ -103,6 +135,27 @@ impl Store {
         boot: &str,
         session: &[u8],
     ) -> Result<(), Status> {
+        self.delivery_authority(plan, node, boot, session, false)
+    }
+
+    /// 业务作用：复验实际投递的会话和用途，只有独立恢复声明能在已摘流节点上工作。
+    ///
+    /// 参数说明:
+    /// - `plan`：本次仍在发布的受信计划。
+    /// - `node`：已认证的原成员。
+    /// - `boot`：目标实际接收启动。
+    /// - `session`：当前握手得到的会话身份。
+    /// - `recovery`：由发行端已固定的消息用途决定，不能取自节点回报。
+    ///
+    /// 返回：成员新鲜、动作已开启、没有启动冲突且符合对应就绪要求时成功，否则拒绝投递。
+    pub(in crate::admin::management) fn delivery_authority(
+        &mut self,
+        plan: &Arc<Plan>,
+        node: &str,
+        boot: &str,
+        session: &[u8],
+        recovery: bool,
+    ) -> Result<(), Status> {
         self.reconcile(plan);
         let now = Instant::now();
         let valid = self.entries.get(node).is_some_and(|entry| {
@@ -114,7 +167,8 @@ impl Store {
                     .conflict
                     .is_none_or(|at| now.saturating_duration_since(at) > FRESHNESS)
                 && entry.facts.as_ref().is_some_and(|facts| {
-                    facts.ready && matches!(facts.mode.as_str(), "data" | "sidecar" | "all-in-one")
+                    (facts.ready || recovery)
+                        && matches!(facts.mode.as_str(), "data" | "sidecar" | "all-in-one")
                 })
         });
         if !valid {
@@ -168,11 +222,12 @@ impl Service {
             &value.node_id,
             request.extensions().get::<PeerIdentity>(),
         )?;
-        manager.store.lock().action_authority(
+        manager.store.lock().delivery_authority(
             &plan,
             &value.node_id,
             &value.boot_id,
             &value.session,
+            offer.recovery(),
         )?;
         offer.authorize(
             &manager,
@@ -207,16 +262,16 @@ impl Service {
         message: &str,
     ) -> Result<Arc<Offer>, Status> {
         let plan = self.authorize(manager, node, identity)?;
-        manager
-            .store
-            .lock()
-            .action_authority(&plan, node, boot, session)?;
         let offer = manager
             .action_deliveries
             .lock()
             .get(node)
             .cloned()
             .ok_or_else(|| Status::failed_precondition("node delivery absent"))?;
+        manager
+            .store
+            .lock()
+            .delivery_authority(&plan, node, boot, session, offer.recovery())?;
         offer.authorize(manager, node, boot, session, Some(message))?;
         Ok(offer)
     }

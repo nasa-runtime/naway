@@ -28,6 +28,11 @@ impl Journal {
     ) -> Result<()> {
         let definition = definition::cached(release.intent.target_count as usize)?;
         let checked = release.validate(&definition)?;
+        // 恢复查询不具备关闭权，即使已跨代也不能从普通释放的重放分支取得成功回执。
+        ensure!(
+            release.recovery().is_none(),
+            "node recovery is not a terminal release"
+        );
         let boot = self
             .action_boot
             .get()
@@ -64,7 +69,7 @@ impl Journal {
                 action.intent_sha256 == checked.intent_sha256 && action.intent == release.intent,
                 "node terminal release intent differs"
             );
-            require_terminal(action, &definition, release.terminal)?;
+            require_terminal(action, &definition, &release.terminal)?;
         } else {
             // 正常完成必须有实际应用证据；只有整体补偿结束才可能包含尚未受理的后续目标。
             ensure!(
@@ -100,7 +105,7 @@ impl Journal {
 fn require_terminal(
     action: &Record,
     definition: &WorkflowDefinition,
-    terminal: Terminal,
+    terminal: &Terminal,
 ) -> Result<()> {
     let mut outcomes = [None; 4];
     for receipt in &action.receipts {
@@ -129,6 +134,7 @@ fn require_terminal(
     let [prepare, apply, undo_prepare, undo_apply] = outcomes;
     let success = Some(Outcome::Succeeded);
     let safe = match terminal {
+        Terminal::Recovery(_) => false,
         Terminal::Completed => {
             action.stage == Stage::Applied
                 && action.admissions.is_empty()

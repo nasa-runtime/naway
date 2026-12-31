@@ -61,6 +61,43 @@ pub(super) fn identity(
     })
 }
 
+/// 业务作用：按原租户与环境核实独立恢复人的当前资格，不复用离职人员的发布授权。
+///
+/// 参数说明:
+/// - `snapshot`：当前已认证的管理权限和项目目录。
+/// - `scope`：原提案的权限范围。
+/// - `request`：受发行签名约束的原操作取证请求。
+///
+/// 返回：当前主体有原范围读取和插件恢复取证权限时给出权限图摘要，归属或资格缺失则拒绝。
+pub(in crate::admin) fn recover(
+    snapshot: &GatewaySnapshot,
+    scope: &str,
+    request: &crate::control::actions::recovery::Request,
+) -> Result<[u8; 32]> {
+    // 工作区名称可重复使用，绑定原租户和环境后再解释新授予的恢复权限。
+    ensure!(
+        snapshot.admin_auth.enabled
+            && snapshot.admin_auth.rbac_enabled
+            && snapshot.admin_audit.enabled
+            && snapshot.admin_audit.fsync
+            && snapshot
+                .ownership
+                .binding(&request.workspace)
+                .map(|value| value.owner)
+                == request.owner
+            && (scope == PLATFORM
+                || scope.strip_prefix("workspace.") == Some(request.workspace.as_str())),
+        "plugin recovery ownership changed"
+    );
+    let actor = identity(snapshot, scope, &request.principal)?;
+    ensure!(
+        actor.allows(AdminResource::PluginRecovery, AdminAction::Read)
+            && actor.allows(AdminResource::Plugins, AdminAction::Read),
+        "plugin recovery access denied"
+    );
+    authority(snapshot, scope)
+}
+
 /// 业务作用：将获批的对象引用变化和完整权限图绑定，避免接流后再用旧对象图判断原动作的收尾资格。
 ///
 /// 参数说明:
@@ -140,6 +177,24 @@ pub(in crate::admin) fn authorize(
 }
 
 impl Change {
+    /// 业务作用：只从已持久审批的业务意图恢复目标项目，禁止用外部请求另选租户或环境。
+    ///
+    /// 参数说明:
+    /// - `principal`：本次认证成功的恢复人员。
+    ///
+    /// 返回：保留原项目身份的只读取证声明，授权需由管理端和节点各自复验。
+    #[cfg(feature = "admin-operations-workflow-pgsql")]
+    pub(in crate::admin) fn recovery_request(
+        &self,
+        principal: &str,
+    ) -> crate::control::actions::recovery::Request {
+        crate::control::actions::recovery::Request {
+            workspace: self.workspace().to_owned(),
+            owner: self.binding.as_ref().map(|binding| binding.owner.clone()),
+            principal: principal.to_owned(),
+        }
+    }
+
     /// 业务作用：把获批的整组证据和本节点逐对象结果压缩到命令内，独立绑定原文、目标文件和执行语义。
     ///
     /// 参数说明:

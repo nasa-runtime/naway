@@ -336,6 +336,49 @@ impl super::Catalog {
         (memory.journal.watermark(), memory.journal.observation)
     }
 
+    /// 业务作用：核实项目现有授权及在途旧代均已被不可回退的阻断记录覆盖。
+    ///
+    /// 参数说明:
+    /// - `workspace`：原插件意图的实际项目名。
+    ///
+    /// 返回：全部本地与集群水位持久可证且相关执行资源已经退出时为真，过期或暂时失联不算永久封闭。
+    #[cfg(feature = "node-actions")]
+    pub(crate) fn grants_blocked(&self, workspace: &str) -> bool {
+        let replica = self.control.replica.as_ref();
+        let confirmed = replica.and_then(sync::Replica::head);
+        let memory = self.control.memory.lock();
+        // 正在写盘或发生过写入失败时，内存中的阻断可能领先持久前缀，不得据此结束原操作。
+        if !memory.journal.status(memory.journal.watermark()).0
+            || memory.remote != confirmed
+            || replica.is_some_and(|source| source.clock.ticket().is_err())
+        {
+            return false;
+        }
+        let durable = |access: &Access| {
+            memory
+                .journal
+                .denies(&access.grant, &access.namespace, access.owner.as_ref())
+                || access
+                    .markers
+                    .iter()
+                    .any(|key| memory.markers.contains_key(key))
+        };
+        // 未启用的授权也可能被旧方向重新引用，不能仅凭当前请求数为零判定已封闭。
+        let mut found = false;
+        for ((project, _), access) in &self.accesses {
+            if project == workspace {
+                found = true;
+                if !durable(access) {
+                    return false;
+                }
+            }
+        }
+        found
+            && memory.issued.iter().all(|access| {
+                access.grant.workspace != workspace || (durable(access) && access.reclaimed())
+            })
+    }
+
     /// 业务作用：在独立的撤权顺序中确认原操作或提交新阻断，不排队等待配置审批或外部审计接收。
     ///
     /// 参数说明:

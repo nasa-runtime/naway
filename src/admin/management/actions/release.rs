@@ -3,7 +3,7 @@
 use super::admission::{Admission, Session};
 use crate::{
     admin::{management::protocol, AdminState},
-    control::actions::{definition, release::Release},
+    control::actions::{definition, recovery::Evidence, release::Release},
 };
 use anyhow::{ensure, Context, Result};
 use std::sync::Arc;
@@ -12,6 +12,7 @@ pub(super) struct Work {
     release: Release,
     admission: Admission,
     closed: bool,
+    pub(super) evidence: Option<Evidence>,
 }
 
 impl Work {
@@ -35,6 +36,7 @@ impl Work {
             release,
             admission,
             closed: false,
+            evidence: None,
         })
     }
 
@@ -46,22 +48,32 @@ impl Work {
     /// 返回：原会话、计划实例、双人写权及单调期限仍成立时成功。
     pub(super) fn authorize(&self, state: &AdminState) -> Result<()> {
         self.admission
-            .authorize(state, &self.release.intent, &self.release.delivery, true)
+            .recheck_release(state, &self.release)
+            .map(|_| ())
     }
 
-    /// 业务作用：在统一文件 writer 内永久关闭原代际，真实阻塞闭包持有许可直到存储与清理完成。
+    /// 业务作用：在统一文件事务内读取恢复证据或永久关闭普通终态，实际阻塞闭包持有工作许可。
     ///
     /// 参数说明：
     /// - state：提供当前授权、唯一文件事务及永久 journal 的节点。
     ///
-    /// 返回：关闭成功后的原工作权供确认阶段继续持有；取消等待不会释放仍在运行的阻塞工作容量。
+    /// 返回：仅普通终态可确认已关闭，查询只返回当前证据。取消等待不提前释放阻塞工作容量。
     pub(super) async fn close(mut self, state: Arc<AdminState>) -> Result<Self> {
         self.authorize(&state)?;
         tokio::task::spawn_blocking(move || {
             state.config_history.with_node_action(|journal| {
-                journal.release_action(&self.release, || self.authorize(&state))?;
+                if let Some(authority) = self.admission.recheck_release(&state, &self.release)? {
+                    // 查询永不经过终态释放函数，即使已经找到成功收据也不退还占位。
+                    self.evidence = Some(journal.recovery_evidence(
+                        &self.release,
+                        &state.snap.load(),
+                        &authority,
+                    )?);
+                } else {
+                    journal.release_action(&self.release, || self.authorize(&state))?;
+                    self.closed = true;
+                }
                 self.authorize(&state)?;
-                self.closed = true;
                 Ok(self)
             })
         })
@@ -69,13 +81,17 @@ impl Work {
         .context("node terminal release worker did not complete")?
     }
 
-    /// 业务作用：只从实际持久关闭成功的工作生成有限确认，不把受理或任务创建解释为释放完成。
+    /// 业务作用：把取证结果与持久关闭事实分开确认，不把受理或任务创建解释为释放完成。
     ///
     /// 参数说明: 无。
     ///
-    /// 返回：包含原意图、存储、代际及当前签名摘要的关闭事实；尚未关闭或合同不符时拒绝。
+    /// 返回：绑定原意图、存储、代际与签名摘要的有限回报，证据和用途不一致则拒绝。
     pub(super) fn receipt(&self) -> Result<protocol::ReleaseResultRequest> {
-        ensure!(self.closed, "node release has not closed its epoch");
+        ensure!(
+            self.closed != self.evidence.is_some()
+                && self.evidence.is_some() == self.release.recovery().is_some(),
+            "node release evidence missing"
+        );
         let definition = definition::cached(self.release.intent.target_count as usize)?;
         let checked = self.release.validate(&definition)?;
         Ok(protocol::ReleaseResultRequest {
@@ -86,7 +102,13 @@ impl Work {
             intent_sha256: checked.intent_sha256.to_vec(),
             store_id: self.release.intent.baseline.store_id.clone(),
             node_admission_epoch: self.release.intent.baseline.node_admission_epoch.parse()?,
-            closed: true,
+            closed: self.closed,
+            plugin_evidence: self
+                .evidence
+                .as_ref()
+                .map(serde_json::to_vec)
+                .transpose()?
+                .unwrap_or_default(),
         })
     }
 }

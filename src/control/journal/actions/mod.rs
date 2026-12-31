@@ -5,6 +5,7 @@ mod application;
 mod candidate;
 mod prepare;
 mod query;
+mod recovery;
 mod rejection;
 mod release;
 mod settlement;

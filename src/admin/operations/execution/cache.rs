@@ -78,7 +78,10 @@ impl Store {
     /// - id：当前集群内精确操作身份。
     ///
     /// 返回：复验摘要、定义和全部原目标后的单份共享正文；已释放或不完整记录不获得新的交付资格。
-    async fn load_execution(&self, id: &str) -> Result<Arc<Frozen>, Error> {
+    pub(in crate::admin::operations) async fn load_execution(
+        &self,
+        id: &str,
+    ) -> Result<Arc<Frozen>, Error> {
         let (row, frozen) = self.read_query(async {
             let mut connection = Reading::acquire(&self.pool).await?;
             let row = sqlx::query(

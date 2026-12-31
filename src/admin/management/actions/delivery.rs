@@ -41,6 +41,7 @@ pub(in crate::admin) struct Ticket {
 pub(in crate::admin) struct Received {
     pub(in crate::admin) result: Option<SagaResultEnvelope>,
     pub(in crate::admin) closed: bool,
+    pub(in crate::admin) evidence: Option<crate::control::actions::recovery::Evidence>,
     confirmation: oneshot::Sender<()>,
 }
 
@@ -183,6 +184,15 @@ impl Manager {
 }
 
 impl Offer {
+    /// 业务作用：从已经由发行端固定并签名的用途选择管理或业务就绪门，不信任节点自报的恢复标志。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：仅专用恢复协议可在业务尚未开放时投递。
+    pub(in crate::admin::management) fn recovery(&self) -> bool {
+        matches!(&self.wire,Message::Release(value) if value.schema==2 && !value.plugin_recovery.is_empty())
+    }
+
     /// 业务作用：从已经完整验证的唯一消息借用目标身份，不再保留第二套 native 命令字段。
     ///
     /// 参数说明: 无。
@@ -321,6 +331,7 @@ impl Offer {
             .send(Received {
                 result,
                 closed: false,
+                evidence: None,
                 confirmation,
             })
             .map_err(|_| Status::unavailable("node delivery owner stopped"))?;
@@ -348,11 +359,12 @@ impl Ticket {
             .expect("validated baseline");
         let plan = manager.action_plan(&self.offer.snapshot, &baseline.cluster_id)?;
         let delivery = self.offer.delivery();
-        manager.store.lock().action_authority(
+        manager.store.lock().delivery_authority(
             &plan,
             self.offer.node(),
             &delivery.receiving_boot_id,
             &delivery.session,
+            self.offer.recovery(),
         )?;
         self.offer.authorize(
             &manager,

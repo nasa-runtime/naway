@@ -49,11 +49,12 @@ impl Manager {
         let window = Window::admit(&release.delivery)
             .map_err(|_| Status::deadline_exceeded("node release window unavailable"))?;
         // 签名前再次复验真实接收槽，数据库目标记录不能代替当前节点的会话和就绪事实。
-        self.store.lock().action_authority(
+        self.store.lock().delivery_authority(
             &plan,
             &release.intent.node_id,
             &release.delivery.receiving_boot_id,
             &release.delivery.session,
+            release.recovery().is_some(),
         )?;
         let signature = signer.sign_release(&plan.node_id, &release, &definition)?;
         self.install_offer(Offer {
@@ -90,7 +91,8 @@ impl Offer {
         let checked = release
             .validate(&definition)
             .map_err(|_| Status::invalid_argument("invalid node release"))?;
-        if !request.closed
+        if request.closed == release.recovery().is_some()
+            || request.plugin_evidence.is_empty() != release.recovery().is_none()
             || request.release_id != checked.message
             || request.intent_sha256.as_slice() != checked.intent_sha256
             || request.store_id != release.intent.baseline.store_id
@@ -101,6 +103,18 @@ impl Offer {
                 "node closed epoch evidence differs",
             ));
         }
+        let evidence = if release.recovery().is_some() {
+            // 只接受同一会话、原目标和当前签名用途的有限结果，取证凭据独立于普通关闭位。
+            let value: crate::control::actions::recovery::Evidence =
+                crate::control::actions::recovery::decode(&request.plugin_evidence)
+                    .map_err(|_| Status::invalid_argument("invalid recovery evidence"))?;
+            value
+                .digest(&release.intent)
+                .map_err(|_| Status::invalid_argument("invalid recovery binding"))?;
+            Some(value)
+        } else {
+            None
+        };
         let (confirmation, receiver) = oneshot::channel();
         let sender =
             self.reply.lock().take().ok_or_else(|| {
@@ -109,7 +123,8 @@ impl Offer {
         sender
             .send(Received {
                 result: None,
-                closed: true,
+                closed: request.closed,
+                evidence,
                 confirmation,
             })
             .map_err(|_| Status::unavailable("node release owner stopped"))?;

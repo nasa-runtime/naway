@@ -4,6 +4,8 @@ mod execution;
 #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
 mod plugin;
 #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+mod plugin_recovery;
+#[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
 mod plugin_review;
 #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
 pub(super) use plugin::Drafts;
@@ -172,6 +174,25 @@ pub(in crate::admin) async fn handle(
             #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
             {
                 Box::pin(plugin_review::read(&execution_context, id))
+                    .await
+                    .map(|value| admin::json(StatusCode::OK, value))
+            }
+            #[cfg(not(all(
+                feature = "node-actions",
+                feature = "admin-operations-workflow-pgsql"
+            )))]
+            {
+                let _ = id;
+                Err(Error::Missing)
+            }
+        } else if let Some(id) = suffix
+            .strip_prefix('/')
+            .and_then(|path| path.strip_suffix("/plugin-recovery"))
+            .filter(|id| valid_id(id))
+        {
+            #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+            {
+                Box::pin(plugin_recovery::read(&state, &execution_context, id))
                     .await
                     .map(|value| admin::json(StatusCode::OK, value))
             }

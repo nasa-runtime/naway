@@ -1050,24 +1050,25 @@ impl protocol::node_management_server::NodeManagement for Service {
         let boot = entry.boot.clone();
         #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
         let (action, release) = {
-            if store
-                .action_authority(&plan, &node_id, &boot, &value.session)
-                .is_ok()
-            {
-                manager
-                    .action_deliveries
-                    .lock()
-                    .get(&node_id)
-                    .filter(|offer| {
-                        offer
+            // 先取已签发的原用途再检查就绪，业务未开放的节点只能取得恢复声明。
+            let offer = manager.action_deliveries.lock().get(&node_id).cloned();
+            offer
+                .filter(|offer| {
+                    store
+                        .delivery_authority(
+                            &plan,
+                            &node_id,
+                            &boot,
+                            &value.session,
+                            offer.recovery(),
+                        )
+                        .is_ok()
+                        && offer
                             .authorize(&manager, &node_id, &boot, &value.session, None)
                             .is_ok()
-                    })
-                    .map(|offer| offer.wire())
-                    .unwrap_or_default()
-            } else {
-                (None, None)
-            }
+                })
+                .map(|offer| offer.wire())
+                .unwrap_or_default()
         };
         #[cfg(not(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql")))]
         // 节点接收能力没有共享执行 owner，心跳不能自行创建可写动作或释放声明。

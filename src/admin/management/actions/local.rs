@@ -15,6 +15,7 @@ use nasaga_runtime_core::SagaResultEnvelope;
 use std::sync::Arc;
 
 pub(in crate::admin) struct Local {
+    recovery: bool,
     state: Arc<AdminState>,
     snapshot: Arc<GatewaySnapshot>,
     session: Arc<Session>,
@@ -38,6 +39,11 @@ impl Local {
     ///
     /// 返回：代际持久关闭且仍持节点许可的确认权；必须保留到共享释放事务结束。
     pub(in crate::admin) async fn release(&self, release: Release) -> Result<Released> {
+        // 仅管理资格创建的会话不能交付普通终态。
+        ensure!(
+            self.recovery == release.recovery().is_some(),
+            "local recovery purpose differs"
+        );
         let work = {
             let _gate = self.state.management.publication.read();
             let plan = self
@@ -71,6 +77,24 @@ impl Local {
         snapshot: Arc<GatewaySnapshot>,
         cluster: &str,
     ) -> Result<Self> {
+        Self::bind(state, snapshot, cluster, false)
+    }
+
+    /// 业务作用：绑定本机动作会话，受限启动时仅允许原插件操作恢复用途。
+    ///
+    /// 参数说明:
+    /// - `state`：同时承担管理与数据角色的本机实例。
+    /// - `snapshot`：当前管理计划及权限快照。
+    /// - `cluster`：冻结的原管理集群。
+    /// - `recovery`：限定为恢复声明，禁止普通业务命令。
+    ///
+    /// 返回：同一活动管理身份持有的本机会话，角色不足或普通业务尚未就绪时拒绝。
+    pub(in crate::admin) fn bind(
+        state: Arc<AdminState>,
+        snapshot: Arc<GatewaySnapshot>,
+        cluster: &str,
+        recovery: bool,
+    ) -> Result<Self> {
         let session = {
             let _gate = state.management.publication.read();
             ensure!(
@@ -78,13 +102,14 @@ impl Local {
                 "local action role unavailable"
             );
             ensure!(
-                crate::admin::cluster::facts::collect(&state, &snapshot).ready,
+                recovery || crate::admin::cluster::facts::collect(&state, &snapshot).ready,
                 "local action node is not ready"
             );
             let plan = state.management.action_plan(&snapshot, cluster)?;
             Session::local(plan)?
         };
         Ok(Self {
+            recovery,
             state,
             snapshot,
             session,
@@ -115,6 +140,10 @@ impl Local {
         command: Command,
         body: Bytes,
     ) -> Result<Received> {
+        ensure!(
+            !self.recovery,
+            "recovery session cannot execute business commands"
+        );
         let work = {
             let _gate = self.state.management.publication.read();
             let plan = self
@@ -170,6 +199,17 @@ impl Received {
 }
 
 impl Released {
+    /// 业务作用：仅从完成本地权限复验的取证工作读取原操作证明。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：取证工作提供实际节点证据，普通终态没有取证字段。
+    pub(in crate::admin) fn evidence(
+        &self,
+    ) -> Option<&crate::control::actions::recovery::Evidence> {
+        self.work.evidence.as_ref()
+    }
+
     /// 业务作用：共享释放确认前保持原本机工作权，权限和会话改变时不继续声明确认成功。
     ///
     /// 参数说明：

@@ -29,6 +29,12 @@ pub(super) fn encode(
     if signature.len() != 88 {
         return Err(Status::invalid_argument("invalid node release proof"));
     }
+    let plugin_recovery = release
+        .recovery()
+        .map(serde_json::to_vec)
+        .transpose()
+        .map_err(|_| Status::invalid_argument("invalid recovery command"))?
+        .unwrap_or_default();
     Ok(protocol::ReleaseOffer {
         schema: release.schema,
         intent: Some(fields::encode_intent(release.intent)),
@@ -36,9 +42,11 @@ pub(super) fn encode(
         terminal: match release.terminal {
             Terminal::Completed => protocol::ReleaseTerminal::Completed,
             Terminal::Compensated => protocol::ReleaseTerminal::Compensated,
+            Terminal::Recovery(_) => protocol::ReleaseTerminal::PluginRecovery,
         } as i32,
         delivery: Some(fields::encode_delivery(release.delivery)),
         signature,
+        plugin_recovery,
     })
 }
 
@@ -49,12 +57,19 @@ pub(super) fn encode(
 ///
 /// 返回：待验真的完整声明和原签名；缺失字段或未知终态拒绝。
 pub(super) fn decode(offer: protocol::ReleaseOffer) -> Result<(Release, String), Status> {
-    if offer.schema != 1 || offer.signature.len() != 88 {
+    if !matches!(offer.schema, 1 | 2)
+        || offer.signature.len() != 88
+        || (offer.schema == 1) != offer.plugin_recovery.is_empty()
+    {
         return Err(Status::invalid_argument("invalid node release offer"));
     }
     let terminal = match protocol::ReleaseTerminal::try_from(offer.terminal) {
-        Ok(protocol::ReleaseTerminal::Completed) => Terminal::Completed,
-        Ok(protocol::ReleaseTerminal::Compensated) => Terminal::Compensated,
+        Ok(protocol::ReleaseTerminal::Completed) if offer.schema == 1 => Terminal::Completed,
+        Ok(protocol::ReleaseTerminal::Compensated) if offer.schema == 1 => Terminal::Compensated,
+        Ok(protocol::ReleaseTerminal::PluginRecovery) if offer.schema == 2 => Terminal::Recovery(
+            crate::control::actions::recovery::decode(&offer.plugin_recovery)
+                .map_err(|_| Status::invalid_argument("invalid recovery purpose"))?,
+        ),
         _ => return Err(Status::invalid_argument("invalid node release terminal")),
     };
     let intent = offer
