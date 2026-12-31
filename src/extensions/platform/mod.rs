@@ -3,6 +3,7 @@
 mod compile;
 pub(crate) mod distribution;
 mod execute;
+mod explanation;
 #[cfg(feature = "admin-grpc")]
 mod fleet;
 mod inventory;
@@ -103,6 +104,7 @@ pub(crate) fn compilation_error(error: anyhow::Error) -> anyhow::Error {
 /// 管理目录只持有脱敏展示材料、计数和运行关系，原包与服务凭据不进入响应。
 #[derive(Default)]
 pub(crate) struct Catalog {
+    layers: explanation::Layers,
     traces: std::sync::OnceLock<Arc<trace::Book>>,
     #[cfg(feature = "node-actions")]
     decision: Option<[u8; 32]>,
@@ -258,6 +260,7 @@ impl Catalog {
     /// - `route`：已选中的路由。
     /// - `method`：模拟的业务请求方法。
     /// - `status`：可选的最终响应状态，缺失时条件保持未知。
+    /// - `values`：允许查看当前入口已投影的有限业务参数。
     ///
     /// 返回：按步骤列出可证明的跳过、拒绝和运行时依赖，无对应计划时为空。
     pub(crate) fn explain(
@@ -267,6 +270,7 @@ impl Catalog {
         route: &str,
         method: &http::Method,
         status: Option<http::StatusCode>,
+        values: bool,
     ) -> Option<Value> {
         let record = self.routes.iter().find(|item| {
             item.workspace == workspace && item.proxy == proxy && item.route == route
@@ -276,7 +280,8 @@ impl Catalog {
             .plan
             .steps
             .iter()
-            .map(|step| {
+            .enumerate()
+            .map(|(position, step)| {
                 let entry = &step.binding;
                 let result = if blocked {
                     "unreachable"
@@ -303,10 +308,15 @@ impl Catalog {
                 } else {
                     "needs_execution"
                 };
-                json!({"binding":entry.binding.id,"phase":entry.binding.phase,"result":result})
+                self.explain_step(&record.plan, position, values, result)
             })
             .collect::<Vec<_>>();
-        Some(json!({"executed":false,"plan_digest":record.plan.digest,"steps":steps}))
+        Some(json!({
+            "executed":false,"plan_digest":record.plan.digest,"steps":steps,
+            "ordering":["phase","dependencies","order","binding"],
+            "references": record.plan.references,
+            "workspace":record.workspace,"proxy":record.proxy,"route":record.route
+        }))
     }
 
     /// 业务作用：按实际工作区和路由展示同代计划、调用统计与未执行的声明，禁止返回参数原文。

@@ -140,6 +140,7 @@ fn overview(
     }
     report["capabilities"]["explain"] = json!(can_preview);
     report["capabilities"]["traces"] = json!(super::traces::available(active, who));
+    report["capabilities"]["parameters"] = json!(super::parameters_available(active, who));
     report["capabilities"]["route_write"] =
         json!(who.allows(AdminResource::Routes, AdminAction::Write));
     report["capabilities"]["rollback"] =

@@ -4677,6 +4677,7 @@ fn admin_resource_name(resource: AdminResource) -> &'static str {
         AdminResource::PluginReviews => "plugin-reviews",
         AdminResource::PluginRecovery => "plugin-recovery",
         AdminResource::PluginTraces => "plugin-traces",
+        AdminResource::PluginSimulations => "plugin-simulations",
     }
 }
 

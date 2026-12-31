@@ -35,6 +35,7 @@ pub(super) fn read(state: &AdminState, identity: &AdminIdentity) -> Response<Box
         ("plugin-reviews", AdminResource::PluginReviews),
         ("plugin-recovery", AdminResource::PluginRecovery),
         ("plugin-traces", AdminResource::PluginTraces),
+        ("plugin-simulations", AdminResource::PluginSimulations),
     ];
     let actions = [
         ("read", AdminAction::Read),

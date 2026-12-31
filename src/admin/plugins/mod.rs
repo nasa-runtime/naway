@@ -28,13 +28,17 @@ use std::sync::Arc;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Simulation {
+struct Explanation {
     workspace: String,
     proxy: String,
     route: String,
     method: String,
     #[serde(default)]
     status: Option<u16>,
+    #[serde(default)]
+    plan_sha256: Option<String>,
+    #[serde(default)]
+    include_parameters: bool,
 }
 
 /// 业务作用：规范本机操作键，使另一个操作者或另一动作不能借同名键取走原收据。
@@ -246,7 +250,7 @@ async fn handle(request: AdminRequest, state: Arc<AdminState>) -> Response<BoxBo
 /// - `snapshot`：本次只读模拟依据的活动快照。
 /// - `identity`：已按平台或工作区裁剪的权限。
 /// - `parts`：带请求类型的管理请求头。
-/// - `body`：只包含目标、方法和可选状态的模拟输入。
+/// - `body`：包含目标、方法、可选状态、计划锁和参数查看意图的模拟输入。
 /// - `workspace`：工作区路径强制限定的归属，平台调用不设置。
 ///
 /// 返回：只返回计划上的静态结论，越界或不存在的计划不交付。
@@ -271,11 +275,26 @@ async fn explain(
         Ok(bytes) => bytes,
         Err(response) => return *response,
     };
-    let Ok(input) = serde_json::from_slice::<Simulation>(&bytes) else {
+    let Ok(input) = serde_json::from_slice::<Explanation>(&bytes) else {
         return plain(StatusCode::BAD_REQUEST, "invalid simulation\n");
     };
     if workspace.is_some_and(|id| id != input.workspace) {
         return plain(StatusCode::NOT_FOUND, "plan not found\n");
+    }
+    if input.include_parameters {
+        // 配置来源可供静态解释。只有另获查看权并可持久追溯的请求才能读取投影值。
+        if !parameters_available(snapshot, identity) {
+            return plain(
+                StatusCode::FORBIDDEN,
+                "plugin parameter permission and audit required\n",
+            );
+        }
+        if !audit_simulation(state, identity, &parts, snapshot.version, "read", &bytes).await {
+            return plain(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "plugin parameter audit unavailable\n",
+            );
+        }
     }
     let Ok(method) = input.method.parse::<Method>() else {
         return plain(StatusCode::BAD_REQUEST, "invalid HTTP method\n");
@@ -295,7 +314,26 @@ async fn explain(
         &input.route,
         &method,
         status,
+        input.include_parameters,
     ) {
+        // 拒绝在过期页面中把新计划的条件解释误当成原版，生成解释期间换代也要重查。
+        Some(ref result)
+            if state.snap.load().version != snapshot.version
+                || input
+                    .plan_sha256
+                    .as_deref()
+                    .is_some_and(|digest| result["plan_digest"] != digest) =>
+        {
+            plain(StatusCode::CONFLICT, "plugin plan changed\n")
+        }
+        Some(ref result)
+            if !serde_json::to_vec(result).is_ok_and(|bytes| bytes.len() <= 896 * 1024) =>
+        {
+            plain(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "plugin explanation exceeds budget\n",
+            )
+        }
         Some(result) => json(
             StatusCode::OK,
             json!({
@@ -304,6 +342,69 @@ async fn explain(
         ),
         None => plain(StatusCode::NOT_FOUND, "plan not found\n"),
     }
+}
+
+/// 业务作用：限定可查看参数的主体，避免普通元数据读取自动取得执行输入的内容。
+///
+/// 参数说明:
+/// - `active`：当前生效的配置和审计计划。
+/// - `identity`：入口或工作区已展开的显式动作权限。
+///
+/// 返回：启用持久审计且同时拥有插件解释和试跑查看权时开放。
+fn parameters_available(active: &GatewaySnapshot, identity: &AdminIdentity) -> bool {
+    active.plugins.unified()
+        && active.admin_audit.enabled
+        && active.admin_audit.fsync
+        && identity.permissions.is_some()
+        && identity.allows(AdminResource::Plugins, AdminAction::Read)
+        && identity.allows(AdminResource::Plugins, AdminAction::DryRun)
+        && identity.allows(AdminResource::PluginSimulations, AdminAction::Read)
+}
+
+/// 业务作用：先持久记录受限读取和试跑的范围，再允许交付参数或使用独立执行配额。
+///
+/// 参数说明:
+/// - `state`：负责强制落盘的管理面。
+/// - `identity`：经过当前作用域裁剪的主体。
+/// - `parts`：提供真实请求路径和已经冻结的工作区归属。
+/// - `generation`：作出授权判定的配置代。
+/// - `action`：查看详情或发起试算的授权动作。
+/// - `input`：绑定到请求摘要的查询条件或样本原文，不随审计记录存储。
+///
+/// 返回：只有审计落盘成功才允许继续，调用方在等待结束后仍需复验配置代。
+async fn audit_simulation(
+    state: &AdminState,
+    identity: &AdminIdentity,
+    parts: &AdminRequestParts,
+    generation: u64,
+    action: &'static str,
+    input: &[u8],
+) -> bool {
+    use super::audit::{AdminAuditPayload, WorkspaceAudit};
+
+    let digest = naway_plugin::digest(input);
+    let workspace = parts
+        .extensions
+        .get::<workspace::Scope>()
+        .map(|scope| WorkspaceAudit {
+            binding: scope.binding.clone(),
+            candidate_sha256: digest.clone(),
+            approved_by: None,
+        });
+    let payload = AdminAuditPayload {
+        workspace,
+        ts_ms: super::approval_now_ms(),
+        principal: identity.principal_id.to_string(),
+        method: parts.method.to_string(),
+        path: parts.uri.path().to_owned(),
+        resource: "plugin-simulations".into(),
+        action: action.into(),
+        phase: "authorized".into(),
+        status: None,
+        query_sha256: Some(digest),
+        config_version: generation,
+    };
+    state.audit.record_required(payload).await.is_ok()
 }
 
 /// 业务作用：按独立职责裁剪制品与授权信息，区分节点具备能力、配置登记和实际业务调用。
@@ -353,6 +454,7 @@ fn read(
     report["capabilities"]["explain"] =
         Value::Bool(identity.allows(AdminResource::Plugins, AdminAction::DryRun));
     report["capabilities"]["traces"] = Value::Bool(traces::available(active, identity));
+    report["capabilities"]["parameters"] = Value::Bool(parameters_available(active, identity));
     report["etag"] = json!(active.config_fingerprint.map(config_etag));
     // 未分配目录或许可读取职责时仅保留当前实例与计划的引用，禁止交付完整字段范围和包 Schema。
     if !identity.allows(AdminResource::PluginArtifacts, AdminAction::Read) {

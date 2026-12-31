@@ -336,11 +336,13 @@ pub enum AdminResource {
     PluginRecovery,
     /// 读取短时保留的逐请求执行轨迹。
     PluginTraces,
+    /// 查看获准参数投影和受限试跑，单独决定能否执行合成样本。
+    PluginSimulations,
 }
 
 impl AdminResource {
     /// 固定资源域全集；用于内置角色构建，不依赖用户输入产生动态 label。
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::Config,
         Self::Routes,
         Self::InterfaceGuard,
@@ -362,6 +364,7 @@ impl AdminResource {
         Self::PluginReviews,
         Self::PluginRecovery,
         Self::PluginTraces,
+        Self::PluginSimulations,
     ];
 
     /// 业务作用：隔离新增插件职责，避免内置角色随资源枚举扩展而自动获得授权。
@@ -378,6 +381,7 @@ impl AdminResource {
                 | Self::PluginReviews
                 | Self::PluginRecovery
                 | Self::PluginTraces
+                | Self::PluginSimulations
         )
     }
 
@@ -391,6 +395,7 @@ impl AdminResource {
         match self {
             Self::Plugins => !matches!(action, AdminAction::EmergencyKill),
             Self::PluginTraces => matches!(action, AdminAction::Read),
+            Self::PluginSimulations => matches!(action, AdminAction::Read | AdminAction::DryRun),
             Self::PluginGrants => matches!(
                 action,
                 AdminAction::Read | AdminAction::Write | AdminAction::EmergencyKill

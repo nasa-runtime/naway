@@ -180,6 +180,72 @@ function parameters(parent, schema, paths = null, path = "") {
 }
 
 /**
+ * 业务作用：解释编译后的依赖和实际投影，只展示服务端允许交付的参数值。
+ * 参数说明:
+ * - `step`：与当前计划摘要一致的静态步骤。
+ * 返回：包含执行顺序、运行条件和可展开参数来源的列表项。
+ */
+function explainStep(step) {
+  const row = element("li");
+  const layers = {
+    package: "包默认值",
+    installation: "实例值",
+    binding: "绑定覆盖",
+    effective: "入口投影",
+  };
+  row.append(
+    element("strong", step.binding + " · " + (reasons[step.result] ?? "未知")),
+    element(
+      "p",
+      `${phases[step.phase] ?? step.phase} · ${step.namespace}/${step.plugin} · ${step.entry} · 顺序值 ${step.order}`,
+      "subtle",
+    ),
+  );
+  for (const edge of step.inputs) {
+    row.append(
+      element(
+        "p",
+        `${edge.input} 依赖第 ${edge.position + 1} 步 ${edge.binding} 的 ${edge.output}，实际值待执行`,
+      ),
+    );
+  }
+  for (const item of step.parameters.fields) {
+    const field = element("details");
+    field.append(
+      element(
+        "summary",
+        `${item.path} · 来源 ${layers[item.source] ?? "未知"}`,
+      ),
+    );
+    if (item.visible) {
+      for (const [name, label] of Object.entries(layers)) {
+        const value = item.values[name];
+        field.append(
+          element("p", label, "subtle"),
+          element(
+            "code",
+            value === undefined ? "未设置" : JSON.stringify(value),
+          ),
+        );
+      }
+    } else {
+      field.append(
+        element(
+          "p",
+          item.sources.map((source) => layers[source]).join(" → ") +
+            " · 值未展示",
+        ),
+      );
+    }
+    row.append(field);
+  }
+  if (step.parameters.truncated) {
+    row.append(element("p", "参数过多，仅列出前 256 项。", "subtle"));
+  }
+  return row;
+}
+
+/**
  * 业务作用：在明确的工作区内编辑插件动作，分开处理本机复核和共享集群提案。
  * 参数说明:
  * - `root`：当前控制台视图容器。
@@ -1179,6 +1245,12 @@ export function mount(root, session, openReviews, focus = {}) {
       }
       if (definition) {
         row.append(
+          button("查看绑定定义", () => {
+            tab = "bindings";
+            query.value = step.binding;
+            form.replaceChildren();
+            render();
+          }),
           element(
             "p",
             `期限 ${definition.timeout_ms} ms · ${definition.failure_mode} · ${definition.when ? JSON.stringify(definition.when) : "无状态条件"}`,
@@ -1207,14 +1279,17 @@ export function mount(root, session, openReviews, focus = {}) {
       code.type = "number";
       code.min = "100";
       code.max = "599";
-      const output = element("ol");
-      const explain = button("解释条件", () =>
+      const output = element("div");
+      const describe = (include) =>
         run(async (fetchData) => {
+          output.replaceChildren();
           const body = {
             workspace: item.workspace,
             proxy: item.proxy,
             route: item.route,
             method: method.value,
+            plan_sha256: item.plan_digest,
+            include_parameters: include,
           };
           if (code.value) {
             body.status = Number(code.value);
@@ -1224,24 +1299,29 @@ export function mount(root, session, openReviews, focus = {}) {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(body),
           });
-          output.replaceChildren();
           if (
             data.generation !== report.generation ||
             data.simulation.plan_digest !== item.plan_digest
           ) {
             throw new Error("该路由的实际计划已变更，请刷新。");
           }
-          for (const step of data.simulation.steps) {
-            output.append(
-              element(
-                "li",
-                step.binding + " · " + (reasons[step.result] ?? "未知"),
-              ),
-            );
-          }
-        }),
-      );
-      bar.append(explain);
+          const chain = element("ol", "", "plugin-steps");
+          chain.append(...data.simulation.steps.map(explainStep));
+          output.append(
+            element(
+              "p",
+              "按阶段和依赖执行。就绪步骤先比较顺序值，再按绑定名排序。此处未运行插件。",
+              "subtle",
+            ),
+            chain,
+          );
+        });
+      bar.append(button("解释条件", () => describe(false)));
+      if (report.capabilities.parameters) {
+        bar.append(button("查看参数来源", () => describe(true)));
+      }
+      // 条件变化后上一次解释已不适用，避免旧值与新输入同时出现。
+      bar.addEventListener("input", () => output.replaceChildren());
       box.append(bar, output);
     }
   }
@@ -1855,6 +1935,7 @@ export function mount(root, session, openReviews, focus = {}) {
       list.append(box);
       if (
         matching.length === 1 ||
+        (tab === "bindings" && item.id === query.value) ||
         (tab === "routes" &&
           item.proxy === focus.proxy &&
           item.route === focus.route)

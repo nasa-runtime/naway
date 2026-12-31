@@ -159,6 +159,7 @@ pub(super) fn validate_permissions(workspace: &WorkspaceCfg) -> Result<()> {
                 // 只允许项目引用平台已批准的制品和授权，不开放登记、签发、保护要求或整份配置编辑。
                 let duty = match (grant.resource, action) {
                     (Resource::Plugins, Operation::Read | Operation::DryRun)
+                    | (Resource::PluginSimulations, Operation::Read | Operation::DryRun)
                     | (
                         Resource::PluginGrants
                         | Resource::PluginArtifacts
@@ -182,9 +183,10 @@ pub(super) fn validate_permissions(workspace: &WorkspaceCfg) -> Result<()> {
                 bits |= bit;
             }
         }
-        // 恢复证据和请求轨迹含安装与绑定信息，不能借独立取证权跨过本项目插件可见范围。
+        // 恢复证据、试跑和请求轨迹含安装与绑定信息，不能借独立授权跨过本项目插件可见范围。
         ensure!(
             bits & (permission_bit(Resource::PluginRecovery, Operation::Read)
+                | permission_bit(Resource::PluginSimulations, Operation::Read)
                 | permission_bit(Resource::PluginTraces, Operation::Read))
                 == 0
                 || bits & permission_bit(Resource::Plugins, Operation::Read) != 0,
@@ -192,6 +194,7 @@ pub(super) fn validate_permissions(workspace: &WorkspaceCfg) -> Result<()> {
         );
         for (resource, action) in [
             (Resource::Plugins, Operation::DryRun),
+            (Resource::PluginSimulations, Operation::DryRun),
             (Resource::Plugins, Operation::Write),
             (Resource::Plugins, Operation::Rollback),
             (Resource::PluginGrants, Operation::EmergencyKill),

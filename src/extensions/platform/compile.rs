@@ -382,6 +382,14 @@ impl<'a> Registry<'a> {
             self.catalog
                 .artifacts
                 .push(super::distribution::describe(&package));
+            // 参数解释按签名包保留唯一默认层，不在每个绑定中复制完整清单。
+            self.catalog.layers.defaults.insert(
+                package.artifact.clone(),
+                (
+                    package.namespace.clone(),
+                    package.manifest.config_defaults.clone(),
+                ),
+            );
             ensure!(
                 self.packages
                     .insert(package.artifact.clone(), package)
@@ -606,6 +614,10 @@ impl<'a> Registry<'a> {
             schema::merge(&mut effective, &item.config);
             schema::validate(&package.schema, &effective, false)?;
             let identity = (item.workspace.clone(), item.id.clone());
+            self.catalog
+                .layers
+                .installations
+                .insert(identity.clone(), item.config.clone());
             // 安装未挂载时也要锁定默认值、部署映射及本机选片，预审、批准和节点观察共用同一身份。
             self.catalog.inventory.record(
                 super::Kind::Installation,

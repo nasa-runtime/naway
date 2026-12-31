@@ -87,6 +87,14 @@ proxies:
 * 入口依赖优先于 `order`，同序按绑定 ID 排列。缺少必需生产者、歧义、循环、逆向依赖、条件生产者、重复绑定与相同方法范围内的同名写入均会阻止发布。请求内输出只在本次请求中可用，不需要通过上游可见的 HTTP 头传递。
 * `extensions.route_requirements` 可声明包含 `id`、`workspace`、`target: {proxy: public, route: guide}` 和 `required_bindings: [guide-label]` 的独立保护要求。必需绑定必须移除 `when`、设置 `failure_mode: closed` 并覆盖该路由全部显式方法。删除或停用必需绑定时，候选无法发布。
 
+### 查看实际执行顺序和参数来源
+
+在管理台的“路由执行链”展开路由，选择“解释条件”。静态解释列出阶段、依赖来源、顺序值、方法和状态条件。未提供上游响应时，响应条件保持待定。点击“查看绑定定义”可定位到当前工作区的绑定。解释过程不会调用入口或增加调用计数。
+
+显式拥有 `plugins/read`、`plugins/dry-run` 和 `plugin-simulations/read`，且管理审计已启用并开启 `fsync` 时，选择“查看参数来源”可展开每个 JSON Pointer。包默认值、安装配置、绑定覆盖和最终入口投影分别展示，后层显式写入相同值仍视为覆盖。只列出实际投影的字段，每个入口最多 256 项。敏感名称、连接地址、复杂数组和超出展示预算的值不回显。应始终使用专用的凭据引用，避免在普通插件参数中放入秘密。
+
+调用 `POST /api/plugins/explain` 或工作区内对应的 `plugins/explain`，将路由返回的 `plan_digest` 填入 `plan_sha256`。计划变更后返回 409，需要重新读取。默认只提供字段路径和来源。传入 `include_parameters: true` 时，在返回值之前持久记录操作者、配置代、请求摘要和工作区范围。缺少权限时返回 403，审计不可用时不交付参数值。
+
 ## 资源、故障和观测
 
 普通公开 HTTP 转发路由每条最多引用 16 个绑定。当前执行范围排除共享缓存、内部改派、镜像、分层和专用协议终端。主配置须显式声明 `schema_version: 5`。具名业务模块如声明版本，必须与主入口一致。此合同拒绝 `script_plugins`、`wasm_plugins`、`external_plugins`、`ext_proc`、旧外部鉴权过滤器及旧 WebSocket 方向链。未具备所需执行器的节点拒绝安装。
