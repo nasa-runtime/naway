@@ -253,11 +253,11 @@ impl Pool {
     /// 业务作用：区分已有工作进程正常忙碌和进程退出后正在补充容量。
     /// 参数说明: 无。
     /// 返回：进程创建序号、退出槽位序号及整个池当前是否具备接流能力。
-    #[cfg(feature = "admin-grpc")]
     pub(in crate::extensions::platform) fn evidence(&self) -> (u64, u64, bool) {
         let state = self.core.state.lock();
+        // 只有完整握手且补足所有进程后才恢复广告。摘流期间没有业务可用于清零历史失败计数。
         let ready = !state.rebuilding
-            && state.failures == 0
+            && state.retry_at.is_none()
             && state.busy + state.idle.iter().filter(|worker| worker.ready()).count()
                 == self.core.size;
         (state.created, state.retired, ready)

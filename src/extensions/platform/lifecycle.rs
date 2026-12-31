@@ -748,6 +748,42 @@ impl Drop for Permit<'_> {
 }
 
 impl Catalog {
+    /// 业务作用：由当前执行代引出节点插件接流条件，监听和证书的独立恢复不得覆盖插件保护态。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：当前代具备连续租约、完成预热且所有仍获准的原生执行池健康时为真。
+    pub(crate) fn traffic_ready(&self) -> bool {
+        let state = self.generation.registry.read();
+        if state.closed {
+            return false;
+        }
+        #[cfg(feature = "admin-grpc")]
+        if state.waiting
+            || state
+                .clock
+                .as_ref()
+                .is_some_and(|clock| clock.ticket().is_err())
+        {
+            // 目录未追平或租期已断，停止广告本节点；管理通道仍可取证并恢复。
+            return false;
+        }
+        #[cfg(feature = "native-plugins")]
+        for slot in &state.active {
+            // 主动撤销只覆盖对应路由，由授权门拒绝请求。其余项目不为已退役的池等待重建。
+            if !slot.access.blocked() {
+                if let Some(super::processor::Client::Native(pool)) =
+                    slot.channels.processor.load_full().as_deref()
+                {
+                    if !pool.evidence().2 {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// 业务作用：在归档提交点封闭旧代、传递在途约束、执行撤权，再开放新配置。
     ///
     /// 参数说明:

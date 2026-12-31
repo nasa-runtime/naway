@@ -7,7 +7,6 @@ use super::{
 use hyper::{Response, StatusCode};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::sync::atomic::Ordering;
 
 #[cfg(feature = "admin-grpc")]
 pub(super) mod remote;
@@ -303,7 +302,7 @@ impl<'a> Links<'a> {
 ///
 /// 返回：本进程实际运行数据面且已就绪时为真。
 fn ready(state: &AdminState) -> bool {
-    state.mode.runs_data() && state.ready.load(Ordering::Acquire)
+    state.mode.runs_data() && crate::admin::readiness(state, &state.snap.load()).is_ok()
 }
 
 /// 业务作用：在实例详情与节点清单中统一安装状态口径。

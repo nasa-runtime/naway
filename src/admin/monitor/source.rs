@@ -3,7 +3,6 @@
 use super::{model, process, Runtime};
 use crate::admin::AdminState;
 use nametrics_core::{MetricSample, MetricValue};
-use std::sync::atomic::Ordering;
 
 /// 业务作用：冻结本机真实累计样本与同代配置摘要，所有浏览器共享该采样。
 ///
@@ -79,7 +78,7 @@ pub(super) fn sample(
         sampling_period_ms: snapshot.admin_monitor.period.as_millis() as u64,
         state: model::NodeState {
             mode: crate::admin::admin_mode_name(state.mode).into(),
-            ready: state.ready.load(Ordering::Acquire),
+            ready: crate::admin::readiness(state, snapshot).is_ok(),
             config_version: snapshot.version,
             config_fingerprint: snapshot
                 .config_fingerprint

@@ -480,10 +480,10 @@ async fn refresh_gateway_registration(
     Ok(())
 }
 
-/// 业务作用：统一 self-registration 与 `/readyz` 的 listener、控制权和关键上游门禁口径。
+/// 业务作用：统一 self-registration 与 `/readyz` 的监听、插件、控制权和关键上游门禁口径。
 ///
 /// 参数说明：
-/// - `snap`：决定关键依赖的当前快照。
+/// - `snap`：决定插件接流资格和关键依赖的当前快照。
 /// - `listener_ready`：监听器是否已经就绪。
 /// - `active_health`：关键上游的主动健康状态。
 /// - `additional_ready`：附加控制面就绪门是否通过。
@@ -497,6 +497,8 @@ fn gateway_advertised_ready(
 ) -> bool {
     listener_ready
         && additional_ready
+        // 每轮重取活动代证据，不能让历史注册成功替代本机当前的撤权租约。
+        && snap.plugins.traffic_ready()
         && crate::upstream::health::critical_upstreams_not_ready(snap, active_health).is_empty()
 }
 

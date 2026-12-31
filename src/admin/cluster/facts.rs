@@ -6,7 +6,6 @@ use crate::config::GatewaySnapshot;
 use http::{Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 #[derive(Deserialize, Serialize)]
@@ -53,22 +52,7 @@ pub(in crate::admin) fn collect(state: &AdminState, snapshot: &GatewaySnapshot) 
         .as_ref()
         .map(|plan| plan.node_id.clone())
         .or(node_id);
-    #[cfg(feature = "xds-client")]
-    let xds_ready = !snapshot.control_plane.xds.enabled
-        || state
-            .xds_status
-            .as_ref()
-            .is_some_and(|status| status.ready());
-    #[cfg(not(feature = "xds-client"))]
-    let xds_ready = true;
-    let ready = !state.mode.runs_data()
-        || (state.ready.load(Ordering::Acquire)
-            && xds_ready
-            && crate::upstream::health::critical_upstreams_not_ready(
-                snapshot,
-                &state.active_health,
-            )
-            .is_empty());
+    let ready = crate::admin::readiness(state, snapshot).is_ok();
     Facts {
         schema_version: 1,
         node_id,

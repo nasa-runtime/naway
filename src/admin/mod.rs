@@ -1299,7 +1299,7 @@ fn config_status(state: &AdminState) -> Response<BoxBody> {
         serde_json::json!({
             "ok": true,
             "mode": admin_mode_name(state.mode),
-            "ready": state.ready.load(Ordering::Acquire),
+            "ready": readiness(state, &snapshot).is_ok(),
             "summary": snapshot.summary(),
             "ai": ai,
         }),
@@ -1403,7 +1403,7 @@ fn dashboard(state: &AdminState) -> Response<BoxBody> {
     let data = serde_json::json!({
         "ok": true,
         "mode": admin_mode_name(state.mode),
-        "ready": state.ready.load(Ordering::Acquire),
+        "ready": readiness(state, &snapshot).is_ok(),
         "summary": summary,
         "health": health,
         "history": state.config_history.snapshot(),
@@ -3363,48 +3363,59 @@ fn admin_browser_source_allowed(
     !saw_browser_source || !allowed_origins.is_empty()
 }
 
-/// 业务作用：实现 `/readyz` 关键依赖门；只有 listener、xDS 权威与每个 critical 上游同时可用才放流。
+/// 业务作用：在同一快照下汇总本节点实际可接流的证据，供探针、管理视图和心跳使用。
 ///
-/// `/readyz`( 关键依赖):就绪 = 数据面已绑定监听(`ready`)**且**每个 critical 上游服务都还有可用实例。
-/// 「可用」与数据面选实例同源:selectable(healthy && !down)+ 未被主动探测判死+ Nacos 未失联超 stale_ttl。
-/// 未就绪即 503,供前置 LB / K8s 摘流;非关键上游全挂不摘除整个节点(「关键依赖」)。
+/// 参数说明:
+/// - `state`：本机运行角色、监听状态、控制面和主动健康检查。
+/// - `snapshot`：同代插件计划、控制面配置和关键服务。
 ///
-/// 参数说明：
-/// - `state`：提供 listener、xDS、关键上游和配置版本事实。
+/// 返回：纯管理节点按管理服务启动判断，数据节点所有依赖通过才就绪，失败返回低敏原因。
+fn readiness(state: &AdminState, snapshot: &GatewaySnapshot) -> Result<(), String> {
+    if !state.mode.runs_data() {
+        return Ok(());
+    }
+    if !state.ready.load(Ordering::Acquire) {
+        return Err("listener_not_ready".into());
+    }
+    // 延迟 TLS 激活只改变监听条件，不能恢复已失去许可或正在补充强制执行池的路由。
+    if !snapshot.plugins.traffic_ready() {
+        return Err("plugins_not_ready".into());
+    }
+    #[cfg(feature = "xds-client")]
+    if snapshot.control_plane.xds.enabled
+        && !state
+            .xds_status
+            .as_ref()
+            .is_some_and(|status| status.ready())
+    {
+        return Err("xds_not_ready".into());
+    }
+    let critical_down =
+        crate::upstream::health::critical_upstreams_not_ready(snapshot, &state.active_health);
+    if !critical_down.is_empty() {
+        return Err(format!(
+            "critical_upstreams_down={}",
+            critical_down.join(",")
+        ));
+    }
+    Ok(())
+}
+
+/// 业务作用：向负载均衡实例暴露与节点心跳相同的就绪结论，无资格时通知前置入口停止分流。
 ///
-/// 返回：所有门通过返回 200；否则返回 503 与单一低敏 reason。
+/// 参数说明:
+/// - `state`：提供节点的实际就绪证据和当前配置代。
+///
+/// 返回：已就绪时返回 200，否则返回 503 和当前阻断条件。
 fn readyz(state: &AdminState) -> Response<BoxBody> {
     let snap = state.snap.load();
     let version = snap.version;
-    // 独立控制面没有数据 listener/critical upstream 可供摘流；它的 readiness 只表达管理服务已启动。
-    if !state.mode.runs_data() {
-        return plain(StatusCode::OK, &format!("ready config_version={version}\n"));
-    }
-    // 传入主动探测的不健康集合:readyz 与选实例用同一份可用集判定,避免「select 挂但 readyz 仍 ready」。
-    let critical_down =
-        crate::upstream::health::critical_upstreams_not_ready(snap.as_ref(), &state.active_health);
-    #[cfg(feature = "xds-client")]
-    let xds_ready = !snap.control_plane.xds.enabled
-        || state
-            .xds_status
-            .as_ref()
-            .is_some_and(|status| status.ready());
-    #[cfg(not(feature = "xds-client"))]
-    let xds_ready = true;
-    if state.ready.load(Ordering::Relaxed) && xds_ready && critical_down.is_empty() {
-        plain(StatusCode::OK, &format!("ready config_version={version}\n"))
-    } else {
-        let reason = if !state.ready.load(Ordering::Relaxed) {
-            "listener_not_ready".to_string()
-        } else if !xds_ready {
-            "xds_not_ready".to_string()
-        } else {
-            format!("critical_upstreams_down={}", critical_down.join(","))
-        };
-        plain(
+    match readiness(state, &snap) {
+        Ok(()) => plain(StatusCode::OK, &format!("ready config_version={version}\n")),
+        Err(reason) => plain(
             StatusCode::SERVICE_UNAVAILABLE,
             &format!("not ready config_version={version} reason={reason}\n"),
-        )
+        ),
     }
 }
 
