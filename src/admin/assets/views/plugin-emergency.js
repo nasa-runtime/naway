@@ -46,16 +46,18 @@ function action(name, invoke) {
 }
 
 /**
- * 业务作用：提供与配置草稿和预检队列分开的本机撤权入口及原操作查询。
+ * 业务作用：提供独立于配置预检的本机及集群撤权入口，始终从原权威回读执行证据。
  * 参数说明:
  * - `header`：管理台的插件页头。
- * - `changed`：本机已阻断后作废原预检并刷新当前目录。
+ * - `changed`：撤权被受理后作废原预检并刷新当前目录。
  * - `retire`：失去身份后清除本页私有信息。
  * - `base`：当前管理范围使用的固定插件接口。
  * 返回：在目录更新时核对权限，退出后取消网络等待并清除未发送内容。
  */
 export function emergency(header, changed, retire, base) {
-  const path = base + "/revocations";
+  const local = base + "/revocations";
+  const cluster = local + "/cluster";
+  let path = local;
   const panel = element("section", "", "plugin-emergency");
   const editor = element("div", "", "plugin-form");
   const output = element("div");
@@ -69,11 +71,21 @@ export function emergency(header, changed, retire, base) {
   reason.maxLength = 160;
   const verify = element("input");
   verify.type = "checkbox";
-  const agreement = element(
-    "label",
-    "我已核对目标，确认本机立即阻断且不能撤销",
-  );
-  agreement.prepend(verify);
+  const mode = element("select");
+  mode.setAttribute("aria-label", "撤权执行范围");
+  for (const [value, text] of [
+    ["local", "当前节点"],
+    ["cluster", "集群目标节点"],
+  ]) {
+    const option = element("option", text);
+    option.value = value;
+    mode.append(option);
+  }
+  const title = element("strong");
+  const hint = element("p", "", "subtle");
+  const agreement = element("label");
+  const confirm = element("span");
+  agreement.append(verify, confirm);
   const id = element("input");
   id.setAttribute("aria-label", "撤权操作号");
   id.placeholder = "sha256:…";
@@ -89,6 +101,9 @@ export function emergency(header, changed, retire, base) {
   let active = null;
   let frozen = null;
   let boot = null;
+  let shared = false;
+  let timer;
+  let attempts = 0;
   const commit = action("确认紧急撤权", () => submit());
   const refresh = action("查询撤权进度", () => inspect(id.value.trim()));
   const recent = action("最近撤权操作", () => query());
@@ -96,24 +111,125 @@ export function emergency(header, changed, retire, base) {
     verify.checked = false;
     chosen.textContent = target.value ? label(JSON.parse(target.value)) : "";
   });
-  editor.append(
-    element("strong", "本机紧急撤权"),
-    element(
-      "p",
-      "只影响当前节点。已发出的业务请求无法撤回。恢复须重新审阅并使用新的许可身份。",
-      "subtle",
-    ),
-    target,
-    chosen,
-    reason,
-    agreement,
-    commit,
-  );
+  mode.addEventListener("change", () => {
+    // 已发出的意图只能复查或以原身份重试，不允许在结果不明时改变发行范围。
+    if (frozen || active || !shared) {
+      mode.value = path === cluster ? "cluster" : "local";
+      return;
+    }
+    scope(mode.value === "cluster");
+    query();
+  });
+  editor.append(title, mode, hint, target, chosen, reason, agreement, commit);
   controls.append(id, refresh, recent);
   panel.append(editor, controls, status, output, history);
   open.hidden = true;
   panel.hidden = true;
   header.append(open, panel);
+
+  /**
+   * 业务作用：切换发行范围时清除先前的操作号、确认和目标，防止沿用本机确认发出集群操作。
+   * 参数说明:
+   * - `remote`：是否选择当前项目或平台获准的集群权威。
+   * 返回：绑定唯一接口，清空旧回执并要求重新核对。
+   */
+  function scope(remote) {
+    clearTimeout(timer);
+    path = remote ? cluster : local;
+    mode.value = remote ? "cluster" : "local";
+    title.textContent = remote ? "集群紧急撤权" : "本机紧急撤权";
+    hint.textContent = remote
+      ? "按授权归属冻结目标节点。已发出的请求无法撤回，离线节点须逐台确认，未确认时请先隔离流量。"
+      : "只影响当前节点。已发出的业务请求无法撤回。恢复须重新审阅并使用新的许可身份。";
+    confirm.textContent = remote
+      ? "我已核对目标，确认向集群提交不可撤销的阻断"
+      : "我已核对目标，确认本机立即阻断且不能撤销";
+    verify.checked = false;
+    target.value = "";
+    chosen.textContent = "";
+    id.value = "";
+    reason.value = "";
+    history.replaceChildren();
+    output.replaceChildren();
+  }
+
+  /**
+   * 业务作用：展示原目标而非当前在线子集，领取许可、实际阻断和资源退出分别提供时间证据。
+   * 参数说明:
+   * - `item`：权威返回的同一操作与完整确认分母。
+   * - `offset`：当前展示的首个节点位置。
+   * 返回：按原节点顺序分页，缺失时间明确显示未知。
+   */
+  function progress(item, offset = 0) {
+    const date = (value) =>
+      value == null ? "未知" : new Date(value).toLocaleString();
+    const total = item.target_count;
+    const finished =
+      item.fleet_coverage === "confirmed" && item.confirmed === total;
+    const end = Math.min(offset + 12, total);
+    output.replaceChildren(
+      element("strong", label(item.target)),
+      element(
+        "p",
+        `${finished ? "全部目标已确认" : "撤权待确认"} · 持久确认 ${item.confirmed} / ${total} · 已回收 ${item.reclaimed} / ${total}`,
+      ),
+      element(
+        "p",
+        `权威已提交 ${date(item.committed_at_ms)} · 域内顺序 ${item.sequence} · ${delivery[item.audit] ?? "审计状态未知"}`,
+      ),
+      element("code", item.operation_id),
+    );
+    const list = element("ol");
+    list.start = offset + 1;
+    for (const row of item.targets.slice(offset, end)) {
+      const entry = element("li");
+      const lease = row.last_lease_until_ms;
+      const condition =
+        row.confirmed_at_ms != null
+          ? row.reclaimed_at_ms != null
+            ? "已回收"
+            : "已阻断，等待资源退出"
+          : lease == null
+            ? "无许可记录，阻断待确认"
+            : lease <= item.observed_ms
+              ? "上次许可已到期，阻断待确认"
+              : "等待节点确认";
+      const detail = element("details");
+      detail.append(
+        element("summary", row.node_id + " · " + condition),
+        element(
+          "p",
+          "发现 " +
+            date(row.detected_at_ms) +
+            " · 阻断 " +
+            date(row.blocked_at_ms),
+        ),
+        element(
+          "p",
+          "持久确认 " +
+            date(row.confirmed_at_ms) +
+            " · 回收 " +
+            date(row.reclaimed_at_ms),
+        ),
+        element(
+          "p",
+          "最近联络 " +
+            date(row.last_contact_ms) +
+            " · 上次许可最迟截止 " +
+            date(lease),
+        ),
+      );
+      entry.append(detail);
+      list.append(entry);
+    }
+    output.append(list);
+    if (offset > 0) {
+      output.append(action("上一组节点", () => progress(item, offset - 12)));
+    }
+    if (end < total) {
+      output.append(action("下一组节点", () => progress(item, end)));
+    }
+  }
 
   /**
    * 业务作用：展示阻断与回收的独立证据，未收到的外送确认不能计为已完成。
@@ -122,7 +238,48 @@ export function emergency(header, changed, retire, base) {
    * 返回：以同一操作号替换进度，不推断其它节点状态。
    */
   function show(item) {
+    clearTimeout(timer);
+    if (
+      !item?.operation_id ||
+      !item.target ||
+      (path === cluster) !== (item.scope === "cluster")
+    ) {
+      throw new Error("撤权范围或回执标识不一致。");
+    }
     id.value = item.operation_id;
+    if (path === cluster) {
+      if (
+        !item.durable ||
+        !Array.isArray(item.targets) ||
+        !item.target_count ||
+        item.targets.length !== item.target_count
+      ) {
+        throw new Error("集群回执缺少原目标证据。");
+      }
+      progress(item);
+      // 只自动回读原操作，不重新发送写请求。展开明细、离开或切换范围后停止刷新。
+      if (
+        (item.confirmed < item.target_count ||
+          item.reclaimed < item.target_count ||
+          item.audit?.endsWith("_pending")) &&
+        attempts < 12
+      ) {
+        attempts += 1;
+        timer = setTimeout(() => {
+          if (
+            !active &&
+            !frozen &&
+            !panel.hidden &&
+            id.value === item.operation_id &&
+            path === cluster &&
+            !output.querySelector("details[open]")
+          ) {
+            inspect(item.operation_id);
+          }
+        }, 1500);
+      }
+      return;
+    }
     output.replaceChildren(
       element("strong", label(item.target)),
       element(
@@ -150,16 +307,18 @@ export function emergency(header, changed, retire, base) {
    * 业务作用：独占本页应急操作的网络等待，隐藏或身份失效后不使用迟到响应。
    * 参数说明:
    * - `invoke`：按固定路径查询或提交的回调。
+   * - `submitting`：只有原写入的确定拒绝才能释放待核对意图。
    * 返回：更新本页状态，回执不明时只允许按原始身份重试。
    */
-  async function run(invoke) {
+  async function run(invoke, submitting = false) {
     if (active || document.hidden || !boot) {
       return;
     }
     const controller = new AbortController();
     active = controller;
     panel.inert = true;
-    status.textContent = "正在核对本机记录…";
+    status.textContent =
+      path === cluster ? "正在核对集群记录…" : "正在核对本机记录…";
     try {
       await invoke(async (url, options = {}) => {
         const { data } = await request(url, {
@@ -177,7 +336,7 @@ export function emergency(header, changed, retire, base) {
           retire();
           return;
         }
-        if ([400, 404, 409, 413, 415].includes(error.status)) {
+        if (submitting && [400, 404, 409, 413, 415].includes(error.status)) {
           frozen = null;
         }
         status.textContent = frozen
@@ -188,7 +347,7 @@ export function emergency(header, changed, retire, base) {
       if (active === controller) {
         active = null;
         panel.inert = false;
-        for (const node of [target, reason, verify]) {
+        for (const node of [mode, target, reason, verify]) {
           node.disabled = Boolean(frozen);
         }
         commit.textContent = frozen ? "重试原撤权操作" : "确认紧急撤权";
@@ -197,7 +356,7 @@ export function emergency(header, changed, retire, base) {
   }
 
   /**
-   * 业务作用：以原操作号回读本机权威，不能使用查询动作重新发起撤权。
+   * 业务作用：以原操作号回读选定权威，不能使用查询动作重新发起撤权。
    * 参数说明:
    * - `value`：由本域权威产生的完整操作号。
    * 返回：只展示原操作的真实确认与回收进度。
@@ -210,7 +369,8 @@ export function emergency(header, changed, retire, base) {
     run(async (get) => {
       const data = await get(path + "/" + value);
       show(data);
-      status.textContent = "已取得原操作的本机进度。";
+      status.textContent =
+        path === cluster ? "已核对集群回执。" : "已取得原操作的本机进度。";
     });
   }
 
@@ -220,10 +380,20 @@ export function emergency(header, changed, retire, base) {
    * 返回：按后端顺序显示可查询的有限操作列表。
    */
   function query() {
+    clearTimeout(timer);
     run(async (get) => {
       const data = await get(path);
       history.replaceChildren();
       for (const row of data.records) {
+        if (path === cluster) {
+          history.append(
+            action("查看集群记录 · " + row.slice(7, 23), () => {
+              attempts = 0;
+              inspect(row);
+            }),
+          );
+          continue;
+        }
         history.append(
           action(
             (row.sequence == null
@@ -233,14 +403,19 @@ export function emergency(header, changed, retire, base) {
           ),
         );
       }
-      status.textContent = data.records.length
-        ? "已列出最近的本机操作。"
-        : "暂无本机撤权操作。";
+      status.textContent =
+        path === cluster
+          ? data.records.length
+            ? "已列出最近的集群操作。"
+            : "暂无集群撤权操作。"
+          : data.records.length
+            ? "已列出最近的本机操作。"
+            : "暂无本机撤权操作。";
     });
   }
 
   /**
-   * 业务作用：冻结目标、原因及一次性请求标识，服务端已受理时只允许回读。
+   * 业务作用：冻结发行路径、目标、原因及请求标识，回执不明时只能以原身份重试。
    * 参数说明: 无。
    * 返回：确认后清除本次输入、展示原操作号并使旧预检失效。
    */
@@ -249,15 +424,18 @@ export function emergency(header, changed, retire, base) {
       status.textContent = "请选择目标，填写原因并确认不可撤销的范围。";
       return;
     }
+    clearTimeout(timer);
+    attempts = 0;
     run(async (get) => {
       frozen ??= {
+        path,
         key: crypto.randomUUID(),
         body: JSON.stringify({
           target: JSON.parse(target.value),
           reason: reason.value.trim(),
         }),
       };
-      const data = await get(path, {
+      const data = await get(frozen.path, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -265,18 +443,26 @@ export function emergency(header, changed, retire, base) {
         },
         body: frozen.body,
       });
-      if (!data.operation_id || !data.blocked) {
+      if (
+        path !== frozen.path ||
+        !data.operation_id ||
+        (path === cluster ? !data.durable : !data.blocked)
+      ) {
         throw new Error("撤权收据不完整。");
       }
+      // 先核对完整回执才释放幂等键，解析失败与网络中断都保留原意图。
+      show(data);
       frozen = null;
       verify.checked = false;
       reason.value = "";
       target.value = "";
       chosen.textContent = "";
-      show(data);
-      status.textContent = "已取得本机阻断收据，可继续查询资源回收。";
+      status.textContent =
+        path === cluster
+          ? "集群记录已提交，按原目标核对阻断和回收。"
+          : "已取得本机阻断收据，可继续查询资源回收。";
       changed();
-    });
+    }, true);
   }
 
   /**
@@ -285,10 +471,14 @@ export function emergency(header, changed, retire, base) {
    * 返回：关闭表单并放弃原有网络观察。
    */
   function clear() {
+    clearTimeout(timer);
     active?.abort();
     active = null;
     panel.inert = false;
     boot = null;
+    shared = false;
+    mode.hidden = true;
+    scope(false);
     frozen = null;
     open.hidden = true;
     panel.hidden = true;
@@ -300,7 +490,7 @@ export function emergency(header, changed, retire, base) {
     chosen.textContent = "";
     status.textContent = "";
     verify.checked = false;
-    for (const node of [target, reason, verify]) {
+    for (const node of [mode, target, reason, verify]) {
       node.disabled = false;
     }
     commit.textContent = "确认紧急撤权";
@@ -315,6 +505,7 @@ export function emergency(header, changed, retire, base) {
   function update(report) {
     if (
       boot !== report.boot_id ||
+      (shared && !report.capabilities.cluster_emergency) ||
       !report.grants ||
       !report.capabilities.emergency_kill
     ) {
@@ -324,6 +515,8 @@ export function emergency(header, changed, retire, base) {
       return;
     }
     boot = report.boot_id;
+    shared = Boolean(report.capabilities.cluster_emergency);
+    mode.hidden = !shared;
     open.hidden = false;
     if (frozen || active) {
       return;

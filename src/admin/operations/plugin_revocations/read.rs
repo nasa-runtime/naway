@@ -37,7 +37,8 @@ impl Authority {
             .await?;
         let Some(row) = sqlx::query(
             "SELECT r.position,r.command,r.target_count,r.domain_sequence,
-            r.domain_digest,r.target_digest,h.watermark,a.delivered_ms,r.committed_ms
+            r.domain_digest,r.target_digest,h.watermark,a.delivered_ms,r.committed_ms,
+            floor(extract(epoch FROM clock_timestamp())*1000)::bigint AS observed_ms
             FROM naway_plugin_revocations r
             JOIN naway_plugin_revocation_heads h USING(cluster_id)
             JOIN naway_plugin_revocation_audit a USING(cluster_id,position)
@@ -106,6 +107,7 @@ impl Authority {
         let delivered = row.try_get::<Option<i64>, _>("delivered_ms")?.is_some();
         let mut result = json!({
             "scope":"cluster","operation_id":id,"sequence":row.try_get::<i64,_>("domain_sequence")?,
+            "observed_ms":row.try_get::<i64,_>("observed_ms")?,
             "target":command.target,"committed_at_ms":command.at_ms,"durable":true,
             "audit":match (command.external_required,delivered) {
                 (true,true)=>"external_confirmed",

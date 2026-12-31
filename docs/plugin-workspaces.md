@@ -64,6 +64,6 @@ ownership:
 - 以 `/api/workspaces/books/plugins` 为项目入口。GET 返回同代的安装、绑定、路由、排空信息及按权限裁剪的许可和制品。仅该项目获准的版本出现在目录里。用 `POST /explain` 做静态推演，正文中的工作区必须与路径一致。
 - 在同一入口下用 `GET /drafts/context` 获取当前 ETag 和短期上下文。将 `context_id`、`workspace` 和结构化 `actions` 交给 `POST /preflight`。提交时附上返回的 `preview_digest`，以同一 `If-Match` 和唯一 `Idempotency-Key` 调用 `POST /drafts`。
 - 用 `GET /api/workspaces/books/changes` 查看本项目可见的候选。独立复核人核对变更对象、版本和候选摘要，再把 `candidate_etag` 作为 `If-Match` 交给 `POST /api/workspaces/books/changes/{id}/approve` 或 `reject`。权限图、成员、配置代或撤权顺序已变化时重新预检。
-- 用项目入口下的 `POST /revocations` 提交[紧急撤权](plugin-revocations.md)，仅接受本域的 `grant` 或 `workspace`。用 `GET /revocations/{operation_id}` 确认进度。本域不返回其他项目记录和全局操作序号。跨工作区的制品、服务和发布者撤权由平台执行。
+- 用项目入口下的 `POST /revocations` 提交[本机紧急撤权](plugin-revocations.md)，启用集群权威后可选择 `POST /revocations/cluster`。仅接受本域的 `grant` 或 `workspace`。在原路径后追加 `/{operation_id}` 发出 `GET` 请求确认进度。本域不返回其他项目记录和全局操作序号。跨工作区的制品、服务和发布者撤权由平台执行。
 
 同名实例按完整归属独立计入 `max_objects`。仅安装、未使用的绑定及禁用的引用都须通过依赖校验。项目预检和写入占用本域操作名额，审批占用本域待审容量。单机审批记录随进程退出失效，已提交的配置和持久应急记录分别从其原始存储恢复。

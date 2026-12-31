@@ -214,7 +214,7 @@ async fn handle(request: AdminRequest, state: Arc<AdminState>) -> Response<BoxBo
         return plain(StatusCode::CONFLICT, "plugin generation changed\n");
     }
     if parts.method == Method::GET {
-        return read(&snapshot, &identity, path, state.monitor.boot_id());
+        return read(&snapshot, &identity, path, &state);
     }
     if parts.method != Method::POST || path != "/api/plugins/explain" {
         return plain(StatusCode::NOT_FOUND, "not found\n");
@@ -295,15 +295,16 @@ async fn explain(
 /// - `active`：本次读取固定的节点快照。
 /// - `identity`：当前请求的资源动作位。
 /// - `path`：管理入口固定路径。
-/// - `boot`：本进程启动身份，供从节点详情跳转时复验。
+/// - `state`：本进程启动身份及可用管理存储，供节点详情与集群能力复验。
 ///
 /// 返回：只读安装清单或相应分项，所有内容都来自同一配置代。
 fn read(
     active: &GatewaySnapshot,
     identity: &AdminIdentity,
     path: &str,
-    boot: &str,
+    state: &AdminState,
 ) -> Response<BoxBody> {
+    let boot = state.monitor.boot_id();
     if path == "/api/plugins/drafts/context" {
         return drafts::context(active, identity, None);
     }
@@ -327,6 +328,11 @@ fn read(
     }
     report["capabilities"]["emergency_kill"] =
         Value::Bool(revocations::available(active, identity));
+    #[cfg(all(feature = "admin-grpc", feature = "admin-operations-pgsql"))]
+    {
+        report["capabilities"]["cluster_emergency"] =
+            Value::Bool(revocations::clustered(state, active, identity, None));
+    }
     report["capabilities"]["explain"] =
         Value::Bool(identity.allows(AdminResource::Plugins, AdminAction::DryRun));
     report["etag"] = json!(active.config_fingerprint.map(config_etag));

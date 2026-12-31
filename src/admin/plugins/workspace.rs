@@ -64,10 +64,15 @@ impl Scope {
 /// - `active`：身份判断和清单必须共用的发布代。
 /// - `who`：仅包含项目权限的认证主体。
 /// - `binding`：经路径和成员关系固定的工作区。
-/// - `boot`：本次节点启动身份。
+/// - `state`：本机启动身份与项目可用的持久管理服务。
 ///
 /// 返回：本域运行清单与可用操作，不交付其他项目明细、全局撤权序号或仓库来源。
-fn overview(active: &GatewaySnapshot, who: &AdminIdentity, binding: &Binding, boot: &str) -> Value {
+fn overview(
+    active: &GatewaySnapshot,
+    who: &AdminIdentity,
+    binding: &Binding,
+    state: &AdminState,
+) -> Value {
     let id = &binding.owner.workspace;
     let mut report = active.plugins.describe(active.version);
     for section in ["installations", "bindings", "routes", "grants"] {
@@ -124,13 +129,22 @@ fn overview(active: &GatewaySnapshot, who: &AdminIdentity, binding: &Binding, bo
         );
     }
     report["capabilities"]["emergency_kill"] = json!(revocations::available(active, who));
+    #[cfg(all(feature = "admin-grpc", feature = "admin-operations-pgsql"))]
+    {
+        report["capabilities"]["cluster_emergency"] = json!(revocations::clustered(
+            state,
+            active,
+            who,
+            Some(&binding.owner)
+        ));
+    }
     report["capabilities"]["explain"] = json!(can_preview);
     report["capabilities"]["route_write"] =
         json!(who.allows(AdminResource::Routes, AdminAction::Write));
     report["capabilities"]["rollback"] =
         json!(who.allows(AdminResource::Plugins, AdminAction::Rollback));
     report["owner"] = json!(&binding.owner);
-    report["boot_id"] = json!(boot);
+    report["boot_id"] = json!(state.monitor.boot_id());
     report["etag"] = json!(active.config_fingerprint.map(super::config_etag));
     report
 }
@@ -199,7 +213,7 @@ pub(in crate::admin) async fn handle(
     }
     match (request.method(), endpoint) {
         (&Method::GET, "plugins") => {
-            let report = overview(active, &who, &scope.binding, state.monitor.boot_id());
+            let report = overview(active, &who, &scope.binding, &state);
             if state.snap.load().version != active.version {
                 return plain(StatusCode::CONFLICT, "workspace changed\n");
             }

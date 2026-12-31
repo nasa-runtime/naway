@@ -323,6 +323,12 @@ export function grantEditor(ui, version, hook) {
     expiry.type = "datetime-local";
     expiry.step = "1";
     expiry.max = "9999-12-31T23:59:59";
+    const offline = ui.field(box, "集群最大离线秒数（可选）", element("input"));
+    offline.type = "number";
+    offline.min = "3";
+    offline.max = "60";
+    offline.step = "1";
+    offline.placeholder = "同步模式默认 15，范围 3 至 60";
     const defaults = {
       timeout_ms: 100,
       max_in_flight: 1,
@@ -414,6 +420,14 @@ export function grantEditor(ui, version, hook) {
         throw new Error("请仅填写该入口的授权字段。");
       }
       const deadline = expiry.value ? Date.parse(expiry.value) : undefined;
+      const seconds = offline.value ? Number(offline.value) : undefined;
+      if (
+        !offline.validity.valid ||
+        (seconds !== undefined &&
+          (!Number.isSafeInteger(seconds) || seconds < 3 || seconds > 60))
+      ) {
+        throw new Error("集群离线时限须为 3 至 60 的整数秒。");
+      }
       if (
         !expiry.validity.valid ||
         (deadline !== undefined &&
@@ -436,6 +450,7 @@ export function grantEditor(ui, version, hook) {
         grant: {
           ...extra,
           expires_at_ms: deadline,
+          max_offline_seconds: seconds,
           id: id.value.trim(),
           workspace: ui.workspace,
           artifact: version.artifact,

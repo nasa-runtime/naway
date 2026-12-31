@@ -22,7 +22,10 @@ pub(super) static WRITES: Semaphore = Semaphore::const_new(4);
 /// - `active`：完成身份与工作区校验的当前配置代。
 ///
 /// 返回：当前接收端和迁移合同均支持撤权时提供持久服务，否则不受理。
-fn authority<'a>(state: &'a AdminState, active: &GatewaySnapshot) -> Option<&'a Authority> {
+pub(super) fn authority<'a>(
+    state: &'a AdminState,
+    active: &GatewaySnapshot,
+) -> Option<&'a Authority> {
     let receiver = active.admin_management.as_ref()?;
     if !receiver.plugin_revocations_enabled() {
         return None;

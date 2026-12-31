@@ -473,6 +473,18 @@ export function mount(root, session, openReviews, focus = {}) {
       if (data.revocation_watermark) {
         status.textContent += " · 本机撤权水位 " + data.revocation_watermark;
       }
+      if (data.revocation_sync) {
+        const sync = data.revocation_sync;
+        status.textContent +=
+          " · 集群撤权位置 " +
+          sync.position +
+          " · " +
+          (sync.status === "leased"
+            ? "许可截止 " + new Date(sync.lease_until_ms).toLocaleTimeString()
+            : sync.status === "catching_up"
+              ? "正在追赶至 " + sync.snapshot_end
+              : "等待同步，插件暂停接流");
+      }
       if (unresolved) {
         status.textContent += " · 上次提案回执待核实，请查看审批队列。";
       }
@@ -1418,7 +1430,7 @@ export function mount(root, session, openReviews, focus = {}) {
       parent.append(
         element(
           "p",
-          `${item.phase} / ${item.entry} · ${item.revoked ? "已撤权" : "授权有效"}`,
+          `${item.phase} / ${item.entry} · ${item.revoked ? "已撤权" : report.revocation_sync && report.revocation_sync.status !== "leased" ? "等待集群许可" : "授权有效"}`,
         ),
         element(
           "p",
@@ -1431,6 +1443,12 @@ export function mount(root, session, openReviews, focus = {}) {
             : "授权截止 · " + new Date(item.expires_at_ms).toLocaleString(),
         ),
         element("p", "许可能力 · " + item.capabilities.join("、")),
+        element(
+          "p",
+          item.max_offline_seconds == null
+            ? "启用集群同步时最大离线 15 秒"
+            : "最大离线 " + item.max_offline_seconds + " 秒",
+        ),
         element(
           "p",
           `并发 ${item.limits.max_in_flight} · 期限 ${item.limits.timeout_ms} ms · 输入 / 输出 ${item.limits.max_input_bytes} / ${item.limits.max_output_bytes} 字节`,

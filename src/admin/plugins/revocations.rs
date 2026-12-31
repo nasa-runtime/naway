@@ -201,6 +201,29 @@ pub(super) fn available(active: &GatewaySnapshot, identity: &AdminIdentity) -> b
         && identity.allows(AdminResource::PluginGrants, AdminAction::EmergencyKill)
 }
 
+/// 业务作用：按当前管理存储、发行者、操作权限和项目成员表决定是否展示集群应急入口。
+///
+/// 参数说明:
+/// - `state`：持有实际已打开的管理存储和当前服务角色。
+/// - `active`：权限和插件目录共同使用的配置代。
+/// - `identity`：已经按平台或项目裁剪的认证主体。
+/// - `owner`：项目入口固定的完整归属，平台入口为空。
+///
+/// 返回：仅在集群操作可受理且有可确认的目标时提供入口，执行时仍须重新验权。
+#[cfg(all(feature = "admin-grpc", feature = "admin-operations-pgsql"))]
+pub(super) fn clustered(
+    state: &AdminState,
+    active: &GatewaySnapshot,
+    identity: &AdminIdentity,
+    owner: Option<&crate::control::ownership::Owner>,
+) -> bool {
+    state.mode.full_control_plane()
+        && available(active, identity)
+        && (owner.is_some() || identity.allows(AdminResource::Cluster, AdminAction::Read))
+        && cluster::authority(state, active)
+            .is_some_and(|ledger| ledger.members(active, owner).is_ok())
+}
+
 /// 业务作用：验明应急操作者并取得有界意图，按原操作号查询时不接受临时改换目标。
 ///
 /// 参数说明:
