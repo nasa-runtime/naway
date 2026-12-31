@@ -40,6 +40,8 @@ pub struct Program {
     pub max_memory_bytes: usize,
     pub max_instructions: u32,
     pub timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_input: Option<View>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -426,7 +428,11 @@ pub fn serve() -> Result<()> {
     let mut writer = std::io::stdout().lock();
     let program: Program = read_frame(&mut reader, PREPARE_LIMIT)?;
     // 启动段和回调编译都在进程边界内完成。未就绪前禁止宿主向本进程投递业务数据。
-    let prepared = program.prepare().is_ok();
+    let prepared = match &program.startup_input {
+        // 显式准备入口必须执行回调并通过合同检查，工厂返回可调用函数只是准备业务入口的条件。
+        Some(view) => program.invoke(view).is_ok(),
+        None => program.prepare().is_ok(),
+    };
     write_frame(&mut writer, &prepared, 16)?;
     ensure!(prepared, "worker preparation failed");
     loop {

@@ -421,7 +421,14 @@ impl Trial {
         }
         #[cfg(not(feature = "plugin-processor"))]
         let _ = ledger;
-        if let Some(error) = run.error {
+        if selected.is_some_and(|id| {
+            self.plan.steps.iter().any(|step| {
+                step.binding.binding.id == id && step.binding.binding.phase == "prepare"
+            })
+        }) {
+            // 只在明确选中准备入口时做一次隔离检查，样本不能签发候选的运行资格。
+            run.phase(self, "prepare", control).await?;
+        } else if let Some(error) = run.error {
             // 样本直接在宿主错误出口开始。已确认的错误不能继续认证、签名或模拟业务发送。
             run.status = Some(StatusCode::from_u16(error.status).map_err(|_| "invalid_sample")?);
             run.phase(self, "on_error", control).await?;

@@ -33,6 +33,8 @@ naway-plugin publish label.nwp --namespace team --public-key "$PUBLIC_KEY" --reg
 
 `route_matched` 的 Lua 样本在 `input.target` 提供 `reads.target` 声明的全部字段，业务入口通过 `ctx.target` 读取。具有 `route.reject` 的入口可以返回 `{ reject = true }`，并在样本的 `expected` 中核对该动作。路由匹配入口不能改写头、选择其它路由或放宽原保护。
 
+`prepare` 是候选准备时使用的只读 Lua 检查。授予 `prepare.check` 后，入口从 `ctx.config` 读取明确授权的参数。返回空动作表示检查通过，执行错误使该候选无法发布。
+
 `before_attempt` 的 Lua 样本仅在入口声明 `attempt.index.read` 时提供 `input.attempt`。运行时的 `ctx.attempt` 是从 1 开始的单次上游尝试编号。逐次入口只能写入已批准的普通请求头。
 
 对声明 `attempt.result.read` 的 `attempt_result` 样本，`input.result` 包含 `attempt`、`outcome`、`cancelled` 和收到响应头时的 `status`。Lua 通过 `ctx.result` 读取。入口持有 `retry.stop` 时可以返回 `{ stop_retry = true }`，让网关保留这次尝试的结果。

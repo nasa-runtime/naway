@@ -1,6 +1,6 @@
 //! 每份 Lua 绑定拥有独立的进程池。租约独占通道，取消和超时直接退役进程。
 
-use super::supervision::Fault;
+use super::{supervision::Fault, Bound};
 use anyhow::{ensure, Context, Result};
 use naway_plugin::headers::{Contract, Reply};
 use naway_plugin::lua::{read_frame, write_frame, Outcome, Program, FRAME_LIMIT, PREPARE_LIMIT};
@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+mod preparation;
 
 pub(super) struct Pool {
     program: Arc<Program>,
@@ -233,25 +235,15 @@ impl Pool {
 /// 业务作用：只在脚本特性已装配的工作进程中生成程序描述，宿主不编译或解析脚本源码。
 ///
 /// 参数说明:
-/// - `access`：负责该工作池的独立授权与撤权信号。
+/// - `bound`：负责该工作池的授权、配置投影与绑定预算。
 /// - `source`：已验签的 Lua 原始字节。
-/// - `contract`：本入口独有的可读写范围。
-/// - `limits`：安装方批准的计算与内存上限。
-/// - `timeout_ms`：绑定进一步收窄的单次期限。
 ///
-/// 返回：使用冻结源码和授权初始化的工作进程池。
-pub(super) fn prepare(
-    access: &super::revocation::Access,
-    source: &[u8],
-    contract: &Contract,
-    limits: &super::model::Limits,
-    timeout_ms: u64,
-) -> Result<Pool> {
-    Pool::prepare(
-        access,
-        program(source, contract, limits, timeout_ms)?,
-        limits.max_in_flight,
-    )
+/// 返回：成功的准备检查和可用的工作进程。配置检查不通过时释放候选进程。
+pub(super) fn prepare(bound: &Bound, source: &[u8]) -> Result<Pool> {
+    let limits = &bound.grant.limits;
+    let mut program = program(source, &bound.contract, limits, bound.binding.timeout_ms)?;
+    program.startup_input = preparation::startup_input(bound)?;
+    Pool::prepare(&bound.access, program, limits.max_in_flight)
 }
 
 /// 业务作用：给独立进程传递同一份最小入口合同，保持试算和请求使用相同限制。
@@ -275,6 +267,7 @@ pub(super) fn program(
         max_memory_bytes: limits.max_memory_bytes.unwrap_or(2 * 1024 * 1024),
         max_instructions: limits.max_instructions.unwrap_or(100_000),
         timeout_ms,
+        startup_input: None,
     })
 }
 

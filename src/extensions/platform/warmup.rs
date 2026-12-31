@@ -107,6 +107,11 @@ impl Deferred {
             let mut visited = std::collections::BTreeSet::new();
             for step in catalog.routes.iter().flat_map(|route| &route.plan.steps) {
                 let bound = &step.binding;
+                // 新取得发布租约后仍须完成显式检查，失权的准备结果不能用来开启业务路由。
+                anyhow::ensure!(
+                    bound.binding.phase != "prepare" || !bound.blocked(),
+                    "plugin preparation grant unavailable"
+                );
                 if bound.blocked() || !visited.insert((&bound.binding.workspace, &bound.binding.id))
                 {
                     continue;
@@ -117,13 +122,7 @@ impl Deferred {
                 // 每批进程创建前重新核实原凭据，不能借后一次重新接流延长旧准备任务。
                 anyhow::ensure!(epoch.valid(), "plugin preparation lease expired");
                 let opening = bound.access.preparing()?;
-                let pool = super::worker::prepare(
-                    &bound.access,
-                    script,
-                    &bound.contract,
-                    &bound.grant.limits,
-                    bound.binding.timeout_ms,
-                )?;
+                let pool = super::worker::prepare(bound, script)?;
                 opening.validate()?;
                 catalog.generation.register(bound, Executor::Lua(pool))?;
             }

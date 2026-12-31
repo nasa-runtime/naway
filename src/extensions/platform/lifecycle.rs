@@ -626,7 +626,12 @@ impl Generation {
             let bound = &step.binding;
             let phase = bound.binding.phase.as_str();
             let selected = observer.map_or_else(
-                || !matches!(phase, "complete" | "attempt_result" | "on_error"),
+                || {
+                    !matches!(
+                        phase,
+                        "prepare" | "complete" | "attempt_result" | "on_error"
+                    )
+                },
                 |wanted| phase == wanted,
             );
             // 观察权单独撤销。受保护业务的必要权限不受只读槽位状态影响。

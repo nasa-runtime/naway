@@ -59,6 +59,7 @@ fn program(directory: &Path, config: &Value) -> Result<(Program, Value)> {
             max_memory_bytes: 2 * 1024 * 1024,
             max_instructions: 100_000,
             timeout_ms: 100,
+            startup_input: None,
         },
         view,
     ))

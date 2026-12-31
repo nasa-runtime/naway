@@ -91,6 +91,12 @@ return { reject = true }
 
 入口使用 `effects: [read_only]`，绑定使用 `failure_mode: closed`。可用 `config.read` 读取批准的配置路径。要读取 `ctx.target`，需声明 `request.target.read`，并让 `reads.target` 与授权的 `target_fields` 一致。可投影的字段为 `workspace`、`proxy`、`route` 和 `method`。该入口无法读取请求头、凭据、主体或上游地址，也无法更改路由和保护要求。异常、超时或未获准的动作按 503 结束。
 
+### 在发布候选前检查生效参数
+
+用隔离 Lua `prepare` 在正式准备阶段检查插件配置。入口声明 `effects: [read_only]` 和 `prepare.check`，绑定使用 `failure_mode: closed`。授予 `config.read` 后，`ctx.config` 提供本入口获准的生效参数。将绑定加入路由的 `plugins.prepare`，共享同一绑定的路由共用这次候选检查。
+
+静态预检检查声明、范围和资源预算，正式准备才调用 Lua。候选启动和延后的受管准备使用同一检查。函数成功返回空动作时允许完成准备。执行失败、超限或准备期间失权会拒绝候选，已发布的计划继续使用其原有的业务授权。
+
 ### 在每次业务尝试上设置普通头
 
 已启用插件身份保护的普通 HTTP 路由可绑定位于隔离 Lua 的 `before_attempt`。网关选定本次业务实例后，入口只修改该尝试的普通头副本。使用 `attempt.index.read` 可读取从 1 开始的 `ctx.attempt`。

@@ -160,6 +160,7 @@ pub(crate) struct Plan {
     pub(crate) digest: String,
     references: Vec<Value>,
     steps: Vec<Step>,
+    request_steps: bool,
     required: BTreeSet<String>,
     matched_target: Option<MatchedTarget>,
     before_attempt: bool,
@@ -269,11 +270,7 @@ impl Plan {
     /// 参数说明: 无。
     /// 返回: 需要请求或响应执行上下文的步骤启用时为真。
     pub(crate) fn enabled_for_request(&self) -> bool {
-        self.enabled()
-            && (!(self.complete || self.on_error)
-                || self.steps.iter().any(|step| {
-                    !matches!(step.binding.binding.phase.as_str(), "complete" | "on_error")
-                }))
+        self.request_steps
     }
 }
 

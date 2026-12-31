@@ -822,6 +822,11 @@ impl<'a> Registry<'a> {
         for route in &self.catalog.routes {
             for step in &route.plan.steps {
                 let bound = &step.binding;
+                // 声明了准备检查的候选必须完成正式检查，撤权时不能将它视为已经就绪。
+                ensure!(
+                    !start || bound.binding.phase != "prepare" || !bound.blocked(),
+                    "plugin preparation grant unavailable"
+                );
                 if bound.blocked() || !seen.insert((&bound.binding.workspace, &bound.binding.id)) {
                     continue;
                 }
@@ -850,13 +855,7 @@ impl<'a> Registry<'a> {
                 }
                 // 在创建进程前取得本授权的准备许可，撤权可唤醒并终止尚未交付的进程。
                 let opening = bound.access.preparing()?;
-                let pool = super::worker::prepare(
-                    &bound.access,
-                    script,
-                    &bound.contract,
-                    &bound.grant.limits,
-                    bound.binding.timeout_ms,
-                )?;
+                let pool = super::worker::prepare(bound, script)?;
                 opening.validate()?;
                 self.catalog
                     .generation
@@ -1103,8 +1102,9 @@ fn bind(
         "when requires the response phase"
     );
     ensure!(
-        binding.phase != "route_matched" || binding.failure_mode == FailureMode::Closed,
-        "route match hook cannot fail open"
+        !matches!(binding.phase.as_str(), "prepare" | "route_matched")
+            || binding.failure_mode == FailureMode::Closed,
+        "preparation and route match hooks cannot fail open"
     );
     ensure!(
         !matches!(
@@ -1262,7 +1262,12 @@ fn plan(
         ensure!(
             matches!(
                 phase.as_str(),
-                "route_matched" | "request_headers" | "response_headers" | "on_error" | "complete"
+                "prepare"
+                    | "route_matched"
+                    | "request_headers"
+                    | "response_headers"
+                    | "on_error"
+                    | "complete"
             ) || cfg!(feature = "plugin-processor")
                 && matches!(
                     phase.as_str(),
@@ -1348,6 +1353,7 @@ fn plan(
     // 必需入口要覆盖整条路由的全部方法。管理台可选项与候选门禁必须来自同一判定。
     let can_require = |bound: &Bound| {
         bound.binding.failure_mode == FailureMode::Closed
+            && bound.binding.phase != "prepare"
             && bound.when.is_none()
             && route
                 .predicates
@@ -1414,6 +1420,7 @@ fn plan(
     let mut steps = Vec::new();
     let mut scheduled = BTreeMap::new();
     for phase in [
+        "prepare",
         "route_matched",
         "authenticate",
         "authorize",
@@ -1480,12 +1487,19 @@ fn plan(
             proxy: proxy.to_owned(),
             route: route.id.clone(),
         });
+    let request_steps = steps.iter().any(|step| {
+        !matches!(
+            step.binding.binding.phase.as_str(),
+            "prepare" | "complete" | "on_error"
+        )
+    });
     Ok(Plan {
         trace_layout: Default::default(),
         generation,
         digest,
         references: records,
         steps,
+        request_steps,
         required,
         matched_target,
         before_attempt,

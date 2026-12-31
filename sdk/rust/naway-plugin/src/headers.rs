@@ -158,12 +158,14 @@ impl Contract {
         let complete = hook.phase == "complete";
         let attempt_result = hook.phase == "attempt_result";
         let on_error = hook.phase == "on_error";
+        let prepare = hook.phase == "prepare";
         ensure!(
             matched
                 || before_attempt
                 || complete
                 || attempt_result
                 || on_error
+                || prepare
                 || matches!(hook.phase.as_str(), "request_headers" | "response_headers"),
             "unsupported HTTP hook phase"
         );
@@ -190,6 +192,7 @@ impl Contract {
                         | "retry.stop"
                         | "error.read"
                         | "error.code.select"
+                        | "prepare.check"
                 ),
                 "unsupported header capability"
             );
@@ -227,7 +230,18 @@ impl Contract {
                 "gateway error codes and selection capability disagree"
             );
         }
-        if matched || complete || attempt_result || on_error {
+        ensure!(
+            has("prepare.check") == prepare,
+            "prepare check capability must match its phase"
+        );
+        if prepare {
+            // 准备发生在候选变为活动代之前，配置验证不能读取业务路由或产生外部通知。
+            ensure!(
+                hook.reads.target.is_empty() && !has("log.emit"),
+                "unsupported preparation projection"
+            );
+        }
+        if matched || complete || attempt_result || on_error || prepare {
             ensure!(
                 hook.reads.headers.is_empty()
                     && hook.writes.headers.is_empty()
