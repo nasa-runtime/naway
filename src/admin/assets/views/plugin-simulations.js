@@ -20,6 +20,7 @@ const states = {
 };
 const actions = {
   executed: "独立执行",
+  simulated: "模拟应答",
   condition_false: "条件不成立",
   earlier_terminal: "前序已终止",
   fixture_missing: "缺少模拟应答",
@@ -58,7 +59,7 @@ function outcomeView(title, outcome) {
   box.append(
     element(
       "h4",
-      `${title} · ${states[outcome.verdict]} · ${outcome.calls} 次调用`,
+      `${title} · ${states[outcome.verdict]} · 独立执行 ${outcome.calls} 次 · 模拟 ${outcome.simulated_calls} 次`,
     ),
     element("p", `终态 ${outcome.terminal} · 状态 ${outcome.status ?? "未知"}`),
   );
@@ -69,6 +70,17 @@ function outcomeView(title, outcome) {
         "模拟上游 · " + outcome.attempts.map((item) => item.status).join(" → "),
       ),
     );
+    for (const attempt of outcome.attempts) {
+      const detail = element("details");
+      detail.append(
+        element(
+          "summary",
+          `第 ${attempt.attempt} 次模拟发送 · ${attempt.status}`,
+        ),
+        element("code", JSON.stringify(attempt.request_headers)),
+      );
+      box.append(detail);
+    }
   }
   if (outcome.expectation_misses.length) {
     box.append(
@@ -106,6 +118,14 @@ function outcomeView(title, outcome) {
           element("code", JSON.stringify(value)),
         );
       }
+    }
+    if (event.phase === "quota") {
+      row.append(
+        element(
+          "p",
+          `临时额度 · ${event.policy} · 已用 ${event.used} / ${event.limit} · 本次申请 ${event.cost}`,
+        ),
+      );
     }
     steps.append(row);
   }
@@ -156,7 +176,7 @@ function sampleView(sample, data) {
     title.append(
       element(
         "small",
-        ` · 调用 ${sample.baseline.calls} → ${sample.candidate.calls}`,
+        ` · 独立执行 ${sample.baseline.calls} → ${sample.candidate.calls} · 模拟 ${sample.baseline.simulated_calls} → ${sample.candidate.simulated_calls}`,
       ),
     );
   }
@@ -239,7 +259,7 @@ export function simulations(parent, options) {
         method: "GET",
         request_headers: {},
         upstream: [200],
-        expect: { status: 200 },
+        expect: {},
       },
     ],
     null,

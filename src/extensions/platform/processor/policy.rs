@@ -27,7 +27,7 @@ pub(in crate::extensions::platform) struct Protection {
     pub(super) route: String,
     pub(super) service: String,
     pub(super) destination: String,
-    pub(super) requirement: RouteRequirement,
+    pub(in crate::extensions::platform) requirement: RouteRequirement,
     pub(super) header: Option<HeaderName>,
     pub(super) usage: super::quota::Usage,
     pub(in crate::extensions::platform) attempts: Arc<super::invoke::Attempts>,

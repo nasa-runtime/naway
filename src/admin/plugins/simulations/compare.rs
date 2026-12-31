@@ -1,7 +1,7 @@
 //! 配置、执行路径和可观察行为各自比较。缺失事实不能被等价为相同结果。
 
 use super::{Suite, Trial};
-use crate::extensions::platform::simulation::Control;
+use crate::extensions::platform::simulation::{Control, Ledger};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -96,7 +96,7 @@ fn difference(before: &Value, after: &Value) -> Value {
     .collect();
     json!({
         "comparable":comparable,"behavior_changed":comparable.then_some(!changed.is_empty()),
-        "changed_fields":changed,"calls_changed":before["calls"]!=after["calls"],
+        "changed_fields":changed,"calls_changed":before["calls"]!=after["calls"] || before["simulated_calls"]!=after["simulated_calls"],
         "first_difference":first_difference(&before["events"],&after["events"]),
         "expectation_misses":{"baseline":before["expectation_misses"],"candidate":after["expectation_misses"]},
     })
@@ -177,6 +177,7 @@ impl Pair {
     /// - `suite`：已经锁定依赖修订和输入的完整集合。
     /// - `position`：样本在集合中的位置。
     /// - `control`：在两侧执行前后均复验的试算许可。
+    /// - `ledgers`：基线和候选独立的本次计量域。
     ///
     /// 返回：单样本的完整基线和可选的候选对比，两侧未全部完成时不发布部分对比。
     pub(super) async fn run(
@@ -184,11 +185,17 @@ impl Pair {
         suite: &Suite,
         position: usize,
         control: &Control,
+        ledgers: &mut [Ledger; 2],
     ) -> Result<Value, &'static str> {
-        let before = self.baseline.run(suite, position, control).await?;
+        let before = self
+            .baseline
+            .run(suite, position, control, &mut ledgers[0])
+            .await?;
         let mut row = json!({"id":suite.samples[position].id,"state":"completed","baseline":before,"route":self.baseline.manifest["route"]});
         if let Some(candidate) = &self.candidate {
-            let after = candidate.run(suite, position, control).await?;
+            let after = candidate
+                .run(suite, position, control, &mut ledgers[1])
+                .await?;
             // 两次执行之间任一侧的授权都可能失效，不能再把其输出标为有效证据。
             if !self.baseline.available() || !candidate.available() {
                 return Err("grant_unavailable");

@@ -25,6 +25,10 @@ pub(crate) struct Sample {
     pub(crate) route: Option<String>,
     pub(super) method: String,
     #[serde(default)]
+    pub(super) elapsed_ms: u64,
+    #[serde(default)]
+    pub(super) fixtures: BTreeMap<String, Fixture>,
+    #[serde(default)]
     pub(super) request_headers: Fields,
     #[serde(default)]
     pub(super) response_headers: Fields,
@@ -42,12 +46,79 @@ pub(super) struct Expected {
     pub(super) status: Option<u16>,
     pub(super) terminal: Option<String>,
     pub(super) calls: Option<usize>,
+    pub(super) simulated_calls: Option<usize>,
     #[serde(default)]
     pub(super) request_headers: Fields,
     #[serde(default)]
     pub(super) response_headers: Fields,
     #[serde(default)]
     pub(super) outputs: BTreeMap<String, Fields>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Fixture {
+    Authenticated {
+        subject: String,
+        #[serde(default)]
+        claims: BTreeMap<String, Vec<String>>,
+        expires_at_ms: Option<u64>,
+    },
+    Invalid,
+    Allowed,
+    Denied,
+    Unavailable,
+    Price {
+        policy: String,
+        cost: u32,
+        tighter_limit: Option<u64>,
+    },
+    Sign {
+        templates: Vec<String>,
+    },
+}
+
+impl Fixture {
+    /// 业务作用：仅接收有限的合成裁决，不接收端点地址、凭据或签名材料。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：主体别名、声明和逐尝试模板均符合结构限制时成功。
+    fn validate(&self) -> Result<()> {
+        match self {
+            Self::Authenticated {
+                subject,
+                claims,
+                ..
+            } => {
+                identifier(subject)?;
+                ensure!(claims.len() <= 16, "too many mock claims");
+                for (pointer, items) in claims {
+                    ensure!(
+                        pointer.starts_with('/') && pointer.len() <= 128 && items.len() <= 32,
+                        "invalid mock claim"
+                    );
+                    for item in items {
+                        identifier(item)?;
+                    }
+                }
+            }
+            Self::Sign {
+                templates,
+            } => {
+                ensure!(templates.len() <= 8, "too many simulated attempts");
+                for name in templates {
+                    identifier(name)?;
+                }
+            }
+            Self::Price {
+                policy,
+                ..
+            } => identifier(policy)?,
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 /// 业务作用：只把可公开的合成字段放入头部视图，拒绝真实身份、代理控制字段和重复别名。
@@ -87,7 +158,18 @@ impl Suite {
             "invalid sample set"
         );
         let mut ids = BTreeSet::new();
+        let mut previous = 0;
         for sample in &self.samples {
+            ensure!(
+                (previous..=604_800_000).contains(&sample.elapsed_ms),
+                "invalid sample clock"
+            );
+            previous = sample.elapsed_ms;
+            ensure!(sample.fixtures.len() <= 16, "too many fixtures");
+            for (name, fixture) in &sample.fixtures {
+                identifier(name)?;
+                fixture.validate()?;
+            }
             identifier(&sample.id)?;
             ensure!(ids.insert(&sample.id), "duplicate sample");
             let method = sample.method.parse::<Method>()?;

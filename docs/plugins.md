@@ -136,6 +136,33 @@ proxies:
 
 每组最多 32 条样本、请求体 128 KiB、执行时间 30 秒，每个工作区同时执行 1 组，全机同时执行 4 组。每个 Lua 调用使用独立进程，按冻结制品、入口合同及其计算预算执行，不使用线上进程、上游服务或流量计数。每组保留至多 1 MiB 结果，单条至多 96 KiB，超过即停并显示 `result_limit`。自受理起保留 5 分钟，工作区最多保留 16 组，全机 32 组。满额返回 429，同键不同内容返回 409。进程重启不保留试跑结果。试跑记录不能证明部署成功或实际流量已命中。
 
+### 受保护路由的模拟应答
+
+试跑不会调用已安装的远程处理器、原生授权代码或生产计量服务。每条样本的 `fixtures` 按绑定名提供合成裁决。以下示例给出认证、授权、定价以及两次发送各自选择的模板。
+
+```json
+{
+  "id": "catalog-retry",
+  "method": "GET",
+  "upstream": [503, 200],
+  "fixtures": {
+    "verify": {
+      "outcome": "authenticated",
+      "subject": "reader-a",
+      "claims": {"/permissions": ["read"]}
+    },
+    "check": {"outcome": "allowed"},
+    "price": {"outcome": "price", "policy": "catalog", "cost": 1},
+    "seal": {"outcome": "sign", "templates": ["catalog-read", "catalog-read"]}
+  },
+  "expect": {"status": 200, "simulated_calls": 5, "calls": 0}
+}
+```
+
+`subject` 仅为合成别名，`claims` 用策略读取的 JSON Pointer 作为键。可指定 `expires_at_ms` 模拟过期，或用 `invalid` 表示认证失败。授权和准入可用 `denied` 模拟拒绝。`price` 的成本与可选 `tighter_limit` 必须在现有授权范围内。每次尝试核对模板是否获准，缺少对应应答即标未覆盖，试跑不生成签名。`unavailable` 表示已模拟的服务不可用。
+
+临时账本按策略和合成主体在本次任务内累计，两侧分别计量。时间由 `now_ms` 加每条样本的 `elapsed_ms` 得出，偏移量默认零，须单调不减且最多七天。对齐到模拟时钟的固定窗口只用于检查逻辑，不能证明线上窗口起点、远端一致性或真实处理器行为。`simulated_calls` 和实际独立进程执行的 `calls` 分开报告。
+
 ### 比较活动计划与草稿
 
 先对结构化草稿执行完整预检，点击变更清单中的“对比草稿”选择路由。拥有试算权限时，`trial_plans` 列出发生变化的路由以及 `baseline` 和 `candidate` 两个计划摘要。在试跑请求顶层保留活动计划的 `plan_sha256`，同时传入 `candidate` 对象。

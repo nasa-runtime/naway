@@ -13,6 +13,13 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+/// 每一侧计划独立持有本组样本的临时额度，任务退出时一并释放。
+#[derive(Default)]
+pub(crate) struct Ledger {
+    #[cfg(feature = "plugin-processor")]
+    entries: std::collections::BTreeMap<(String, String, u64), u64>,
+}
+
 pub(crate) struct Trial {
     plan: Arc<Plan>,
     #[cfg(feature = "lua-scripts")]

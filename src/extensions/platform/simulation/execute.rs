@@ -2,10 +2,13 @@
 
 use super::super::{execute::stage_headers, explanation::displayable, model::FailureMode, Step};
 use super::sample::{headers, Expected, Fields, Sample};
-use super::{Control, Suite, Trial};
+use super::{Control, Ledger, Suite, Trial};
 use http::{HeaderMap, StatusCode};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+
+#[cfg(feature = "plugin-processor")]
+mod processor;
 
 struct Run<'a> {
     sample: &'a Sample,
@@ -18,6 +21,7 @@ struct Run<'a> {
     terminal: Option<&'static str>,
     status: Option<StatusCode>,
     calls: usize,
+    simulated_calls: usize,
     partially_hidden: bool,
 }
 
@@ -63,6 +67,7 @@ impl Expected {
             ("terminal", json!(self.terminal)),
             ("status", json!(self.status)),
             ("calls", json!(self.calls)),
+            ("simulated_calls", json!(self.simulated_calls)),
         ] {
             if !value.is_null() && outcome[name] != value {
                 errors.push(name.to_owned());
@@ -269,6 +274,7 @@ impl Trial {
     /// - `suite`：固定时钟、依赖修订和样本的集合。
     /// - `index`：本轮选择的样本位置。
     /// - `control`：允许执行的配置代、授权和期限。
+    /// - `ledger`：只属于当前计划和样本组的内存计量记录。
     ///
     /// 返回：包含实际调用、模拟尝试、终态和预期不符的独立结果。失权或取消时不发布半条样本。
     pub(crate) async fn run(
@@ -276,6 +282,7 @@ impl Trial {
         suite: &Suite,
         index: usize,
         control: &Control,
+        ledger: &mut Ledger,
     ) -> Result<Value, &'static str> {
         control.check()?;
         let sample = &suite.samples[index];
@@ -291,6 +298,7 @@ impl Trial {
             terminal: None,
             status: None,
             calls: 0,
+            simulated_calls: 0,
             partially_hidden: false,
         };
         for reference in &self.plan.references {
@@ -302,16 +310,13 @@ impl Trial {
             run.events
                 .push(json!({"reason":"not_bound","source":"host"}));
         }
-        for (position, step) in self.plan.steps.iter().enumerate() {
-            let spec = &step.binding.binding;
-            if selected.is_none_or(|id| id == spec.id)
-                && !matches!(spec.phase.as_str(), "request_headers" | "response_headers")
-            {
-                // 真实外部裁决不能由试跑调用，缺少相应模拟能力时不把它当成一次拒绝。
-                run.record(position, step, "fixture_missing", "host");
-                run.terminal = Some("uncovered");
-            }
+        if !self.available() {
+            return Err("grant_unavailable");
         }
+        #[cfg(feature = "plugin-processor")]
+        run.decisions(self, ledger, suite.now_ms + sample.elapsed_ms);
+        #[cfg(not(feature = "plugin-processor"))]
+        let _ = ledger;
         run.phase(self, false, control).await?;
         let wants_response = selected.is_none()
             || self.plan.steps.iter().any(|step| {
@@ -321,15 +326,21 @@ impl Trial {
         if run.terminal.is_none() && wants_response {
             if selected.is_none() {
                 for (attempt, status) in sample.upstream.iter().enumerate() {
+                    #[cfg(feature = "plugin-processor")]
+                    if !run.sign(self, attempt) {
+                        break;
+                    }
                     run.attempts
-                        .push(json!({"attempt":attempt+1,"status":status,"source":"fixture"}));
+                        .push(json!({"attempt":attempt+1,"status":status,"source":"fixture","request_headers":observed(&run.request)}));
                 }
             }
-            run.status = sample
-                .upstream
-                .last()
-                .and_then(|code| StatusCode::from_u16(*code).ok());
-            if run.status.is_none() {
+            if run.terminal.is_none() {
+                run.status = sample
+                    .upstream
+                    .last()
+                    .and_then(|code| StatusCode::from_u16(*code).ok());
+            }
+            if run.terminal.is_none() && run.status.is_none() {
                 run.events
                     .push(json!({"phase":"upstream","reason":"fixture_missing","source":"host"}));
                 run.terminal = Some("uncovered");
@@ -356,6 +367,8 @@ impl Trial {
             "request_headers":observed(&run.request),"response_headers":observed(&run.response),
             "outputs":outputs,"events":run.events,"attempts":run.attempts,
             "partially_hidden":run.partially_hidden,
+            "simulated_calls":run.simulated_calls,
+            "now_ms":suite.now_ms+sample.elapsed_ms,
         });
         let misses = sample.expect.misses(&result);
         let verdict = if terminal == "uncovered" {

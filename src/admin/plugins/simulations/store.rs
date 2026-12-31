@@ -319,13 +319,15 @@ impl Job {
         }
         let mut end = "finished";
         let mut hashes = Vec::new();
+        // 同一策略跨路由只在本侧累计，禁止将基线的消耗带到候选或生产账本。
+        let mut ledgers = Default::default();
         for index in 0..self.names.len() {
             let pair = suite.samples[index]
                 .route
                 .as_ref()
                 .and_then(|name| plans.others.get(name))
                 .unwrap_or(&plans.main);
-            let result = match pair.run(&suite, index, &control).await {
+            let result = match pair.run(&suite, index, &control, &mut ledgers).await {
                 Ok(result) => result,
                 Err(reason) => {
                     end = reason;
