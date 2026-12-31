@@ -106,6 +106,8 @@ pub(crate) struct Catalog {
     decision: Option<[u8; 32]>,
     #[cfg(feature = "node-actions")]
     recovery_only: bool,
+    #[cfg(feature = "node-actions")]
+    abandoned_startup: std::sync::atomic::AtomicBool,
     #[cfg(all(
         feature = "admin-grpc",
         any(feature = "lua-scripts", feature = "plugin-processor")

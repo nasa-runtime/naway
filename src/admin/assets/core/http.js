@@ -269,13 +269,14 @@ export async function request(path, options = {}) {
           response.status === 409 &&
           declared === "plugin_recovery_blocked"
         ) {
-          // 失败提示只翻译封闭协议固定原因，不能把节点内容混入管理界面。
+          // 失败提示只翻译处置协议固定原因，不能把节点内容混入管理界面。
           const reasons = {
             operation_changed: "原操作或目标已变化",
             workflow_changed: "原工作流在取证期间发生了变化",
             target_unknown: "仍有原节点的证据未知",
             target_changed: "原节点证据已变化",
             blocking_unproven: "持久封闭证据不足",
+            baseline_unproven: "旧版本的文件、授权或当前执行计划无法核实",
             effect_mismatch: "节点收据与原工作流结果不同",
             review_changed: "复核内容已变化",
           };

@@ -3,6 +3,21 @@
 use super::*;
 
 impl ConfigHistory {
+    /// 业务作用：受限启动时只让当前双人批准的反向决定进入替换流程。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：只有启动仍待确认且原动作持有明确反向决定时给出发布修订。缺席或读盘失败均不授权。
+    pub(crate) fn plugin_restoration(&self) -> Option<u64> {
+        #[cfg(feature = "node-actions")]
+        if let Some(journal) = self.node_journal.get() {
+            if self.inner.lock().startup_pending {
+                return journal.restoration_revision().ok().flatten();
+            }
+        }
+        None
+    }
+
     /// 业务作用：管理通道同步完成后在文件事务中重新核实启动快照，避免恢复期间被另一项写入替代。
     ///
     /// 参数说明:

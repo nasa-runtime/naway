@@ -541,8 +541,12 @@ async fn apply_reload_input(
     // 覆盖对方已经 ACK/审计的快照，破坏“先完整构建、后单点发布”的控制面 fencing。
     let apply_guard = Arc::new(runtime.apply_coordinator.lock_owned().await);
     let old_version = version.load(Ordering::Relaxed);
-    if !snap.load().startup_open() {
-        // 原文件决定尚未与本次启动绑定，不能用普通热更新越过首次发布确认。
+    let awaiting_startup = !snap.load().startup_open();
+    let restoration = awaiting_startup
+        .then(|| history.plugin_restoration())
+        .flatten();
+    if awaiting_startup && restoration.is_none() {
+        // 只有已经持久决定的反向文件可以替换尚未接流的启动配置，普通写者必须等待首次确认。
         history.record_rejected(
             trigger,
             cfg_path,
@@ -565,6 +569,13 @@ async fn apply_reload_input(
     };
     let (candidate_fingerprint, candidate) = history.with_stable_local_files(|| {
         let fingerprint = config_fingerprint(cfg_path).ok();
+        if awaiting_startup && history.plugin_restoration() != restoration {
+            // 等待文件事务时原决定可能已经退出，不能改为按普通文件自举候选。
+            return (
+                fingerprint,
+                Err(anyhow::anyhow!("plugin restoration decision changed")),
+            );
+        }
         #[cfg(feature = "config-providers")]
         let loaded = {
             let mut previous = snap.load().providers.clone();
@@ -599,7 +610,11 @@ async fn apply_reload_input(
             history.validate_candidate(&snapshot)?;
             // 首次启用同步必须经过进程启动恢复，不把仍处于等待状态的候选发布到活动监听。
             anyhow::ensure!(
-                snapshot.startup_open(),
+                if awaiting_startup {
+                    !snapshot.startup_open() && snapshot.plugins.prepared()
+                } else {
+                    snapshot.startup_open()
+                },
                 "plugin synchronization requires restart"
             );
             anyhow::ensure!(
@@ -1315,11 +1330,12 @@ async fn apply_reload_input(
             // 避免另一候选在同一归档代上同时落盘。
             let prepared_archive = tokio::task::spawn_blocking(move || {
                 let _archive_guard = archive_guard;
-                archive_history.prepare_archive(&archive_snapshot)
+                // 受限启动只替换管理快照，归档和首个成功事件由当前租期内的实际接流确认登记。
+                (!awaiting_startup).then(|| archive_history.prepare_archive(&archive_snapshot))
             })
             .await;
             let (mut prepared_archive, mut publication_error) = match prepared_archive {
-                Ok(prepared) => (Some(prepared), None),
+                Ok(prepared) => (prepared, None),
                 Err(error) => (
                     None,
                     Some(format!("configuration archive worker stopped: {error}")),
@@ -1327,9 +1343,14 @@ async fn apply_reload_input(
             };
             let mut retired_log = None;
             let mut archive = None;
-            let published = prepared_archive.is_some() && history.with_stable_local_files(|| {
+            let archive_ready =
+                prepared_archive.is_some() || (awaiting_startup && publication_error.is_none());
+            let published = archive_ready && history.with_stable_local_files(|| {
                 // 归档完成后仍要在文件事务内复验权威和期限，禁止准备期间失权或到期的候选开放路由。
                 if candidate_fingerprint.is_none()
+                    || (awaiting_startup && (history.plugin_restoration() != restoration
+                        || snap.load().startup_open()
+                        || new_snap.startup_open()))
                     || config_fingerprint(cfg_path).ok() != candidate_fingerprint
                     || snap.load().version != old_version
                 {
@@ -1393,23 +1414,30 @@ async fn apply_reload_input(
                     .blacklist
                     .notifications
                     .apply(new_snap.acl_notifications.clone());
-                archive = Some(history.publish_archive(
-                    next,
-                    prepared_archive.take().expect("archive worker completed"),
-                    || {
-                        // 在同一个归档提交点关闭旧插件入口、同步在途撤权，再允许请求加载新快照。
-                        let previous_plugins = snap.load().plugins.clone();
-                        previous_plugins.handover(&new_snap.plugins, || {
-                            snap.store(new_snap.clone());
-                        });
-                    },
-                ));
+                let publish = || {
+                    // 同一提交点关闭旧入口并同步在途撤权，反向启动的业务门仍由管理通道确认。
+                    let previous_plugins = snap.load().plugins.clone();
+                    previous_plugins.handover(&new_snap.plugins, || {
+                        snap.store(new_snap.clone());
+                    });
+                };
+                if awaiting_startup {
+                    publish();
+                } else {
+                    archive = Some(history.publish_archive(
+                        next,
+                        prepared_archive.take().expect("archive worker completed"),
+                        publish,
+                    ));
+                }
                 if !reuse_scoped_log {
                     new_snap.scoped_log.activate();
                 }
                 // 新快照已经对请求可见；收据提交失败只能保留未知，不能走候选未发布的监听补偿分支。
-                if let Err(error) = history.confirm_action_publication(&new_snap) {
-                    tracing::error!(%error, "node action publication result remains unresolved");
+                if !awaiting_startup {
+                    if let Err(error) = history.confirm_action_publication(&new_snap) {
+                        tracing::error!(%error, "node action publication result remains unresolved");
+                    }
                 }
                 true
             });
@@ -1545,13 +1573,15 @@ async fn apply_reload_input(
             let event_path = cfg_path.to_owned();
             // 历史淘汰会删除具名归档，旧 writer 也可能需要刷盘。只在发布锁外的阻塞任务回收。
             let _ = tokio::task::spawn_blocking(move || {
-                history.record_published(
-                    &event_trigger,
-                    &event_path,
-                    old_version,
-                    &new_snap,
-                    archive.expect("published snapshot has an archive receipt"),
-                );
+                if let Some(archive) = archive {
+                    history.record_published(
+                        &event_trigger,
+                        &event_path,
+                        old_version,
+                        &new_snap,
+                        archive,
+                    );
+                }
                 drop(retired_log);
             })
             .await;

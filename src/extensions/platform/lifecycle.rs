@@ -756,12 +756,19 @@ impl Catalog {
     pub(crate) fn startup_open(&self) -> bool {
         #[cfg(feature = "node-actions")]
         if self.recovery_only {
-            // 持久文件可证但原许可已变化的静态目录只能用于原操作取证。
+            // 仅取证的静态目录不允许执行业务。
             return false;
         }
         #[cfg(feature = "admin-grpc")]
         if let Some(replica) = &self.control.replica {
-            return replica.clock.published.load(Ordering::Acquire);
+            if !replica.clock.published.load(Ordering::Acquire) {
+                return false;
+            }
+            // 先看到共享时钟上的接流确认，再检查该确认之前是否已放弃本代启动，防止旧监听借用新代资格。
+            #[cfg(feature = "node-actions")]
+            if self.abandoned_startup.load(Ordering::Acquire) {
+                return false;
+            }
         }
         true
     }
@@ -873,6 +880,11 @@ impl Catalog {
         let mut new = next.generation.registry.write();
         let commit = old.commit.clone();
         let barrier = commit.write();
+        #[cfg(feature = "node-actions")]
+        if !self.startup_open() {
+            // 补偿前后共用撤权时钟。新代完成首次确认时，旧监听仍可能持有未发布的正向配置。
+            self.abandoned_startup.store(true, Ordering::Release);
+        }
         // 旧监听可能仍被连接持有。先停止签发新租约，既有请求用自己的资源句柄完成排空。
         old.closed = true;
         if !next.unified {

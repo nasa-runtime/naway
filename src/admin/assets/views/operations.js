@@ -511,7 +511,7 @@ export function mount(root, session, fixedDomain = "", focus = {}) {
   }
 
   /**
-   * 业务作用：在当前提案和集群内回查原操作。封闭每次只提交用户确认的一个动作，随后回读持久进度。
+   * 业务作用：在当前提案和集群内回查原操作。每次只提交用户确认的处置动作，随后回读持久进度。
    * 参数说明:
    * - `id`：已通过原目标校验的操作或子批次。
    * - `payload`：本次审核、批准或执行的有限请求，缺省仅回读证据。
@@ -535,6 +535,7 @@ export function mount(root, session, fixedDomain = "", focus = {}) {
         guard();
         if (
           checked(data).operation_id !== id ||
+          (payload.disposition && payload.disposition !== data.disposition) ||
           (payload.recovery_id &&
             (payload.recovery_id !== data.recovery_id ||
               payload.review_sha256 !== data.review_sha256))

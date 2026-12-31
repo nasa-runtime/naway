@@ -12,6 +12,7 @@ const stages = {
   backward: "回退写入已决定",
   applied: "已发布",
   reverted: "已回退",
+  restoring: "反向写入已决定",
   rejected: "已拒绝",
   compensated: "已补偿",
   protected: "保护中",
@@ -64,6 +65,10 @@ function validate(value, target) {
     if (
       review &&
       (review.operation_id !== target.id ||
+        !["close_blocked", "restore"].includes(review.disposition) ||
+        (review.state === "restored" && review.disposition !== "restore") ||
+        (review.state === "closed_blocked" &&
+          review.disposition !== "close_blocked") ||
         !operation.test(review.recovery_id) ||
         !digest.test(review.review_sha256) ||
         !digest.test(review.reason_digest) ||
@@ -78,7 +83,7 @@ function validate(value, target) {
 }
 
 /**
- * 业务作用：展示历史效果和封闭事实，空项不从当前文件或业务流量反推。
+ * 业务作用：区分原工作流效果、补偿资格和独立处置收据，空项不从当前文件或业务流量反推。
  * 参数说明:
  * - `row`：已核对位置和代际的一个原目标。
  * 返回：只包含低敏结果与证据摘要的节点条目。
@@ -103,11 +108,15 @@ function item(row) {
       [
         stages[ev.stage],
         direction,
-        ev.closed
-          ? "原代际已封闭"
-          : ev.grants_blocked
-            ? "已持久阻断"
-            : "阻断未证实",
+        ev.closed?.approval?.disposition === "restore"
+          ? "已确认旧基线接流"
+          : ev.closed
+            ? "原代际已封闭"
+            : ev.grants_blocked
+              ? "已持久阻断"
+              : ev.baseline
+                ? "原基线仍获准"
+                : "运行资格未证实",
         "未决 " + ev.pending + " 项",
       ].join(" · "),
     ),
@@ -136,7 +145,7 @@ function item(row) {
 }
 
 /**
- * 业务作用：在当前原批次内进行取证与独立双人封闭。每次重新读取后都要重新确认实际证据。
+ * 业务作用：在原批次内取证并独立复核补偿或封闭。每次重读后都要重新确认实际证据。
  * 参数说明:
  * - `root`：与发布进度分开的容器，普通轮询不能替换已读证据。
  * - `record`：已经核实的当前项目插件提案。
@@ -163,20 +172,23 @@ export function recoveryPanel(root, record, access, request) {
   function present(target, value) {
     validate(value, target);
     const { proposed, approved, targets } = value;
-    const done = approved?.state === "closed_blocked";
+    const restored = approved?.state === "restored";
+    const done = restored || approved?.state === "closed_blocked";
     if (done && value.closed_count !== targets.length) {
-      throw new Error("原目标尚未全部确认，不能显示已封闭。");
+      throw new Error("原目标尚未全部确认，不能显示已完成。");
     }
     details.replaceChildren(
       element(
         "h4",
-        done
-          ? "已封闭结束"
-          : approved
-            ? "原工作流已永久停发"
-            : proposed
-              ? "待独立复核"
-              : "原目标恢复证据",
+        restored
+          ? "已恢复原版本"
+          : done
+            ? "已封闭结束"
+            : approved
+              ? "原工作流已永久停发"
+              : proposed
+                ? "待独立复核"
+                : "原目标恢复证据",
       ),
       element(
         "p",
@@ -184,7 +196,9 @@ export function recoveryPanel(root, record, access, request) {
           value.known +
           " / " +
           value.target_count +
-          " · 共享库已确认封闭 " +
+          (approved?.disposition === "restore"
+            ? " · 共享库已确认补偿 "
+            : " · 共享库已确认封闭 ") +
           value.closed_count +
           " 个",
       ),
@@ -193,7 +207,7 @@ export function recoveryPanel(root, record, access, request) {
         "原操作 " +
           target.id +
           " · 工作流 SHA-256 " +
-          (value.workflow_sha256 ?? "未启用封闭存储"),
+          (value.workflow_sha256 ?? "未启用恢复存储"),
         "proposal-digest",
       ),
       ...targets.map(item),
@@ -203,7 +217,8 @@ export function recoveryPanel(root, record, access, request) {
       details.append(
         element(
           "p",
-          "提交人 " +
+          (review.disposition === "restore" ? "补偿至原版本" : "封闭后结束") +
+            " · 提交人 " +
             review.creator +
             " · 复核人 " +
             (review.reviewer ?? "待复核") +
@@ -221,10 +236,15 @@ export function recoveryPanel(root, record, access, request) {
         element("p", "原因 SHA-256 " + review.reason_digest, "proposal-digest"),
       );
     }
-    // 已退还的原目标不能重复借给后续封闭，也不能作为原发布生效的证明。
+    // 所有处置都使用原目标收据，退还占位不等于原工作流已完成。
     if (done) {
       details.append(
-        element("p", "所有原代际已关闭。原发布未计为成功，已有阻断继续生效。"),
+        element(
+          "p",
+          restored
+            ? "所有目标都已确认原基线接流，原工作流保留历史结果，已有撤权继续生效。"
+            : "所有原代际已关闭。原发布未计为成功，已有阻断继续生效。",
+        ),
       );
       return;
     }
@@ -243,17 +263,37 @@ export function recoveryPanel(root, record, access, request) {
       targets.every(
         (row, index) => row.evidence_sha256 === proposed.evidence_sha256[index],
       );
-    const ready = targets.every(
+    const proven = targets.every(
       ({ evidence: ev }) =>
-        ev?.grants_blocked &&
-        ev.documents_match &&
+        ev?.documents_match &&
         ev.dependencies_match &&
         (!ev.published || ev.owned) &&
         !["protected", "preparing"].includes(ev.stage),
     );
-    if (!active && !ready) {
+    const mayRestore =
+      proven &&
+      value.restore_enabled &&
+      targets.every(
+        ({ evidence: ev }) =>
+          ev.baseline &&
+          !ev.grants_blocked &&
+          (!ev.closed || ev.closed.approval.disposition === "restore"),
+      );
+    const mayClose =
+      proven &&
+      targets.every(
+        ({ evidence: ev }) =>
+          ev.grants_blocked && ev.closed?.approval?.disposition !== "restore",
+      );
+    // 已有决议必须沿用双方确认为同一方向的用途，不能随查询结果自动变更。
+    const restore = active
+      ? approved.disposition === "restore"
+      : matches
+        ? proposed.disposition === "restore"
+        : mayRestore;
+    if (!active && !(restore ? mayRestore : mayClose)) {
       details.append(
-        element("p", "尚有目标缺少文件、权限或持久阻断证明，保留原占位。"),
+        element("p", "尚未确认全部目标可恢复原基线或已持久阻断，保留原占位。"),
       );
       return;
     }
@@ -261,7 +301,7 @@ export function recoveryPanel(root, record, access, request) {
       active &&
       ![approved.creator, approved.reviewer].includes(access.principal)
     ) {
-      details.append(element("p", "只有本次提交人或复核人可继续封闭。"));
+      details.append(element("p", "只有本次提交人或复核人可继续处置。"));
       return;
     }
     if (pending && !matches && proposed.creator !== access.principal) {
@@ -272,7 +312,12 @@ export function recoveryPanel(root, record, access, request) {
     }
     if (pending && matches && proposed.creator === access.principal) {
       details.append(
-        element("p", "请另一名具备封闭权限的人员独立取证并复核。"),
+        element(
+          "p",
+          restore
+            ? "请另一名具备补偿权限的人员独立取证并复核。"
+            : "请另一名具备封闭权限的人员独立取证并复核。",
+        ),
       );
       return;
     }
@@ -282,9 +327,11 @@ export function recoveryPanel(root, record, access, request) {
     const button = element(
       "button",
       {
-        finish: "继续封闭原目标",
-        approve: "批准并永久停发原工作流",
-        propose: "申请封闭后结束",
+        finish: restore ? "继续补偿原目标" : "继续封闭原目标",
+        approve: restore
+          ? "批准补偿并永久停发原工作流"
+          : "批准并永久停发原工作流",
+        propose: restore ? "申请恢复原版本" : "申请封闭后结束",
       }[action],
     );
     ack.type = "checkbox";
@@ -293,13 +340,25 @@ export function recoveryPanel(root, record, access, request) {
     details.append(
       element(
         "p",
-        "批准后原工作流将永久停发，审批过期也不会解冻。封闭保留未知效果和已有撤权。",
+        restore
+          ? "批准后原工作流将永久停发。只恢复当前仍获准的原版本，不撤回任何撤权。反向文件发布后需再次核实接流。"
+          : "批准后原工作流将永久停发，审批过期也不会解冻。封闭保留未知效果和已有撤权。",
       ),
     );
     if (action === "propose") {
-      details.append(field("封闭原因或工单号", reason));
+      details.append(
+        field(restore ? "补偿原因或工单号" : "封闭原因或工单号", reason),
+      );
     }
-    details.append(field("已核对原操作、全部目标和封闭后果", ack), button);
+    details.append(
+      field(
+        restore
+          ? "已核对原操作、全部目标和补偿后果"
+          : "已核对原操作、全部目标和封闭后果",
+        ack,
+      ),
+      button,
+    );
     refresh = () => {
       ack.disabled = locked;
       reason.disabled = locked;
@@ -325,6 +384,7 @@ export function recoveryPanel(root, record, access, request) {
         action === "propose"
           ? {
               action,
+              disposition: restore ? "restore" : "close_blocked",
               candidate_sha256: value.candidate_sha256,
               workflow_sha256: value.workflow_sha256,
               evidence_sha256: targets.map((row) => row.evidence_sha256),

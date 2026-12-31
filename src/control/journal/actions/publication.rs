@@ -22,6 +22,19 @@ use anyhow::{ensure, Context, Result};
 use nasa::saga::StepPhase;
 
 impl Journal {
+    /// 业务作用：给受限启动中的配置发布者提供唯一允许继续的反向决定，普通动作不授予此权。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：持久头和磁盘一致且处于独立补偿时返回当前修订，证据不明拒绝发布。
+    pub(crate) fn restoration_revision(&self) -> Result<Option<u64>> {
+        let storage = self.storage.lock();
+        self.verify_expected(storage.as_ref())?;
+        Ok(storage
+            .as_ref()
+            .and_then(|state| state.restoration().map(|_| state.revision())))
+    }
+
     /// 业务作用：在配置内容去重前确认配置或材料是否仍有文件方向等待真实发布，避免同内容动作永久未决。
     ///
     /// 参数说明: 无。
