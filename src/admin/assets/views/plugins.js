@@ -936,13 +936,28 @@ export function mount(root, session, openReviews, focus = {}) {
    * 参数说明:
    * - `item`：当前版本的安装实例。
    * - `version`：选中的不可变目标版本。
-   * - `operation`：用户选择的升级或回滚。
-   * 返回：收集完整授权映射，不修改其他实例。
+   * - `operation`：用户选择的换版、回滚或拆分安装。
+   * - `target`：仅拆分时提供目标路由，普通换版作用于安装的全部引用。
+   * 返回：收集完整授权映射，拆分时还需要独立的安装标识。
    */
-  function changeVersion(item, version, operation) {
+  function changeVersion(item, version, operation, target = null) {
     edit(
-      `${operation === "rollback" ? "回滚" : "换版"} ${item.id} → ${version.plugin}`,
+      target
+        ? `仅为 ${target.proxy} / ${target.route} 拆分 ${item.id} → ${version.plugin}`
+        : `${operation === "rollback" ? "回滚" : "换版"} ${item.id} → ${version.plugin}`,
       (container) => {
+        const id = target
+          ? field(container, "独立安装 ID", element("input"))
+          : null;
+        if (target) {
+          container.append(
+            element(
+              "p",
+              "保留此路由各步骤的开关和参数，复制依赖它们的消费者。原安装和其他路由不变，独立保护要求仍须通过预检。",
+              "subtle",
+            ),
+          );
+        }
         const service = serviceChoice(container, version);
         const native = nativeChoice(container, version);
         const map = [];
@@ -964,16 +979,29 @@ export function mount(root, session, openReviews, focus = {}) {
           );
           map.push([id, select]);
         }
-        return () => ({
-          operation,
-          installation: item.id,
-          artifact: version.artifact,
-          service_ref: service?.value,
-          native: native?.(),
-          grants: Object.fromEntries(
-            map.map(([id, choice]) => [id, choice.value]),
-          ),
-        });
+        return () => {
+          const next = id?.value.trim();
+          if (
+            target &&
+            (!next || rows("installations").some((row) => row.id === next))
+          ) {
+            throw new Error("请填写尚未使用的独立安装 ID。");
+          }
+          if (map.some(([, choice]) => !choice.value)) {
+            throw new Error("请为每个原授权选择对应的目标授权。");
+          }
+          return {
+            operation,
+            ...(target ? { target, id: next } : {}),
+            installation: item.id,
+            artifact: version.artifact,
+            service_ref: service?.value,
+            native: native?.(),
+            grants: Object.fromEntries(
+              map.map(([id, choice]) => [id, choice.value]),
+            ),
+          };
+        };
       },
     );
   }
@@ -1098,6 +1126,23 @@ export function mount(root, session, openReviews, focus = {}) {
   }
 
   /**
+   * 业务作用：仅为当前已显式覆盖的参数提供恢复继承选择，不能把未填写与显式空值混同。
+   * 参数说明:
+   * - `parent`：当前绑定或分叉表单。
+   * - `binding`：包含实际覆盖路径的已批准绑定。
+   * 返回：收集本次选择清除的覆盖，未勾选路径保持原值。
+   */
+  function inheritance(parent, binding) {
+    const choices = (binding?.config_paths ?? []).map((path) => {
+      const box = element("input");
+      box.type = "checkbox";
+      field(parent, "恢复继承 " + path, box);
+      return [path, box];
+    });
+    return () => choices.filter(([, box]) => box.checked).map(([path]) => path);
+  }
+
+  /**
    * 业务作用：查明一个可复用绑定的实际使用位置，单独改变引用的状态。
    * 参数说明:
    * - `container`：绑定详情或路由执行链的显示区。
@@ -1128,11 +1173,37 @@ export function mount(root, session, openReviews, focus = {}) {
             parent.append(
               element(
                 "p",
-                "仅替换当前路由的引用，保留开关和原有参数。其他路由继续使用旧定义。依赖或必需绑定指定旧名称时须单独调整。",
+                "仅替换当前路由的引用，保留开关和未改动参数。显式指定旧名称的消费者会一起复制并重连，独立保护要求不变。",
                 "subtle",
               ),
             );
             const id = field(parent, "新绑定 ID", element("input"));
+            const inherit = inheritance(parent, definition);
+            const mode =
+              definition?.phase === "response_headers"
+                ? field(
+                    parent,
+                    "响应条件",
+                    choose([
+                      ["keep", "保留原条件"],
+                      ["eq", "仅指定状态码"],
+                      ["all", "全部响应"],
+                    ]),
+                  )
+                : null;
+            const status = mode
+              ? field(parent, "响应状态码", element("input"))
+              : null;
+            if (status) {
+              status.type = "number";
+              status.min = "100";
+              status.max = "599";
+              status.value = "200";
+              status.disabled = true;
+              mode.addEventListener("change", () => {
+                status.disabled = mode.value !== "eq";
+              });
+            }
             const collect =
               grant?.overridable_paths?.length && artifact
                 ? parameters(parent, artifact.schema, grant.overridable_paths)
@@ -1150,11 +1221,40 @@ export function mount(root, session, openReviews, focus = {}) {
                 id: id.value.trim(),
                 target,
                 config: collect(),
+                inherit: inherit(),
+                ...(mode?.value === "eq"
+                  ? { when: { eq: ["response.status", Number(status.value)] } }
+                  : {}),
+                ...(mode?.value === "all" ? { clear_when: true } : {}),
               };
             };
           }),
         ),
       );
+      const installation = rows("installations").find(
+        (row) => row.id === definition?.installation,
+      );
+      if (installation && artifact && !definition.revoked) {
+        for (const version of rows("artifacts").filter(
+          (row) =>
+            row.namespace === installation.namespace &&
+            row.plugin.split("@")[0] === installation.plugin.split("@")[0] &&
+            (row.runtime.kind !== "native" || report.capabilities.native) &&
+            rows("grants").some(
+              (item) =>
+                item.artifact === row.artifact &&
+                !item.revoked &&
+                item.scope.proxy === target.proxy &&
+                item.scope.routes.includes(target.route),
+            ),
+        )) {
+          container.append(
+            button("此路由独立安装 " + version.plugin, () =>
+              changeVersion(installation, version, "fork_installation", target),
+            ),
+          );
+        }
+      }
     }
     const options = reference
       ? [
@@ -1792,6 +1892,7 @@ export function mount(root, session, openReviews, focus = {}) {
           actions.append(
             button("修改路由参数", () =>
               edit("修改绑定 " + item.id, (container) => {
+                const inherit = inheritance(container, item);
                 const collect = parameters(
                   container,
                   artifact.schema,
@@ -1801,6 +1902,7 @@ export function mount(root, session, openReviews, focus = {}) {
                   operation: "configure_binding",
                   binding_id: item.id,
                   config: collect(),
+                  inherit: inherit(),
                 });
               }),
             ),

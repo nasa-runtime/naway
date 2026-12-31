@@ -678,6 +678,7 @@ impl<'a> Registry<'a> {
                 "methods":bound.methods,"order":binding.order,"when":binding.when,
                 "failure_mode":binding.failure_mode,"timeout_ms":binding.timeout_ms,
                 "config_fields":binding.config.as_object().map(|obj|obj.keys().collect::<Vec<_>>()),
+                "config_paths":grant.overridable_paths.iter().filter(|path|binding.config.pointer(path).is_some()).collect::<Vec<_>>(),
                 "inputs":binding.inputs,"warn_on_err":bound.warn_on_err,"revoked":bound.revoked
             }));
             ensure!(

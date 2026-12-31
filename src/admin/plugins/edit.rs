@@ -8,6 +8,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+mod fork;
+
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Intent {
@@ -78,7 +80,10 @@ pub(super) enum Action {
     },
     ConfigureBinding {
         binding_id: String,
+        #[serde(default = "empty_object")]
         config: Value,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        inherit: Vec<String>,
     },
     ForkBinding {
         target: Target,
@@ -86,6 +91,27 @@ pub(super) enum Action {
         id: String,
         #[serde(default = "empty_object")]
         config: Value,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        inherit: Vec<String>,
+        #[serde(
+            default,
+            deserialize_with = "crate::config::model::deserialize_plugin_when",
+            skip_serializing_if = "Option::is_none"
+        )]
+        when: Option<Value>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        clear_when: bool,
+    },
+    ForkInstallation {
+        target: Target,
+        installation: String,
+        id: String,
+        artifact: String,
+        grants: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        service_ref: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        native: Option<NativeInstallation>,
     },
     RemoveBinding {
         binding_id: String,
@@ -257,9 +283,10 @@ pub(super) fn apply(baseline: &str, intent: &Intent, limit: usize) -> Result<Edi
             Action::ConfigureBinding {
                 binding_id,
                 config,
+                inherit,
             } => {
                 let row = resolve(ext, "bindings", owner, binding_id)?;
-                configure(row, config)?;
+                fork::parameters(row, config, inherit)?;
             }
             Action::Upgrade {
                 installation,
@@ -276,6 +303,10 @@ pub(super) fn apply(baseline: &str, intent: &Intent, limit: usize) -> Result<Edi
                 native,
             } => {
                 rollback |= matches!(action, Action::Rollback { .. });
+                ensure!(
+                    resolve(ext, "installations", owner, installation)?["artifact"] != *artifact,
+                    "version unchanged"
+                );
                 switch(
                     ext,
                     owner,
@@ -302,31 +333,19 @@ pub(super) fn apply(baseline: &str, intent: &Intent, limit: usize) -> Result<Edi
                 ids.push(define(ext, intent, index, binding)?);
             }
             Action::ForkBinding {
-                target,
-                binding_id,
-                id,
-                config,
+                ..
+            }
+            | Action::ForkInstallation {
+                ..
             } => {
-                // 只从当前工作区读取定义，客户端不能借复制变更入口、授权或执行阶段。
-                let mut copy = resolve(ext, "bindings", owner, binding_id)?.clone();
-                let fields = copy.as_object_mut().context("binding mapping required")?;
-                fields.remove("workspace");
-                fields.insert("id".into(), json!(id));
-                configure(&mut copy, config)?;
-                let created = define(ext, intent, index, &copy)?;
-                // 保留原有开关和相对位置。必需绑定及显式指向旧身份的依赖仍须独立通过候选校验。
-                let phase = copy["phase"].as_str().context("phase required")?;
-                let list = route(&mut doc, target)?
-                    .get_mut("plugins")
-                    .and_then(|phases| phases.get_mut(phase))
-                    .and_then(Value::as_array_mut)
-                    .context("route phase missing")?;
-                let reference = list
-                    .iter_mut()
-                    .find(|entry| entry["binding"] == *binding_id)
-                    .context("source reference missing")?;
-                reference["binding"] = json!(created);
-                ids.push(created);
+                let (created, downgrade) = fork::apply(&mut doc, intent, index, action)?;
+                rollback |= downgrade;
+                ids.extend(created);
+                // 连续分叉可能放大共享参数，不能等到全部动作结束才核对文档容量。
+                ensure!(
+                    serde_json::to_vec(&doc)?.len() <= limit,
+                    "fork exceeds document capacity"
+                );
             }
             Action::Bind {
                 target,
@@ -513,8 +532,7 @@ fn switch(
         .and_then(|name| name.split_once('@'));
     ensure!(
         matches!((current,next), (Some((a,_)),Some((b,_))) if a == b)
-            && installed["namespace"] == target["namespace"]
-            && installed["artifact"] != artifact,
+            && installed["namespace"] == target["namespace"],
         "invalid version transition"
     );
     let ids = installed["grants"]
@@ -713,6 +731,19 @@ impl Intent {
                 artifact,
                 ..
             } => who.allows(Resource::Plugins, Operation::Rollback) && version(artifact),
+            Action::ForkInstallation {
+                target,
+                artifact,
+                ..
+            } => {
+                // 单路由拆分同时创建新安装和替换路由引用，两类权限必须在同一活动代成立。
+                version(artifact)
+                    && who.allows(Resource::Routes, Operation::Write)
+                    && active
+                        .ownership
+                        .route_owner(&target.proxy, &target.route)
+                        .is_some_and(|owner| owner.workspace == self.workspace)
+            }
             Action::Bind {
                 target,
                 ..
@@ -791,6 +822,10 @@ impl Intent {
         for action in &self.actions {
             let object = match action {
                 Action::Install {
+                    id,
+                    ..
+                }
+                | Action::ForkInstallation {
                     id,
                     ..
                 } => json!(["installation", id]),

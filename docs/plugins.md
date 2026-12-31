@@ -89,7 +89,24 @@ proxies:
 
 ### 为一条路由复制绑定
 
-在路由详情选择“为此路由复制绑定”，输入工作区内唯一的新 ID，按需勾选获准覆盖的参数。对应的草稿动作可以写成 `{"operation":"fork_binding","target":{"proxy":"public","route":"manual"},"binding_id":"pick","id":"pick-manual","config":{"fallback":"fr-FR"}}`。新定义继承原安装、授权、条件和依赖，仅目标引用在原位置换用新 ID，启用状态保持不变。原定义和其他路由保持原样。此动作需要插件和路由写权，完整预检会独立校验指定旧 ID 的依赖和保护要求，复制不会自动改写这些约束。
+在路由详情选择“为此路由复制绑定”，输入工作区内唯一的新 ID，按需勾选获准覆盖的参数。对应的草稿动作可以写成 `{"operation":"fork_binding","target":{"proxy":"public","route":"manual"},"binding_id":"pick","id":"pick-manual","config":{"fallback":"fr-FR"}}`。新定义继承原安装、授权、条件和依赖，仅目标引用在原位置换用新 ID，启用状态保持不变。原定义和其他路由保持原样。此动作需要插件和路由写权。显式指定旧生产者 ID 的消费者也会在本路由复制并重连，按安装与入口自动定位的输入会重新解析。独立的保护要求仍约束原有绑定，未满足要求时拒绝候选。
+
+响应头绑定可在分叉时指定 `"when":{"eq":["response.status",201]}`，或指定 `"clear_when":true` 让本路由的副本适用于全部响应。两者互斥。省略两者保留原条件。`configure_binding` 和 `fork_binding` 可携带 `"inherit":["/fallback"]` 清除已有覆盖，重新跟随安装参数。显式填写的值即使与当前默认值相等也会保留。数组整体处理，路径重叠、缺失或同一字段同时赋值和恢复继承时拒绝。
+
+要让单条路由先用另一版本，在路由详情选择“此路由独立安装”，填写新安装 ID 和每个原授权对应的目标授权。下面的 `artifact` 应换为同一发布者和插件名下已登记的完整摘要。
+
+```json
+{
+  "operation": "fork_installation",
+  "target": {"proxy": "public", "route": "manual"},
+  "installation": "languages",
+  "id": "manual-languages",
+  "artifact": "sha256:<目标包摘要>",
+  "grants": {"language-default": "language-alias"}
+}
+```
+
+新安装继承原安装参数。当前路由引用的该安装全部步骤以及依赖它们的消费者会得到独立绑定。预检返回新绑定 ID、受影响的路由和候选计划摘要。旧安装的其他使用者不变。远端版本重新指定 `service_ref`，原生版本重新指定 `native`。同摘要可拆分为独立安装，切换到较低版本还需插件回退权限。
 
 ### 查看实际执行顺序和参数来源
 
@@ -303,7 +320,7 @@ Lua 入口使用独立工作进程，准备时检查脚本工厂，调用时重�
 }
 ```
 
-- 将预检返回的 `preview_digest` 填入同一对象的顶层，保持原 `If-Match`，带上本次唯一的 `Idempotency-Key`，提交到 `POST /api/plugins/drafts`。同一主体在原基线下重复提交同键同候选会取回原待审 ID。冲突时先核对原记录。支持 `register_artifact`、`request_grant`、`set_requirement`、`require_bindings`、`install`、`configure`、`define_binding`、`configure_binding`、`fork_binding`、`bind`、`unbind`、`enable`、`disable`、`upgrade`、`rollback`、`remove_binding`、`uninstall` 和 `revoke`。
+- 将预检返回的 `preview_digest` 填入同一对象的顶层，保持原 `If-Match`，带上本次唯一的 `Idempotency-Key`，提交到 `POST /api/plugins/drafts`。同一主体在原基线下重复提交同键同候选会取回原待审 ID。冲突时先核对原记录。支持 `register_artifact`、`request_grant`、`set_requirement`、`require_bindings`、`install`、`configure`、`define_binding`、`configure_binding`、`fork_binding`、`fork_installation`、`bind`、`unbind`、`enable`、`disable`、`upgrade`、`rollback`、`remove_binding`、`uninstall` 和 `revoke`。
 - `GET /api/changes` 按当前身份返回审批摘要。复核使用记录的 `candidate_etag` 作为 `If-Match`，向 `POST /api/changes/{id}/approve` 或 `POST /api/changes/{id}/reject` 发送明确决定。审批和实际业务命中分别观察。
 
 手写原文走 `PUT /api/config/current`，插件变化同样需要幂等键和独立复核。与其他业务变更分开提交。发布方信任根、审批及认证边界由本机部署方维护。具名模块、普通远程配置与整份历史归档不能通过这些通道改写插件执行计划。
