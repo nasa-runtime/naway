@@ -1,5 +1,7 @@
 //! 管理观察只读取已发布快照和执行槽位，不能装载制品或取得业务处理器的调用权。
 
+pub(super) mod details;
+
 use super::{Catalog, Kind};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -47,6 +49,11 @@ impl Catalog {
                 }
                 Kind::Diagnostics | Kind::Artifact => {}
             }
+        }
+        // 未挂载实例也必须比较实际部署和本机选片，配置中的逻辑名称不能代替安装锁。
+        for (key, lock) in &self.locks {
+            inventory
+                .update(serde_json::to_vec(&(key, lock)).expect("plugin installation identity"));
         }
         // 同一绑定可被多条路由共用，拒绝创建的槽位按工作区和绑定去重。
         let absent = self

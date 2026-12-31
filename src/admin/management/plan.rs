@@ -52,6 +52,19 @@ pub(super) struct Target {
 }
 
 impl Plan {
+    /// 业务作用：确认本节点是否承担需要跨节点复核主体权限的清单签发或回传职责。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：接收和上报任一方向开启清单读取时为真。
+    pub(crate) fn plugin_inventory_enabled(&self) -> bool {
+        self.report_plugins
+            || self
+                .receiver
+                .as_ref()
+                .is_some_and(|receiver| receiver.plugins)
+    }
+
     /// 业务作用：在配置构建期确认执行集群有明确的本机发行身份，不把网络接收能力等同签名权。
     ///
     /// 参数说明：

@@ -9,6 +9,10 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
+#[cfg(feature = "admin-grpc")]
+pub(super) mod remote;
+
+#[cfg_attr(feature = "admin-grpc", derive(serde::Serialize))]
 #[derive(Default)]
 struct Filter {
     workspace: Option<String>,

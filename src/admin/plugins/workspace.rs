@@ -109,6 +109,20 @@ fn overview(active: &GatewaySnapshot, who: &AdminIdentity, binding: &Binding, bo
         && who.allows(AdminResource::Plugins, AdminAction::Write)
         && approval::available(active);
     report["capabilities"]["reviewed_writes"] = json!(can_edit);
+    #[cfg(feature = "admin-grpc")]
+    {
+        report["capabilities"]["node_inventory"] = json!(
+            active
+                .admin_management
+                .as_ref()
+                .and_then(|plan| plan.receiver.as_ref())
+                .is_some_and(|receiver| receiver.plugins)
+                && active
+                    .ownership
+                    .cluster_scope(&binding.owner.workspace)
+                    .is_some_and(|(scope, _)| !scope.cluster_nodes.is_empty())
+        );
+    }
     report["capabilities"]["emergency_kill"] = json!(revocations::available(active, who));
     report["capabilities"]["explain"] = json!(can_preview);
     report["capabilities"]["route_write"] =
@@ -143,7 +157,8 @@ pub(in crate::admin) async fn handle(
     let Some(binding) = active.ownership.binding(workspace) else {
         return plain(StatusCode::NOT_FOUND, "not found\n");
     };
-    if request.uri().query().is_some()
+    if (request.uri().query().is_some()
+        && !(cfg!(feature = "admin-grpc") && endpoint.starts_with("plugins/nodes/")))
         || !active.plugins.unified()
         || state.snap.load().version != active.version
     {
@@ -160,6 +175,27 @@ pub(in crate::admin) async fn handle(
     }
     if !who.allows(AdminResource::Plugins, AdminAction::Read) {
         return plain(StatusCode::FORBIDDEN, "workspace plugin read required\n");
+    }
+    #[cfg(feature = "admin-grpc")]
+    if request.method() == Method::GET {
+        if endpoint == "plugins/nodes" {
+            return super::fleet::workspace_nodes(&state, active, workspace);
+        }
+        if let Some(node) = endpoint
+            .strip_prefix("plugins/nodes/")
+            .and_then(|tail| tail.strip_suffix("/installations"))
+        {
+            // 只允许原工作区在其明确节点集合内查询，不能从参数重新选择权限范围。
+            return super::inventory::remote::list(
+                &state,
+                &who,
+                active.version,
+                node,
+                Some(workspace),
+                request.uri().query(),
+            )
+            .await;
+        }
     }
     match (request.method(), endpoint) {
         (&Method::GET, "plugins") => {

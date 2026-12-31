@@ -10,6 +10,7 @@ mod material;
 mod material_actions;
 #[cfg(feature = "node-actions")]
 mod material_preview;
+mod plugins;
 #[cfg(feature = "node-actions")]
 mod preview;
 mod proof;

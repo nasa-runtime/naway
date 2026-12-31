@@ -10,6 +10,8 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
+pub(super) mod plugin_views;
+
 #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
 mod actions;
 #[cfg(any(feature = "config-providers", feature = "telemetry-otlp"))]
@@ -39,6 +41,7 @@ struct Entry {
     conflict: Option<Instant>,
     facts: Option<Arc<Facts>>,
     plugins: super::plugins::Observation,
+    reads: plugin_views::Reads,
     #[cfg(any(feature = "config-providers", feature = "telemetry-otlp"))]
     console: Option<super::console::runtime::Capabilities>,
     catalog: catalog::State,
@@ -142,6 +145,7 @@ impl Store {
             if entry.boot != boot && now.saturating_duration_since(entry.at) <= FRESHNESS {
                 // 第二个活跃进程不能借重连夺取同名节点；冲突单独保留，不篡改原节点采样时刻。
                 entry.conflict = Some(now);
+                entry.reads = plugin_views::Reads::default();
                 return Err(Status::already_exists("node boot conflict"));
             }
             // 已有身份冲突只能在观察窗口自然结束后解除，原节点重连不能替另一进程证明离线。
@@ -162,6 +166,7 @@ impl Store {
                 conflict,
                 facts: None,
                 plugins: super::plugins::Observation::default(),
+                reads: plugin_views::Reads::default(),
                 #[cfg(any(feature = "config-providers", feature = "telemetry-otlp"))]
                 console: None,
                 catalog: catalog::State::default(),
@@ -531,15 +536,16 @@ impl Store {
             .collect()
     }
 
-    /// 业务作用：释放已过期或已无观察兴趣的样本，心跳不得让旧指标一直占用内存。
+    /// 业务作用：释放已过期的清单与无观察兴趣的指标样本，心跳不能延长老视图的寿命。
     ///
     /// 参数说明：
     /// - `now`：接收端当前单调时刻。
     /// - `interested`：当前同代观察权是否仍有效。
     ///
-    /// 返回：过期引用和内存许可一并释放，节点事实与目录保持独立。
+    /// 返回：过期引用和内存许可一并释放，节点事实与各用途目录独立判断。
     pub(super) fn prune_samples(&mut self, now: Instant, interested: bool) {
         for entry in self.entries.values_mut() {
+            entry.prune_plugins(now);
             if !interested
                 || entry.sample.as_ref().is_some_and(|current| {
                     now.saturating_duration_since(current.at)
@@ -990,6 +996,7 @@ impl protocol::node_management_server::NodeManagement for Service {
         entry.plugins = plugins;
         entry.baseline = baseline;
         entry.publication = publication;
+        let plugin_inventory = entry.inventory_offer(&plan);
         if entry.certificates_digest != certificates_digest
             || entry.certificate_targets_digest != certificate_targets_digest
         {
@@ -1217,6 +1224,7 @@ impl protocol::node_management_server::NodeManagement for Service {
         #[cfg(not(all(feature = "node-actions", feature = "admin-operations-pgsql")))]
         let material_preview = None;
         Ok(Response::new(protocol::ReportResponse {
+            plugin_inventory,
             accepted_sequence: value.sequence,
             action,
             release,
@@ -1242,6 +1250,21 @@ impl protocol::node_management_server::NodeManagement for Service {
                 .as_ref()
                 .is_some_and(|receiver| receiver.sources || receiver.diagnostics),
         }))
+    }
+
+    /// 业务作用：在管理 RPC 时限内收齐单次安装清单，未完整交付的帧不得成为可读事实。
+    ///
+    /// 参数说明:
+    /// - `request`：当前管理节点请求的清单数据流，带实际传输身份。
+    ///
+    /// 返回：完整流获得原请求确认，超时或接收失败时释放候选内存。
+    async fn plugin_inventory(
+        &self,
+        request: Request<nasa::grpc::Streaming<protocol::PluginInventoryFrame>>,
+    ) -> Result<Response<protocol::PluginInventoryAck>, Status> {
+        tokio::time::timeout(super::RPC_TIMEOUT, self.receive_inventory(request))
+            .await
+            .map_err(|_| Status::deadline_exceeded("plugin inventory upload expired"))?
     }
 
     /// 业务作用：协商来源与诊断独立能力，仅在当前认证会话空闲时交付一份固定用途。

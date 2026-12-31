@@ -74,3 +74,79 @@ pub(super) fn nodes(state: &AdminState, generation: u64) -> Response<BoxBody> {
         }),
     )
 }
+
+/// 业务作用：仅展示工作区明确授权的节点和取证能力，避免通过整机摘要泄露其它租户的安装情况。
+///
+/// 参数说明:
+/// - `state`：已按项目成员资格和插件读取权完成校验的管理状态。
+/// - `active`：本地工作区的授权快照。
+/// - `workspace`：经过路径验证的工作区。
+///
+/// 返回：按配置成员列出可查询性。对端目录缺失、成员范围不一致或观察过期时只返回未知原因。
+pub(super) fn workspace_nodes(
+    state: &AdminState,
+    active: &super::GatewaySnapshot,
+    workspace: &str,
+) -> Response<BoxBody> {
+    let Some((scope, authority)) = active.ownership.cluster_scope(workspace) else {
+        return plain(StatusCode::NOT_FOUND, "not found\n");
+    };
+    let Some(plan) = active.admin_management.as_ref() else {
+        return plain(StatusCode::NOT_FOUND, "management unavailable\n");
+    };
+    let enabled = plan
+        .receiver
+        .as_ref()
+        .is_some_and(|receiver| receiver.plugins);
+    let observations = state.management.observations(plan);
+    let mut nodes = Vec::with_capacity(scope.cluster_nodes.len());
+    let now = super::super::approval_now_ms();
+    for node in &scope.cluster_nodes {
+        let item = observations.iter().find(|item| item.id == *node);
+        let proof = item.ok_or("unknown_node").and_then(|item| {
+            if !enabled {
+                return Err("receiver_disabled");
+            }
+            if !matches!(item.availability, "available" | "not_ready") {
+                return Err(item.availability);
+            }
+            // 当前目录和原工作区必须对同一租户、成员及授权节点范围达成一致。
+            if !item.catalog.as_ref().is_some_and(|catalog| {
+                catalog.scope_supported
+                    && catalog
+                        .scopes
+                        .iter()
+                        .any(|entry| entry.workspace == workspace && entry.digest == *authority)
+            }) {
+                return Err("scope_unconfirmed");
+            }
+            let head = item
+                .plugins
+                .as_ref()
+                .ok_or("evidence_unavailable")?
+                .describe()?;
+            if head["capabilities"]["inventory_query"] != true {
+                return Err("query_unsupported");
+            }
+            Ok(())
+        });
+        let observed = item
+            .and_then(|item| item.at)
+            .map(|at| now.saturating_sub(at.elapsed().as_millis()));
+        nodes.push(json!({
+            "node":node,"reason":proof.as_ref().err(),
+            "status":if proof.is_ok() {"queryable"} else {"unknown"},
+            "observed_at_ms":observed,"expires_at_ms":observed.map(|at|at+FRESHNESS.as_millis())
+        }));
+    }
+    if state.snap.load().version != active.version {
+        return plain(StatusCode::CONFLICT, "workspace changed\n");
+    }
+    json(
+        StatusCode::OK,
+        json!({
+            "scope":"management","workspace":workspace,"enabled":enabled,
+            "as_of_ms":now,"freshness_ms":FRESHNESS.as_millis(),"nodes":nodes
+        }),
+    )
+}

@@ -1,10 +1,27 @@
 //! 插件管理观察独立于执行与撤权许可。节点身份和接收时间以现有双向认证管理会话为准。
 
+pub(super) mod node;
+
 use super::protocol::{NodeBaseline, PluginEvidence};
 use crate::extensions::platform::Evidence;
 use nasa::grpc::Status;
 use serde_json::{json, Value};
 use std::sync::Arc;
+
+pub(super) const MAX_BYTES: usize = 512 * 1024;
+pub(super) const CHUNK: usize = 24 * 1024;
+
+/// 业务作用：把一次清单观察的所有能力、数量和摘要纳入签名请求与分页匹配条件。
+///
+/// 参数说明:
+/// - `proof`：当前报告中已经验长的插件证据。
+///
+/// 返回：固定长度的证据指纹，不含实时调用次数或心跳序号。
+pub(super) fn fingerprint(proof: &PluginEvidence) -> [u8; 32] {
+    use nasa::grpc::codegen::prost::Message;
+    use sha2::{Digest, Sha256};
+    Sha256::digest(proof.encode_to_vec()).into()
+}
 
 #[derive(Clone, Default)]
 pub(in crate::admin) struct Observation {
@@ -42,7 +59,7 @@ pub(super) fn encode(value: Evidence) -> PluginEvidence {
         grpc: cfg!(feature = "plugin-processor"),
         native,
         native_compiled: cfg!(feature = "native-plugins"),
-        inventory_query: false,
+        inventory_query: true,
         preview: false,
         execution: false,
         revocation: false,

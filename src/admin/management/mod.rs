@@ -32,8 +32,8 @@ mod security;
 mod telemetry;
 
 pub(crate) use plan::Plan;
+pub(in crate::admin) use receiver::plugin_views::Reader as PluginReader;
 pub use runtime::Manager;
-#[cfg(feature = "node-journal")]
 pub(crate) use security::identifier as valid_node_id;
 
 pub(in crate::admin) const FRESHNESS: std::time::Duration = std::time::Duration::from_secs(6);

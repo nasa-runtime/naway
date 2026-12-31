@@ -2,6 +2,7 @@ import { element, card, number } from "../core/dom.js";
 import { request } from "../core/http.js";
 import { library, grantEditor } from "./plugin-library.js";
 import { emergency } from "./plugin-emergency.js";
+import { nodeInventory } from "./plugin-nodes.js";
 
 const phases = {
   request_headers: "请求头",
@@ -239,6 +240,7 @@ export function mount(root, session, openReviews, focus = {}) {
   let alive = true;
   let epoch = 0;
   let report = null;
+  let closeNodes = null;
   let context = null;
   let stack = [];
   let approvedPreview = null;
@@ -303,6 +305,8 @@ export function mount(root, session, openReviews, focus = {}) {
     active?.abort();
     active = null;
     report = null;
+    closeNodes?.();
+    closeNodes = null;
     urgent.clear();
     query.value = "";
     scope.replaceChildren();
@@ -365,6 +369,11 @@ export function mount(root, session, openReviews, focus = {}) {
    */
   function load() {
     const previous = scope.value || focus.workspace;
+    if (closeNodes) {
+      closeNodes();
+      closeNodes = null;
+      list.replaceChildren();
+    }
     clearDraft();
     return run(async (fetchData) => {
       const data = await fetchData(base);
@@ -1603,6 +1612,15 @@ export function mount(root, session, openReviews, focus = {}) {
     if (!report) {
       return;
     }
+    // 项目、筛选或页签改变后，原节点的迟到响应必须失去显示资格。
+    closeNodes?.();
+    closeNodes = null;
+    if (tab === "nodes" && !report.capabilities.node_inventory) {
+      tab = "routes";
+    }
+    query.placeholder =
+      tab === "nodes" ? "查找管理节点" : "查找插件、绑定或路由";
+    query.setAttribute("aria-label", query.placeholder);
     const steps = rows("routes").flatMap((route) => route.steps);
     info.replaceChildren(
       card("已验签制品", number(report.artifacts?.length, 0), "本机登记版本"),
@@ -1630,6 +1648,7 @@ export function mount(root, session, openReviews, focus = {}) {
       ["bindings", "绑定定义"],
       ["artifacts", "插件库"],
       ["grants", "权限与范围"],
+      ...(report.capabilities.node_inventory ? [["nodes", "节点实装"]] : []),
     ]) {
       const choice = button(title, () => {
         tab = key;
@@ -1663,6 +1682,16 @@ export function mount(root, session, openReviews, focus = {}) {
     }
     list.replaceChildren();
     const needle = query.value.trim().toLowerCase();
+    if (tab === "nodes") {
+      closeNodes = nodeInventory(list, {
+        base,
+        workspace: scope.value,
+        project,
+        needle,
+        button,
+      });
+      return;
+    }
     const matching = rows(tab).filter((item) => {
       const names = [
         item.id,

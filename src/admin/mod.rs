@@ -8,7 +8,6 @@
 //! - `GET /readyz`:readiness,配置已加载且数据面监听就绪 → 200,否则 503(供前置 LB / K8s 判是否分流)。
 
 pub mod audit;
-#[cfg(any(feature = "config-providers", feature = "telemetry-otlp"))]
 mod caller;
 mod candidate;
 use candidate::build as build_cluster_candidate_snapshot;

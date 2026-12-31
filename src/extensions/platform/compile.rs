@@ -450,6 +450,18 @@ impl<'a> Registry<'a> {
             schema::merge(&mut effective, &item.config);
             schema::validate(&package.schema, &effective, false)?;
             let identity = (item.workspace.clone(), item.id.clone());
+            #[cfg(feature = "admin-grpc")]
+            {
+                // 将配置默认值、部署映射和本机选片锁定在同一次安装中，节点观察只交付摘要。
+                let lock = digest(&serde_json::to_vec(&(
+                    item,
+                    &effective,
+                    &selection,
+                    #[cfg(feature = "plugin-processor")]
+                    deployment.as_deref(),
+                ))?);
+                self.catalog.locks.insert(identity.clone(), lock);
+            }
             let installed = Installed {
                 spec: item,
                 package,

@@ -132,6 +132,63 @@ pub(super) struct Lease {
 }
 
 impl Generation {
+    /// 业务作用：为单个工作区收集仍有请求持有的旧代租约，保留旧计划而不套用新路由归属。
+    ///
+    /// 参数说明:
+    /// - `workspace`：本次签发的工作区。
+    /// - `owner`：项目委托时必须匹配的完整原所有者，平台读取为空。
+    /// - `remaining`：当前代引用已占用部分之外的明细行预算。
+    ///
+    /// 返回：精确的排空引用。过量时拒绝整个目录，避免将未列出的旧代视作已释放。
+    #[cfg(feature = "admin-grpc")]
+    pub(super) fn plugin_draining(
+        &self,
+        workspace: &str,
+        owner: Option<&crate::control::ownership::Owner>,
+        mut remaining: usize,
+    ) -> Result<Vec<super::fleet::details::Draining>> {
+        use super::fleet::details::{Draining, Held};
+        let mut items = Vec::new();
+        let state = self.registry.read();
+        ensure!(!state.closed, "plugin generation retired");
+        for slot in state.draining.iter().filter_map(Weak::upgrade) {
+            // 工作区同名但已换租户或环境时，不能把原所有者的排空记录交付给新成员。
+            if slot.grant.0 != workspace
+                || owner.is_some_and(|id| Some(id) != slot.access.owner.as_ref())
+            {
+                continue;
+            }
+            let mut routes = Vec::new();
+            for link in &slot.routes {
+                let reservations = link.reservations.load(Ordering::Acquire) as u64;
+                if reservations == 0 {
+                    continue;
+                }
+                remaining = remaining
+                    .checked_sub(1)
+                    .context("plugin draining capacity")?;
+                routes.push(Held {
+                    proxy: link.proxy.clone(),
+                    route: link.route.clone(),
+                    plan_digest: link.plan_digest.clone(),
+                    reservations,
+                });
+            }
+            if !routes.is_empty() {
+                items.push(Draining {
+                    workspace: workspace.into(),
+                    installation: slot.installation.clone(),
+                    binding: slot.binding.clone(),
+                    plugin: slot.plugin.clone(),
+                    artifact: slot.artifact.clone(),
+                    revoked: slot.access.blocked(),
+                    routes,
+                });
+            }
+        }
+        Ok(items)
+    }
+
     /// 业务作用：把执行槽位与仍有请求持有的旧代路由固定在同一次代际观察中。
     /// 参数说明: 无。
     /// 返回：当前池标记、排空槽位数与旧代引用摘要，已让出接流权的代际没有观察资格。

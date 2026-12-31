@@ -43,6 +43,7 @@ impl Caller {
     /// 参数说明: 无。
     ///
     /// 返回：来自公开HTTP时为真；内部声明不会开放Data节点的公开HTTP管理路径。
+    #[cfg(any(feature = "config-providers", feature = "telemetry-otlp"))]
     pub(in crate::admin) fn is_http(&self) -> bool {
         matches!(self, Self::Http)
     }

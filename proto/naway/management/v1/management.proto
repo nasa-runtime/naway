@@ -6,6 +6,7 @@ service NodeManagement {
   rpc Open(OpenRequest) returns (OpenResponse);
   rpc AuthenticateIssuer(IssuerChallenge) returns (IssuerProof);
   rpc Report(ReportRequest) returns (ReportResponse);
+  rpc PluginInventory(stream PluginInventoryFrame) returns (PluginInventoryAck);
   rpc NamedConfigHead(NamedConfigSession) returns (NamedConfigHeadResponse);
   rpc NamedConfigPush(stream NamedConfigFrame) returns (NamedConfigHeadResponse);
   rpc Catalog(CatalogRequest) returns (CatalogResponse);
@@ -247,6 +248,53 @@ message ReportResponse {
   RuntimeInspectionOffer runtime_inspection = 17;
   // 仅显式开启集群来源或诊断的接收端允许协商本领域，不增加默认关闭时的外呼。
   bool console_supported = 18;
+  PluginInventoryOffer plugin_inventory = 19;
+}
+
+// 发行者只能签发单节点、单启动、单工作区清单读取。平台调用没有工作区权限摘要。
+message PluginInventoryQuery {
+  bytes request_id = 1;
+  string cluster_id = 2;
+  string issuer = 3;
+  string node_id = 4;
+  string boot_id = 5;
+  bytes session = 6;
+  uint64 sequence = 7;
+  uint64 generation = 8;
+  bytes evidence_sha256 = 9;
+  string principal = 10;
+  string workspace = 11;
+  bytes scope_authority = 12;
+  uint64 issued_at_ms = 13;
+}
+
+message PluginInventoryOffer {
+  PluginInventoryQuery query = 1;
+  string signature = 2;
+}
+
+enum PluginInventoryOutcome {
+  PLUGIN_INVENTORY_OUTCOME_UNSPECIFIED = 0;
+  PLUGIN_INVENTORY_OUTCOME_COMPLETE = 1;
+  PLUGIN_INVENTORY_OUTCOME_DENIED = 2;
+  PLUGIN_INVENTORY_OUTCOME_CHANGED = 3;
+  PLUGIN_INVENTORY_OUTCOME_CAPACITY = 4;
+}
+
+// 仅完整上传并通过摘要和授权复验后才发布限时视图。失败回执没有数据段。
+message PluginInventoryFrame {
+  string node_id = 1;
+  bytes session = 2;
+  bytes request_id = 3;
+  PluginInventoryOutcome outcome = 4;
+  uint32 offset = 5;
+  uint32 total_bytes = 6;
+  bytes data_sha256 = 7;
+  bytes data = 8;
+}
+
+message PluginInventoryAck {
+  bytes request_id = 1;
 }
 
 // 原目标字段复用结构，内层 signature 必须为空；只有外层独立签名可以授权候选下载。

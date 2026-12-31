@@ -1403,6 +1403,15 @@ fn build_snapshot_from_config(
         "management receiver requires admin.auth.enabled=true"
     );
     #[cfg(feature = "admin-grpc")]
+    // 明细请求只携带签发端核对过的主体 ID，两端都必须能依照各自的权限表独立确认读取权。
+    anyhow::ensure!(
+        !admin_management
+            .as_ref()
+            .is_some_and(|plan| plan.plugin_inventory_enabled())
+            || (admin_auth.enabled && admin_auth.rbac_enabled),
+        "management plugin inventory requires authenticated RBAC"
+    );
+    #[cfg(feature = "admin-grpc")]
     anyhow::ensure!(
         !admin_management
             .as_ref()

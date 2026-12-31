@@ -115,7 +115,7 @@ Lua 入口使用独立工作进程，准备时检查脚本工厂，调用时重�
 | --- | --- |
 | `GET /api/plugins/installations` | 可按 `workspace`、`version`、`node`、`state` 及成对的 `proxy` 和 `route` 精确筛选。`state` 可选 `unbound`、`disabled`、`enabled`、`mixed`、`revoked`、`draining`。排空中的旧版本单列在 `draining` |
 | `GET /api/plugins/nodes` | 开启 [节点插件观察](plugin-nodes.md) 后，按配置成员列出启动、代际、能力、清单、计划、撤权与就绪摘要。另需 `cluster/read` |
-| `GET /api/plugins/nodes/{node}/installations?workspace=books` | 本机节点用总览中的 `boot_id`。本次进程无法证明的节点返回 `unknown` 和空值，不填入本机版本。观察有效五秒，过期后重新查询 |
+| `GET /api/plugins/nodes/{node}/installations?workspace=books` | 本机使用总览中的 `boot_id`，观察有效五秒。启用管理连接时，远端使用受信成员 ID，按[同一份限时清单分页](plugin-nodes.md#按需查看安装和排空)。未确认的版本返回空值 |
 | `GET /api/plugins/bindings` | 可按 `workspace`、`installation`、`phase` 筛选。指定 `proxy` 和 `route` 后可以再给出 `method`，需要授权读权。返回已启用、已停用、可提议复用、需另建绑定或超出许可范围。复用仍需完整预检 |
 | `GET /api/plugins/installations/{id}?workspace=books` | 实例当前状态、引用与旧代关系。具备授权读权时补充许可详情 |
 | `GET /api/plugins/grants/{id}/impact?workspace=books` | 单份授权在当前、排空和可回滚归档中的引用 |

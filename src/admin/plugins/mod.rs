@@ -102,7 +102,7 @@ async fn handle(request: AdminRequest, state: Arc<AdminState>) -> Response<BoxBo
     }
     let (parts, body) = request.into_parts();
     let generation = state.snap.load().version;
-    let identity = match authenticate_admin_request(&parts, &state) {
+    let identity = match super::caller::Caller::Http.resolve(&parts, &state) {
         Ok(identity) => identity,
         Err(response) => return *response,
     };
@@ -136,6 +136,32 @@ async fn handle(request: AdminRequest, state: Arc<AdminState>) -> Response<BoxBo
             return plain(StatusCode::BAD_REQUEST, "unsupported plugin query\n");
         }
         return fleet::nodes(&state, generation);
+    }
+    #[cfg(feature = "admin-grpc")]
+    if parts.method == Method::GET {
+        if let Some(node) = path
+            .strip_prefix("/api/plugins/nodes/")
+            .and_then(|tail| tail.strip_suffix("/installations"))
+            .filter(|node| *node != state.monitor.boot_id())
+        {
+            if state
+                .snap
+                .load()
+                .admin_management
+                .as_ref()
+                .is_some_and(|plan| plan.receiver.is_some())
+            {
+                return inventory::remote::list(
+                    &state,
+                    &identity,
+                    generation,
+                    node,
+                    None,
+                    parts.uri.query(),
+                )
+                .await;
+            }
+        }
     }
     let impact = path.starts_with("/api/plugins/installations/")
         || ((artifact_read || path.starts_with("/api/plugins/grants/"))

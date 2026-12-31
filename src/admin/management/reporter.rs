@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 struct Target {
     client: NodeManagementClient<Channel>,
     session: Vec<u8>,
+    plugin_inventory: Option<protocol::PluginInventoryOffer>,
     expires_at: u64,
     failures: u32,
     next: Instant,
@@ -123,6 +124,7 @@ pub(super) async fn run(owner: Weak<AdminState>) {
                         .max_decoding_message_size(super::MAX_MESSAGE)
                         .max_encoding_message_size(super::MAX_MESSAGE),
                     session: Vec::new(),
+                    plugin_inventory: None,
                     expires_at: target.expires_at,
                     failures: 0,
                     next: Instant::now(),
@@ -352,6 +354,40 @@ async fn send(target: &mut Target, round: &Round<'_>) {
             || target.runtime_actions.busy()
         {
             // 动作或预览已经占用第二条 RPC，心跳独立继续，目录和样本不能挤占工作或突破连接预算。
+            return;
+        }
+        // 清单占用已有目录传输额度，不能跳过动作、控制台和正在进行的配置同步。
+        if let Some(offer) = target.plugin_inventory.take() {
+            if target
+                .configuration
+                .as_ref()
+                .is_some_and(|work| !work.is_finished())
+            {
+                return;
+            }
+            if let (Some(issuer), Some(query), Some(proof)) =
+                (target.issuer.as_ref(), offer.query, round.plugins.as_ref())
+            {
+                // 只响应本轮收到的声明。过期签名或其它用途的证明不得触发清单采集。
+                if query.sequence == round.sequence
+                    && issuer
+                        .verify_inventory(&query, &offer.signature, &target.session)
+                        .is_ok()
+                {
+                    let _ = tokio::time::timeout_at(
+                        deadline,
+                        super::plugins::node::send(
+                            &mut target.client,
+                            round.state,
+                            round.snapshot,
+                            proof,
+                            query,
+                            deadline,
+                        ),
+                    )
+                    .await;
+                }
+            }
             return;
         }
         if let (Some(configuration), Some(issuer)) = (round.configuration, &target.issuer) {
@@ -775,6 +811,7 @@ async fn exchange(
         .then(|| Instant::now() + Duration::from_millis(u64::from(response.metrics_interest_ms)));
     // 每次成功心跳重新取得能力；目标降级或切换后不能继续发送新字段及其摘要。
     target.service_metrics_supported = response.service_metrics_supported;
+    target.plugin_inventory = response.plugin_inventory;
     target.stream_metrics_supported = response.stream_metrics_supported;
     target.route_sentinel_supported = response.route_sentinel_supported;
     target.ingress_protection_supported = response.ingress_protection_supported;

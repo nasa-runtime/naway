@@ -343,6 +343,25 @@ impl Manager {
         self.file_sync.as_ref()?.status(snapshot)
     }
 
+    /// 业务作用：在管理发布读锁内核验监听和证书，统一目录读取与节点概览的可用条件。
+    ///
+    /// 参数说明:
+    /// - `plan`：调用方已经复验为当前快照的管理计划。
+    ///
+    /// 返回：接收端仍在运行、未停机且证书有效时为真。
+    pub(super) fn receiving(&self, plan: &Plan) -> bool {
+        let active = self.active.lock();
+        let running = active.as_ref().is_some_and(|active| {
+            active.handle.observer().snapshot().state == nasa::grpc::GrpcServerState::Running
+        });
+        !self.stopping.is_cancelled()
+            && running
+            && plan
+                .receiver
+                .as_ref()
+                .is_some_and(|receiver| unix_seconds() < receiver.expires_at)
+    }
+
     /// 业务作用：按当前接收授权返回完整成员集合，证书失效或监听故障不能继续显示为健康。
     ///
     /// 参数说明：
@@ -360,16 +379,7 @@ impl Manager {
         {
             return Vec::new();
         }
-        let active = self.active.lock();
-        let running = active.as_ref().is_some_and(|active| {
-            active.handle.observer().snapshot().state == nasa::grpc::GrpcServerState::Running
-        });
-        let valid = !self.stopping.is_cancelled()
-            && running
-            && plan
-                .receiver
-                .as_ref()
-                .is_some_and(|receiver| unix_seconds() < receiver.expires_at);
+        let valid = self.receiving(plan);
         let mut observations = self.store.lock().observations(plan, Instant::now());
         if !valid {
             // 接收权威失效后旧样本不再构成可用性证据，仍保留预期成员以显示覆盖缺口。
