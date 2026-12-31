@@ -1,10 +1,15 @@
 //! 合成请求按生产计划的顺序和阶段边界执行，应答来自样本，不分配真实上游。
 
-use super::super::{execute::stage_headers, explanation::displayable, model::FailureMode, Step};
+use super::super::{
+    execute::{stage_headers, InputFacts},
+    explanation::displayable,
+    model::FailureMode,
+    Step,
+};
 use super::sample::{headers, Expected, Fields, Sample};
 use super::{Control, Ledger, Suite, Trial};
 use http::{HeaderMap, StatusCode};
-use naway_plugin::headers::{TerminalOutcome, TerminalView};
+use naway_plugin::headers::{AttemptOutcome, AttemptResultView, TerminalOutcome, TerminalView};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -26,6 +31,8 @@ struct Run<'a> {
     partially_hidden: bool,
     attempt: Option<u32>,
     observed_terminal: Option<TerminalView>,
+    observed_result: Option<AttemptResultView>,
+    stop_retry: bool,
 }
 
 /// 业务作用：只显示可公开的投影字段，省略不可交付的返回值。
@@ -98,6 +105,33 @@ impl Expected {
 }
 
 impl Run<'_> {
+    /// 业务作用: 用合成响应建立一次结果入口，使用和线上一致的只读合同与停止权限。
+    ///
+    /// 参数说明:
+    /// - `trial`：本次样本冻结的部署和授权。
+    /// - `ordinal`：按样本顺序分配的业务尝试号。
+    /// - `status`：样本声明的已收到响应头状态。
+    /// - `control`：样本终止和撤权信号。
+    ///
+    /// 返回: 记录独立的结果观察事件。样本被取消或失权时停止执行。
+    async fn observe_attempt(
+        &mut self,
+        trial: &Trial,
+        ordinal: u32,
+        status: u16,
+        control: &Control,
+    ) -> Result<(), &'static str> {
+        self.observed_result = Some(AttemptResultView {
+            attempt: ordinal,
+            outcome: AttemptOutcome::Responded,
+            status: Some(status),
+            cancelled: false,
+        });
+        self.phase(trial, "attempt_result", control).await?;
+        self.observed_result = None;
+        Ok(())
+    }
+
     /// 业务作用：记录单个入口的执行来源、条件和终止原因，不触碰业务统计。
     ///
     /// 参数说明:
@@ -128,6 +162,7 @@ impl Run<'_> {
         control: &Control,
     ) -> Result<(), &'static str> {
         let response = phase == "response_headers";
+        let observer = matches!(phase, "complete" | "attempt_result");
         let mut staged = None;
         for (index, step) in trial.plan.steps.iter().enumerate() {
             let entry = &step.binding;
@@ -146,7 +181,7 @@ impl Run<'_> {
                 })
             {
                 self.record(index, step, "condition_false", "host");
-                if phase == "complete" {
+                if observer {
                     continue;
                 }
                 if trial.plan.required.contains(&spec.id) {
@@ -184,16 +219,19 @@ impl Run<'_> {
                 self.status,
                 staged.as_ref().unwrap_or(base),
                 &self.outputs,
-                trial
-                    .plan
-                    .matched_target
-                    .as_ref()
-                    .map(|target| (target, self.sample.method.as_str())),
-                self.attempt,
-                self.observed_terminal,
+                InputFacts {
+                    target: trial
+                        .plan
+                        .matched_target
+                        .as_ref()
+                        .map(|target| (target, self.sample.method.as_str())),
+                    attempt: self.attempt,
+                    terminal: self.observed_terminal,
+                    result: self.observed_result,
+                },
             ) else {
                 self.record(index, step, "projection_failed", "host");
-                if phase == "complete" {
+                if observer {
                     continue;
                 }
                 self.terminal = Some("failed");
@@ -250,11 +288,14 @@ impl Run<'_> {
             if let Some(terminal) = view.terminal {
                 event["projection"]["terminal"] = json!(terminal);
             }
+            if let Some(result) = view.result {
+                event["projection"]["result"] = json!(result);
+            }
             let reply = match result {
                 Ok(reply) => reply,
                 Err(fault) => {
                     event["result"] = json!(fault.name());
-                    if phase == "complete" {
+                    if observer {
                         continue;
                     }
                     if !sent {
@@ -272,7 +313,12 @@ impl Run<'_> {
                 self.status = Some(StatusCode::FORBIDDEN);
                 continue;
             }
-            event["result"] = json!("continued");
+            let stop_retry = reply.action.stop_retry;
+            event["result"] = json!(if stop_retry {
+                "stop_retry"
+            } else {
+                "continued"
+            });
             let outputs = visible(&reply.action.outputs);
             let written = visible(&reply.action.set_headers);
             let hidden = outputs.len() != reply.action.outputs.len()
@@ -281,6 +327,7 @@ impl Run<'_> {
             event["set_headers"] = json!(written);
             event["events"] = json!(reply.events.len());
             event["dropped_events"] = json!(reply.dropped_events);
+            self.stop_retry |= stop_retry;
             // 未展示的返回值无法证明相同，跨计划比较必须报告证据不完整。
             self.partially_hidden |= hidden;
             let base = if response {
@@ -343,6 +390,8 @@ impl Trial {
             partially_hidden: false,
             attempt: None,
             observed_terminal: None,
+            observed_result: None,
+            stop_retry: false,
         };
         for reference in &self.plan.references {
             if selected.is_none() && reference["enabled"] == false {
@@ -374,6 +423,15 @@ impl Trial {
             run.phase(self, "before_attempt", control).await?;
             run.attempt = None;
         }
+        if selected.is_some_and(|id| {
+            self.plan.steps.iter().any(|step| {
+                step.binding.binding.id == id && step.binding.binding.phase == "attempt_result"
+            })
+        }) {
+            if let Some(status) = sample.upstream.first().copied() {
+                run.observe_attempt(self, 1, status, control).await?;
+            }
+        }
         let wants_response = selected.is_none()
             || self.plan.steps.iter().any(|step| {
                 let spec = &step.binding.binding;
@@ -381,7 +439,7 @@ impl Trial {
             });
         if run.terminal.is_none() && wants_response {
             if selected.is_none() {
-                for (attempt, status) in sample.upstream.iter().enumerate() {
+                for (attempt, &status) in sample.upstream.iter().enumerate() {
                     let original = self
                         .plan
                         .before_attempt
@@ -409,9 +467,19 @@ impl Trial {
                     if run.terminal.is_some() {
                         break;
                     }
+                    if self.plan.attempt_result {
+                        let ordinal = u32::try_from(attempt + 1).map_err(|_| "invalid_sample")?;
+                        run.observe_attempt(self, ordinal, status, control).await?;
+                        if run.stop_retry {
+                            // 停止建议只能保留本次样本结果，后续样本不能覆盖它。
+                            run.status =
+                                Some(StatusCode::from_u16(status).map_err(|_| "invalid_sample")?);
+                            break;
+                        }
+                    }
                 }
             }
-            if run.terminal.is_none() {
+            if run.terminal.is_none() && run.status.is_none() {
                 run.status = sample
                     .upstream
                     .last()

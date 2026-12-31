@@ -1107,7 +1107,8 @@ fn bind(
         "route match hook cannot fail open"
     );
     ensure!(
-        binding.phase != "complete" || binding.failure_mode == FailureMode::Open,
+        !matches!(binding.phase.as_str(), "complete" | "attempt_result")
+            || binding.failure_mode == FailureMode::Open,
         "completion hook must not gate delivery"
     );
     let when = binding
@@ -1263,7 +1264,12 @@ fn plan(
             ) || cfg!(feature = "plugin-processor")
                 && matches!(
                     phase.as_str(),
-                    "authenticate" | "authorize" | "admit" | "before_attempt" | "sign_attempt"
+                    "authenticate"
+                        | "authorize"
+                        | "admit"
+                        | "before_attempt"
+                        | "sign_attempt"
+                        | "attempt_result"
                 ),
             "unsupported phase {phase}"
         );
@@ -1304,6 +1310,15 @@ fn plan(
     ensure!(
         !before_attempt || protection.is_some(),
         "before_attempt requires a protected HTTP route"
+    );
+    let attempt_result = active
+        .values()
+        .any(|entry| entry.binding.phase == "attempt_result");
+    #[cfg(feature = "plugin-processor")]
+    // 结果仅从受保护协议提交门导出，未经过该门的连接不能推断业务交付状态。
+    ensure!(
+        !attempt_result || protection.is_some(),
+        "attempt_result requires a protected HTTP route"
     );
     let complete = active
         .values()
@@ -1394,6 +1409,7 @@ fn plan(
         "request_headers",
         "before_attempt",
         "sign_attempt",
+        "attempt_result",
         "response_headers",
         "complete",
     ] {
@@ -1443,7 +1459,7 @@ fn plan(
         .any(|step| {
             matches!(
                 step.binding.binding.phase.as_str(),
-                "route_matched" | "complete"
+                "route_matched" | "complete" | "attempt_result"
             )
         })
         .then(|| MatchedTarget {
@@ -1460,6 +1476,7 @@ fn plan(
         required,
         matched_target,
         before_attempt,
+        attempt_result,
         complete,
         #[cfg(feature = "plugin-processor")]
         protection,

@@ -23,6 +23,26 @@ pub struct View {
     pub attempt: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<TerminalView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<AttemptResultView>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptOutcome {
+    Responded,
+    NotSent,
+    Uncertain,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttemptResultView {
+    pub attempt: u32,
+    pub outcome: AttemptOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    pub cancelled: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -51,6 +71,8 @@ pub struct Action {
     pub outputs: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reject: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop_retry: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -87,6 +109,10 @@ pub struct Contract {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_terminal: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_result: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop_retry: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reject: bool,
 }
 
@@ -103,10 +129,12 @@ impl Contract {
         let matched = hook.phase == "route_matched";
         let before_attempt = hook.phase == "before_attempt";
         let complete = hook.phase == "complete";
+        let attempt_result = hook.phase == "attempt_result";
         ensure!(
             matched
                 || before_attempt
                 || complete
+                || attempt_result
                 || matches!(hook.phase.as_str(), "request_headers" | "response_headers"),
             "unsupported HTTP hook phase"
         );
@@ -129,6 +157,8 @@ impl Contract {
                         | "request.target.read"
                         | "attempt.index.read"
                         | "terminal.read"
+                        | "attempt.result.read"
+                        | "retry.stop"
                 ),
                 "unsupported header capability"
             );
@@ -149,10 +179,14 @@ impl Contract {
             "terminal facts require complete"
         );
         ensure!(
+            (!has("attempt.result.read") && !has("retry.stop")) || attempt_result,
+            "attempt result capabilities require attempt_result"
+        );
+        ensure!(
             !has("route.reject") || matched,
             "route reject requires route_matched"
         );
-        if matched || complete {
+        if matched || complete || attempt_result {
             ensure!(
                 hook.reads.headers.is_empty()
                     && hook.writes.headers.is_empty()
@@ -161,7 +195,7 @@ impl Contract {
                     && hook.reads.target.iter().all(|field| {
                         matches!(field.as_str(), "workspace" | "proxy" | "route" | "method")
                     }),
-                "unsupported route or completion projection"
+                "unsupported HTTP observer projection"
             );
         } else {
             ensure!(
@@ -216,6 +250,8 @@ impl Contract {
             read_target: hook.reads.target.iter().cloned().collect(),
             read_attempt: before_attempt && has("attempt.index.read"),
             read_terminal: complete && has("terminal.read"),
+            read_result: attempt_result && has("attempt.result.read"),
+            stop_retry: attempt_result && has("retry.stop"),
             reject: matched && has("route.reject"),
         })
     }
@@ -260,6 +296,23 @@ impl Contract {
                 "invalid terminal facts"
             );
         }
+        ensure!(
+            view.result.is_some() == self.read_result,
+            "attempt result outside view"
+        );
+        if let Some(result) = view.result {
+            ensure!(
+                result.attempt > 0
+                    && match result.outcome {
+                        AttemptOutcome::Responded => result
+                            .status
+                            .is_some_and(|code| (100..=599).contains(&code)),
+                        AttemptOutcome::NotSent | AttemptOutcome::Uncertain =>
+                            result.status.is_none(),
+                    },
+                "invalid attempt result"
+            );
+        }
         for value in view.target.values() {
             text(value)?;
         }
@@ -283,6 +336,10 @@ impl Contract {
     /// 返回：全部动作及必需输出均通过校验时成功，任一越界则整组丢弃。
     pub fn validate_action(&self, action: &Action) -> Result<()> {
         ensure!(!action.reject || self.reject, "reject action outside grant");
+        ensure!(
+            !action.stop_retry || self.stop_retry,
+            "stop retry action outside grant"
+        );
         for (name, value) in &action.set_headers {
             ensure!(
                 self.write_headers.contains(name),

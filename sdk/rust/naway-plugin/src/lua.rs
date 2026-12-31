@@ -177,6 +177,12 @@ impl Program {
                 json_value(&lua, &serde_json::to_value(terminal)?, 0)?,
             )?;
         }
+        if let Some(result) = view.result {
+            ctx.raw_set(
+                "result",
+                json_value(&lua, &serde_json::to_value(result)?, 0)?,
+            )?;
+        }
         ctx.raw_set("config", json_value(&lua, &view.config, 0)?)?;
         if !view.target.is_empty() {
             ctx.raw_set(
@@ -266,6 +272,11 @@ impl Program {
                             action.reject =
                                 value.as_boolean().context("reject must be a boolean")?;
                             ensure!(self.contract.reject, "reject field outside grant");
+                        }
+                        "stop_retry" => {
+                            action.stop_retry =
+                                value.as_boolean().context("stop_retry must be a boolean")?;
+                            ensure!(self.contract.stop_retry, "stop retry field outside grant");
                         }
                         _ => bail!("unsupported result field"),
                     }

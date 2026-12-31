@@ -97,6 +97,12 @@ return { reject = true }
 
 宿主在该阶段之后完成受管头和逐次签名。本次用过的授权会在签名和业务提交时复验。重试从同一逻辑请求的已验证属性开始，每次独立处理，前一次的逐次头或输出不进入下一次尝试及最终响应。该阶段失败时，本次业务尚未发送。
 
+### 观察每次受保护回源的结果
+
+受插件保护的普通 HTTP 路由可绑定隔离 Lua `attempt_result`。入口使用 `effects: [read_only]`，绑定使用 `failure_mode: open`。授予 `attempt.result.read` 后，`ctx.result` 包含从 1 开始的 `attempt`、`outcome`、`cancelled`，以及收到响应头时的 `status`。`responded` 表示已收到响应头，`not_sent` 表示业务请求没有交给协议发送端，`uncertain` 表示已经提交到发送端但没有收到响应头。结果未知时，业务服务可能已经执行请求。
+
+单独授予 `retry.stop` 后，入口可返回 `{ stop_retry = true }`，保留当前响应或错误并停止后续重试。重试方法、预算和实例选择仍由宿主管理。观察入口失权或执行失败时保留宿主的重试判断。取消时在有观察容量的情况下安排只读通知，通知结果不影响已取消的请求。
+
 ### 观察 HTTP 请求终态
 
 在路由上绑定 `complete` 可为普通 HTTP 请求接收一次隔离 Lua 通知。入口声明 `effects: [read_only]` 和 `terminal.read`，绑定使用 `failure_mode: open`。通过 `ctx.terminal.outcome` 可区分 `completed`、`body_error`、`cancelled` 和 `handoff`。已经形成最终响应时可读取 `ctx.terminal.status`。正文完成表示网关确认本次正文结束，交接表示后续连接由协议独立管理。

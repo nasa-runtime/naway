@@ -161,6 +161,7 @@ pub(crate) struct Plan {
     required: BTreeSet<String>,
     matched_target: Option<MatchedTarget>,
     before_attempt: bool,
+    attempt_result: bool,
     complete: bool,
     #[cfg(feature = "plugin-processor")]
     protection: Option<processor::Protection>,

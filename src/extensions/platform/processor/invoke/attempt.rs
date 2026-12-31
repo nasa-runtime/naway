@@ -4,6 +4,7 @@ use super::super::signing::Facts;
 use super::{v1, Fault, Input, Ordering, Parts, Plan, Request, SendGuard, Verdict};
 use anyhow::{ensure, Context, Result};
 use futures::{stream::FuturesUnordered, StreamExt};
+use naway_plugin::headers::{AttemptOutcome, AttemptResultView};
 use std::sync::{atomic::AtomicU64, Arc};
 use std::time::Instant;
 
@@ -58,6 +59,9 @@ pub(crate) struct Attempt {
     event: super::Span,
     guard: SendGuard,
     stage: Stage,
+    ordinal: usize,
+    status: Option<u16>,
+    notified: bool,
 }
 
 impl Drop for Attempt {
@@ -75,6 +79,11 @@ impl Drop for Attempt {
         };
         self.event.finish(label);
         outcome.fetch_add(1, Ordering::Relaxed);
+        if !self.notified {
+            if let Some((hooks, result)) = self.result(true) {
+                hooks.cancelled(result, self.event.attempt());
+            }
+        }
     }
 }
 
@@ -83,14 +92,18 @@ impl Attempt {
     ///
     /// 参数说明:
     /// - `guard`：由同一逻辑请求认证和准入阶段产生的权威。
+    /// - `ordinal`：宿主分配的逐次业务编号，从 1 开始。
     ///
     /// 返回：处于准备状态的独立尝试，尚未授权协议层接收请求。
-    pub(crate) fn new(guard: SendGuard) -> Self {
+    pub(crate) fn new(guard: SendGuard, ordinal: usize) -> Self {
         guard.attempts.reserved.fetch_add(1, Ordering::Relaxed);
         Self {
             event: guard.trace.span("attempt", None, None),
             guard,
             stage: Stage::Reserved,
+            ordinal,
+            status: None,
+            notified: false,
         }
     }
 
@@ -98,25 +111,26 @@ impl Attempt {
     /// 参数说明: 无。
     /// 返回: 未绑定逐次入口时跳过额外异步调度。
     pub(crate) fn has_before_headers(&self) -> bool {
-        self.guard.before_attempt.is_some()
+        self.guard
+            .attempt_hooks
+            .as_ref()
+            .is_some_and(|hooks| hooks.has_headers())
     }
 
     /// 业务作用: 只在调用许可和剩余预算内处理本次独立头部，记录稍后提交必须重新核对的全部授权。
     ///
     /// 参数说明:
     /// - `headers`：尚未写入受管身份和签名的实际业务副本。
-    /// - `ordinal`：本次选址对应的业务尝试编号。
     /// - `deadline`：这个实例预留的有效截止点。
     ///
     /// 返回: 完成普通字段变更并固定许可。超期或失权时不签名、不发送。
     pub(crate) async fn before_headers(
         &mut self,
         headers: &mut http::HeaderMap,
-        ordinal: usize,
         deadline: Option<Instant>,
     ) -> Result<()> {
         ensure!(self.stage == Stage::Reserved, "attempt already prepared");
-        let Some(hooks) = self.guard.before_attempt.clone() else {
+        let Some(hooks) = self.guard.attempt_hooks.clone() else {
             return Ok(());
         };
         if let Some(limit) = deadline {
@@ -126,7 +140,7 @@ impl Attempt {
         let used = tokio::select! {
             biased;
             _ = self.closed() => anyhow::bail!("attempt authority lost"),
-            result = hooks.write(ordinal, self.event.attempt(), headers) => result?,
+            result = hooks.write(self.ordinal, self.event.attempt(), headers) => result?,
         };
         self.guard.include_headers(&used);
         Ok(())
@@ -225,13 +239,72 @@ impl Attempt {
 
     /// 业务作用：只有传输返回完整响应头才能结束结果未知状态，响应码不影响交付事实。
     ///
-    /// 参数说明: 无。
+    /// 参数说明:
+    /// - `status`：真实协议响应头的状态，不影响已经确认的交付。
     ///
     /// 返回：已交付的尝试转为收到响应，最终计数由统一收尾负责。
-    pub(crate) fn responded(&mut self) {
+    pub(crate) fn responded(&mut self, status: http::StatusCode) {
         if self.stage == Stage::Submitted {
             self.stage = Stage::Response;
+            self.status = Some(status.as_u16());
         }
+    }
+
+    /// 业务作用: 将当前可证明的交付过程冻结成一个结果，与业务执行成功独立。
+    ///
+    /// 参数说明:
+    /// - `cancelled`：调用方是否因丢弃操作而进入收尾。
+    ///
+    /// 返回: 路由启用观察入口时返回固定结果和绑定上下文。
+    fn result(
+        &self,
+        cancelled: bool,
+    ) -> Option<(
+        super::super::super::execute::AttemptHooks,
+        AttemptResultView,
+    )> {
+        let hooks = self
+            .guard
+            .attempt_hooks
+            .as_ref()
+            .filter(|hooks| hooks.has_results())?;
+        let attempt = u32::try_from(self.ordinal).ok()?;
+        let outcome = match self.stage {
+            Stage::Reserved | Stage::Queued => AttemptOutcome::NotSent,
+            Stage::Submitted => AttemptOutcome::Uncertain,
+            Stage::Response => AttemptOutcome::Responded,
+        };
+        Some((
+            hooks.clone(),
+            AttemptResultView {
+                attempt,
+                outcome,
+                status: self.status,
+                cancelled,
+            },
+        ))
+    }
+
+    /// 业务作用: 判断当前请求是否已取得逐次结果的观察资格。
+    /// 参数说明: 无。
+    /// 返回: 存在观察租约才安排异步回调。
+    pub(crate) fn has_result(&self) -> bool {
+        self.guard
+            .attempt_hooks
+            .as_ref()
+            .is_some_and(|hooks| hooks.has_results())
+    }
+
+    /// 业务作用: 协议等待结束后投递一次结果，建议只能停止后续重试。
+    /// 参数说明: 无。
+    /// 返回: 取得合法停止建议时为真。没有观察者时直接保留原重试判断。
+    pub(crate) async fn notify_result(&mut self) -> bool {
+        self.notified = true;
+        let Some((hooks, result)) = self.result(false) else {
+            return false;
+        };
+        // 在调用前认领结果，取消观察任务时析构路径不能重复通知。
+        hooks.observe(result, self.event.attempt()).await
     }
 }
 impl Signer {

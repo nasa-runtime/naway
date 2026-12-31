@@ -108,6 +108,7 @@ impl Catalog {
                         required: Default::default(),
                         matched_target: None,
                         before_attempt: false,
+                        attempt_result: false,
                         complete: false,
                         #[cfg(feature = "plugin-processor")]
                         protection: None,

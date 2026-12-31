@@ -7,7 +7,7 @@ use super::trace::Trace;
 use super::{MatchedTarget, Plan, Step, MAX_HEADER_BYTES};
 use anyhow::{ensure, Context, Result};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
-use naway_plugin::headers::{Action, Reply, TerminalView, View};
+use naway_plugin::headers::{Action, AttemptResultView, Reply, TerminalView, View};
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -16,13 +16,21 @@ use std::time::Duration;
 #[cfg(feature = "plugin-processor")]
 mod attempt;
 #[cfg(feature = "plugin-processor")]
-pub(super) use attempt::BeforeAttempt;
+pub(super) use attempt::AttemptHooks;
 pub(super) mod complete;
 
 #[derive(Clone, Copy)]
 struct AttemptFacts {
     ordinal: u32,
     trace: Option<u32>,
+}
+
+#[derive(Default)]
+pub(super) struct InputFacts<'a> {
+    pub(super) target: Option<(&'a MatchedTarget, &'a str)>,
+    pub(super) attempt: Option<u32>,
+    pub(super) terminal: Option<TerminalView>,
+    pub(super) result: Option<AttemptResultView>,
 }
 
 /// 仅在路由有启用入口时创建，跨同一请求的上游重试保留输出，不进连接或共享缓存。
@@ -37,6 +45,8 @@ pub(crate) struct Call {
     method: Method,
     outputs: Vec<BTreeMap<String, String>>,
     attempt: Option<AttemptFacts>,
+    result: Option<AttemptResultView>,
+    stop_retry: bool,
 }
 
 #[derive(Debug)]
@@ -91,6 +101,8 @@ impl Call {
             method: parts.method.clone(),
             outputs: vec![BTreeMap::new(); plan.steps.len()],
             attempt: None,
+            result: None,
+            stop_retry: false,
         };
         if plan.matched_target.is_some() {
             // 仅向命中路由绑定投递固定坐标。门禁拒绝时不执行认证、准入或业务回源。
@@ -126,8 +138,8 @@ impl Call {
         #[cfg(feature = "plugin-processor")]
         if let Some(guard) = parts.extensions.get_mut::<super::SendGuard>() {
             guard.include_headers(&call.used);
-            if call.plan.before_attempt {
-                guard.before_attempt = Some(BeforeAttempt::new(&call));
+            if call.plan.before_attempt || call.plan.attempt_result {
+                guard.attempt_hooks = Some(AttemptHooks::new(&call));
             }
         }
         Ok(call)
@@ -215,12 +227,16 @@ impl Call {
                     status,
                     staged.as_ref().unwrap_or(headers),
                     &self.outputs,
-                    self.plan
-                        .matched_target
-                        .as_ref()
-                        .map(|target| (target, self.method.as_str())),
-                    self.attempt.map(|facts| facts.ordinal),
-                    None,
+                    InputFacts {
+                        target: self
+                            .plan
+                            .matched_target
+                            .as_ref()
+                            .map(|target| (target, self.method.as_str())),
+                        attempt: self.attempt.map(|facts| facts.ordinal),
+                        result: self.result,
+                        ..InputFacts::default()
+                    },
                 )
                 .inspect_err(|_| {
                     event.finish("projection_failed");
@@ -267,6 +283,7 @@ impl Call {
                 set_headers,
                 outputs,
                 reject,
+                stop_retry,
             } = reply.action;
             if reject {
                 event.finish("denied");
@@ -277,7 +294,12 @@ impl Call {
             }
             stage_headers(headers, &mut staged, set_headers)?;
             self.outputs[position] = outputs;
-            event.finish("continued");
+            self.stop_retry |= stop_retry;
+            event.finish(if stop_retry {
+                "stop_retry"
+            } else {
+                "continued"
+            });
             #[cfg(feature = "admin-grpc")]
             trial.pass();
             step.metrics.continued.fetch_add(1, Ordering::Relaxed);
@@ -332,9 +354,7 @@ impl Step {
     /// - `status`：本次响应状态，必须获得单独读取许可。
     /// - `headers`：本阶段当前的已验证字段。
     /// - `outputs`：前驱在本请求内提交的具名结果。
-    /// - `target`：宿主固定的路由坐标与实际方法。
-    /// - `attempt`：本次上游尝试的宿主编号。
-    /// - `terminal`：请求正文结束、取消或移交后冻结的终态。
+    /// - `facts`：宿主按阶段冻结的路由、尝试与终态事实。
     ///
     /// 返回：按入口预算编码的完整视图；头部非法、输入缺失或超限均在外呼前拒绝。
     pub(super) fn encode(
@@ -342,9 +362,7 @@ impl Step {
         status: Option<StatusCode>,
         headers: &HeaderMap,
         outputs: &[BTreeMap<String, String>],
-        target: Option<(&MatchedTarget, &str)>,
-        attempt: Option<u32>,
-        terminal: Option<TerminalView>,
+        facts: InputFacts<'_>,
     ) -> Result<Vec<u8>> {
         let entry = &self.binding;
         let max = entry.grant.limits.max_input_bytes;
@@ -357,11 +375,12 @@ impl Step {
             inputs: BTreeMap::new(),
             headers: BTreeMap::new(),
             target: BTreeMap::new(),
-            attempt: attempt.filter(|_| entry.contract.read_attempt),
-            terminal: terminal.filter(|_| entry.contract.read_terminal),
+            attempt: facts.attempt.filter(|_| entry.contract.read_attempt),
+            terminal: facts.terminal.filter(|_| entry.contract.read_terminal),
+            result: facts.result.filter(|_| entry.contract.read_result),
         };
         if !entry.contract.read_target.is_empty() {
-            let (target, method) = target.context("missing matched route facts")?;
+            let (target, method) = facts.target.context("missing matched route facts")?;
             for field in &entry.contract.read_target {
                 let value = match field.as_str() {
                     "workspace" => target.workspace.as_str(),

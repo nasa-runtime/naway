@@ -69,7 +69,7 @@ pub(super) async fn dispatch(
     request: Request<BoxBody>,
     reservation: &UpstreamReservation,
     shard_hint: ShardHint,
-    mut attempt: Attempt,
+    attempt: &mut Attempt,
 ) -> Result<Response<UpstreamResponseBody>, BoxError> {
     // 热连接也必须复核传输约束。绝不把 TLS 目标交给明文发送端。
     let tls = match request.uri().scheme_str() {
@@ -136,7 +136,7 @@ pub(super) async fn dispatch(
             )
         }
     };
-    attempt.responded();
+    attempt.responded(response.status());
     let Some(retirement) = client.retirement.take() else {
         return Ok(response);
     };

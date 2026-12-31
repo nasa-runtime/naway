@@ -341,6 +341,7 @@ impl Step {
             "route_matched"
                 | "request_headers"
                 | "before_attempt"
+                | "attempt_result"
                 | "response_headers"
                 | "complete"
         ) && !fault.recoverable();

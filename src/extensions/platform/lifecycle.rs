@@ -562,7 +562,7 @@ impl Generation {
     ///
     /// 返回：按计划位置排列的独占请求视图，换代已经封闭或槽位不完整时整组拒绝。
     pub(super) fn acquire(&self, plan: &Arc<Plan>, method: &http::Method) -> Result<Lease> {
-        self.acquire_for(plan, method, false)
+        self.acquire_for(plan, method, None)
     }
 
     /// 业务作用: 为终态观察单独冻结入口，观察权失效不阻断业务链。
@@ -577,7 +577,19 @@ impl Generation {
         plan: &Arc<Plan>,
         method: &http::Method,
     ) -> Result<Lease> {
-        self.acquire_for(plan, method, true)
+        self.acquire_for(plan, method, Some("complete"))
+    }
+
+    /// 业务作用: 为逐次结果分配独立的观察资格，避免结果入口撤权时停止业务路由。
+    ///
+    /// 参数说明:
+    /// - `plan`：已命中的路由执行计划。
+    /// - `method`：本次请求的可信方法。
+    ///
+    /// 返回: 只持有本路由逐次结果的可用槽位。
+    #[cfg(feature = "plugin-processor")]
+    pub(super) fn acquire_results(&self, plan: &Arc<Plan>, method: &http::Method) -> Result<Lease> {
+        self.acquire_for(plan, method, Some("attempt_result"))
     }
 
     /// 业务作用: 按调用所处的生命周期冻结槽位，并让发布及撤权与租约签发互斥。
@@ -585,14 +597,14 @@ impl Generation {
     /// 参数说明:
     /// - `plan`：已命中的路由计划。
     /// - `method`：本次请求的可信方法。
-    /// - `complete`：只冻结终态观察入口。
+    /// - `observer`：指定独立的只读观察阶段，为空时冻结参与请求处理的槽位。
     ///
     /// 返回: 位置固定的可用槽位；必需请求入口失权时整组拒绝。
     fn acquire_for(
         &self,
         plan: &Arc<Plan>,
         method: &http::Method,
-        complete: bool,
+        observer: Option<&str>,
     ) -> Result<Lease> {
         let state = self.registry.read();
         ensure!(!state.closed, "plugin generation retired");
@@ -601,9 +613,15 @@ impl Generation {
         let mut slots = Vec::with_capacity(plan.steps.len());
         for step in &plan.steps {
             let bound = &step.binding;
-            if (bound.binding.phase == "complete") != complete
+            let phase = bound.binding.phase.as_str();
+            let selected = observer.map_or_else(
+                || !matches!(phase, "complete" | "attempt_result"),
+                |wanted| phase == wanted,
+            );
+            // 观察权单独撤销。受保护业务的必要权限不受只读槽位状态影响。
+            if !selected
                 || !bound.methods.contains(method.as_str())
-                || complete && bound.access.blocked()
+                || observer.is_some() && bound.access.blocked()
             {
                 slots.push(None);
                 continue;

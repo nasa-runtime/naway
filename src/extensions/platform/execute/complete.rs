@@ -1,7 +1,7 @@
 //! 普通 HTTP 请求的终态只在正文结束、取消、错误或连接移交时登记一次。
 
 use super::super::{diagnostics, supervision::Fault, Plan};
-use super::Lease;
+use super::{InputFacts, Lease};
 use crate::io::resp::{BoxBody, BoxError};
 use bytes::Bytes;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -174,11 +174,14 @@ impl Pending {
                     None,
                     &HeaderMap::new(),
                     &[],
-                    plan.matched_target
-                        .as_ref()
-                        .map(|target| (target, self.method.as_str())),
-                    None,
-                    Some(terminal),
+                    InputFacts {
+                        target: plan
+                            .matched_target
+                            .as_ref()
+                            .map(|target| (target, self.method.as_str())),
+                        terminal: Some(terminal),
+                        ..InputFacts::default()
+                    },
                 )
             };
             let Ok(input) = input else {

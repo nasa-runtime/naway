@@ -1806,6 +1806,8 @@ struct UpstreamSendContext<'a> {
     upstream: &'a str,
     /// retry 序号，从 1 开始。
     attempt: usize,
+    #[cfg(feature = "plugin-processor")]
+    retry_stop: Option<&'a mut bool>,
     /// 网关生成的请求标识，重试据此沿用同一分片亲和。
     request_id: &'a str,
     /// 原生 gRPC 主上游响应的长流治理；内部/插件调用及非 gRPC 请求为空。
@@ -2576,6 +2578,8 @@ impl super::GatewayProxy {
                             trace: ctx.trace,
                             upstream: primary_upstream.as_ref(),
                             attempt: 1,
+                            #[cfg(feature = "plugin-processor")]
+                            retry_stop: None,
                             request_id: ctx.request_id,
                             grpc_drain: grpc_drain.as_ref(),
                             browser_grpc: browser_grpc.clone(),
@@ -2597,6 +2601,8 @@ impl super::GatewayProxy {
                                 trace: ctx.trace,
                                 upstream: secondary_upstream.as_ref(),
                                 attempt: 2,
+                                #[cfg(feature = "plugin-processor")]
+                                retry_stop: None,
                                 request_id: ctx.request_id,
                                 grpc_drain: grpc_drain.as_ref(),
                                 browser_grpc: browser_grpc.clone(),
@@ -2829,6 +2835,8 @@ impl super::GatewayProxy {
                     ctx.request_id,
                     false,
                 )?;
+                #[cfg(feature = "plugin-processor")]
+                let mut retry_stop = false;
                 let result = self
                     .send_upstream_request(
                         parts,
@@ -2842,6 +2850,8 @@ impl super::GatewayProxy {
                             trace: ctx.trace,
                             upstream: attempt_upstream.as_ref(),
                             attempt: attempt_count,
+                            #[cfg(feature = "plugin-processor")]
+                            retry_stop: Some(&mut retry_stop),
                             request_id: ctx.request_id,
                             grpc_drain: grpc_drain.as_ref(),
                             browser_grpc: browser_grpc.clone(),
@@ -2855,12 +2865,17 @@ impl super::GatewayProxy {
                 // 在故障期反而挤掉仍可正常服务的首请求。
                 drop(admission_permit);
                 drop(retry_permit);
+                #[cfg(feature = "plugin-processor")]
+                let retry_allowed = !retry_stop;
+                #[cfg(not(feature = "plugin-processor"))]
+                let retry_allowed = true;
                 match result {
                     Ok(resp) => {
-                        let should_retry = retry_policy
-                            .as_ref()
-                            .map(|policy| should_retry_status(policy, resp.status()))
-                            .unwrap_or(false);
+                        let should_retry = retry_allowed
+                            && retry_policy
+                                .as_ref()
+                                .map(|policy| should_retry_status(policy, resp.status()))
+                                .unwrap_or(false);
                         if resp.status().is_server_error() {
                             self.record_upstream_failure(&attempt_health_key, passive_policy);
                         } else {
@@ -2910,10 +2925,11 @@ impl super::GatewayProxy {
                             crate::runtime::admission::AdmissionOutcome::UpstreamRejected,
                             elapsed,
                         );
-                        let should_retry = retry_policy
-                            .as_ref()
-                            .map(|policy| should_retry_error(policy, &e))
-                            .unwrap_or(false);
+                        let should_retry = retry_allowed
+                            && retry_policy
+                                .as_ref()
+                                .map(|policy| should_retry_error(policy, &e))
+                                .unwrap_or(false);
                         if should_retry && attempt_count < max_attempts {
                             self.metrics.inc_upstream_retry_error();
                             tracing::debug!(
@@ -3001,6 +3017,8 @@ impl super::GatewayProxy {
                     trace: ctx.trace,
                     upstream: attempt_upstream.as_ref(),
                     attempt: 1,
+                    #[cfg(feature = "plugin-processor")]
+                    retry_stop: None,
                     request_id: ctx.request_id,
                     grpc_drain: grpc_drain.as_ref(),
                     browser_grpc: browser_grpc.clone(),
@@ -3093,7 +3111,7 @@ impl super::GatewayProxy {
         let mut protected = parts
             .extensions
             .remove::<crate::extensions::platform::SendGuard>()
-            .map(crate::extensions::platform::Attempt::new);
+            .map(|guard| crate::extensions::platform::Attempt::new(guard, ctx.attempt));
         #[cfg(feature = "plugin-processor")]
         if let Some(attempt) = protected
             .as_mut()
@@ -3102,12 +3120,14 @@ impl super::GatewayProxy {
             // 逐次普通头先完成，再由宿主处理追踪、用量与身份字段，避免派生副本取得受管字段的写权。
             if Box::pin(attempt.before_headers(
                 &mut parts.headers,
-                ctx.attempt,
                 backend_deadline.map(TokioInstant::into_std),
             ))
             .await
             .is_err()
             {
+                if attempt.has_result() {
+                    Box::pin(attempt.notify_result()).await;
+                }
                 return Err(ForwardError::PluginDecision);
             }
         }
@@ -3144,6 +3164,9 @@ impl super::GatewayProxy {
             {
                 if let Some(trace) = client_trace {
                     trace.finish_error(ForwardError::PluginDecision.message());
+                }
+                if attempt.has_result() {
+                    Box::pin(attempt.notify_result()).await;
                 }
                 return Err(ForwardError::PluginDecision);
             }
@@ -3201,9 +3224,11 @@ impl super::GatewayProxy {
         let outlier = reservation.outlier.take();
         // 在构造协议任务前取得固定存储，避免先在栈上组装再复制。各层期限只持有句柄，撤销仍释放本次 I/O。
         let storage = Box::new_uninit();
+        #[cfg(feature = "plugin-processor")]
+        let protected_attempt = protected.as_mut();
         let fut = Box::into_pin(Box::write(storage, async {
             #[cfg(feature = "plugin-processor")]
-            if let Some(attempt) = protected {
+            if let Some(attempt) = protected_attempt {
                 // 只复用传输；本次受保护副本必须在协议就绪后经独立的同步授权门提交。
                 return Box::pin(protected::dispatch(
                     self,
@@ -3282,6 +3307,14 @@ impl super::GatewayProxy {
             )
             .await
         };
+        #[cfg(feature = "plugin-processor")]
+        if let Some(attempt) = protected.as_mut().filter(|attempt| attempt.has_result()) {
+            // 传输已经给出结果。观察入口不能把已收到的响应变成超时，只能阻止下一次选址。
+            let stop = Box::pin(attempt.notify_result()).await;
+            if let Some(retry_stop) = ctx.retry_stop {
+                *retry_stop = stop;
+            }
+        }
         let resp = match result {
             Ok(resp) => {
                 if let Some(trace) = client_trace {

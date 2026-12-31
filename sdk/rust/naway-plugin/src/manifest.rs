@@ -305,7 +305,11 @@ impl Hook {
         let compatible = match &package.runtime {
             Runtime::Lua {
                 ..
-            } => headers || before_attempt || matches!(phase, "route_matched" | "complete"),
+            } => {
+                headers
+                    || before_attempt
+                    || matches!(phase, "route_matched" | "complete" | "attempt_result")
+            }
             Runtime::Http {
                 ..
             } => headers,
@@ -363,7 +367,7 @@ impl Hook {
             projection.validate()?;
         }
         ensure!(
-            !matches!(phase, "route_matched" | "complete")
+            !matches!(phase, "route_matched" | "complete" | "attempt_result")
                 || (self.reads.principal.is_none() && self.effects == ["read_only"]),
             "route match and completion hooks must be read only"
         );
