@@ -675,9 +675,10 @@ impl Remote {
             tonic::Code::ResourceExhausted => Fault::Capacity,
             _ => Fault::Transport,
         };
+        // 逻辑授权对应本次唯一 RPC。成员失败后不得把已提交的裁决交给其它副本重做。
+        let client = self.member();
         if !self.diagnostics {
-            let verdict = self
-                .client
+            let verdict = client
                 .invoke(request, self.input, self.output)
                 .await
                 .map_err(failure)?;
@@ -689,8 +690,7 @@ impl Remote {
             max_events: 8,
             max_batch_bytes: DIAGNOSTIC_BUDGET as u32,
         };
-        let response = self
-            .client
+        let response = client
             .diagnose(
                 envelope,
                 self.input + 16384,

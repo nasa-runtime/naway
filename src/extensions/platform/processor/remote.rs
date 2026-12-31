@@ -15,7 +15,10 @@ use std::{
     io::Read,
     net::SocketAddr,
     path::Path,
-    sync::{Arc, LazyLock},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, LazyLock,
+    },
     time::Duration,
 };
 use tokio::runtime::Runtime as TokioRuntime;
@@ -28,7 +31,14 @@ pub(in crate::extensions::platform) struct Deployment {
     workspace: String,
     artifact: String,
     release: String,
-    address: SocketAddr,
+    #[serde(
+        default,
+        deserialize_with = "super::super::model::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    address: Option<SocketAddr>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    replicas: BTreeMap<String, SocketAddr>,
     server_name: String,
     ca_pem: String,
     #[serde(default)]
@@ -112,9 +122,6 @@ impl Deployments {
             identifier(&entry.release)?;
             ensure!(
                 !entry.workspace.is_empty()
-                    && entry.address.port() != 0
-                    && !entry.address.ip().is_unspecified()
-                    && !entry.address.ip().is_multicast()
                     && !entry.server_name.is_empty()
                     && entry.server_name.len() <= 253
                     && entry.ca_pem.len() <= 32768
@@ -126,8 +133,7 @@ impl Deployments {
                     && !entry.ca_pem.contains("PRIVATE KEY"),
                 "invalid processor deployment identity"
             );
-            // 即使尚无流量，也要验证 TLS 名称与信任材料。这里不建立网络连接。
-            entry.endpoint()?;
+            entry.validate_members()?;
             super::signing::prepare(&mut entry.signing_templates, directory)?;
             ensure!(
                 records
@@ -169,16 +175,52 @@ impl Deployments {
 }
 
 impl Deployment {
-    /// 业务作用：同时绑定目标套接字和 TLS 名称，只接受部署方为该版本指定的信任链。
+    /// 业务作用: 固定一组互不重复的部署成员，禁止借副本配置放宽单地址部署的传输边界。
     ///
     /// 参数说明: 无。
     ///
+    /// 返回: 单地址或具名副本声明均通过静态地址与 TLS 校验才成功，此处不连接网络。
+    fn validate_members(&self) -> Result<()> {
+        ensure!(
+            self.address.is_some() == self.replicas.is_empty() && self.replicas.len() <= 8,
+            "processor requires an address or one to eight named replicas"
+        );
+        for id in self.replicas.keys() {
+            identifier(id)?;
+        }
+        let mut seen = BTreeSet::new();
+        for address in self.members() {
+            let ip = address.ip().to_canonical();
+            ensure!(
+                address.port() != 0
+                    && !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && seen.insert((ip, address.port())),
+                "invalid or duplicate processor member"
+            );
+            self.endpoint(address)?;
+        }
+        Ok(())
+    }
+
+    /// 业务作用: 按部署锁的稳定成员顺序提供待验证地址。
+    /// 参数说明: 无。
+    /// 返回: 单地址或按副本名排序的确切套接字。
+    fn members(&self) -> impl Iterator<Item = SocketAddr> + '_ {
+        self.address.iter().chain(self.replicas.values()).copied()
+    }
+
+    /// 业务作用：同时绑定目标套接字和 TLS 名称，只接受部署方为该版本指定的信任链。
+    ///
+    /// 参数说明:
+    /// - `address`：本部署已经固定的成员套接字。
+    ///
     /// 返回：有界连接和发送队列的专用通道配置，TLS 准备失败时不回落到明文。
-    fn endpoint(&self) -> Result<Endpoint> {
+    fn endpoint(&self, address: SocketAddr) -> Result<Endpoint> {
         let tls = ClientTlsConfig::new()
             .domain_name(&self.server_name)
             .ca_certificate(Certificate::from_pem(self.ca_pem.as_bytes()));
-        Ok(Endpoint::from_shared(format!("https://{}", self.address))?
+        Ok(Endpoint::from_shared(format!("https://{address}"))?
             .connect_timeout(Duration::from_secs(2))
             .tcp_nodelay(true)
             .buffer_size(64)
@@ -188,12 +230,14 @@ impl Deployment {
 }
 
 pub(in crate::extensions::platform) struct Remote {
-    pub(super) client: Processor,
+    clients: Vec<Processor>,
+    next: AtomicUsize,
     pub(super) input: usize,
     pub(super) output: usize,
     pub(super) diagnostics: bool,
     service: String,
     release: String,
+    replicas: Vec<String>,
 }
 
 impl Remote {
@@ -203,8 +247,24 @@ impl Remote {
     ///
     /// 返回：固定服务引用、版本、诊断模式和有效预算。
     pub(in crate::extensions::platform) fn describe(&self) -> serde_json::Value {
-        serde_json::json!({"service_ref":self.service,"release":self.release,"max_input_bytes":self.input,
-            "max_output_bytes":self.output,"diagnostics":self.diagnostics})
+        let mut report = serde_json::json!({
+            "service_ref": self.service, "release": self.release, "max_input_bytes": self.input,
+            "max_output_bytes": self.output, "diagnostics": self.diagnostics,
+        });
+        if !self.replicas.is_empty() {
+            report["replicas"] = serde_json::json!(self.replicas);
+        }
+        report
+    }
+
+    /// 业务作用: 在同一逻辑处理器已验证的成员间轮转，一次调用只获得一个成员。
+    /// 参数说明: 无。
+    /// 返回: 供当前单次裁决使用的协议客户端。
+    pub(super) fn member(&self) -> &Processor {
+        if self.clients.len() == 1 {
+            return &self.clients[0];
+        }
+        &self.clients[self.next.fetch_add(1, Ordering::Relaxed) % self.clients.len()]
     }
 
     /// 业务作用：使用无凭据 Describe 对照本次授权、部署锁和全部声明入口，不能将自报版本当作身份。
@@ -220,6 +280,46 @@ impl Remote {
             .context("processor decision missing")?;
         let record = decision.deployment()?;
         let diagnostics = !bound.contract.diagnostics.is_empty();
+        let mut clients = Vec::with_capacity(record.replicas.len().max(1));
+        let mut input = bound.grant.limits.max_input_bytes;
+        let mut output = bound.grant.limits.max_output_bytes;
+        // 所有成员完成协商后才允许交付新代。顺序协商沿用现有每批并发与总时限。
+        for address in record.members() {
+            let (client, peer_input, peer_output) =
+                Self::prepare_member(bound, decision, record, address, diagnostics).await?;
+            input = input.min(peer_input);
+            output = output.min(peer_output);
+            clients.push(client);
+        }
+        Ok(Self {
+            clients,
+            next: AtomicUsize::new(0),
+            input,
+            output,
+            diagnostics,
+            service: record.id.clone(),
+            release: record.release.clone(),
+            replicas: record.replicas.keys().cloned().collect(),
+        })
+    }
+
+    /// 业务作用: 在按同一部署身份完成 TLS 后独立协商当前成员，杜绝异构入口共享业务调用许可。
+    ///
+    /// 参数说明:
+    /// - `bound`：已获准的绑定与制品。
+    /// - `decision`：签名合同要求的完整入口与最小预算。
+    /// - `record`：确定服务身份与共享信任边界的部署记录。
+    /// - `address`：本次协商的具体成员。
+    /// - `diagnostics`：当前绑定是否强制要求主动诊断。
+    ///
+    /// 返回: 独立验证的客户端及最大输入输出，缺少任何必需资格时拒绝整组。
+    async fn prepare_member(
+        bound: &Bound,
+        decision: &super::Decision,
+        record: &Deployment,
+        address: SocketAddr,
+        diagnostics: bool,
+    ) -> Result<(Processor, usize, usize)> {
         let features = if diagnostics {
             vec![DIAGNOSTICS.to_owned()]
         } else {
@@ -227,7 +327,7 @@ impl Remote {
         };
         let client = Processor::new(
             record
-                .endpoint()?
+                .endpoint(address)?
                 .connect()
                 .await
                 .context("processor TLS connection failed")?,
@@ -293,14 +393,7 @@ impl Remote {
             input >= decision.minimum_input && output >= 64,
             "insufficient negotiated processor budget"
         );
-        Ok(Self {
-            client,
-            input,
-            output,
-            diagnostics,
-            service: record.id.clone(),
-            release: record.release.clone(),
-        })
+        Ok((client, input, output))
     }
 }
 
@@ -336,7 +429,16 @@ pub(in crate::extensions::platform) fn prepare(catalog: &Catalog, start: bool) -
     if pending.is_empty() {
         return Ok(());
     }
-    ensure!(pending.len() <= 128, "processor channel capacity exceeded");
+    let channels = pending
+        .iter()
+        .map(
+            |bound| match bound.decision.as_ref().map(|decision| &decision.provider) {
+                Some(Provider::Grpc(record)) => record.replicas.len().max(1),
+                _ => 1,
+            },
+        )
+        .sum::<usize>();
+    ensure!(channels <= 128, "processor channel capacity exceeded");
     pending.sort_by(|a, b| {
         (&a.binding.workspace, &a.binding.id).cmp(&(&b.binding.workspace, &b.binding.id))
     });
