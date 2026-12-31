@@ -29,6 +29,21 @@ pub(super) use runtime_actions::handle as handle_cluster_runtime;
 use std::sync::Arc;
 pub use store::Store;
 
+#[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+impl Store {
+    /// 业务作用：为管理入口判断当前存储是否已经具备插件提案的持久审阅和分批控制能力。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：两类合同都已核实且仍允许受理时为真，实际读写仍按领域和工作区分别授权。
+    pub(in crate::admin) fn accepts_plugin_proposals(&self) -> bool {
+        self.plugin_reviews_installed
+            && self.plugin_rollouts_installed
+            && self.plan.config.accept_proposals
+            && !self.stopping.is_cancelled()
+    }
+}
+
 /// 业务作用：仅在完整管理模式为显式启用的持久操作建立唯一存储 owner。
 ///
 /// 参数说明：

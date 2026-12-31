@@ -51,6 +51,16 @@ export async function request(path, options = {}) {
   }
   const epoch = generation;
   const method = (options.method ?? "GET").toUpperCase();
+  const proposalAction =
+    method === "POST" &&
+    /^\/api\/operations\/proposals\/[0-9a-f]{32}\/(?:preview|review|execute)$/.test(
+      target.pathname,
+    );
+  const pluginReview =
+    method === "GET" &&
+    /^\/api\/operations\/proposals\/[0-9a-f]{32}\/plugin-review$/.test(
+      target.pathname,
+    );
   const modulePath = /^\/api\/config\/modules\/[A-Za-z0-9_.-]+\.ya?ml(?:\/(?:format|dry-run))?$/;
   const writesModule = method === "PUT" && modulePath.test(target.pathname);
   const restoresModules = method === "POST" && target.pathname === "/admin/config/rollback";
@@ -108,15 +118,22 @@ export async function request(path, options = {}) {
   // 集群独立条件、持久受理和材料预检有各自有限窗口，避免已提交请求在后置读取前被普通短期限截断。
   const timer = setTimeout(
     cancel,
-    writesModule || restoresModules ? 50000 : nodeConsoleResult ||
-      (method === "POST" && /^\/api\/(?:workspaces\/[A-Za-z0-9_.-]+\/)?plugins\//.test(target.pathname)) ||
-      materialWrite ||
-      (method === "GET" && (impact || execution)) ||
-      (clusterRuntime && method === "POST")
-      ? 26000
-      : clusterRuntime && method === "GET"
-        ? 8000
-        : 5000,
+    writesModule || restoresModules
+      ? 50000
+      : nodeConsoleResult ||
+          (method === "POST" &&
+            /^\/api\/(?:workspaces\/[A-Za-z0-9_.-]+\/)?plugins\//.test(
+              target.pathname,
+            )) ||
+          materialWrite ||
+          proposalAction ||
+          pluginReview ||
+          (method === "GET" && (impact || execution)) ||
+          (clusterRuntime && method === "POST")
+        ? 26000
+        : clusterRuntime && method === "GET"
+          ? 8000
+          : 5000,
   );
   const headers = new Headers(options.headers);
   if (authorization) {
@@ -207,6 +224,7 @@ export async function request(path, options = {}) {
                       target.pathname,
                     ) ||
                     target.pathname === "/api/operations/proposals" ||
+                    pluginReview ||
                     /^\/api\/operations\/proposals\/[0-9a-f]{32}\/preview$/.test(
                       target.pathname,
                     ) ||
@@ -240,9 +258,30 @@ export async function request(path, options = {}) {
       let operationMayHaveCompleted;
       let resolveOriginalKey;
       let notDispatched;
+      let blocked;
       try {
         const payload = JSON.parse(chunks.join(""));
         const declared = payload.error;
+        // 只接收放行接口的固定错误字段，禁止将任意节点输出作为页面操作提示。
+        if (
+          proposalAction &&
+          target.pathname.endsWith("/execute") &&
+          response.status === 409 &&
+          declared === "rollout_blocked" &&
+          /^[a-z_]{1,64}$/.test(payload.reason)
+        ) {
+          code = declared;
+          blocked = {
+            reason: payload.reason,
+            index: Number.isSafeInteger(payload.target_index)
+              ? payload.target_index
+              : null,
+            observed: Number.isSafeInteger(payload.observed)
+              ? payload.observed
+              : null,
+            limit: Number.isSafeInteger(payload.limit) ? payload.limit : null,
+          };
+        }
         // 原键核实失败不撤销原次执行；此字段只描述当前入口尝试，不能推广到其它接口。
         if (
           nodeConsoleResult &&
@@ -354,6 +393,7 @@ export async function request(path, options = {}) {
       );
       failure.status = response.status;
       failure.code = code;
+      failure.blocked = blocked;
       failure.operationMayHaveCompleted = operationMayHaveCompleted;
       failure.resolveOriginalKey = resolveOriginalKey;
       failure.notDispatched = notDispatched;

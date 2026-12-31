@@ -2,6 +2,7 @@ import { request } from "../core/http.js";
 import { element } from "../core/dom.js";
 import { field, proposalForm } from "./operations/form.js";
 import { proposalDetail } from "./operations/detail.js";
+import { pluginDetail, blockedMessage } from "./operations/plugins.js";
 
 /**
  * 业务作用：保留草稿字段中的宽整数，避免 JSON 控件把舍入值显示成当前声明。
@@ -35,9 +36,10 @@ function parseDraftInspection(text) {
  * - `root`：统一管理壳交付的视图容器。
  * - `session`：当前主体、授权工作区和持久操作资源边界。
  * - `fixedDomain`：菜单限定的领域；空值展示当前范围的全部已授权领域。
+ * - `focus`：由插件中心转入的提案标识和原范围，不能作为读取授权。
  * 返回：取消请求、实时进度刷新并清空敏感内容的退出函数，不使用持久浏览器存储。
  */
-export function mount(root, session, fixedDomain = "") {
+export function mount(root, session, fixedDomain = "", focus = {}) {
   if (!session.operations?.enabled) {
     root.replaceChildren(
       element(
@@ -73,6 +75,12 @@ export function mount(root, session, fixedDomain = "") {
     );
     option.value = workspace.id;
     scopes.append(option);
+  }
+  if (
+    focus.proposal &&
+    [...scopes.options].some((option) => option.value === focus.project)
+  ) {
+    scopes.value = focus.project;
   }
   const domain = element("select");
   domain.setAttribute("aria-label", "提案领域");
@@ -415,6 +423,13 @@ export function mount(root, session, fixedDomain = "") {
         !document.hidden &&
         error.name !== "AbortError"
       ) {
+        if (error.blocked && detailRecord) {
+          // 阻断响应只说明本次没有放行，不能推断原父修订未变化。下轮读取重新确认冻结或可用动作。
+          unresolvedExecution = null;
+          detailView?.blocked?.();
+          status.textContent = blockedMessage(error.blocked, detailRecord);
+          return null;
+        }
         clearDetail();
         form.clearDraft();
         if (error.status === 403) {
@@ -454,13 +469,27 @@ export function mount(root, session, fixedDomain = "") {
     }
     clearDetail();
     detailRecord = record;
-    detailView = proposalDetail(
+    const plugin = record.targets.some((row) => row.plugin_batch != null);
+    // 列表比详情读取早。审批人或发布人改变状态后，同屏只展示这次核实的状态。
+    const heading = list.querySelector(`[data-proposal="${record.id}"]`);
+    if (heading) {
+      heading.textContent = (plugin ? "插件 · " : "") + record.status;
+    }
+    const render = plugin ? pluginDetail : proposalDetail;
+    const grants = workspace
+      ? session.workspaces?.find((item) => item.id === workspace)
+          ?.plugin_permissions
+      : session.permissions;
+    detailView = render(
       detail,
       record,
       {
         ...permissions,
 
         principal: session.principal,
+        canReadReview: grants?.["plugin-reviews"]?.includes("read"),
+        canApprove: grants?.["plugin-reviews"]?.includes("write"),
+        canDeploy: grants?.plugins?.includes("write"),
 
         accept_proposals: accepting,
 
@@ -515,13 +544,20 @@ export function mount(root, session, fixedDomain = "") {
     nextAfter = data.next_after;
     for (const record of data.proposals) {
       const row = element("article", "", "proposal-row");
+      const heading = element(
+        "strong",
+        (record.targets.some((row) => row.plugin_batch != null)
+          ? "插件 · "
+          : "") + record.status,
+      );
+      heading.dataset.proposal = record.id;
       const open = element("button", `查看提案 ${record.id.slice(0, 8)}`);
       open.type = "button";
       open.addEventListener("click", () => {
         readRecord(record.id);
       });
       row.append(
-        element("strong", record.status),
+        heading,
         element(
           "span",
           `${record.creator} · ${record.targets.length} 个声明目标 · ${record.candidate_bytes} B`,
@@ -567,13 +603,24 @@ export function mount(root, session, fixedDomain = "") {
   }
 
   /**
-   * 业务作用：显式读取一次原文并比对详情摘要，网络错误不能留下已确认状态。
+   * 业务作用：按原提案类型读取文档或插件审阅依据，网络错误不能留下已确认状态。
    * 参数说明：
    * - `record`：当前详情冻结的提案身份及摘要。
-   * 返回：摘要一致的原始文本，取消或失败时为空。
+   * 返回：摘要一致的原始文本，或待逐节点核实的插件审批记录。取消或失败时为空。
    */
   async function loadSource(record) {
     return run(async (signal, guard) => {
+      if (record.targets.some((row) => row.plugin_batch != null)) {
+        const { data } = await request(path(`/${record.id}/plugin-review`), {
+          signal,
+        });
+        guard();
+        if (data.record?.cluster_id !== cluster) {
+          throw new Error("插件审批集群已变化，请重新读取。");
+        }
+        status.textContent = "请核对全部原节点的差异和两份摘要。";
+        return data;
+      }
       const value = await request(path(`/${record.id}/candidate`), {
         signal,
 
@@ -594,11 +641,12 @@ export function mount(root, session, fixedDomain = "") {
   /**
    * 业务作用：提交绑定原摘要的一次审阅，未收到明确结果时只允许回读而不自动重审。
    * 参数说明：
-   * - `record`：已显式读取原文的记录。
+   * - `record`：原提案和经当前主体核对的共享摘要。
    * - `decision`：当前主体允许的批准、拒绝或取消动作。
+   * - `seal`：批准插件变更时另行确认的整组审阅摘要。
    * 返回：明确保存后显示新事实；未知时提醒按原 id 刷新。
    */
-  async function review(record, decision) {
+  async function review(record, decision, seal) {
     await run(async (signal, guard) => {
       unresolvedReview = record.id;
       status.textContent = `正在保存审阅；若结果未知，请刷新提案 ${record.id}。`;
@@ -611,6 +659,7 @@ export function mount(root, session, fixedDomain = "") {
           decision,
 
           candidate_sha256: record.candidate_sha256,
+          plugin_review_sha256: seal,
         }),
 
         signal,
@@ -682,10 +731,12 @@ export function mount(root, session, fixedDomain = "") {
   /**
    * 业务作用：显式提交原摘要确认，未知结果保留原身份而不自动重试写请求。
    * 参数说明：
-   * - `record`：已经显式读取原文并确认摘要的原批准提案。
-   * 返回：提交后回读原记录；任何失败都保留查询身份。
+   * - `record`：已经显式核对候选和目标的原批准提案。
+   * - `seal`：执行插件变更时显式读取的审阅摘要。
+   * - `rollout`：分批操作绑定的动作和父修订，首次执行不传。
+   * 返回：提交后回读原记录。结果未知时保留查询身份，明确的业务阻断仍可查看原进度。
    */
-  async function execute(record) {
+  async function execute(record, seal, rollout) {
     await run(async (signal, guard) => {
       unresolvedExecution = {
         id: record.id,
@@ -698,7 +749,11 @@ export function mount(root, session, fixedDomain = "") {
 
         headers: { "content-type": "application/json" },
 
-        body: JSON.stringify({ candidate_sha256: record.candidate_sha256 }),
+        body: JSON.stringify({
+          candidate_sha256: record.candidate_sha256,
+          plugin_review_sha256: seal,
+          rollout,
+        }),
 
         signal,
       });
@@ -719,7 +774,9 @@ export function mount(root, session, fixedDomain = "") {
       }
       unresolvedExecution = null;
       show(current.proposal);
-      status.textContent = "执行已持久创建；请按完整原目标进度核对生效和释放。";
+      status.textContent = rollout
+        ? "控制动作已保存，请核对最新修订和全部原目标。"
+        : "执行已持久创建，请按完整原目标进度核对生效和释放。";
     });
   }
 
@@ -750,7 +807,7 @@ export function mount(root, session, fixedDomain = "") {
   }
 
   /**
-   * 业务作用：先复验当前范围权限再读取一致进度，页面换代后旧数据不能更新原文或目标。
+   * 业务作用：先复验当前范围权限，再跟进插件审批或读取一致进度，页面换代后旧数据不能更新原文或目标。
    * 参数说明：
    * - `record`：安排本次读取时仍在详情中的原提案。
    * 返回：更新原目标与按钮资格。已启动提案的进度暂时不可用时撤下旧详情，下一轮复验同一提案。
@@ -776,6 +833,31 @@ export function mount(root, session, fixedDomain = "") {
 
         execution_pending: !!unresolvedExecution,
       });
+      if (
+        !recordStarted(record) &&
+        record.targets.some((row) => row.plugin_batch != null)
+      ) {
+        // 独立审批可能在上次读取之后才提交。执行进度不含审批人或双摘要，须重新读取同一个提案。
+        const { data } = await request(path(`/${record.id}`), { signal });
+        guard();
+        const latest = checked(data).proposal;
+        if (
+          latest?.id !== record.id ||
+          latest.candidate_sha256 !== record.candidate_sha256
+        ) {
+          throw new Error("原提案或共享意图已变化，请重新核实。");
+        }
+        if (
+          detailRecord === record &&
+          (latest.status !== record.status || recordStarted(latest))
+        ) {
+          // 仅在持久状态改变时撤销旧确认，不能让例行读取打断用户核对。
+          show(latest);
+          status.textContent =
+            "插件提案状态已更新，请按当前审阅记录和执行进度核实。";
+        }
+        return;
+      }
       let value;
       try {
         value = checked(
@@ -1183,7 +1265,29 @@ export function mount(root, session, fixedDomain = "") {
   document.addEventListener("visibilitychange", visibility);
   domainOptions();
   if (selectedDomain) {
-    reload();
+    if (
+      focus.project === workspace &&
+      selectedDomain === "gateway" &&
+      /^[0-9a-f]{32}$/.test(focus.proposal)
+    ) {
+      const initial = generation;
+      reload().then(() => {
+        // 页面换域或用户已另选记录后，迟到的跳转不能替换用户当前的审阅内容。
+        if (
+          alive &&
+          initial === generation &&
+          !busy &&
+          !detailRecord &&
+          !document.hidden &&
+          permissions.read &&
+          workspace === focus.project
+        ) {
+          readRecord(focus.proposal);
+        }
+      });
+    } else {
+      reload();
+    }
   } else {
     status.textContent = "当前主体没有可读取的提案范围。";
     controls();

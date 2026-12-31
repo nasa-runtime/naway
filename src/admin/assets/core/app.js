@@ -172,8 +172,20 @@ function navigate(name, service = "", focus = {}) {
     document.getElementById("title").textContent = "插件中心";
     document.getElementById("subtitle").textContent =
       "本机签名制品、安装实例、路由执行顺序与独立复核";
-    const chosen=pluginSession(name,focus);
-    dispose = plugins(root, chosen, () => navigate("approvals","",{project:chosen.pluginWorkspace?.id}), focus);
+    const chosen = pluginSession(name, focus);
+    dispose = plugins(
+      root,
+      chosen,
+      () => navigate("approvals", "", { project: chosen.pluginWorkspace?.id }),
+      {
+        ...focus,
+        openProposal: (proposal, project) =>
+          navigate("operations", "", {
+            proposal,
+            project,
+          }),
+      },
+    );
   } else if (
     name === "approvals" &&
     (pluginProjects(name).length || allowed("plugin-reviews") ||
@@ -196,7 +208,7 @@ function navigate(name, service = "", focus = {}) {
     document.getElementById("title").textContent = "变更提案";
     document.getElementById("subtitle").textContent =
       "共享集群候选 · 双人审阅与集群执行";
-    dispose = operations(root, session);
+    dispose = operations(root, session, "", focus);
   } else if (name === "materials" && materialsAvailable()) {
     document.getElementById("title").textContent = "证书材料";
     document.getElementById("subtitle").textContent =

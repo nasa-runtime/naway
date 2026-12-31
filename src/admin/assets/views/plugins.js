@@ -3,6 +3,7 @@ import { request } from "../core/http.js";
 import { library, grantEditor } from "./plugin-library.js";
 import { emergency } from "./plugin-emergency.js";
 import { nodeInventory } from "./plugin-nodes.js";
+import { releaseEditor } from "./plugin-release.js";
 
 const phases = {
   request_headers: "请求头",
@@ -178,12 +179,12 @@ function parameters(parent, schema, paths = null, path = "") {
 }
 
 /**
- * 业务作用：建立明确作用域的本机插件视图，配置只通过预检和独立审批进入发布。
+ * 业务作用：在明确的工作区内编辑插件动作，分开处理本机复核和共享集群提案。
  * 参数说明:
  * - `root`：当前控制台视图容器。
  * - `session`：认证主体和后端实际权限。
  * - `openReviews`：进入独立复核队列的导航动作。
- * - `focus`：可选的本机节点或路由定位信息。
+ * - `focus`：可选的节点、路由定位信息与已保存提案的导航动作。
  * 返回：离开页面时取消读取、清除参数和过期草稿的清理函数。
  */
 export function mount(root, session, openReviews, focus = {}) {
@@ -246,6 +247,17 @@ export function mount(root, session, openReviews, focus = {}) {
   let approvedPreview = null;
   let unresolved = false;
   let tab = focus.installations ? "installations" : "routes";
+  const release = releaseEditor({
+    session,
+    base,
+    button,
+    run,
+    open: focus.openProposal,
+    workspace: () => scope.value,
+    actions: () => stack.map((item) => item.action),
+    status,
+  });
+  work.append(release.root);
   const urgent = emergency(
     header,
     () => {
@@ -260,23 +272,56 @@ export function mount(root, session, openReviews, focus = {}) {
   );
 
   /**
+   * 业务作用：按当前授权和集群能力开放草稿编辑，独立复核由共享提案负责，不依赖本机审批队列。
+   * 参数说明: 无。
+   * 返回：有节点清单和插件编写资格时允许选择目标，冻结前仍须向服务端核实领域权限。
+   */
+  function canPublish() {
+    return !!(
+      report?.unified &&
+      report.capabilities.node_inventory &&
+      report.capabilities.explain &&
+      session.permissions.plugins?.includes("write") &&
+      session.operations?.plugin_proposals &&
+      focus.openProposal
+    );
+  }
+
+  /**
+   * 业务作用：按实际可用的交付渠道决定是否允许编辑本机目录中的插件动作。
+   * 参数说明: 无。
+   * 返回：任一渠道可用且原提交已核实时允许编辑，单机提交仍需单独检验本机能力。
+   */
+  function canDraft() {
+    return (
+      !unresolved && (report?.capabilities.reviewed_writes || canPublish())
+    );
+  }
+
+  /**
    * 业务作用：按页面代和预检结果控制操作资格，迟到响应不能重新开放旧提案。
    * 参数说明: 无。
    * 返回：在途请求、失效上下文或未确认提交期间关闭对应动作。
    */
   function lock() {
     const pending = Boolean(active) || !alive || document.hidden;
-    refresh.disabled = pending;
-    scope.disabled = pending || !report || Boolean(project);
+    const sealed = release.pending() || release.submitted();
+    release.lock(pending, !unresolved && !!stack.length && canPublish());
+    // 避免集群入口在未启用单机双人审批时请求本机写通道。
+    preflight.hidden = propose.hidden = !report?.capabilities.reviewed_writes;
+    refresh.disabled = pending || release.pending();
+    scope.disabled =
+      pending || !report || Boolean(project) || release.pending();
     query.disabled = pending || !report;
     tabs.inert = pending;
     packages.inert = pending;
-    list.inert = pending;
-    form.inert = pending;
-    queue.inert = pending;
-    preflight.disabled = pending || unresolved || !stack.length;
-    propose.disabled = pending || unresolved || !approvedPreview?.can_submit;
-    clear.disabled = pending || unresolved;
+    list.inert = pending || sealed;
+    form.inert = pending || sealed;
+    queue.inert = pending || sealed;
+    preflight.disabled = pending || unresolved || sealed || !stack.length;
+    propose.disabled =
+      pending || unresolved || sealed || !approvedPreview?.can_submit;
+    clear.disabled = pending || unresolved || release.pending();
   }
 
   /**
@@ -285,6 +330,7 @@ export function mount(root, session, openReviews, focus = {}) {
    * 返回：当前预检和作用域作废，已经登记的提案保持不变。
    */
   function clearDraft() {
+    release.reset();
     stack = [];
     approvedPreview = null;
     context = null;
@@ -415,7 +461,14 @@ export function mount(root, session, openReviews, focus = {}) {
           : data.capabilities.native_compiled
             ? "本机原生平台不匹配"
             : "原生执行器未编译";
-        status.textContent = `本机配置代 ${data.generation} · Lua 进程${data.capabilities.lua ? "可用" : "未编译"} · gRPC 处理器${data.capabilities.grpc ? "可用" : "未编译"} · ${nativeStatus} · ${data.capabilities.reviewed_writes ? "单机双人复核" : "当前仅查看"}`;
+        const channels = [];
+        if (data.capabilities.reviewed_writes) {
+          channels.push("单机双人复核");
+        }
+        if (canPublish()) {
+          channels.push("集群提案");
+        }
+        status.textContent = `本机配置代 ${data.generation} · Lua 进程${data.capabilities.lua ? "可用" : "未编译"} · gRPC 处理器${data.capabilities.grpc ? "可用" : "未编译"} · ${nativeStatus} · ${channels.join(" · ") || "当前仅查看"}`;
       }
       if (data.revocation_watermark) {
         status.textContent += " · 本机撤权水位 " + data.revocation_watermark;
@@ -433,6 +486,8 @@ export function mount(root, session, openReviews, focus = {}) {
    * 返回：本地待办清单只显示动作和业务标识。
    */
   function draftList() {
+    // 每次编辑都使原集群引用失效，不能把新动作和旧基线的摘要组合后提交。
+    release.reset();
     work.hidden = false;
     approvedPreview = null;
     context = null;
@@ -459,7 +514,7 @@ export function mount(root, session, openReviews, focus = {}) {
    * 返回：加入成功后清空编辑框，格式错误时保留待改输入。
    */
   function enqueue(label, make) {
-    if (active || unresolved || !report?.capabilities.reviewed_writes) {
+    if (active || !canDraft() || release.pending() || release.submitted()) {
       return;
     }
     try {
@@ -485,7 +540,9 @@ export function mount(root, session, openReviews, focus = {}) {
     if (
       !stack.length ||
       unresolved ||
-      !report ||
+      !report?.capabilities.reviewed_writes ||
+      release.pending() ||
+      release.submitted() ||
       (commit && !approvedPreview?.can_submit)
     ) {
       return;
@@ -889,10 +946,7 @@ export function mount(root, session, openReviews, focus = {}) {
    * 返回：只为当前主体可提交的路由动作显示草稿入口。
    */
   function referenceControls(container, binding, route, reference) {
-    if (
-      !report.capabilities.reviewed_writes ||
-      !session.permissions.routes?.includes("write")
-    ) {
+    if (!canDraft() || !session.permissions.routes?.includes("write")) {
       return;
     }
     const target = { proxy: route.proxy, route: route.route };
@@ -926,9 +980,8 @@ export function mount(root, session, openReviews, focus = {}) {
   function routeInfo(box, item) {
     box.append(element("code", item.plan_digest));
     if (
-      report.capabilities.reviewed_writes &&
+      canDraft() &&
       report.grants &&
-      !unresolved &&
       session.permissions["plugin-grants"]?.includes("write") &&
       item.steps.some((step) => step.can_require)
     ) {
@@ -1286,7 +1339,7 @@ export function mount(root, session, openReviews, focus = {}) {
    * 返回：无权限时隐藏操作，不推断未授予的制品或许可详情。
    */
   function detail(parent, item) {
-    const canEdit = report.capabilities.reviewed_writes && !unresolved;
+    const canEdit = canDraft();
     const actions = element("div", "", "monitor-toolbar");
     if (tab === "routes") {
       routeInfo(parent, item);

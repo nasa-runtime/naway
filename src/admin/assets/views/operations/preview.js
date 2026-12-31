@@ -136,14 +136,18 @@ export function previewView(root, record) {
  * 参数说明：
  * - `original`：提案冻结的原目标。
  * - `target`：本次响应绑定的目标。
- * 返回：节点、启动、配置和持久基线全部一致时为真。
+ * 返回：节点、批次、启动、配置和持久基线全部一致时为真。
  */
-function sameTarget(original, target) {
+export function sameTarget(original, target) {
   if (
     !target ||
-    !["node_id", "boot_id", "base_version", "base_fingerprint"].every(
-      (key) => original[key] === target[key],
-    )
+    ![
+      "node_id",
+      "boot_id",
+      "base_version",
+      "base_fingerprint",
+      "plugin_batch",
+    ].every((key) => original[key] === target[key])
   ) {
     return false;
   }

@@ -95,10 +95,18 @@ pub(super) fn read(state: &AdminState, identity: &AdminIdentity) -> Response<Box
         && operations.is_some_and(|plan| plan.config.certificates.enabled);
     #[cfg(not(feature = "admin-operations-pgsql"))]
     let materials_enabled = false;
+    #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+    let plugin_proposals = state
+        .operations
+        .get()
+        .is_some_and(|store| store.accepts_plugin_proposals());
+    #[cfg(not(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql")))]
+    let plugin_proposals = false;
     let operations = match operations {
         Some(plan) => serde_json::json!({
             "enabled": true,
             "materials_enabled": materials_enabled,
+            "plugin_proposals": plugin_proposals,
             "accept_proposals": plan.config.accept_proposals,
             "cluster_id": plan.config.cluster_id,
             "max_candidate_bytes": plan.config.max_candidate_bytes,

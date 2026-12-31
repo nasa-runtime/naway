@@ -91,6 +91,10 @@ pub(super) fn asset(path: &str, state: &AdminState) -> Option<Response<BoxBody>>
             "application/javascript; charset=utf-8",
             include_bytes!("assets/views/plugin-nodes.js"),
         ),
+        "/ui/views/plugin-release.js" => (
+            "application/javascript; charset=utf-8",
+            include_bytes!("assets/views/plugin-release.js"),
+        ),
         "/ui/views/plugin-library.js" => (
             "application/javascript; charset=utf-8",
             include_bytes!("assets/views/plugin-library.js"),
@@ -218,6 +222,10 @@ pub(super) fn asset(path: &str, state: &AdminState) -> Option<Response<BoxBody>>
         "/ui/views/operations/form.js" => (
             "application/javascript; charset=utf-8",
             include_bytes!("assets/views/operations/form.js"),
+        ),
+        "/ui/views/operations/plugins.js" => (
+            "application/javascript; charset=utf-8",
+            include_bytes!("assets/views/operations/plugins.js"),
         ),
         "/ui/views/operations/draft/editor.js" => (
             "text/javascript; charset=utf-8",
