@@ -63,7 +63,7 @@ impl<'a> Gate<'a> {
     /// - `seal`：执行人确认的原审批摘要。
     /// - `directive`：本次控制动作和读到的修订。
     ///
-    /// 返回：绑定所有原目标和业务判断的短时凭据。无权读取、无法完整取证或门槛不符时不创建下一批。
+    /// 返回：绑定原目标和判断的短时凭据。确定的基线漂移改为申请冻结，临时证据缺失或业务未达标只拒绝推进。
     pub(in crate::admin::operations) async fn new(
         authority: &'a Authority<'a>,
         principal: &'a str,
@@ -77,6 +77,7 @@ impl<'a> Gate<'a> {
             authority,
             principal,
             directive,
+            frozen_by: None,
             report: None,
         };
         if let Some(command) = directive.filter(|d| d.action == Action::Advance) {
@@ -90,7 +91,26 @@ impl<'a> Gate<'a> {
             }
             let (batch, age) = next(store, &review, command.revision).await?;
             // 先排除已知漂移，避免向与审批无关的新进程发起业务样本查询。
-            authority.check_batches(&review, batch)?;
+            match authority.check_batches(&review, batch) {
+                Ok(()) => {}
+                Err(
+                    reason @ Error::Rollout(
+                        "pending_baseline_changed"
+                        | "applied_baseline_changed"
+                        | "applied_revision_changed",
+                        Some(_),
+                    ),
+                ) => {
+                    // 旧基线失去连续性后，即使文件后来又相同也不得继续这份审批。冻结与正常推进竞争原修订。
+                    gate.directive = Some(Directive {
+                        action: Action::Freeze,
+                        revision: command.revision,
+                    });
+                    gate.frozen_by = Some(reason);
+                    return Ok(gate);
+                }
+                Err(error) => return Err(error),
+            }
             gate.report = Some(gate.collect(&review, seal, batch, age).await?);
         }
         Ok(gate)

@@ -243,12 +243,12 @@ impl OwnershipCatalog {
     /// 参数说明:
     /// - `candidate`：已验证对象图与成员关系的完整候选。
     ///
-    /// 返回：已委派项目及其身份、成员、角色、节点池和动作完全一致时为真。
+    /// 返回：有委派或灰度约束的项目，其身份、成员、角色、节点池、动作和业务门槛完全一致时为真。
     pub(crate) fn same_plugin_authority(&self, candidate: &Self) -> bool {
         self.workspaces
             .iter()
             .chain(&candidate.workspaces)
-            .filter(|(_, cfg)| !cfg.plugin_permissions.is_empty())
+            .filter(|(_, cfg)| !cfg.plugin_permissions.is_empty() || cfg.plugin_rollout.is_some())
             .all(
                 |(id, _)| match (self.workspaces.get(id), candidate.workspaces.get(id)) {
                     (Some(old), Some(new)) => {
@@ -256,6 +256,7 @@ impl OwnershipCatalog {
                             && old.environment == new.environment
                             && old.members == new.members
                             && old.plugin_permissions == new.plugin_permissions
+                            && old.plugin_rollout == new.plugin_rollout
                             && old.cluster_nodes == new.cluster_nodes
                     }
                     _ => false,

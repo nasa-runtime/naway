@@ -133,6 +133,7 @@ pub(in crate::admin::operations::api) async fn execute(
     } else {
         None
     };
+    let frozen_by = gate.as_ref().and_then(|gate| gate.frozen_by);
     let authorize = |frozen: &crate::admin::operations::execution::frozen::Frozen, initial| {
         authority.check(context.store, frozen, initial, Some(context.principal))
     };
@@ -153,7 +154,11 @@ pub(in crate::admin::operations::api) async fn execute(
     // 已提交决定不会因随后审计或请求快照失权而撤销；必须保留原身份并明确要求回读。
     authorize(&started.frozen, false).map_err(|_| Error::OutcomeUnknown)?;
     audit.phase = "completed".to_owned();
-    audit.status = Some(200);
+    audit.status = Some(if frozen_by.is_some() {
+        409
+    } else {
+        200
+    });
     audit.ts_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Error::OutcomeUnknown)?
@@ -162,6 +167,10 @@ pub(in crate::admin::operations::api) async fn execute(
         .await
         .map_err(|_| Error::OutcomeUnknown)?;
     authorize(&started.frozen, false).map_err(|_| Error::OutcomeUnknown)?;
+    // 冻结已经持久生效后才向推进方报告阻断，不能让事务错误把冻结一起回滚。
+    if let Some(reason) = frozen_by {
+        return Err(reason);
+    }
     let mut value = serde_json::json!({
         "operation_id": id,
         "cluster_id": context.store.plan.config.cluster_id,

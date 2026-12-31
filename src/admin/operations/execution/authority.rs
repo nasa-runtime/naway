@@ -169,6 +169,10 @@ impl<'a> Authority<'a> {
                 .and_then(|p| p.ready_revision())
                 .ok_or(blocked("plugins_not_ready"))?;
             if proof.batch < batch {
+                // 共享释放确认可能先于下一次心跳到达。仍在显示原基线时继续等候，不能据此认定有后续写入。
+                if current == original {
+                    return Err(blocked("release_not_observed"));
+                }
                 // 释放必须刚好关闭原受理代际，不能把后来两次写入又改回相同文件视为本次连续发布。
                 let epoch = original
                     .node_admission_epoch

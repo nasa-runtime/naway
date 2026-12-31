@@ -37,6 +37,7 @@ pub(super) struct Gate<'a> {
     pub principal: &'a str,
     pub authority: &'a Authority<'a>,
     pub directive: Option<Directive>,
+    pub frozen_by: Option<Error>,
     report: Option<observe::Report>,
 }
 
@@ -184,6 +185,18 @@ pub(super) async fn select(store: &Store, request: &Request<'_>) -> Result<Selec
         return Err(Error::Conflict);
     }
     let choice = control::choose(db, &review, gate, seal, started).await?;
+    if let Some(reason) = gate.frozen_by {
+        // 原审批和修订已锁定，仍须在同一事务中确认是同一目标的同一漂移。暂时失联不触发永久冻结。
+        if choice.creating
+            || gate
+                .authority
+                .check_batches(&review, choice.batch + 1)
+                .err()
+                != Some(reason)
+        {
+            return Err(Error::Rollout("observation_changed", None));
+        }
+    }
     if choice.creating {
         admission.admit(epoch)?;
         gate.check(&review, choice.batch)?;
