@@ -87,6 +87,10 @@ proxies:
 * 入口依赖优先于 `order`，同序按绑定 ID 排列。缺少必需生产者、歧义、循环、逆向依赖、条件生产者、重复绑定与相同方法范围内的同名写入均会阻止发布。请求内输出只在本次请求中可用，不需要通过上游可见的 HTTP 头传递。
 * `extensions.route_requirements` 可声明包含 `id`、`workspace`、`target: {proxy: public, route: guide}` 和 `required_bindings: [guide-label]` 的独立保护要求。必需绑定必须移除 `when`、设置 `failure_mode: closed` 并覆盖该路由全部显式方法。删除或停用必需绑定时，候选无法发布。
 
+### 为一条路由复制绑定
+
+在路由详情选择“为此路由复制绑定”，输入工作区内唯一的新 ID，按需勾选获准覆盖的参数。对应的草稿动作可以写成 `{"operation":"fork_binding","target":{"proxy":"public","route":"manual"},"binding_id":"pick","id":"pick-manual","config":{"fallback":"fr-FR"}}`。新定义继承原安装、授权、条件和依赖，仅目标引用在原位置换用新 ID，启用状态保持不变。原定义和其他路由保持原样。此动作需要插件和路由写权，完整预检会独立校验指定旧 ID 的依赖和保护要求，复制不会自动改写这些约束。
+
 ### 查看实际执行顺序和参数来源
 
 在管理台的“路由执行链”展开路由，选择“解释条件”。静态解释列出阶段、依赖来源、顺序值、方法和状态条件。未提供上游响应时，响应条件保持待定。点击“查看绑定定义”可定位到当前工作区的绑定。解释过程不会调用入口或增加调用计数。
@@ -197,7 +201,7 @@ Lua 入口使用独立工作进程，准备时检查脚本工厂，调用时重�
 }
 ```
 
-- 将预检返回的 `preview_digest` 填入同一对象的顶层，保持原 `If-Match`，带上本次唯一的 `Idempotency-Key`，提交到 `POST /api/plugins/drafts`。同一主体在原基线下重复提交同键同候选会取回原待审 ID。冲突时先核对原记录。支持 `register_artifact`、`request_grant`、`set_requirement`、`require_bindings`、`install`、`configure`、`define_binding`、`configure_binding`、`bind`、`unbind`、`enable`、`disable`、`upgrade`、`rollback`、`remove_binding`、`uninstall` 和 `revoke`。
+- 将预检返回的 `preview_digest` 填入同一对象的顶层，保持原 `If-Match`，带上本次唯一的 `Idempotency-Key`，提交到 `POST /api/plugins/drafts`。同一主体在原基线下重复提交同键同候选会取回原待审 ID。冲突时先核对原记录。支持 `register_artifact`、`request_grant`、`set_requirement`、`require_bindings`、`install`、`configure`、`define_binding`、`configure_binding`、`fork_binding`、`bind`、`unbind`、`enable`、`disable`、`upgrade`、`rollback`、`remove_binding`、`uninstall` 和 `revoke`。
 - `GET /api/changes` 按当前身份返回审批摘要。复核使用记录的 `candidate_etag` 作为 `If-Match`，向 `POST /api/changes/{id}/approve` 或 `POST /api/changes/{id}/reject` 发送明确决定。审批和实际业务命中分别观察。
 
 手写原文走 `PUT /api/config/current`，插件变化同样需要幂等键和独立复核。与其他业务变更分开提交。发布方信任根、审批及认证边界由本机部署方维护。具名模块、普通远程配置与整份历史归档不能通过这些通道改写插件执行计划。

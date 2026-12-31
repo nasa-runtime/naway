@@ -1036,6 +1036,51 @@ export function mount(root, session, openReviews, focus = {}) {
       return;
     }
     const target = { proxy: route.proxy, route: route.route };
+    if (reference) {
+      const definition = rows("bindings").find(
+        (entry) => entry.id === binding.id,
+      );
+      const grant = rows("grants").find(
+        (entry) => entry.id === definition?.grant,
+      );
+      const artifact = rows("artifacts").find(
+        (entry) => entry.artifact === grant?.artifact,
+      );
+      const title = `复制 ${binding.id} 到 ${route.proxy} / ${route.route}`;
+      container.append(
+        button("为此路由复制绑定", () =>
+          edit(title, (parent) => {
+            parent.append(
+              element(
+                "p",
+                "仅替换当前路由的引用，保留开关和原有参数。其他路由继续使用旧定义。依赖或必需绑定指定旧名称时须单独调整。",
+                "subtle",
+              ),
+            );
+            const id = field(parent, "新绑定 ID", element("input"));
+            const collect =
+              grant?.overridable_paths?.length && artifact
+                ? parameters(parent, artifact.schema, grant.overridable_paths)
+                : () => ({});
+            return () => {
+              if (
+                !id.value.trim() ||
+                rows("bindings").some((entry) => entry.id === id.value.trim())
+              ) {
+                throw new Error("请填写当前工作区尚未使用的绑定 ID。");
+              }
+              return {
+                operation: "fork_binding",
+                binding_id: binding.id,
+                id: id.value.trim(),
+                target,
+                config: collect(),
+              };
+            };
+          }),
+        ),
+      );
+    }
     const options = reference
       ? [
           [

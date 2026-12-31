@@ -80,6 +80,13 @@ pub(super) enum Action {
         binding_id: String,
         config: Value,
     },
+    ForkBinding {
+        target: Target,
+        binding_id: String,
+        id: String,
+        #[serde(default = "empty_object")]
+        config: Value,
+    },
     RemoveBinding {
         binding_id: String,
     },
@@ -293,6 +300,33 @@ pub(super) fn apply(baseline: &str, intent: &Intent, limit: usize) -> Result<Edi
                 binding,
             } => {
                 ids.push(define(ext, intent, index, binding)?);
+            }
+            Action::ForkBinding {
+                target,
+                binding_id,
+                id,
+                config,
+            } => {
+                // 只从当前工作区读取定义，客户端不能借复制变更入口、授权或执行阶段。
+                let mut copy = resolve(ext, "bindings", owner, binding_id)?.clone();
+                let fields = copy.as_object_mut().context("binding mapping required")?;
+                fields.remove("workspace");
+                fields.insert("id".into(), json!(id));
+                configure(&mut copy, config)?;
+                let created = define(ext, intent, index, &copy)?;
+                // 保留原有开关和相对位置。必需绑定及显式指向旧身份的依赖仍须独立通过候选校验。
+                let phase = copy["phase"].as_str().context("phase required")?;
+                let list = route(&mut doc, target)?
+                    .get_mut("plugins")
+                    .and_then(|phases| phases.get_mut(phase))
+                    .and_then(Value::as_array_mut)
+                    .context("route phase missing")?;
+                let reference = list
+                    .iter_mut()
+                    .find(|entry| entry["binding"] == *binding_id)
+                    .context("source reference missing")?;
+                reference["binding"] = json!(created);
+                ids.push(created);
             }
             Action::Bind {
                 target,
@@ -683,6 +717,10 @@ impl Intent {
                 target,
                 ..
             }
+            | Action::ForkBinding {
+                target,
+                ..
+            }
             | Action::Unbind {
                 target,
                 ..
@@ -781,6 +819,21 @@ impl Intent {
                 Action::DefineBinding {
                     binding,
                 } => json!(["binding", binding.get("id").unwrap_or(binding)]),
+                Action::ForkBinding {
+                    target,
+                    binding_id,
+                    id,
+                    ..
+                } => {
+                    // 同一动作占用新定义与新旧两条引用，防止通过紧随的覆盖掩盖复核对象。
+                    for key in [json!(["binding", id]), json!(["reference", target, id])] {
+                        ensure!(
+                            keys.insert(serde_json::to_vec(&key)?),
+                            "duplicate plugin change"
+                        );
+                    }
+                    json!(["reference", target, binding_id])
+                }
                 Action::Bind {
                     target,
                     binding_id,
