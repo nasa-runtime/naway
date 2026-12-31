@@ -62,6 +62,8 @@ struct Event {
     kind: &'static str,
     position: Option<usize>,
     attempt: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_ref: Option<String>,
     started_us: u64,
     elapsed_us: u64,
     dispatched: bool,
@@ -165,6 +167,7 @@ impl Catalog {
         let observed_at_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()?
+            .saturating_sub(started.elapsed())
             .as_millis()
             .try_into()
             .ok()?;
@@ -305,6 +308,7 @@ impl Record {
         json!({
             "request_id":self.id, "generation":self.generation.to_string(),
             "observed_at_ms":self.observed_at_ms,"duration_us":self.duration_us,
+            "expires_at_ms": self.observed_at_ms.saturating_add(LIFETIME.as_millis() as u64),
             "proxy":self.proxy,"route":self.route,"owner":self.owner,
             "plan_sha256":layout.map(|plan|&plan.digest),
             "result":result,"status":self.status,"cache_hit":self.cache_hit,
@@ -426,6 +430,7 @@ impl Trace {
             kind,
             position,
             attempt,
+            target_ref: None,
             started_us: micros(started.duration_since(live.started)),
             elapsed_us: 0,
             dispatched: false,
@@ -438,6 +443,21 @@ impl Trace {
 }
 
 impl Span {
+    /// 业务作用：关联逐次签名预留的批准目标，不收集 URI、服务地址或签名材料。
+    ///
+    /// 参数说明:
+    /// - `target`：本次实际选址在签名模板中的公开别名。
+    ///
+    /// 返回：单次事件仍在观察时登记别名，未采集或请求已经结束时忽略。
+    #[cfg(feature = "plugin-processor")]
+    pub(super) fn selected(&self, target: &str) {
+        if let Some((live, index, _)) = &self.event {
+            if let Some(event) = live.progress.lock().events.get_mut(*index) {
+                event.target_ref = Some(target.to_owned());
+            }
+        }
+    }
+
     /// 业务作用：只在实际交给执行器或上游提交边界后记录投递，准备中断不会误报成功。
     ///
     /// 参数说明: 无。

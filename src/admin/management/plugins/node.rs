@@ -1,4 +1,4 @@
-//! 被动回应单次安装清单请求。数据节点在本地重新解析主体，读取过程不会调用业务处理器。
+//! 被动回应单次插件读取。数据节点在本地重新解析主体，读取过程不会调用业务处理器。
 
 use super::{encode, fingerprint, CHUNK, MAX_BYTES};
 use crate::admin::management::{
@@ -9,7 +9,11 @@ use crate::admin::management::{
     reporter::timed_request,
     FRESHNESS,
 };
-use crate::admin::{caller::Caller, plugins::workspace, AdminAction, AdminResource, AdminState};
+use crate::admin::{
+    caller::Caller,
+    plugins::{traces, workspace},
+    AdminAction, AdminResource, AdminState,
+};
 use crate::config::GatewaySnapshot;
 use nasa::grpc::{Channel, Status};
 use sha2::{Digest, Sha256};
@@ -63,6 +67,21 @@ fn authorize(
     if !who.allows(AdminResource::Plugins, AdminAction::Read) {
         return Err(Outcome::Denied);
     }
+    // 查询过程不能继承签发端的管理员身份，平台必须另有集群读取权，项目只可查看本节点所属域。
+    if query.trace.is_some()
+        && (!traces::available(active, &who)
+            || owner.as_ref().map_or_else(
+                || !who.allows(AdminResource::Cluster, AdminAction::Read),
+                |scope| {
+                    !active
+                        .ownership
+                        .cluster_scope(&scope.workspace)
+                        .is_some_and(|(config, _)| config.cluster_nodes.contains(&query.node_id))
+                },
+            ))
+    {
+        return Err(Outcome::Denied);
+    }
     Ok(owner)
 }
 
@@ -75,7 +94,7 @@ fn authorize(
 /// - `query`：通过管理签名和会话核对的固定请求。
 ///
 /// 返回：未超预算的完整投影。条件变化、权限不足和容量不足各有独立的无正文回执。
-fn collect(
+async fn collect(
     state: &AdminState,
     active: &Arc<GatewaySnapshot>,
     proof: &PluginEvidence,
@@ -123,11 +142,39 @@ fn collect(
     {
         return Err(Outcome::Changed);
     }
-    let page = active
-        .plugins
-        .plugin_directory(&query.workspace, owner.as_ref(), window)
-        .map_err(|_| Outcome::Capacity)?;
-    let bytes = serde_json::to_vec(&page).map_err(|_| Outcome::Capacity)?;
+    let bytes = if let Some(selection) = &query.trace {
+        use nasa::grpc::codegen::prost::Message;
+        // 每个出具证据的节点先独立登记签发目标与查询用途，拒绝把审计失败解释为空记录。
+        if !proof.trace_query || window != 0 || !selection.valid() {
+            return Err(Outcome::Denied);
+        }
+        let binding = owner
+            .as_ref()
+            .and_then(|scope| active.ownership.binding(&scope.workspace));
+        if binding.as_ref().map(|item| &item.owner) != owner.as_ref()
+            || !traces::audit(
+                state,
+                &query.principal,
+                active.version,
+                binding.as_ref(),
+                naway_plugin::digest(&query.encode_to_vec()),
+            )
+            .await
+        {
+            return Err(Outcome::Denied);
+        }
+        if !current() {
+            return Err(Outcome::Changed);
+        }
+        let page = selection.project(active, owner.as_ref());
+        serde_json::to_vec(&page).map_err(|_| Outcome::Capacity)?
+    } else {
+        let page = active
+            .plugins
+            .plugin_directory(&query.workspace, owner.as_ref(), window)
+            .map_err(|_| Outcome::Capacity)?;
+        serde_json::to_vec(&page).map_err(|_| Outcome::Capacity)?
+    };
     if bytes.len() > MAX_BYTES {
         return Err(Outcome::Capacity);
     }
@@ -157,7 +204,7 @@ pub(in crate::admin::management) async fn send(
     query: PluginInventoryQuery,
     deadline: tokio::time::Instant,
 ) -> Result<(), Status> {
-    let (outcome, bytes) = match collect(state, active, proof, &query) {
+    let (outcome, bytes) = match collect(state, active, proof, &query).await {
         Ok(bytes) => (Outcome::Complete, bytes),
         Err(reason) => (reason, Vec::new()),
     };

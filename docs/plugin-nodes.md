@@ -88,3 +88,13 @@ admin:
 换代、撤权、清单变化、冲突、旧视图被淘汰或超过有效期时，续页返回 409，须从首项重新读取。
 每个节点最多保留三份已完成的短期视图。`view_digest`、`sequence`、`observed_at_ms` 和
 `expires_at_ms` 在各页保持一致，后续心跳与普通调用都不会刷新原采样时刻。
+
+## 跨节点定位请求
+
+按[单次请求诊断](plugins.md#定位单次请求)在控制端与目标端授予同一主体查询权并启用持久审计。双方同时开启插件观察，管理目标配置同集群签发身份。平台另需 `cluster/read`，工作区从 `cluster_nodes` 与控制端受信成员的交集中选择目标。节点上报的 `trace_query` 只表示协议能力。节点独立核对当前主体与项目权限，审计失败、身份冲突或授权变化时不返回明细。
+
+平台用 `GET /api/plugins/nodes/{node}/traces` 读取指定节点的近期轨迹。工作区对应 `GET /api/workspaces/{workspace}/plugins/nodes/{node}/traces`。这两个入口均接受 `request_id`、`plan_sha256` 以及完整联合坐标，指定的节点和查询条件必须相符。
+
+只有请求号时，使用 `GET /api/plugins/traces?request_id={id}` 或对应工作区入口。`records` 是本机记录，`nodes` 按授权节点分列候选。候选不包含步骤和事件，状态为 `unknown` 的节点没有可用证据。用候选的 `cluster_id`、`node_id`、`boot_id` 和原请求号查明细。多个节点出现同号时分别查看，不能相加为一条请求。重启后的同名节点不能回答原启动的请求。
+
+每次查询仅对应一次签发，控制端不留存可复用的轨迹清单。候选页面最多 24 KiB，单节点明细最多 512 KiB。显示期限同时受节点观察的 `expires_at_ms` 与单条记录的 `expires_at_ms` 限制。逐次签名事件可显示获准的 `target_ref` 目标别名，实际提交和返回情况由对应序号的投递事件确认。

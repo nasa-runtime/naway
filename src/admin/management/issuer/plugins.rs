@@ -1,4 +1,4 @@
-//! 仅为安装清单读取签发证明。管理身份握手、原文预览和节点动作各自使用独立用途。
+//! 插件清单和轨迹均使用一次性只读证明。不同用途的证明不能相互替代。
 
 use super::{Signer, Verifier};
 use crate::admin::management::{protocol::PluginInventoryQuery, security};
@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 /// 业务作用：把固定用途、目标节点、会话、工作区和当前证据绑定到同一份不可变声明。
 ///
 /// 参数说明:
-/// - `query`：接收端为本次清单查询建立的固定字段。
+/// - `query`：接收端为本次只读请求建立的固定字段。
 ///
 /// 返回：校验通过时提供带用途的消息摘要，非法或超界声明不能签发或验证。
 fn message(query: &PluginInventoryQuery) -> Result<String, Status> {
@@ -33,13 +33,21 @@ fn message(query: &PluginInventoryQuery) -> Result<String, Status> {
         return Err(Status::invalid_argument("invalid plugin query"));
     }
     let mut digest = Sha256::new();
-    digest.update(b"naway-management-plugin-inventory\0");
+    if let Some(trace) = &query.trace {
+        // 签名用途必须严格分开，旧节点忽略未知字段也不能把轨迹查询当成清单请求。
+        if query.rollout_window_seconds != 0 || !trace.valid() {
+            return Err(Status::invalid_argument("invalid plugin trace selection"));
+        }
+        digest.update(b"naway-management-plugin-traces\0");
+    } else {
+        digest.update(b"naway-management-plugin-inventory\0");
+    }
     digest.update(query.encode_to_vec());
     Ok(format!("{:x}", digest.finalize()))
 }
 
 impl Signer {
-    /// 业务作用：在管理端对已认证主体的单次只读目的签名，限制目标端只能执行清单读取。
+    /// 业务作用：在管理端对已认证主体的单次只读目的签名，限制目标端只能执行指定读取。
     ///
     /// 参数说明:
     /// - `issuer`：当前管理节点的受信身份。

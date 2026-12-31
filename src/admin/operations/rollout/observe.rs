@@ -178,6 +178,7 @@ impl<'a> Gate<'a> {
                 filter: String::new(),
                 local_generation: snapshot.version,
                 rollout_window_seconds: policy.window_seconds,
+                trace: None,
             };
             pending.push(async move {
                 (
@@ -200,7 +201,9 @@ impl<'a> Gate<'a> {
             requests[index] = view
                 .rollout_id()
                 .ok_or(Error::Rollout("node_not_ready", Some(index as u16)))?;
-            let values = quality::capture(&view.directory, proof, index as u16, applied)?;
+            // 单次诊断不具备灰度样本窗口，必须取得本次签发的目录证据。
+            let directory = view.directory().ok_or(Error::Unavailable)?;
+            let values = quality::capture(directory, proof, index as u16, applied)?;
             if reports.len() + values.len() > MAX_READINGS {
                 return Err(Error::Capacity);
             }

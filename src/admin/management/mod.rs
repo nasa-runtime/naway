@@ -33,10 +33,12 @@ mod security;
 mod telemetry;
 
 pub(crate) use plan::Plan;
+pub(in crate::admin) use protocol::PluginTraceSelection;
 #[cfg(feature = "admin-operations-pgsql")]
 pub(in crate::admin) use protocol::RevocationSyncEntry;
 pub(crate) use protocol::{RevocationSyncRequest, RevocationSyncResponse};
 pub(in crate::admin) use receiver::plugin_views::Reader as PluginReader;
+pub(in crate::admin) use receiver::plugin_views::View as PluginView;
 pub use runtime::Manager;
 pub(crate) use security::identifier as valid_node_id;
 

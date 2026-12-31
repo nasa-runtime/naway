@@ -142,6 +142,7 @@ pub(in crate::admin::plugins) async fn list(
         filter: serde_json::to_string(&(&query.filter, query.limit)).expect("inventory filters"),
         local_generation: generation,
         rollout_window_seconds: 0,
+        trace: None,
     };
     let (view, offset) = match state
         .management
@@ -171,10 +172,13 @@ pub(in crate::admin::plugins) async fn list(
         }
         total += 1;
     };
-    for row in &view.directory.installations {
+    let Some(directory) = view.directory() else {
+        return unavailable(node, "observation_changed", query.cursor.is_some());
+    };
+    for row in &directory.installations {
         append(row.describe(ready), false);
     }
-    for row in &view.directory.draining {
+    for row in &directory.draining {
         append(json!(row), true);
     }
     let end = offset.saturating_add(query.limit).min(total);

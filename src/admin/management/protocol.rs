@@ -10,6 +10,7 @@ mod generated {
     nasa::grpc::include_proto!("naway.management.v1");
 }
 
+pub(in crate::admin) use generated::PluginTraceSelection;
 #[cfg(feature = "admin-operations-pgsql")]
 pub(in crate::admin) use generated::RevocationSyncEntry;
 pub(super) use generated::*;

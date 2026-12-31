@@ -7,10 +7,13 @@ use super::{
     Entry,
 };
 use crate::{
-    config::GatewaySnapshot, control::baseline::NodeBaseline, extensions::platform::Directory,
+    admin::plugins::traces::remote::{Page as TracePage, Request as TraceRequest},
+    config::GatewaySnapshot,
+    control::baseline::NodeBaseline,
+    extensions::platform::Directory,
 };
 use std::{
-    sync::Arc,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 use tokio::sync::{oneshot, SemaphorePermit};
@@ -18,7 +21,7 @@ use tokio::sync::{oneshot, SemaphorePermit};
 const WAIT: Duration = Duration::from_millis(3800);
 type Reply = Result<Arc<View>, &'static str>;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 pub(in crate::admin) struct Reader {
     pub node: String,
     pub principal: String,
@@ -27,6 +30,7 @@ pub(in crate::admin) struct Reader {
     pub filter: String,
     pub local_generation: u64,
     pub rollout_window_seconds: u32,
+    pub trace: Option<TraceRequest>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -34,6 +38,7 @@ struct Pin {
     boot: String,
     session: [u8; 32],
     version: u64,
+    trace_query: bool,
     ready: bool,
     evidence: [u8; 32],
     baseline: Option<Arc<NodeBaseline>>,
@@ -53,13 +58,18 @@ struct Pending {
     result: oneshot::Sender<Reply>,
 }
 
+enum Content {
+    Inventory(Directory),
+    Traces(TracePage),
+}
+
 pub(in crate::admin) struct View {
     ticket: Ticket,
     acquired: Instant,
     pub sequence: u64,
     pub observed_at_ms: u128,
     digest: String,
-    pub directory: Directory,
+    content: Content,
     _memory: SemaphorePermit<'static>,
 }
 
@@ -67,6 +77,7 @@ pub(in crate::admin) struct View {
 pub(super) struct Reads {
     pending: Option<Pending>,
     complete: Vec<Arc<View>>,
+    traces: Vec<Weak<View>>,
     rollout: Option<(Pin, Instant, [u8; 16])>,
 }
 
@@ -109,6 +120,7 @@ impl Entry {
             boot: self.boot.clone(),
             session: self.session,
             version: facts.config_version,
+            trace_query: proof.trace_query,
             ready: facts.ready,
             baseline: self.baseline.clone(),
             config_fingerprint: facts.config_fingerprint.clone(),
@@ -124,6 +136,7 @@ impl Entry {
     /// 返回：保留仍属于原观察的查询。超期、断档或调用方离开时取消等待并归还视图许可。
     pub(super) fn prune_plugins(&mut self, now: Instant) {
         if self.reads.complete.is_empty()
+            && self.reads.traces.is_empty()
             && self.reads.pending.is_none()
             && self.reads.rollout.is_none()
         {
@@ -136,6 +149,13 @@ impl Entry {
         };
         self.reads.complete.retain(|view| {
             view.ticket.pin == active && now.saturating_duration_since(view.acquired) < FRESHNESS
+        });
+        // 轨迹没有分页和重用语义，只为仍在汇总的请求保留失效凭据，不在接收端留存副本。
+        self.reads.traces.retain(|item| {
+            item.upgrade().is_some_and(|view| {
+                view.ticket.pin == active
+                    && now.saturating_duration_since(view.acquired) < FRESHNESS
+            })
         });
         // 灰度读取不保留整份目录。任一采样失去原身份或过期，先前签发的观察也永久失效。
         if self.reads.rollout.as_ref().is_some_and(|(pin, at, _)| {
@@ -191,6 +211,11 @@ impl Entry {
                 .map_or_else(Vec::new, |authority| authority.to_vec()),
             issued_at_ms: now.try_into().ok()?,
             rollout_window_seconds: ticket.reader.rollout_window_seconds,
+            trace: ticket
+                .reader
+                .trace
+                .as_ref()
+                .map(|trace| trace.selection.clone()),
         };
         let signature = signer.sign_inventory(&plan.node_id, &query).ok()?;
         // 新报告仅能证明这一次观察，后续相同摘要不得延长第一次交付的六秒窗口。
@@ -207,6 +232,30 @@ impl Entry {
 }
 
 impl View {
+    /// 业务作用：只允许安装清单进入分页和灰度计量，轨迹不能代替目录证据。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：当前证据为完整目录时可读，否则为空。
+    pub(in crate::admin) fn directory(&self) -> Option<&Directory> {
+        match &self.content {
+            Content::Inventory(directory) => Some(directory),
+            Content::Traces(_) => None,
+        }
+    }
+
+    /// 业务作用：只向原查询交付目标核实的短时轨迹，不把安装清单解释成空结果。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：本次确有轨迹证据时提供受限投影，否则为空。
+    pub(in crate::admin) fn traces(&self) -> Option<&TracePage> {
+        match &self.content {
+            Content::Traces(page) => Some(page),
+            Content::Inventory(_) => None,
+        }
+    }
+
     /// 业务作用：为灰度提交提取本次已签名观察的唯一身份，不保留跨节点的大型清单。
     ///
     /// 参数说明: 无。
@@ -369,6 +418,15 @@ impl Manager {
             }
             let now = Instant::now();
             let pin = entry.plugin_pin(now)?;
+            if let Some(trace) = &reader.trace {
+                // 旧节点不能用清单能力代替轨迹能力。启动变化后禁止为同名新节点签发历史请求。
+                if !pin.trace_query {
+                    return Err("trace_unsupported");
+                }
+                if trace.boot.as_ref().is_some_and(|boot| *boot != pin.boot) {
+                    return Err("boot_changed");
+                }
+            }
             entry.reads.pending = Some(Pending {
                 ticket: Ticket {
                     reader,
@@ -402,6 +460,13 @@ impl Manager {
         view: &Arc<View>,
     ) -> bool {
         self.plugin_entry(snapshot, &view.ticket.reader.node, |entry| {
+            if view.ticket.reader.trace.is_some() {
+                return Ok(entry
+                    .reads
+                    .traces
+                    .iter()
+                    .any(|weak| weak.as_ptr() == Arc::as_ptr(view)));
+            }
             Ok(entry
                 .reads
                 .complete

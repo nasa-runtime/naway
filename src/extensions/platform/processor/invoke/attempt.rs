@@ -230,6 +230,7 @@ impl Signer {
             .as_ref()
             .context("signing step unavailable")?;
         let choices = entry.choices(&step.binding.grant, base, parts)?;
+        event.selected(choices.target);
         let mut nonce = [0u8; 16];
         getrandom::getrandom(&mut nonce)
             .map_err(|_| anyhow::anyhow!("signature attempt identity unavailable"))?;

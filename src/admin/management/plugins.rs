@@ -11,7 +11,7 @@ use std::sync::Arc;
 pub(super) const MAX_BYTES: usize = 512 * 1024;
 pub(super) const CHUNK: usize = 24 * 1024;
 
-/// 业务作用：把一次清单观察的所有能力、数量和摘要纳入签名请求与分页匹配条件。
+/// 业务作用：把一次清单观察的目录能力、数量和摘要纳入签名请求与分页匹配条件。
 ///
 /// 参数说明:
 /// - `proof`：当前报告中已经验长的插件证据。
@@ -20,7 +20,10 @@ pub(super) const CHUNK: usize = 24 * 1024;
 pub(super) fn fingerprint(proof: &PluginEvidence) -> [u8; 32] {
     use nasa::grpc::codegen::prost::Message;
     use sha2::{Digest, Sha256};
-    Sha256::digest(proof.encode_to_vec()).into()
+    // 轨迹采用独立签名用途，协商位不能改变只识别目录的接收端计算出的清单指纹。
+    let mut directory = proof.clone();
+    directory.trace_query = false;
+    Sha256::digest(directory.encode_to_vec()).into()
 }
 
 #[derive(Clone, Default)]
@@ -61,6 +64,7 @@ pub(super) fn encode(value: Evidence, plan: &super::Plan) -> PluginEvidence {
         native,
         native_compiled: cfg!(feature = "native-plugins"),
         inventory_query: true,
+        trace_query: plan.report_plugins && value.unified,
         preview: plan.report_plugins && plan.previews_enabled && value.unified,
         execution: cfg!(feature = "node-actions")
             && plan.report_plugins
@@ -136,6 +140,7 @@ impl Observation {
         }
         if let Some(value) = proof {
             if value.schema != 1
+                || value.trace_query && (!value.inventory_query || !value.unified)
                 || value.native && !value.native_compiled
                 || value.installations > 512
                 || value.bindings > 2048
@@ -192,6 +197,7 @@ impl Observation {
             "capabilities":{
                 "lua":value.lua,"grpc":value.grpc,"native":value.native,
                 "native_compiled":value.native_compiled,"inventory_query":value.inventory_query,
+                "trace_query":value.trace_query,
                 "preview":value.preview,"execution":value.execution,"revocation":value.revocation
             }
         }))

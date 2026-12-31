@@ -129,8 +129,21 @@ async fn handle(request: AdminRequest, state: Arc<AdminState>) -> Response<BoxBo
     if !identity.allows(permission, AdminAction::Read) {
         return plain(StatusCode::FORBIDDEN, "forbidden\n");
     }
-    if parts.method == Method::GET && path == "/api/plugins/traces" {
-        return traces::read(&state, &identity, generation, None, parts.uri.query()).await;
+    if parts.method == Method::GET {
+        let target = path
+            .strip_prefix("/api/plugins/nodes/")
+            .and_then(|name| name.strip_suffix("/traces"));
+        if path == "/api/plugins/traces" || target.is_some() {
+            return traces::read(
+                &state,
+                &identity,
+                generation,
+                None,
+                target,
+                parts.uri.query(),
+            )
+            .await;
+        }
     }
     #[cfg(feature = "admin-grpc")]
     if parts.method == Method::GET && path == "/api/plugins/nodes" {

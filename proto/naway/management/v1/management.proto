@@ -227,6 +227,8 @@ message PluginEvidence {
   bool preview = 19;
   bool execution = 20;
   bool revocation = 21;
+  // 表示能识别独立的轨迹查询用途，不能替代目标节点的逐次授权和审计。
+  bool trace_query = 22;
 }
 
 // 当前本地文件决定与业务就绪分开；没有历史、路径或恢复命令令牌。
@@ -294,7 +296,14 @@ message ReportResponse {
   PluginInventoryOffer plugin_inventory = 19;
 }
 
-// 发行者只能签发单节点、单启动、单工作区清单读取。平台调用没有工作区权限摘要。
+// 只在已签名的节点读取中传递。候选检索必须指定内部请求号且不返回调用明细。
+message PluginTraceSelection {
+  string request_id = 1;
+  string plan_sha256 = 2;
+  bool candidates_only = 3;
+}
+
+// 发行者只能签发单节点、单启动的只读查询。平台调用没有工作区权限摘要。
 message PluginInventoryQuery {
   bytes request_id = 1;
   string cluster_id = 2;
@@ -311,6 +320,8 @@ message PluginInventoryQuery {
   uint64 issued_at_ms = 13;
   // 零值保留普通清单语义，灰度观察须与目标本地工作区的时间窗一致。
   uint32 rollout_window_seconds = 14;
+  // 单次轨迹与安装清单采用不同签名用途，不能作为灰度证据或续页依据。
+  PluginTraceSelection trace = 15;
 }
 
 message PluginInventoryOffer {

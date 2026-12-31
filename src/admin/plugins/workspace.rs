@@ -194,6 +194,20 @@ pub(in crate::admin) async fn handle(
     }
     #[cfg(feature = "admin-grpc")]
     if request.method() == Method::GET {
+        if let Some(node) = endpoint
+            .strip_prefix("plugins/nodes/")
+            .and_then(|tail| tail.strip_suffix("/traces"))
+        {
+            return super::traces::read(
+                &state,
+                &who,
+                active.version,
+                Some(&scope.binding),
+                Some(node),
+                request.uri().query(),
+            )
+            .await;
+        }
         if endpoint == "plugins/nodes" {
             return super::fleet::workspace_nodes(&state, active, workspace);
         }
@@ -220,6 +234,7 @@ pub(in crate::admin) async fn handle(
                 &who,
                 active.version,
                 Some(&scope.binding),
+                None,
                 request.uri().query(),
             )
             .await

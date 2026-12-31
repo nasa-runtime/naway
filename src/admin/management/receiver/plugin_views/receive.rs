@@ -1,6 +1,6 @@
 //! 只接收当前等待中的清单。收齐、验长、校验目录和再次鉴权之前不发布任何一页。
 
-use super::{super::Service, Entry, Manager, Pending, View};
+use super::{super::Service, Content, Entry, Manager, Pending, TracePage, View};
 use crate::admin::management::{
     plugins::{CHUNK, MAX_BYTES},
     protocol::{
@@ -15,6 +15,8 @@ use tokio::sync::Semaphore;
 
 static CAPACITY: Semaphore = Semaphore::const_new(24);
 static OBSERVATIONS: Semaphore = Semaphore::const_new(8);
+static TRACES: Semaphore = Semaphore::const_new(8);
+static CANDIDATES: Semaphore = Semaphore::const_new(128);
 
 impl Entry {
     /// 业务作用：把进入接收槽的分帧结果限制在原请求、原会话和仍处于等待的签发范围中。
@@ -90,7 +92,7 @@ impl Service {
         let identity = request.extensions().get::<PeerIdentity>().cloned();
         let mut stream = request.into_inner();
         let mut first = stream.message().await?.ok_or_else(invalid)?;
-        let (workspace, seconds) =
+        let (workspace, seconds, trace) =
             self.with_inventory_request(&manager, identity.as_ref(), &first, |entry| {
                 let reader = &entry
                     .reads
@@ -99,10 +101,21 @@ impl Service {
                     .expect("checked query")
                     .ticket
                     .reader;
-                (reader.workspace.clone(), reader.rollout_window_seconds)
+                (
+                    reader.workspace.clone(),
+                    reader.rollout_window_seconds,
+                    reader.trace.clone(),
+                )
             })?;
         // 分批观察只在汇总期间占用内存，短暂排队避免大批次同时返回时耗尽普通清单的分页预算。
-        let memory = if seconds == 0 {
+        let candidates = trace
+            .as_ref()
+            .is_some_and(|query| query.selection.candidates_only);
+        let memory = if candidates {
+            CANDIDATES.try_acquire().ok()
+        } else if trace.is_some() {
+            TRACES.try_acquire().ok()
+        } else if seconds == 0 {
             CAPACITY.try_acquire().ok()
         } else {
             tokio::time::timeout(
@@ -117,6 +130,7 @@ impl Service {
         let outcome = Outcome::try_from(first.outcome).map_err(|_| invalid())?;
         let total = first.total_bytes as usize;
         if total > MAX_BYTES
+            || candidates && total > CHUNK
             || first.data_sha256.len() != 32
             || first.offset != 0
             || first.data.len() != total.min(CHUNK)
@@ -147,10 +161,16 @@ impl Service {
         }
         let digest = naway_plugin::digest(&bytes);
         let result = match outcome {
+            Outcome::Complete if trace.is_some() => {
+                // 接收端按原选择器复核响应形状与完整项目身份，不能接受同一节点返回的其它范围。
+                let request = trace.as_ref().ok_or_else(invalid)?;
+                let page = TracePage::decode(&bytes, request).ok_or_else(invalid)?;
+                Ok(Content::Traces(page))
+            }
             Outcome::Complete => {
                 let directory: Directory = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
                 directory.validate(&workspace).map_err(|_| invalid())?;
-                Ok(directory)
+                Ok(Content::Inventory(directory))
             }
             Outcome::Changed => Err("observation_changed"),
             Outcome::Capacity => Err("inventory_over_budget"),
@@ -161,17 +181,20 @@ impl Service {
         self.with_inventory_request(&manager, identity.as_ref(), &first, |entry| {
             let pending = entry.reads.pending.take().expect("checked query");
             let (acquired, sequence, observed_at_ms) = pending.issued.expect("issued query");
-            let reply = result.map(|directory| {
+            let reply = result.map(|content| {
                 let view = Arc::new(View {
                     ticket: pending.ticket,
                     acquired,
                     sequence,
                     observed_at_ms,
                     digest,
-                    directory,
+                    content,
                     _memory: memory,
                 });
-                if seconds == 0 {
+                if trace.is_some() {
+                    // 只有这次 HTTP 读取持有数据。长驻记录仅用于撤回已过期或换代的观察。
+                    entry.reads.traces.push(Arc::downgrade(&view));
+                } else if seconds == 0 {
                     // 每个成员只保留少量完整视图，淘汰后原游标只能重新取证。
                     if entry.reads.complete.len() >= 3 {
                         entry.reads.complete.remove(0);
