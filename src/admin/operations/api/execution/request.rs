@@ -48,7 +48,13 @@ pub(in crate::admin::operations::api) async fn execute(
     if record.domain != context.query.domain.identity().0 {
         return Err(Error::Missing);
     }
-    if record.candidate_sha256 != hex(&digest) {
+    // 单一候选摘要无法证明执行者确认了每个节点的文件与插件计划。
+    if record.candidate_sha256 != hex(&digest)
+        || record
+            .targets
+            .iter()
+            .any(|target| target.plugin_batch.is_some())
+    {
         return Err(Error::Conflict);
     }
     let workspace = context

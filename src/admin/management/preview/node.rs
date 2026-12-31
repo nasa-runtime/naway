@@ -181,7 +181,7 @@ fn require_files(work: &Work) -> Result<(), Reason> {
 /// - `summary`：完整比较产生或收到的五领域原生摘要。
 ///
 /// 返回：最多256个身份、原文16KiB且JSON转义24KiB以内时为真；容量不足不得显示为零差异。
-pub(super) fn within_budget(summary: &Summary) -> bool {
+pub(in crate::admin) fn within_budget(summary: &Summary) -> bool {
     if summary
         .plugin_change
         .as_ref()

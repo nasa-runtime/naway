@@ -1,4 +1,4 @@
-//! 原提案预览只产生短期审阅事实，不参与审批或持久执行。
+//! 原提案预览只确认原目标事实。插件变更另存逐节点证据，不授予审批或执行权限。
 
 use super::execution::Context;
 #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]

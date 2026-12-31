@@ -18,6 +18,8 @@ pub struct Store {
     pub(super) plan: Arc<Plan>,
     pub(super) pool: sqlx::PgPool,
     pub(super) workflow_installed: bool,
+    #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+    pub(super) plugin_reviews_installed: bool,
     pub(super) delivery_installed: bool,
     pub(super) certificates_installed: bool,
     pub(super) material_impact_installed: bool,
@@ -150,6 +152,8 @@ impl Store {
             plan: Arc::new(plan.resources_only()),
             pool,
             workflow_installed: installed.workflow,
+            #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+            plugin_reviews_installed: installed.plugin_reviews,
             delivery_installed: installed.delivery,
             certificates_installed: installed.certificates,
             material_impact_installed: installed.material_impact,
@@ -385,7 +389,7 @@ impl Store {
     ) -> Result<(), Error> {
         self.transaction(Box::pin(async {
             let mut connection = nasa::tx::pgsql::mandatory_conn_for(DATASOURCE).await.map_err(|_| Error::Unavailable)?;
-            let row = sqlx::query("SELECT creator, authority, candidate_digest, state, expires_at_ms, floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint AS now_ms FROM naway_operation_proposals WHERE cluster_id = $1 AND scope = $2 AND id = $3 FOR UPDATE")
+            let row = sqlx::query("SELECT creator, authority, candidate_digest, get_byte(candidate,0)=0 AS plugin_change, state, expires_at_ms, floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint AS now_ms FROM naway_operation_proposals WHERE cluster_id = $1 AND scope = $2 AND id = $3 FOR UPDATE")
                 .bind(&self.plan.config.cluster_id).bind(scope).bind(id).fetch_optional(connection.as_mut()).await.map_err(|_| Error::Unavailable)?.ok_or(Error::Missing)?;
             let creator: String = row.try_get("creator").map_err(|_| Error::Unavailable)?;
             let stored_authority: Vec<u8> = row.try_get("authority").map_err(|_| Error::Unavailable)?;
@@ -403,6 +407,22 @@ impl Store {
                 Decision::Reject if principal != creator => "rejected",
                 _ => return Err(Error::Denied),
             };
+            let plugin: bool = row.try_get("plugin_change").map_err(|_| Error::Unavailable)?;
+            if plugin && matches!(review.decision, Decision::Approve) {
+                // 原提案与整组审阅同事务冻结。没有新合同的入口和旧式单摘要请求均不能授予执行权。
+                #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+                {
+                    if !self.plugin_reviews_installed {
+                        return Err(Error::Unavailable);
+                    }
+                    super::plugin_reviews::confirm(connection.as_mut(), &self.plan.config.cluster_id,
+                        scope, id, review.plugin_review_sha256.as_deref().ok_or(Error::Conflict)?).await?;
+                }
+                #[cfg(not(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql")))]
+                return Err(Error::Unavailable);
+            } else if review.plugin_review_sha256.is_some() {
+                return Err(Error::Invalid);
+            }
             // 获取锁可能等待；服务端更新条件再次读取时钟，不能使用等待前的过期判断续期批准。
             let changed = sqlx::query("UPDATE naway_operation_proposals SET state = $4, reviewer = $5, updated_at_ms = floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint WHERE cluster_id = $1 AND scope = $2 AND id = $3 AND expires_at_ms > floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint")
                 .bind(&self.plan.config.cluster_id).bind(scope).bind(id).bind(next).bind(principal)

@@ -4,6 +4,8 @@ mod body;
 mod client;
 pub(in crate::admin) mod command;
 mod node;
+#[cfg(feature = "admin-operations-workflow-pgsql")]
+pub(in crate::admin) use node::within_budget;
 mod session;
 mod wire;
 

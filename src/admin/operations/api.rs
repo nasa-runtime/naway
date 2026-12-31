@@ -4,6 +4,8 @@ mod execution;
 #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
 mod plugin;
 #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+mod plugin_review;
+#[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
 pub(super) use plugin::Drafts;
 mod preview;
 
@@ -162,6 +164,25 @@ pub(in crate::admin) async fn handle(
             execution::read(&execution_context, id)
                 .await
                 .map(|value| admin::json(StatusCode::OK, value))
+        } else if let Some(id) = suffix
+            .strip_prefix('/')
+            .and_then(|path| path.strip_suffix("/plugin-review"))
+            .filter(|id| valid_id(id))
+        {
+            #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+            {
+                Box::pin(plugin_review::read(&execution_context, id))
+                    .await
+                    .map(|value| admin::json(StatusCode::OK, value))
+            }
+            #[cfg(not(all(
+                feature = "node-actions",
+                feature = "admin-operations-workflow-pgsql"
+            )))]
+            {
+                let _ = id;
+                Err(Error::Missing)
+            }
         } else if suffix == "/resolve" {
             match super::reading::resolve(
                 store,
@@ -281,17 +302,9 @@ pub(in crate::admin) async fn handle(
                 .await
                 .map(|value| admin::json(StatusCode::OK, value))
         } else {
-            Box::pin(write_proposal(
-                store,
-                &query,
-                suffix,
-                &request,
-                &identity.principal_id,
-                &snapshot,
-                &bytes,
-            ))
-            .await
-            .map(|value| admin::json(StatusCode::OK, value))
+            Box::pin(write_proposal(&execution_context, suffix, &bytes))
+                .await
+                .map(|value| admin::json(StatusCode::OK, value))
         }
     } else {
         Err(Error::Invalid)
@@ -436,24 +449,24 @@ async fn read(store: &Store, query: &Query, suffix: &str) -> Result<serde_json::
 /// 业务作用：在领域授权后保存候选或提交一次审阅，任何分支都不下发目标命令。
 ///
 /// 参数说明：
-/// - `store`：已通过启动门的持久权威。
-/// - `query`：当前授权范围和领域。
+/// - `context`：已通过启动检查的持久权威、请求头、主体和当前授权快照。
 /// - `suffix`：精确提交或审阅路径。
-/// - `request`：包含幂等头的请求元数据。
-/// - `principal`：已认证的稳定主体。
-/// - `snapshot`：本请求冻结的权限快照。
 /// - `bytes`：已完成超时和长度约束的正文。
 ///
 /// 返回：已保存的低敏事实；权限、状态或摘要冲突拒绝且无数据面副作用。
 async fn write_proposal(
-    store: &Store,
-    query: &Query,
+    context: &execution::Context<'_>,
     suffix: &str,
-    request: &http::request::Parts,
-    principal: &str,
-    snapshot: &crate::config::GatewaySnapshot,
     bytes: &[u8],
 ) -> Result<serde_json::Value, Error> {
+    let execution::Context {
+        store,
+        query,
+        request,
+        principal,
+        snapshot,
+        ..
+    } = *context;
     let authority = query.scope.authority(snapshot)?;
     let id = if suffix.is_empty() {
         query
@@ -526,7 +539,21 @@ async fn write_proposal(
                 .iter()
                 .any(|target| target.plugin_batch.is_some())
         {
-            return Err(Error::Conflict);
+            #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+            plugin_review::confirm(
+                context,
+                id,
+                review
+                    .plugin_review_sha256
+                    .as_deref()
+                    .ok_or(Error::Conflict)?,
+            )
+            .await?;
+            #[cfg(not(all(
+                feature = "node-actions",
+                feature = "admin-operations-workflow-pgsql"
+            )))]
+            return Err(Error::Unavailable);
         }
         query
             .scope

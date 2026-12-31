@@ -80,6 +80,10 @@ pub(super) fn draft(
 ///
 /// 返回：每个原目标均具备持久文档身份和插件修订时，登记一份限时且不可变的本机引用。
 fn freeze(context: &Context<'_>, input: Draft) -> Result<Response<BoxBody>, Error> {
+    // 尚未显式迁移的存储不接收无法持久化审阅依据的插件提案。
+    if !context.store.plugin_reviews_installed {
+        return Err(Error::Unavailable);
+    }
     let query = context.query;
     let snapshot = context.snapshot;
     if input.domain != Domain::Gateway

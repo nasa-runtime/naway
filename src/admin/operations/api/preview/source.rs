@@ -127,6 +127,13 @@ fn authorize(context: &Context<'_>, stamp: &Stamp) -> Result<(), Error> {
 }
 
 impl Source {
+    /// 业务作用：区分可登记新凭据的待审提案和只能查证原决定的已批准提案。
+    /// 参数说明: 无。
+    /// 返回：本次读取仍处于待审状态时为真，持久化时还须在行锁内复核。
+    pub(super) fn pending(&self) -> bool {
+        self.stamp.state == "awaiting_approval"
+    }
+
     /// 业务作用：取得一份共享候选及完整原目标，先授权再读取原文，不接受客户端替换输入。
     ///
     /// 参数说明：

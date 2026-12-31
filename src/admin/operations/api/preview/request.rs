@@ -1,4 +1,4 @@
-//! 全原目标有界聚合；结果只供本次审阅，不登记执行或改变原提案。
+//! 全原目标有界聚合。插件变更额外冻结完整审阅证据，预览不登记执行或改变提案决定。
 
 use super::{super::execution::Context, source::Source, Error};
 use crate::admin::{
@@ -6,6 +6,7 @@ use crate::admin::{
     diff::model::Summary,
     management::preview::{self, command::Intent, Reason},
     operations::model::{hex, Target},
+    operations::plugin_reviews::{Node, Review, Seal},
     AdminState, BoxBody,
 };
 use futures::{stream::FuturesUnordered, StreamExt};
@@ -48,6 +49,8 @@ struct Response<'a> {
     proposal_scope: &'a str,
     domain: &'static str,
     candidate_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plugin_review: Option<Seal>,
     issued_at_ms: u64,
     expires_at_ms: u64,
     target_count: usize,
@@ -62,7 +65,7 @@ struct Response<'a> {
 /// - `id`：已验证的原提案身份。
 /// - `bytes`：只能为 JSON 空对象的有限正文。
 ///
-/// 返回：当前源与全部证明仍有效时直接编码一次完整响应；取消不产生持久动作。
+/// 返回：当前源与全部证明有效时编码完整响应。待审插件提案会更新审阅证据，断线后须回读确认，不触发正式准备。
 pub(super) async fn inspect(
     state: &Arc<AdminState>,
     context: &Context<'_>,
@@ -136,7 +139,53 @@ pub(super) async fn inspect(
     }
     // 返回前重新证明原提案未终止且当前权限未换代；节点成功不能覆盖源提案的撤销。
     source.recheck(context, id).await?;
+    super::current(state, context.store, context.snapshot)?;
+    let plugin = source.body.first() == Some(&0);
+    if source.targets.iter().any(|target| target.plugin_batch.is_some() != plugin)
+        || rows.iter().any(|(_, row)| matches!(&row.outcome, Outcome::Succeeded { diff } if diff.plugin_change.is_some() != plugin))
+    {
+        // 不接受旧节点只回传五类普通差异的降级结果，插件证据也不能附着在普通配置提案上。
+        return Err(Error::Conflict);
+    }
+    let plugin_review = if plugin && source.pending() {
+        let targets: Vec<Node> = rows
+            .iter()
+            .filter_map(|(_, row)| match &row.outcome {
+                Outcome::Succeeded {
+                    diff,
+                } => Some(Node {
+                    target: row.target.clone(),
+                    diff: diff.as_ref().clone(),
+                }),
+                Outcome::Failed {
+                    ..
+                } => None,
+            })
+            .collect();
+        let complete = targets.len() == source.targets.len();
+        // 每台节点的会话、原始基线和主体已经复核，再按同一提案行锁登记整组审阅。
+        context
+            .store
+            .save_plugin_review(
+                Review {
+                    cluster_id: context.store.plan.config.cluster_id.clone(),
+                    proposal_id: id.to_owned(),
+                    scope: context.query.scope.key.clone(),
+                    creator: source.creator.clone(),
+                    admission_epoch: source.epoch,
+                    change_sha256: hex(&source.digest),
+                    issued_at_ms: issued_at_ms as i64,
+                    expires_at_ms: 0,
+                    targets,
+                },
+                complete,
+            )
+            .await?
+    } else {
+        None
+    };
     let response = Response {
+        plugin_review,
         scope: "original_targets",
         cluster_id: &context.store.plan.config.cluster_id,
         proposal_id: id,

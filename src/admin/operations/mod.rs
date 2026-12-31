@@ -8,6 +8,8 @@ mod connection;
 mod draft;
 mod execution;
 mod model;
+#[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+mod plugin_reviews;
 mod reading;
 mod retention;
 #[cfg(all(feature = "admin-operations-workflow-pgsql", feature = "node-actions"))]

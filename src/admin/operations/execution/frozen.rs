@@ -70,7 +70,8 @@ impl Frozen {
     ///
     /// 返回：每目标唯一 Intent 与共享原文；任何目标缺席、乱序、跨集群或摘要不符都拒绝整体构造。
     fn build(source: Source, cluster: &str) -> Result<Self, Error> {
-        if source.epoch <= 0 || source.reviewer.is_none() {
+        // 文档命令只能携带完整配置，类型化意图不能被当作所有节点通用的一份文件。
+        if source.epoch <= 0 || source.reviewer.is_none() || source.body.first() == Some(&0) {
             return Err(Error::Conflict);
         }
         if source.body.is_empty()

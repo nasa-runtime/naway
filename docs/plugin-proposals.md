@@ -69,3 +69,21 @@
 | `batch`、`changes` | 原批次与逐对象归属、种类、增删改、换版方向及前后摘要 |
 
 节点按完整归属和稳定 ID 重放，不能重新按路径或标签选择路由。单节点的插件差异最多 256 个对象、24 KiB，超限时不交付部分内容。静态预检不启动执行器、不修改活动文档。失联和重启都会保留原目标并标明该行失败。普通文档的单摘要批准无法批准插件变更。
+
+## 保存和批准审阅记录
+
+在共享 PostgreSQL 上执行 `--admin-operations-workflow-migrate` 安装审阅表后再启动发行 Admin。已有提案可继续读取。缺少审阅表时，不能用普通文档审批替代插件审批。
+
+待审批提案的全部原目标预检成功后，响应中的 `plugin_review` 给出整组证据摘要 `review_sha256`、签发时间与截止时间，时间均为 Unix 毫秒。证据最多有效五分钟，且不超过原提案的有效期。单份审阅记录至多 4 MiB，集群内审阅记录总量另按 `max_total_candidate_bytes` 限制。新预检可替换未批准的证据。若目标返回失败，管理端撤下不晚于本次预检的待审证据。响应中断后请回读当前记录。
+
+向 `GET /api/operations/proposals/{id}/plugin-review?domain=gateway&workspace=books` 读取 `record` 和 `plugin_review`。创建者可查本人提案，独立复核人须有原领域复核资格及 `plugin-reviews/read`。核对创建者、原代际、目标基线、批次、每个节点的差异与文件、计划摘要后，复核人还须具有 `plugin-reviews/write`，再给 `POST /api/operations/proposals/{id}/review?domain=gateway&workspace=books` 提交以下字段。
+
+```json
+{
+  "decision": "approve",
+  "candidate_sha256": "原提案的共享意图摘要",
+  "plugin_review_sha256": "本次详情中核对过的 review_sha256"
+}
+```
+
+创建者不能自批。目标失联、原启动、计划或权限发生变化时拒绝批准。审批会在提案事务内复查证据内容与期限。批准成功后记录带有 `approved_at_ms`，后续预检只能用来观察当前差异，不能替换批准内容。审批本身不会在节点上执行变更。

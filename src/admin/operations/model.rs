@@ -182,6 +182,8 @@ pub(super) enum Decision {
 pub(super) struct Review {
     pub decision: Decision,
     pub candidate_sha256: String,
+    #[serde(default)]
+    pub plugin_review_sha256: Option<String>,
 }
 
 /// 低敏持久记录投影；候选正文、凭据和幂等键永不进入列表。
