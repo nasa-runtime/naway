@@ -25,8 +25,21 @@ use futures::{stream::FuturesOrdered, StreamExt};
 use serde::Serialize;
 use std::{
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+const CONCURRENCY: usize = 8;
+
+/// 业务作用：将到节点的等待时间分配给全部原目标，失联的一批不能独占整个请求窗口。
+///
+/// 参数说明:
+/// - `targets`：本次须重新取得回报的目标数量。
+///
+/// 返回：每批最多等待五秒，给本地校验和共享库的确认事务留出余量。
+fn reply_wait(targets: usize) -> Duration {
+    let groups = targets.div_ceil(CONCURRENCY).max(1);
+    Duration::from_millis((16_000 / groups as u64).min(5_000))
+}
 
 #[derive(Serialize)]
 struct Observation<'a> {
@@ -226,16 +239,22 @@ async fn collect<'a>(
     let definition = &frozen.definition.digest();
     let operator = request;
     let mut targets = Vec::with_capacity(frozen.targets.len());
-    for group in frozen.targets.chunks(8) {
+    let wait = reply_wait(frozen.targets.len());
+    for group in frozen.targets.chunks(CONCURRENCY) {
         let mut work = FuturesOrdered::new();
         for intent in group {
             work.push_back(async move {
                 // 已归还原槽的目标可以承接新提案，绝不向它重发旧操作。
                 let evidence = match status.closed.get(intent.target_index as usize) {
                     Some(Some(evidence)) => Some(evidence.clone()),
-                    _ => observe(state, context, operator, intent, definition)
-                        .await
-                        .ok(),
+                    // 超时只留下未知，不能以失联即时替代节点已关闭的证据。
+                    _ => tokio::time::timeout(
+                        wait,
+                        observe(state, context, operator, intent, definition),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok),
                 };
                 let evidence_sha256 = evidence
                     .as_ref()

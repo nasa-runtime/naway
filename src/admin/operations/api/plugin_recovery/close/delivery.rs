@@ -8,7 +8,10 @@ use crate::{
         release::{Release, Terminal},
     },
 };
-use std::time::Duration;
+use futures::{stream::FuturesUnordered, StreamExt};
+use tokio::sync::Mutex;
+
+use super::super::{reply_wait, CONCURRENCY};
 
 /// 业务作用：向一个原节点投递经当前双方复验的封闭声明，收据必须和原租约一起提交。
 ///
@@ -19,6 +22,7 @@ use std::time::Duration;
 /// - `read`：从原审批恢复的项目归属。
 /// - `decision`：仍在有效期内的独立封闭决议。
 /// - `intent`：本次要退还的唯一原目标。
+/// - `confirmations`：同一请求共用的确认队列，只在收到节点完整回报后占用。
 ///
 /// 返回：节点持久关闭且共享退还已明确提交时成功。超时、失权或错代时只允许重查原操作。
 async fn target(
@@ -28,6 +32,7 @@ async fn target(
     read: &Request,
     decision: &Decision,
     intent: &Intent,
+    confirmations: &Mutex<()>,
 ) -> Result<(), Error> {
     let request = decision.request(read, intent)?;
     let authorize = || {
@@ -75,16 +80,18 @@ async fn target(
         delivery,
     };
     authorize()?;
+    let wait = reply_wait(frozen.targets.len());
     if let Some(local) = local {
-        let received = local
-            .release(release.clone())
+        let received = tokio::time::timeout(wait, local.release(release.clone()))
             .await
+            .map_err(|_| Error::Unavailable)?
             .map_err(|_| Error::Unavailable)?;
         let proof = received.evidence().ok_or(Error::Unavailable)?;
         let confirm = || {
             authorize()?;
             received.authorize(state).map_err(|_| Error::Denied)
         };
+        let _turn = confirmations.lock().await;
         context
             .store
             .confirm_delivery(frozen, &release, &owner, Some((decision, proof)), &confirm)
@@ -94,7 +101,10 @@ async fn target(
             .management
             .offer_release(context.snapshot.clone(), release.clone())
             .map_err(|_| Error::Unavailable)?;
-        let received = ticket.receive().await.map_err(|_| Error::Unavailable)?;
+        let received = tokio::time::timeout(wait, ticket.receive())
+            .await
+            .map_err(|_| Error::Unavailable)?
+            .map_err(|_| Error::Unavailable)?;
         if !received.closed || received.result.is_some() {
             return Err(Error::Conflict);
         }
@@ -103,6 +113,8 @@ async fn target(
             authorize()?;
             ticket.authorize().map_err(|_| Error::Denied)
         };
+        // 回报可以并行到达，同一请求逐个核实原租约，避免互相争抢工作流推进锁。
+        let _turn = confirmations.lock().await;
         context
             .store
             .confirm_delivery(frozen, &release, &owner, Some((decision, proof)), &confirm)
@@ -132,19 +144,40 @@ pub(super) async fn finish(
     status: &Inspection,
     decision: &Decision,
 ) -> Result<Value, Error> {
-    for (intent, confirmed) in frozen.targets.iter().zip(&status.closed) {
-        if confirmed.is_some() {
-            continue;
+    let confirmations = Mutex::new(());
+    let mut pending = frozen
+        .targets
+        .iter()
+        .zip(&status.closed)
+        .filter_map(|(intent, confirmed)| confirmed.is_none().then_some(intent));
+    let mut work = FuturesUnordered::new();
+    let mut fault = None;
+    loop {
+        if fault.is_none() {
+            for intent in pending.by_ref().take(CONCURRENCY - work.len()) {
+                work.push(Box::pin(target(
+                    state,
+                    context,
+                    frozen,
+                    request,
+                    decision,
+                    intent,
+                    &confirmations,
+                )));
+            }
         }
-        // 单个目标失联不应阻塞其他原节点。取消本次等待不能代替对节点持久事实的确认。
-        let result = tokio::time::timeout(
-            Duration::from_secs(5),
-            Box::pin(target(state, context, frozen, request, decision, intent)),
-        )
-        .await;
-        if let Ok(Err(error @ (Error::Denied | Error::Expired | Error::OutcomeUnknown))) = result {
-            return Err(error);
+        let Some(result) = work.next().await else {
+            break;
+        };
+        // 失权或出现不确定提交后停止发出新命令，已在途的确认仍须逐笔核实。
+        if let Err(error @ (Error::Denied | Error::Expired | Error::OutcomeUnknown)) = result {
+            if fault.is_none() || matches!(error, Error::OutcomeUnknown) {
+                fault = Some(error);
+            }
         }
+    }
+    if let Some(error) = fault {
+        return Err(error);
     }
     let after = context.store.inspect_recovery(frozen).await?;
     let current = after

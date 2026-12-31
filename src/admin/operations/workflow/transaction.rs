@@ -4,6 +4,39 @@ use super::super::{model::Error, store::DATASOURCE, Store};
 use std::future::Future;
 
 impl Store {
+    /// 业务作用：让人工恢复操作在后台定时推进释放同一工作流锁后继续，业务变更最多进入一次。
+    ///
+    /// 参数说明:
+    /// - `body`：持锁后才允许执行的审核、暂停或单目标确认事务。
+    ///
+    /// 返回：明确提交的处置事实。持续争用返回容量不足，已进入业务或提交存疑时原样返回。
+    pub(in crate::admin::operations) async fn recovery_transaction<T>(
+        &self,
+        body: impl Future<Output = Result<T, Error>>,
+    ) -> Result<T, Error> {
+        let mut pending = Some(body);
+        let mut delays = [10, 20, 40, 80, 100].into_iter();
+        loop {
+            let result = self
+                .workflow_transaction(async {
+                    // 取得推进权后才移出任务，业务自身的容量错误也不能触发第二次执行。
+                    pending.take().ok_or(Error::Unavailable)?.await
+                })
+                .await;
+            if !matches!(result, Err(Error::Capacity)) || pending.is_none() {
+                return result;
+            }
+            let Some(delay) = delays.next() else {
+                return result;
+            };
+            // 上次事务已确认回滚，退避期间不保留连接或旧快照。
+            tokio::select! {
+                _ = self.stopping.cancelled() => return Err(Error::Unavailable),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(delay)) => {}
+            }
+        }
+    }
+
     /// 业务作用：让同一 schema 的创建、结果和定时器在复验方向后推进，防止旧 Resolve 跨方向解释。
     ///
     /// 参数说明：

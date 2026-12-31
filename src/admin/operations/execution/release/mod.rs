@@ -225,6 +225,10 @@ impl Store {
             authorize()?;
             Ok(complete)
         };
-        self.workflow_transaction(Box::pin(transition)).await
+        if closure.is_some() {
+            self.recovery_transaction(Box::pin(transition)).await
+        } else {
+            self.workflow_transaction(Box::pin(transition)).await
+        }
     }
 }

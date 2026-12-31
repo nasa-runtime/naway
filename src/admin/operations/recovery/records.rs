@@ -259,7 +259,7 @@ impl Store {
                 approved_at_ms: None,
             })
         };
-        self.workflow_transaction(Box::pin(transition)).await
+        self.recovery_transaction(Box::pin(transition)).await
     }
 
     /// 业务作用：按已确认的完整证据批准处置并永久停发原工作流，不创建第二个执行或补造业务收据。
@@ -334,7 +334,7 @@ impl Store {
             decision.approved_at_ms = Some(now);
             Ok(decision)
         };
-        self.workflow_transaction(Box::pin(transition)).await
+        self.recovery_transaction(Box::pin(transition)).await
     }
 }
 
