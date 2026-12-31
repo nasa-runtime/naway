@@ -1422,6 +1422,19 @@ fn build_snapshot_from_config(
     #[cfg(feature = "admin-grpc")]
     let admin_management =
         crate::admin::management::Plan::build(&cfg.admin.management, config_dir)?;
+    #[cfg(all(feature = "admin-grpc", feature = "admin-operations-pgsql"))]
+    if let Some(plan) = admin_management
+        .as_ref()
+        .filter(|plan| plan.plugin_revocations_enabled())
+    {
+        // 撤权和审计必须使用同一个持久集群，不允许把本机临时状态当作全域权威。
+        anyhow::ensure!(
+            cfg.schema_version == Some(5)
+                && admin_audit.enabled && admin_audit.fsync
+                && admin_operations.as_ref().is_some_and(|ops| plan.can_issue(&ops.config.cluster_id)),
+            "plugin revocation authority requires unified plugins, durable audit and matching operations cluster"
+        );
+    }
     #[cfg(feature = "admin-grpc")]
     anyhow::ensure!(
         !cfg.admin.management.enabled

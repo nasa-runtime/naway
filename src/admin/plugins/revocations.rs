@@ -23,6 +23,9 @@ use std::{
 use tokio::sync::{Notify, Semaphore};
 use tokio_util::task::AbortOnDropHandle;
 
+#[cfg(all(feature = "admin-grpc", feature = "admin-operations-pgsql"))]
+mod cluster;
+
 const PATH: &str = "/api/plugins/revocations";
 static EMERGENCY: Semaphore = Semaphore::const_new(4);
 
@@ -35,6 +38,10 @@ struct Intent {
 
 #[derive(Default)]
 pub(in crate::admin) struct Delivery {
+    #[cfg(all(feature = "admin-grpc", feature = "admin-operations-pgsql"))]
+    shared: OnceLock<AbortOnDropHandle<()>>,
+    #[cfg(all(feature = "admin-grpc", feature = "admin-operations-pgsql"))]
+    notify: Arc<Notify>,
     wake: Arc<Notify>,
     task: OnceLock<AbortOnDropHandle<()>>,
 }
@@ -64,6 +71,13 @@ impl Delivery {
     ///
     /// 返回：外送任务随管理状态释放，不延长监听生命周期。
     pub(in crate::admin) fn start(&self, state: &Arc<AdminState>) {
+        #[cfg(all(feature = "admin-grpc", feature = "admin-operations-pgsql"))]
+        self.shared.get_or_init(|| {
+            AbortOnDropHandle::new(tokio::spawn(cluster::deliver(
+                Arc::downgrade(state),
+                self.notify.clone(),
+            )))
+        });
         self.task.get_or_init(|| {
             AbortOnDropHandle::new(tokio::spawn(Self::run(
                 Arc::downgrade(state),
@@ -116,9 +130,33 @@ impl Delivery {
         active: Arc<GatewaySnapshot>,
         receipt: Receipt,
     ) -> Result<()> {
-        let command = &receipt.command;
+        Self::audit(state, &active, &receipt.command, PATH).await?;
+        // 外部确认先于本地完成标记，等待远端时不能持有任何撤权锁。
+        tokio::task::spawn_blocking(move || {
+            active
+                .plugins
+                .confirm_revocation(&receipt, &active.admin_audit.signing_key)
+        })
+        .await?
+    }
+
+    /// 业务作用：对单机与共享撤权采用相同的持久审计要求，不以其它出口的成功代替原目的地确认。
+    ///
+    /// 参数说明:
+    /// - `state`：持有审计写入和目标连接的管理运行态。
+    /// - `active`：本次外送的有效审计配置。
+    /// - `command`：持久受理的原命令。
+    /// - `path`：区分单机和集群应急动作的审计入口。
+    ///
+    /// 返回：完成原定持久化和必要外部确认后成功，失败不删除待送动作。
+    async fn audit(
+        state: &AdminState,
+        active: &GatewaySnapshot,
+        command: &Command,
+        path: &str,
+    ) -> Result<()> {
         ensure!(
-            destination(&active) == command.destination
+            destination(active) == command.destination
                 && (!command.external_required || active.admin_audit.endpoint.is_some()),
             "plugin revocation audit destination changed"
         );
@@ -134,7 +172,7 @@ impl Delivery {
             ts_ms: u128::from(command.at_ms),
             principal: command.principal.clone(),
             method: "POST".into(),
-            path: format!("{PATH}/{}", command.id),
+            path: format!("{path}/{}", command.id),
             resource: "plugin-grants".into(),
             action: "emergency-kill".into(),
             phase: "completed".into(),
@@ -142,14 +180,7 @@ impl Delivery {
             query_sha256: Some(digest(&serde_json::to_vec(command)?)),
             config_version: command.generation,
         };
-        state.audit.record_required(payload).await?;
-        // 外部确认先于本地完成标记，等待远端时不能持有任何撤权锁。
-        tokio::task::spawn_blocking(move || {
-            active
-                .plugins
-                .confirm_revocation(&receipt, &active.admin_audit.signing_key)
-        })
-        .await?
+        state.audit.record_required(payload).await
     }
 }
 
@@ -209,6 +240,25 @@ pub(super) async fn handle(request: AdminRequest, state: Arc<AdminState>) -> Res
     {
         return plain(StatusCode::FORBIDDEN, "grant read required\n");
     }
+    #[cfg(all(feature = "admin-grpc", feature = "admin-operations-pgsql"))]
+    let cluster_path = format!("{path}/cluster");
+    #[cfg(all(feature = "admin-grpc", feature = "admin-operations-pgsql"))]
+    let shared = parts.uri.path() == cluster_path
+        || parts.uri.path().starts_with(&format!("{cluster_path}/"));
+    #[cfg(all(feature = "admin-grpc", feature = "admin-operations-pgsql"))]
+    let path = if shared {
+        // 集群清单包含节点身份，项目委派只允许本域读取，平台主体需单独取得集群读权。
+        if owner.is_none() && !identity.allows(AdminResource::Cluster, AdminAction::Read) {
+            return plain(StatusCode::FORBIDDEN, "cluster read required\n");
+        }
+        if parts.method == Method::GET {
+            let id = parts.uri.path().strip_prefix(&format!("{cluster_path}/"));
+            return cluster::lookup(&state, &active, owner, id).await;
+        }
+        cluster_path
+    } else {
+        path
+    };
     if parts.method == Method::GET {
         if parts.uri.path() == path {
             let records = active.plugins.recent_revocations(owner);
@@ -267,7 +317,15 @@ pub(super) async fn handle(request: AdminRequest, state: Arc<AdminState>) -> Res
             "expected application/json\n",
         );
     }
-    let Ok(permit) = EMERGENCY.try_acquire() else {
+    #[cfg(all(feature = "admin-grpc", feature = "admin-operations-pgsql"))]
+    let capacity = if shared {
+        &cluster::WRITES
+    } else {
+        &EMERGENCY
+    };
+    #[cfg(not(all(feature = "admin-grpc", feature = "admin-operations-pgsql")))]
+    let capacity = &EMERGENCY;
+    let Ok(permit) = capacity.try_acquire() else {
         return plain(
             StatusCode::SERVICE_UNAVAILABLE,
             "emergency capacity exhausted\n",
@@ -330,6 +388,11 @@ pub(super) async fn handle(request: AdminRequest, state: Arc<AdminState>) -> Res
         destination: destination(&active),
     };
     // 持久提交任务独立于请求等待者，客户端断开后也必须完成封闭、同步与审计交接。
+    #[cfg(all(feature = "admin-grpc", feature = "admin-operations-pgsql"))]
+    if shared {
+        // 应急通道不可降级到本机；共享提交确认丢失时必须复用原操作身份核查。
+        return cluster::publish(&state, &active, command, owner).await;
+    }
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let result = active

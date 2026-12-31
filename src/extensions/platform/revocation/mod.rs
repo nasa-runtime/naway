@@ -2,6 +2,8 @@
 
 mod access;
 mod journal;
+#[cfg(all(feature = "admin-grpc", feature = "admin-operations-pgsql"))]
+pub(crate) mod stream;
 
 pub(super) use access::Access;
 #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
@@ -245,6 +247,19 @@ impl From<anyhow::Error> for Refusal {
 }
 
 impl super::Catalog {
+    /// 业务作用：在影响图尚不完整时允许按已知制品摘要阻断，其它目标只认明确信任或已签发许可。
+    ///
+    /// 参数说明:
+    /// - `command`：已校验主体、归属和目标的应急动作。
+    ///
+    /// 返回：固定摘要、已信任发布者或当前目录中的授权与目标相符时为真。
+    pub(crate) fn recognizes_revocation(&self, command: &Command) -> bool {
+        matches!(command.target, Target::Artifact { .. })
+            || matches!(&command.target,Target::Publisher {namespace} if self.imports.contains_key(namespace)
+                || self.artifacts.iter().any(|row|row["namespace"]==*namespace))
+            || self.accesses.values().any(|permit| permit.matches(command))
+    }
+
     /// 业务作用：在同一账本读点取得已生效的水位及有序撤权对象摘要。
     /// 参数说明: 无。
     /// 返回：同次观察的序号和摘要，不包含签名、操作人或理由。
@@ -302,13 +317,7 @@ impl super::Catalog {
         let (record, bytes) = {
             let memory = control.memory.lock();
             // 已知摘要即使暂时没有安装关系也能先阻断。其余身份必须有签发或发布事实。
-            if !matches!(command.target, Target::Artifact { .. })
-                && !matches!(&command.target,Target::Publisher {namespace} if self.imports.contains_key(namespace)
-                    || self.artifacts.iter().any(|row|row["namespace"]==*namespace))
-                && !self
-                    .accesses
-                    .values()
-                    .any(|permit| permit.matches(&command))
+            if !self.recognizes_revocation(&command)
                 && !memory.issued.iter().any(|permit| {
                     permit.matches(&command)
                         && permit.held.load(std::sync::atomic::Ordering::Acquire) > 0

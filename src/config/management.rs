@@ -16,6 +16,9 @@ pub struct Config {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Receiver {
+    /// 在受信管理成员之间签发插件撤权水位，独立于普通动作与提案受理开关。
+    #[serde(default)]
+    pub plugin_revocations: bool,
     /// 允许经当前管理会话接收插件摘要并按需读取清单。
     #[serde(default)]
     pub plugins: bool,

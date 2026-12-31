@@ -12,12 +12,15 @@ mod material_execution;
 mod material_impact;
 mod outbox_accounting;
 mod plugin_reviews;
+mod plugin_revocations;
 mod plugin_rollouts;
 pub(super) mod runtime_actions;
 mod runtime_identity;
 mod workflow;
 
 pub(super) struct Installed {
+    #[cfg(feature = "admin-grpc")]
+    pub plugin_revocations: bool,
     #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
     pub plugin_reviews: bool,
     #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
@@ -166,6 +169,7 @@ async fn gate_inner(
     allow_legacy_workflow: bool,
 ) -> anyhow::Result<Installed> {
     let installed = installed_tail(pool).await?;
+    let with_plugin_revocations = installed >= 16 || (apply && with_workflow);
     // 仅显式工作流迁移可以扩展旧库。既有文档提案仍能使用原合同，插件审阅单独检查安装状态。
     let with_plugin_rollouts = installed >= 15 || (apply && with_workflow);
     let with_plugin_reviews = installed >= 14 || (apply && with_workflow);
@@ -343,6 +347,15 @@ async fn gate_inner(
             false,
         ));
     }
+    if with_plugin_revocations {
+        migrations.push(sqlx::migrate::Migration::new(
+            16,
+            "plugin revocation authority".into(),
+            sqlx::migrate::MigrationType::Simple,
+            plugin_revocations::MIGRATION.into_sql_str(),
+            false,
+        ));
+    }
     let migrator = Migrator::with_migrations(migrations);
     let settings = MigrationSettings {
         mode: if apply {
@@ -357,7 +370,9 @@ async fn gate_inner(
         nasa::migration::pgsql::run_gate(pool, &plan.config.schema, &migrator, &settings).await
     {
         // 等待迁移锁期间另一入口可能已提交更长合同；只按已提交事实重新选择，未知尾部仍拒绝。
-        let selected = if with_plugin_rollouts {
+        let selected = if with_plugin_revocations {
+            16
+        } else if with_plugin_rollouts {
             15
         } else if with_plugin_reviews {
             14
@@ -383,7 +398,7 @@ async fn gate_inner(
             4
         };
         let committed = installed_tail(pool).await?;
-        if committed > selected && committed <= 15 {
+        if committed > selected && committed <= 16 {
             return Box::pin(gate_inner(pool, plan, apply, false, allow_legacy_workflow)).await;
         }
         return Err(error.into());
@@ -472,7 +487,17 @@ async fn gate_inner(
         )
         .await?;
     }
+    if with_plugin_revocations {
+        verify_shape(
+            pool,
+            "SELECT shape::text FROM naway_plugin_revocation_schema WHERE singleton",
+            plugin_revocations::SHAPE,
+        )
+        .await?;
+    }
     Ok(Installed {
+        #[cfg(feature = "admin-grpc")]
+        plugin_revocations: with_plugin_revocations,
         #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
         plugin_rollouts: with_plugin_rollouts,
         #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]

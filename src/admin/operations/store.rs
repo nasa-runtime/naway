@@ -15,6 +15,8 @@ pub(super) const DATASOURCE: &str = "naway_admin_operations";
 
 /// 专用池和命名事务的唯一进程 owner；API只借用它，清理仅有一个有界周期任务。
 pub struct Store {
+    #[cfg(feature = "admin-grpc")]
+    pub(in crate::admin) revocations: Option<super::plugin_revocations::Authority>,
     pub(super) plan: Arc<Plan>,
     pub(super) pool: sqlx::PgPool,
     pub(super) workflow_installed: bool,
@@ -151,6 +153,10 @@ impl Store {
                 .certificates
                 .enabled
                 .then(|| Arc::new(tokio::sync::Semaphore::new(2))),
+            #[cfg(feature = "admin-grpc")]
+            revocations: installed
+                .plugin_revocations
+                .then(|| super::plugin_revocations::Authority::new(&pool, &plan.config.cluster_id)),
             plan: Arc::new(plan.resources_only()),
             pool,
             workflow_installed: installed.workflow,
@@ -187,6 +193,10 @@ impl Store {
     pub async fn close(&self) {
         // 先停止轮次并等待当前事务结束，随后关池；未知提交只能由下一进程回读收敛。
         self.stopping.cancel();
+        #[cfg(feature = "admin-grpc")]
+        if let Some(authority) = &self.revocations {
+            authority.close().await;
+        }
         #[cfg(all(feature = "admin-operations-workflow-pgsql", feature = "node-actions"))]
         self.material_cache.clear();
         #[cfg(all(feature = "admin-operations-workflow-pgsql", feature = "node-actions"))]

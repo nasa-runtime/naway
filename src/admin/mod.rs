@@ -162,6 +162,7 @@ pub struct AdminState {
     approvals: ApprovalRegistry,
     /// 管理构建与长轮询分别限额；工作区不能耗尽其它域的操作槽。
     workspace_operations: crate::control::ownership::admission::Runtime,
+    workspace_revocations: crate::control::ownership::admission::Runtime,
     workspace_watches: crate::control::ownership::admission::Runtime,
     /// 主动健康探测器：/readyz 据此判「critical 服务是否还有主动健康的实例」，与数据面选实例保持一致。
     active_health: Arc<crate::upstream::health::ActiveHealthChecker>,
@@ -361,6 +362,7 @@ impl AdminState {
             rollouts: RolloutRegistry::new(),
             approvals: ApprovalRegistry::new(),
             workspace_operations: Default::default(),
+            workspace_revocations: Default::default(),
             workspace_watches: Default::default(),
             config_history: runtime_state.config_history,
             apply_coordinator: runtime_state.apply_coordinator,

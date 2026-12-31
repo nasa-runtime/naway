@@ -32,6 +32,8 @@ pub(crate) struct Plan {
 }
 
 pub(in crate::admin) struct Receiver {
+    #[cfg(feature = "admin-operations-pgsql")]
+    pub plugin_revocations: bool,
     pub plugins: bool,
     pub metrics: bool,
     pub sources: bool,
@@ -52,6 +54,18 @@ pub(super) struct Target {
 }
 
 impl Plan {
+    /// 业务作用：区分只观察插件清单的接收端和显式参与持久撤权的发行端。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：只有声明启用独立撤权通道的管理接收端为真。
+    #[cfg(feature = "admin-operations-pgsql")]
+    pub(crate) fn plugin_revocations_enabled(&self) -> bool {
+        self.receiver
+            .as_ref()
+            .is_some_and(|receiver| receiver.plugin_revocations)
+    }
+
     /// 业务作用：确认本节点是否承担需要跨节点复核主体权限的清单签发或回传职责。
     ///
     /// 参数说明: 无。
@@ -71,7 +85,7 @@ impl Plan {
     /// - cluster：持久执行声明的唯一集群。
     ///
     /// 返回：当前计划显式配置同集群配对签名密钥才为真，不授予实际租约或业务权限。
-    #[cfg(feature = "node-actions")]
+    #[cfg(any(feature = "node-actions", feature = "admin-operations-pgsql"))]
     pub(crate) fn can_issue(&self, cluster: &str) -> bool {
         self.receiver
             .as_ref()
@@ -216,6 +230,14 @@ impl Plan {
                 }
                 let identity = GrpcTlsIdentity::mutual(certificate, key, ca)?;
                 let issuer = issuer::Signer::build(&receiver.issuer, root, &mut authority)?;
+                if receiver.plugin_revocations {
+                    // 只有显式受信的发行者才能代表共享账本签发水位，普通采样能力不构成许可。
+                    ensure!(
+                        cfg!(feature = "admin-operations-pgsql") && issuer.is_some(),
+                        "plugin revocation authority requires PostgreSQL operations and issuer"
+                    );
+                    stamp(&mut authority, b"plugin-revocation-authority");
+                }
                 if receiver.plugins {
                     // 清单读取和节点动作独立授权，变更读取开关也必须轮换管理会话。
                     ensure!(
@@ -229,6 +251,8 @@ impl Plan {
                     "management console receiver requires issuer"
                 );
                 Ok::<_, anyhow::Error>(Receiver {
+                    #[cfg(feature = "admin-operations-pgsql")]
+                    plugin_revocations: receiver.plugin_revocations,
                     plugins: receiver.plugins,
                     metrics: receiver.metrics,
                     sources: receiver.sources,

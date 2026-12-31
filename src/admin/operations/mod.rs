@@ -10,6 +10,8 @@ mod execution;
 mod model;
 #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
 mod plugin_reviews;
+#[cfg(feature = "admin-grpc")]
+pub(in crate::admin) mod plugin_revocations;
 mod reading;
 mod retention;
 #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]

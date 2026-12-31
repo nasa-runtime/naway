@@ -58,8 +58,16 @@ pub(super) async fn handle(req: AdminRequest, state: Arc<AdminState>) -> Respons
     let workspace = workspace.to_owned();
     let endpoint = endpoint.to_owned();
     let watch = endpoint == "watch" && request.method == Method::GET;
+    let emergency = request.method == Method::POST
+        && matches!(
+            endpoint.as_str(),
+            "plugins/revocations" | "plugins/revocations/cluster"
+        );
     let runtime = if watch {
         &state.workspace_watches
+    } else if emergency {
+        // 同一工作区的两个普通操作都在等待时，独立应急名额仍可阻断授权，读回执不能占用写名额。
+        &state.workspace_revocations
     } else {
         &state.workspace_operations
     };
