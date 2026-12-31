@@ -8,7 +8,13 @@ pub(super) use delivery::Cursor;
 
 use super::frozen::Frozen;
 use crate::{
-    admin::operations::{model::Error, store::DATASOURCE, Store},
+    admin::operations::{
+        model::Error,
+        recovery::{self, Decision},
+        store::DATASOURCE,
+        Store,
+    },
+    control::actions::recovery::Evidence,
     control::actions::release::{Release, Terminal},
 };
 use sqlx::Row;
@@ -81,6 +87,28 @@ impl Store {
         owner: &[u8; 16],
         authorize: &(dyn Fn() -> Result<(), Error> + Send + Sync),
     ) -> Result<bool, Error> {
+        self.confirm_delivery(frozen, release, owner, None, authorize)
+            .await
+    }
+
+    /// 业务作用：普通终态和独立封闭共用原槽归还事务，各自的证明互不替代。
+    ///
+    /// 参数说明:
+    /// - `frozen`：原审批及所有原目标。
+    /// - `release`：本次实际签发的原代际声明。
+    /// - `owner`：管理进程本次租约身份。
+    /// - `closure`：仅封闭时提供当前独立复核与来自原节点的持久收据。
+    /// - `authorize`：在事务开始及提交前核实本次操作的实际发送许可。
+    ///
+    /// 返回：当前目标的收据、释放与容量变化全部提交后返回是否已结束。提交未知需回查同一原槽。
+    pub(in crate::admin::operations) async fn confirm_delivery(
+        &self,
+        frozen: &Frozen,
+        release: &Release,
+        owner: &[u8; 16],
+        closure: Option<(&Decision, &Evidence)>,
+        authorize: &(dyn Fn() -> Result<(), Error> + Send + Sync),
+    ) -> Result<bool, Error> {
         release
             .validate(&frozen.definition)
             .map_err(|_| Error::Invalid)?;
@@ -88,14 +116,35 @@ impl Store {
         if frozen.targets.get(index) != Some(&release.intent) {
             return Err(Error::Conflict);
         }
-        self.workflow_transaction(Box::pin(async {
+        let transition = async {
             authorize()?;
-            let mut progress = state::load(self, frozen).await?.ok_or(Error::Conflict)?;
+            let mut progress = if let Some((decision, proof)) = closure {
+                let request = release.recovery().ok_or(Error::Conflict)?;
+                if &decision.request(request, &release.intent)? != request {
+                    return Err(Error::Conflict);
+                }
+                proof
+                    .require_receipt(&release.intent, request, release.delivery.fence)
+                    .map_err(|_| Error::Conflict)?;
+                let mut db = nasa::tx::pgsql::mandatory_conn_for(DATASOURCE)
+                    .await
+                    .map_err(|_| Error::Unavailable)?;
+                // 封闭只有在全部旧步骤仍被冻结、当前证据与批准一致时才可能归还占位。
+                let released = recovery::reconcile(db.as_mut(), frozen, decision).await?;
+                Progress {
+                    terminal: release.terminal.clone(),
+                    released,
+                    lifecycle: Lifecycle::Releasing,
+                }
+            } else {
+                state::load(self, frozen).await?.ok_or(Error::Conflict)?
+            };
             if progress.terminal != release.terminal || progress.lifecycle == Lifecycle::Running {
                 return Err(Error::Conflict);
             }
             let intent = &release.intent;
-            let mut connection = nasa::tx::pgsql::mandatory_conn_for(DATASOURCE).await
+            let mut connection = nasa::tx::pgsql::mandatory_conn_for(DATASOURCE)
+                .await
                 .map_err(|_| Error::Unavailable)?;
             if !progress.released[index] {
                 // 永久行已在完整终态检查中锁定；再锁同意图 slot，旧 owner 不得在新租约之后删除它。
@@ -106,12 +155,37 @@ impl Store {
                 )).bind(&self.plan.config.cluster_id).bind(&intent.operation_id).bind(&intent.node_id)
                     .fetch_optional(connection.as_mut()).await.map_err(|_| Error::Unavailable)?
                     .ok_or(Error::Conflict)?;
-                if slot.try_get::<Option<&[u8]>, _>("owner").map_err(|_| Error::Unavailable)? != Some(owner.as_slice())
-                    || slot.try_get::<i64, _>("fence").map_err(|_| Error::Unavailable)? as u64 != release.delivery.fence
-                    || slot.try_get::<i64, _>("expires_at_ms").map_err(|_| Error::Unavailable)?
-                        <= slot.try_get::<i64, _>("now_ms").map_err(|_| Error::Unavailable)?
+                if slot
+                    .try_get::<Option<&[u8]>, _>("owner")
+                    .map_err(|_| Error::Unavailable)?
+                    != Some(owner.as_slice())
+                    || slot
+                        .try_get::<i64, _>("fence")
+                        .map_err(|_| Error::Unavailable)? as u64
+                        != release.delivery.fence
+                    || slot
+                        .try_get::<i64, _>("expires_at_ms")
+                        .map_err(|_| Error::Unavailable)?
+                        <= slot
+                            .try_get::<i64, _>("now_ms")
+                            .map_err(|_| Error::Unavailable)?
                 {
                     return Err(Error::Conflict);
+                }
+                if let Some((_, proof)) = closure {
+                    // 单个节点先留证，再在本事务内标记退还。任何失败都会保留原槽等待原收据重查。
+                    let approval = release
+                        .recovery()
+                        .and_then(|request| request.close.as_ref())
+                        .ok_or(Error::Conflict)?;
+                    let encoded = serde_json::to_vec(proof).map_err(|_| Error::Invalid)?;
+                    sqlx::query("INSERT INTO naway_plugin_closed_nodes
+                        (cluster_id,operation_id,node_id,recovery_id,intent_digest,node_epoch,fence,receipt,confirmed_at_ms)
+                        VALUES ($1,$2,$3,$4,$5,$6::text::numeric,$7,$8,floor(extract(epoch FROM clock_timestamp())*1000)::bigint)")
+                        .bind(&self.plan.config.cluster_id).bind(&intent.operation_id).bind(&intent.node_id)
+                        .bind(&approval.recovery_id).bind(intent.fingerprint().map_err(|_|Error::Invalid)?.as_slice())
+                        .bind(&intent.baseline.node_admission_epoch).bind(release.delivery.fence as i64)
+                        .bind(encoded).execute(connection.as_mut()).await.map_err(|_|Error::Unavailable)?;
                 }
                 let updated = sqlx::query("UPDATE naway_delivery_targets SET released=TRUE WHERE cluster_id=$1 AND operation_id=$2 AND node_id=$3 AND NOT released")
                     .bind(&self.plan.config.cluster_id).bind(&intent.operation_id).bind(&intent.node_id)
@@ -137,9 +211,20 @@ impl Store {
                 if updated.rows_affected() != 1 {
                     return Err(Error::Conflict);
                 }
+                if let Some((decision, _)) = closure {
+                    // 只有原分母和永久停发均已复验才写入业务封闭结论，不改写 NASA 状态或任何一步。
+                    let changed=sqlx::query("UPDATE naway_plugin_recoveries SET state='closed_blocked'
+                         WHERE cluster_id=$1 AND operation_id=$2 AND review_sha256=$3 AND state='approved'")
+                        .bind(&self.plan.config.cluster_id).bind(&intent.operation_id).bind(&decision.digest)
+                        .execute(connection.as_mut()).await.map_err(|_|Error::Unavailable)?;
+                    if changed.rows_affected() != 1 {
+                        return Err(Error::Conflict);
+                    }
+                }
             }
             authorize()?;
             Ok(complete)
-        })).await
+        };
+        self.workflow_transaction(Box::pin(transition)).await
     }
 }

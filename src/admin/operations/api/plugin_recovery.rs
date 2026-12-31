@@ -1,5 +1,8 @@
 //! 取证始终沿用原操作的全部目标。缺席、失联、权限变更和命令在途均保留未知。
 
+mod close;
+pub(super) use close::write;
+
 use super::{execution::Context, Domain, Error};
 use crate::{
     admin::{
@@ -7,6 +10,7 @@ use crate::{
         operations::{
             execution::{authority, frozen::Frozen},
             model::hex,
+            recovery::Inspection,
         },
         plugins::change::{execution::recover, Change},
         AdminState,
@@ -40,12 +44,16 @@ struct Observation<'a> {
 ///
 /// 返回：已启用执行且具备原范围的独立恢复读权时返回当前发行者身份，失权或关停时拒绝。
 fn authorize(context: &Context<'_>, request: &Request) -> Result<String, Error> {
+    // 读正文、等待节点或数据库期间如管理代际切换，旧授权不再有效。
+    if !Arc::ptr_eq(&context.state.snap.load_full(), context.snapshot) {
+        return Err(Error::Denied);
+    }
     let plan = authority::running(context.state, context.store, context.snapshot)?;
     recover(context.snapshot, &context.query.scope.key, request).map_err(|_| Error::Denied)?;
     Ok(plan.node_id.clone())
 }
 
-/// 业务作用：从仍占用容量的原执行装配请求，不能重新选择在线节点或套用原发布人员权限。
+/// 业务作用：从原执行及仅供回查的历史记录装配请求，不能重新选择在线节点或套用原发布人员权限。
 ///
 /// 参数说明:
 /// - `context`：当前可信请求。
@@ -56,7 +64,10 @@ async fn original(context: &Context<'_>, id: &str) -> Result<(Arc<Frozen>, Reque
     if context.query.domain != Domain::Gateway {
         return Err(Error::Missing);
     }
-    let frozen = context.store.load_execution(id).await?;
+    let frozen = context
+        .store
+        .execution_record(id, context.store.plugin_recovery_installed)
+        .await?;
     let first = frozen.targets.first().ok_or(Error::Unavailable)?;
     // 不把别的项目、其它业务域或普通配置操作解释为可恢复的插件发布。
     if first.scope != context.query.scope.key
@@ -164,7 +175,7 @@ async fn observe(
 /// 参数说明:
 /// - `state`：当前执行端。
 /// - `context`：已核验的本次读取范围。
-/// - `id`：仍有占位的原插件操作。
+/// - `id`：原插件操作，已封闭时限于回读已确认的历史事实。
 ///
 /// 返回：固定原始分母及各目标脱敏证据，无法核实的目标保留空值，不登记业务效果或释放占位。
 pub(super) async fn read(
@@ -173,16 +184,59 @@ pub(super) async fn read(
     id: &str,
 ) -> Result<serde_json::Value, Error> {
     let (frozen, request) = original(context, id).await?;
+    let status = context.store.inspect_recovery(&frozen).await?;
+    let targets = collect(state, context, &frozen, &request, &status).await?;
+    let known = targets
+        .iter()
+        .filter(|row| row.evidence_sha256.is_some())
+        .count();
+    Ok(serde_json::json!({
+        "cluster_id":frozen.targets[0].baseline.cluster_id,
+        "operation_id":id,
+        "candidate_sha256":hex(&frozen.targets[0].candidate_sha256),
+        "workspace":request.workspace,
+        "target_count":targets.len(),
+        "known":known,
+        "targets":targets,
+        "workflow_sha256":status.workflow_sha256,
+        "proposed":status.proposed.as_ref().map(|entry| entry.summary(&frozen)).transpose()?,
+        "approved":status.approved.as_ref().map(|entry| entry.summary(&frozen)).transpose()?,
+        "closed_count":status.closed.iter().filter(|v|v.is_some()).count(),
+        "write_enabled":context.store.plugin_recovery_installed && close::writer(context,&request).is_ok(),
+    }))
+}
+
+/// 业务作用：只对未确认目标重新取证。共享库已验证的关闭收据是原代际永久事实。
+///
+/// 参数说明:
+/// - `state`：实际管理发行进程。
+/// - `context`：通过认证的请求。
+/// - `frozen`：全量原目标，不能按当前在线状态缩小。
+/// - `request`：独立查询授权。
+/// - `status`：同一恢复操作已有的已核实收据。
+///
+/// 返回：保持原始顺序的节点证据，不可达目标为空，不按新代际推断旧操作。
+async fn collect<'a>(
+    state: &Arc<AdminState>,
+    context: &Context<'_>,
+    frozen: &'a Frozen,
+    request: &Request,
+    status: &Inspection,
+) -> Result<Vec<Observation<'a>>, Error> {
     let definition = &frozen.definition.digest();
-    let operator = &request;
+    let operator = request;
     let mut targets = Vec::with_capacity(frozen.targets.len());
     for group in frozen.targets.chunks(8) {
         let mut work = FuturesOrdered::new();
         for intent in group {
             work.push_back(async move {
-                let evidence = observe(state, context, operator, intent, definition)
-                    .await
-                    .ok();
+                // 已归还原槽的目标可以承接新提案，绝不向它重发旧操作。
+                let evidence = match status.closed.get(intent.target_index as usize) {
+                    Some(Some(evidence)) => Some(evidence.clone()),
+                    _ => observe(state, context, operator, intent, definition)
+                        .await
+                        .ok(),
+                };
                 let evidence_sha256 = evidence
                     .as_ref()
                     .and_then(|value| value.digest(intent).ok());
@@ -198,17 +252,6 @@ pub(super) async fn read(
             targets.push(row);
         }
     }
-    authorize(context, &request)?;
-    let known = targets
-        .iter()
-        .filter(|row| row.evidence_sha256.is_some())
-        .count();
-    Ok(serde_json::json!({
-        "operation_id":id,
-        "candidate_sha256":hex(&frozen.targets[0].candidate_sha256),
-        "workspace":request.workspace,
-        "target_count":targets.len(),
-        "known":known,
-        "targets":targets,
-    }))
+    authorize(context, request)?;
+    Ok(targets)
 }

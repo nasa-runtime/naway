@@ -782,6 +782,7 @@ fn failure(error: Error) -> Response<BoxBody> {
         Error::Conflict => (StatusCode::CONFLICT, "runtime_action_condition_changed"),
         #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
         Error::Rollout(..)
+        | Error::Recovery(..)
         | Error::Threshold {
             ..
         } => (StatusCode::CONFLICT, "runtime_action_condition_changed"),

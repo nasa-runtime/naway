@@ -213,6 +213,8 @@ pub(super) enum Error {
     #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
     Rollout(&'static str, Option<u16>),
     #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+    Recovery(&'static str, Option<u16>),
+    #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
     Threshold {
         target: u16,
         reason: &'static str,

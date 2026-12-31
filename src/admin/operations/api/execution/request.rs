@@ -230,7 +230,10 @@ fn confirmation(request: &http::request::Parts, bytes: &[u8]) -> Result<Confirme
 /// - payload：仅含低敏操作身份的固定载荷。
 ///
 /// 返回：审计明确持久后成功；超时或失败不会授权后续创建。
-async fn persist_audit(context: &Context<'_>, payload: AdminAuditPayload) -> Result<(), Error> {
+pub(in crate::admin::operations::api) async fn persist_audit(
+    context: &Context<'_>,
+    payload: AdminAuditPayload,
+) -> Result<(), Error> {
     tokio::time::timeout(
         Duration::from_secs(5),
         context.state.audit.record_required(payload),

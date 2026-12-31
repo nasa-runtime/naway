@@ -536,6 +536,7 @@ fn failure(error: Error) -> Response<BoxBody> {
         Error::Conflict => (StatusCode::CONFLICT, "certificate_proposal_conflict"),
         #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
         Error::Rollout(..)
+        | Error::Recovery(..)
         | Error::Threshold {
             ..
         } => (StatusCode::CONFLICT, "certificate_proposal_conflict"),

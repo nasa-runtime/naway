@@ -127,16 +127,29 @@
 
 对原操作调用 `GET /api/operations/proposals/{id}/plugin-recovery?domain=gateway&workspace=books`，平台操作省略 `workspace`。多批发布使用实际已启动的子操作标识。查询用单独签名的管理消息，不申请写租约，不改变文件、原执行结果或节点占位。旧目标不识别该用途时保持未知。
 
-`target_count` 是原始目标总数，`known` 是本次核实的数量。按原顺序读取 `targets`。节点缺席、正忙、已跨代或会话无法核实时，保留目标且 `evidence` 为空。请勿把空值当成未执行。
+`target_count` 是原始目标总数，`known` 是本次核实的数量。按原顺序读取 `targets`。已经确认封闭的节点直接读取共享库的原收据。其余节点缺席、正忙、跨代且无原收据或会话无法核实时，保留目标且 `evidence` 为空。请勿把空值当成未执行。
 
 | 节点证据 | 含义 |
 | --- | --- |
 | `stage`、`direction` | 当前 journal 阶段和已决定的文件方向。未决定方向时为空 |
 | `published`、`owned` | 有无持久发布事实、记录中是否仍保留原覆盖权。继续操作仍须核对实际身份和当前状态 |
 | `pending`、`receipts` | 仍未结算的受理项数量及已保存收据数量，不能单凭数量判断成功 |
+| `effects`、`closed` | 依次为准备、应用、撤销准备和撤销应用，空位没有确定结果。`closed` 仅证明原代际已封闭，不代表任何一步成功 |
 | `documents_match`、`dependencies_match`、`plan_matches` | 分别核实当前文件、方向所需依赖和原执行修订。存在文件不证明插件可以运行 |
 | `grants_blocked` | 原项目当前授权均受持久撤权覆盖，相关旧执行资源已退出。失联、时限过期或仅写入内存均不足以证明 |
 | `evidence_sha256` | 此目标、原操作和本次证据的整体摘要。文件、权限图、journal 或撤权水位变化后需要重新核对 |
+
+### 对两个方向都已撤权的原操作封闭收尾
+
+只有原项目相关授权都已持久阻断、执行资源已退出且每个节点的实际文档、依赖和原效果可核实时才使用。可走原工作流完成核实或补偿的操作应先走原工作流。保护态、文件方向不明、没有覆盖权的已发布状态和未知节点仍须保留占位。封闭不会启动插件、替换文件、撤销或恢复授权。
+
+管理员显式执行 `--admin-operations-workflow-migrate` 安装处置存储。两位独立人员都需要原范围网关配置读权、`plugins/read` 和 `plugin-recovery/read,write`。项目处置权只可授予工作区管理员。按下列顺序向上述原操作的 `plugin-recovery` 路径发送 `POST`，使用 `Content-Type: application/json`。
+
+1. 提交人先读取完整证据。提交 `action` 为 `propose` 的请求，携带回读的 `candidate_sha256`、`workflow_sha256`、按目标顺序排列的 `evidence_sha256` 数组，以及不超过 512 字节且不含控制字符的 `reason`。仅持久保存原因摘要。响应的 `recovery_id` 和 `review_sha256` 唯一标识这次处置，期限为 15 分钟。此时没有停止原执行。
+2. 另一位复核人重新读取原操作，逐一核对 `proposed` 的工作流和节点摘要。发送 `action` 为 `approve` 且包含 `recovery_id` 和 `review_sha256` 的请求。服务端重新取证，原步骤、人员权限、文件或方向变化须重新提交。**批准后永久停发原工作流**。原实例保持暂停，业务步骤和未知项原样保留。
+3. 这两位人员之一用同一对标识发送 `action` 为 `finish` 的请求。每个节点在原槽取得新租约，持久封闭后独立归还该槽。`pending` 列出仍缺共享确认的原目标，可以继续提交同一请求。响应丢失先回读 `GET` 的 `closed_count` 和 `approved`。过期后对剩余工作重新取证和双人复核，首次停发和已有收据继续有效。
+
+在 `GET .../{id}/execution` 中，处置中的 `business_status` 为 `CLOSING_BLOCKED`。全部原节点确认才转为 `CLOSED_BLOCKED`，`workflow_status` 保留原业务状态。封闭不允许放行下一批。原项目已撤销的授权继续被阻断。处于受限启动状态的节点须以当前实际文件和同一持久目录重新启动，核实同步、就绪状态及新代际后，使用新基线另提已获准的替代方案。
 
 ## 分批发布
 

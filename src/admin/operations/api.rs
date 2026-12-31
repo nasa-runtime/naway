@@ -122,6 +122,14 @@ pub(in crate::admin) async fn handle(
         .strip_prefix('/')
         .and_then(|path| path.strip_suffix("/preview"))
         .filter(|id| valid_id(id));
+    let recovery_id = suffix
+        .strip_prefix('/')
+        .and_then(|path| path.strip_suffix("/plugin-recovery"))
+        .filter(|id| valid_id(id));
+    if write && recovery_id.is_some() && !admin::request_content_type(&request, "application/json")
+    {
+        return failure(Error::Invalid);
+    }
     if write && preview_id.is_some() {
         // 只读预览仍可能读取候选依赖，构建授权必须先于正文与共享候选装载。
         if !preview::allows(&snapshot, &query, &identity.principal_id) {
@@ -131,7 +139,13 @@ pub(in crate::admin) async fn handle(
             return failure(Error::Invalid);
         }
     }
-    if write && execution_id.is_none() && preview_id.is_none() && !plan.config.accept_proposals {
+    // 停止受理新变更不能中断已有操作的封闭。处置仍需原执行开关和独立双人权限。
+    if write
+        && execution_id.is_none()
+        && preview_id.is_none()
+        && recovery_id.is_none()
+        && !plan.config.accept_proposals
+    {
         return failure(Error::Unavailable);
     }
     if write
@@ -185,11 +199,7 @@ pub(in crate::admin) async fn handle(
                 let _ = id;
                 Err(Error::Missing)
             }
-        } else if let Some(id) = suffix
-            .strip_prefix('/')
-            .and_then(|path| path.strip_suffix("/plugin-recovery"))
-            .filter(|id| valid_id(id))
-        {
+        } else if let Some(id) = recovery_id {
             #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
             {
                 Box::pin(plugin_recovery::read(&state, &execution_context, id))
@@ -271,7 +281,9 @@ pub(in crate::admin) async fn handle(
             })
         }
     } else if write {
-        let max_bytes = if execution_id.is_some() || preview_id.is_some() {
+        let max_bytes = if recovery_id.is_some() {
+            16 * 1024
+        } else if execution_id.is_some() || preview_id.is_some() {
             256
         } else {
             (plan.config.max_candidate_bytes as usize).saturating_mul(6) + 128 * 1024
@@ -310,6 +322,26 @@ pub(in crate::admin) async fn handle(
                     &query.scope.key,
                 )
                 .await
+            }
+        } else if let Some(id) = recovery_id {
+            #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+            {
+                Box::pin(plugin_recovery::write(
+                    &state,
+                    &execution_context,
+                    id,
+                    &bytes,
+                ))
+                .await
+                .map(|value| admin::json(StatusCode::OK, value))
+            }
+            #[cfg(not(all(
+                feature = "node-actions",
+                feature = "admin-operations-workflow-pgsql"
+            )))]
+            {
+                let _ = id;
+                Err(Error::Missing)
             }
         } else if let Some(id) = preview_id {
             tokio::time::timeout(
@@ -611,6 +643,18 @@ fn failure(error: Error) -> Response<BoxBody> {
         Error::Expired => (StatusCode::GONE, "admission_epoch_expired"),
         Error::Invalid => (StatusCode::BAD_REQUEST, "invalid_proposal"),
         Error::Conflict => (StatusCode::CONFLICT, "proposal_conflict"),
+        #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+        Error::Recovery(reason, target) => {
+            return private(admin::json(
+                StatusCode::CONFLICT,
+                serde_json::json!({
+                    "error":"plugin_recovery_blocked",
+                    "reason":reason,
+                    "target_index":target,
+                    "execution_supported":execution::supported()
+                }),
+            ));
+        }
         #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
         Error::Rollout(reason, target) => {
             // 仅报告原审批中的位置和固定原因，禁止把未投递节点的运行材料写进错误响应。

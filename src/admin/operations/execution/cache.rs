@@ -82,14 +82,29 @@ impl Store {
         &self,
         id: &str,
     ) -> Result<Arc<Frozen>, Error> {
+        self.execution_record(id, false).await
+    }
+
+    /// 业务作用：恢复处置可以回查已经归还容量的原操作，普通投递永远只加载活动记录。
+    ///
+    /// 参数说明:
+    /// - `id`：原操作精确身份。
+    /// - `history`：仅恢复回查允许包含已结束的记录，不授予新投递资格。
+    ///
+    /// 返回：重建并核实完整原意图，缺失或不一致拒绝回查。
+    pub(in crate::admin::operations) async fn execution_record(
+        &self,
+        id: &str,
+        history: bool,
+    ) -> Result<Arc<Frozen>, Error> {
         let (row, frozen) = self.read_query(async {
             let mut connection = Reading::acquire(&self.pool).await?;
             let row = sqlx::query(
                 "SELECT e.operation_id AS id,e.admission_epoch,e.scope,e.domain,e.creator,e.reviewer,e.authority,\
                 e.candidate_digest,e.targets,e.target_count,e.definition_digest,e.candidate_bytes,p.candidate,p.client_key \
                 FROM naway_delivery_executions e JOIN naway_operation_proposals p ON p.cluster_id=e.cluster_id AND p.id=e.operation_id \
-                WHERE e.cluster_id=$1 AND e.operation_id=$2 AND e.state<>'complete'"
-            ).bind(&self.plan.config.cluster_id).bind(id).fetch_optional(connection.as_mut()).await?;
+                WHERE e.cluster_id=$1 AND e.operation_id=$2 AND (e.state<>'complete' OR $3)"
+            ).bind(&self.plan.config.cluster_id).bind(id).bind(history).fetch_optional(connection.as_mut()).await?;
             let result = match row {
                 Some(row) => {
                     let frozen = Frozen::from_row(connection.as_mut(), &row, &self.plan.config.cluster_id).await;

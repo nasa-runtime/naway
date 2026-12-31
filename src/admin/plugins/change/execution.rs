@@ -36,7 +36,7 @@ pub(in crate::admin) fn digest(value: &str) -> Result<[u8; 32]> {
 /// - `principal`：需要重新取得当前权限的主体。
 ///
 /// 返回：当前主体和对应的权限位，主体离开或作用域无效时拒绝。
-pub(super) fn identity(
+pub(in crate::admin) fn identity(
     snapshot: &GatewaySnapshot,
     scope: &str,
     principal: &str,

@@ -60,7 +60,7 @@ pub(super) fn capability(
 #[cfg(all(feature = "admin-operations-workflow-pgsql", feature = "node-actions"))]
 mod request;
 #[cfg(all(feature = "admin-operations-workflow-pgsql", feature = "node-actions"))]
-pub(super) use request::execute;
+pub(super) use request::{execute, persist_audit};
 
 pub(super) struct Context<'a> {
     pub state: &'a AdminState,
