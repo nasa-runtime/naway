@@ -460,7 +460,7 @@ fn read(
     if path == "/api/plugins/drafts/context" {
         return drafts::context(active, identity, None);
     }
-    let mut report = active.plugins.describe(active.version);
+    let mut report = active.plugins.describe(active.version, &active.scoped_log);
     report["boot_id"] = json!(boot);
     let can_edit = approval::available(active)
         && identity.allows(AdminResource::Config, AdminAction::Write)

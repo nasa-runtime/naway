@@ -371,12 +371,14 @@ impl Pool {
     /// 参数说明:
     /// - `request`：本次准备完成的主体和目标投影。
     /// - `calls`：本绑定取得专用通道后发起的调用次数。
+    /// - `templates`：当前输出级别下允许发送的已授权模板。
     ///
     /// 返回：已验证的原始裁决和独立诊断。调用被取消、撤权或通道失效后不回收到可用队列。
     pub(super) async fn invoke(
         &self,
         request: InvokeRequest,
         calls: &AtomicU64,
+        templates: &[String],
     ) -> Result<(InvokeReply, Option<Vec<u8>>), Fault> {
         let mut checkout = {
             let mut state = self.core.state.lock();
@@ -396,17 +398,20 @@ impl Pool {
         let worker = checkout.worker.as_mut().ok_or(Fault::Unavailable)?;
         // 池耗尽和重建冷却都只计入拒绝，不能冒充已经发起的业务执行。
         calls.fetch_add(1, Ordering::Relaxed);
-        let result = worker.invoke(request).await.map_err(|error| {
-            if error.is::<tokio::time::error::Elapsed>() {
-                Fault::Timeout
-            } else if worker.exited() {
-                Fault::WorkerExit
-            } else if error.is::<std::io::Error>() {
-                Fault::Channel
-            } else {
-                Fault::InvalidReply
-            }
-        })?;
+        let result = worker
+            .invoke_with_templates(request, templates)
+            .await
+            .map_err(|error| {
+                if error.is::<tokio::time::error::Elapsed>() {
+                    Fault::Timeout
+                } else if worker.exited() {
+                    Fault::WorkerExit
+                } else if error.is::<std::io::Error>() {
+                    Fault::Channel
+                } else {
+                    Fault::InvalidReply
+                }
+            })?;
         // 只有当前调用的完整有效答复才能恢复复用资格，业务拒绝同样属于正常完成。
         let mut state = self.core.state.lock();
         state.failures = 0;

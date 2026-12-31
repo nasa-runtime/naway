@@ -1296,10 +1296,41 @@ export function mount(root, session, openReviews, focus = {}) {
         ),
         element(
           "p",
-          `调用 ${step.calls} · 继续 ${step.continued} · 跳过 ${step.skipped} · 拒绝 ${step.denied} · 故障 ${step.errors} · 日志 ${step.logs} · 日志丢弃 ${step.dropped_logs}`,
+          `调用 ${step.calls} · 继续 ${step.continued} · 跳过 ${step.skipped} · 拒绝 ${step.denied} · 故障 ${step.errors}`,
           "subtle",
         ),
       );
+      if (step.diagnostics) {
+        const log = step.diagnostics;
+        const scope = {
+          listener: "监听实例",
+          module: "HTTP 模块",
+          global: "进程全局",
+        }[log.scope];
+        const warning = log.warn_enabled
+          ? "开启"
+          : step.warn_on_err
+            ? "已被级别过滤"
+            : "关闭";
+        const detail = element("details");
+        detail.append(
+          element(
+            "summary",
+            `日志 · ${scope} · ${log.levels.join(" / ") || "无启用模板"} · 自动 WARN ${warning}`,
+          ),
+          element(
+            "p",
+            `宿主接收 ${log.received} · 无效或超额 ${log.invalid} · 过滤 ${log.filtered} · 抑制 ${log.suppressed} · 交付 ${step.logs} · 自动 WARN ${log.runtime_warnings}`,
+          ),
+          element(
+            "p",
+            log.scope === "global"
+              ? `全局输出 ${log.global_dispatch} · 无逐条文件回执`
+              : `已入队 ${log.queued} · 已写入 ${log.written} · 队列满 ${log.queue_full} · 队列关闭 ${log.queue_closed} · 超长 ${log.oversize} · 撤权丢弃 ${log.revoked} · 写入失败 ${log.write_failed}`,
+          ),
+        );
+        row.append(detail);
+      }
       if (step.executor) {
         const current = step.executor;
         const pool = current.pool;

@@ -35,6 +35,19 @@ Lua 源码返回一个接收 `ctx` 的函数。每次调用在独立工作进程
 
 声明 `property.read` 或 `property.write` 后，可通过 `inputs`、`outputs` 将本地名称指向 `contracts` 中的文本枚举，如 `content/format@1`。输入从 `ctx.inputs` 读取，必需槽位逐项校验。声明 `log.emit` 与 `diagnostics` 后可以调用 `ctx.log.info("processed", {count = 1})`。第一个参数是已登记模板 ID，级别和全部字段需与模板一致。无效或超额诊断独立丢弃。
 
+`ctx.log.enabled("info")` 用于判断是否值得准备参数。未获授权时返回 `false`，在线调用还会考虑当前请求的输出级别。独立运行只按入口模板判断。显式提交仍须通过宿主的最终过滤、额度和授权检查。返回 `true` 不能证明文件已写入。可选级别为 `trace`、`debug`、`info`、`warn`、`error`。
+
+`diagnostics` 按模板 ID 登记单行正文和最多八个具名字段。字段类型支持布尔、有上下限的整数和单值不超过 128 字节的字符串枚举。模板文本和字符串枚举不能包含控制字符、换行或文本方向控制符。`origin`、`request_id`、`binding`、`event`、`level` 等记录元数据由宿主提供，不能作为参数名。
+
+```yaml
+diagnostics:
+  processed:
+    level: info
+    message: 已处理候选
+    fields:
+      count: {type: integer, minimum: 0, maximum: 100}
+```
+
 ## 内容与可见范围
 
 * 清单使用 `apiVersion: naway.extensions/v1` 和 `kind: Plugin`。新项目给出一个最小示例。相对路径只允许有界标识符组成的普通文件，工具只打包清单、声明的参数 Schema 和运行文件。样本、工程目录和未声明文件不进入包。

@@ -640,7 +640,9 @@ impl Client {
             }
             #[cfg(feature = "native-plugins")]
             Self::Native(pool) => {
-                let (reply, batch) = pool.invoke(request, &step.metrics.calls).await?;
+                let (reply, batch) = pool
+                    .invoke(request, &step.metrics.calls, &step.enabled_templates())
+                    .await?;
                 let logs = if let Some(batch) = batch {
                     diagnostics(&batch)
                 } else {
@@ -683,7 +685,7 @@ impl Remote {
         }
         let envelope = v1::DiagnosticInvocation {
             request: Some(request),
-            enabled_templates: step.binding.grant.log_templates.clone(),
+            enabled_templates: step.enabled_templates(),
             max_events: 8,
             max_batch_bytes: DIAGNOSTIC_BUDGET as u32,
         };

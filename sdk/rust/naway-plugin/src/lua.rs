@@ -17,6 +17,21 @@ use std::time::{Duration, Instant};
 pub const PREPARE_LIMIT: usize = 2 * 1024 * 1024;
 pub const FRAME_LIMIT: usize = 256 * 1024;
 
+/// 将调用方选定的过滤级别与业务字段隔开，不能通过构造业务参数扩大模板授权。
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopedInvocation {
+    pub view: View,
+    pub levels: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Input {
+    Scoped(ScopedInvocation),
+    Direct(View),
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Program {
@@ -138,6 +153,17 @@ impl Program {
     ///
     /// 返回：整组有效变更及独立诊断；运行错误、超限或动作非法不产生任何业务变更。
     pub fn invoke(&self, view: &View) -> Result<Reply> {
+        self.invoke_scoped(view, None)
+    }
+
+    /// 业务作用：将监听日志的过滤提示收窄到本入口获准的模板，禁用日志时仍提供可查询的接口。
+    ///
+    /// 参数说明:
+    /// - `view`：隔离的本次业务输入。
+    /// - `levels`：宿主为当前调用启用的输出级别，独立调用只依据本地模板。
+    ///
+    /// 返回：通过合同校验的业务结果和单独限量的诊断，调用失败时不提交任何动作。
+    fn invoke_scoped(&self, view: &View, levels: Option<&[String]>) -> Result<Reply> {
         self.contract.validate_input(view)?;
         let (lua, function) = self.prepare()?;
         let ctx = lua.create_table()?;
@@ -167,15 +193,18 @@ impl Program {
         ctx.raw_set("values", groups)?;
         let events = Rc::new(RefCell::new(Vec::new()));
         let dropped = Rc::new(Cell::new(0_u32));
-        if !self.contract.diagnostics.is_empty() {
+        {
             let templates = Rc::new(self.contract.diagnostics.clone());
             let log = lua.create_table()?;
-            let enabled = templates.clone();
+            // 提示只用于节省插件准备参数的开销。显式提交的诊断仍由宿主做最后过滤和计数。
+            let enabled = templates
+                .values()
+                .filter(|item| levels.is_none_or(|levels| levels.contains(&item.level)))
+                .map(|item| item.level.clone())
+                .collect::<std::collections::BTreeSet<_>>();
             log.raw_set(
                 "enabled",
-                lua.create_function(move |_, level: String| {
-                    Ok(enabled.values().any(|item| item.level == level))
-                })?,
+                lua.create_function(move |_, level: String| Ok(enabled.contains(&level)))?,
             )?;
             for level in ["trace", "debug", "info", "warn", "error"] {
                 let templates = templates.clone();
@@ -363,8 +392,15 @@ pub fn serve() -> Result<()> {
         if reader.fill_buf()?.is_empty() {
             return Ok(());
         }
-        let view: View = read_frame(&mut reader, FRAME_LIMIT)?;
-        let result = match program.invoke(&view) {
+        let input: Input = read_frame(&mut reader, FRAME_LIMIT)?;
+        let output = match input {
+            Input::Direct(view) => program.invoke(&view),
+            Input::Scoped(call) => {
+                ensure!(call.levels.len() <= 5, "invalid diagnostic levels");
+                program.invoke_scoped(&call.view, Some(&call.levels))
+            }
+        };
+        let result = match output {
             Ok(reply) => Outcome {
                 reply: Some(reply),
                 failure: None,

@@ -396,7 +396,7 @@ pub(super) fn list(
         }
     }
     let observed = super::super::approval_now_ms();
-    let report = active.plugins.describe(active.version);
+    let report = active.plugins.describe(active.version, &active.scoped_log);
     let links = Links::new(&report);
     let available = ready(state);
     let mut response = json!({

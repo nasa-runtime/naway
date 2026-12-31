@@ -163,16 +163,54 @@ impl Package {
                     descriptor.level.as_str(),
                     "trace" | "debug" | "info" | "warn" | "error"
                 ) && (1..=256).contains(&descriptor.message.len())
-                    && !descriptor.message.chars().any(char::is_control)
+                    && printable(&descriptor.message)
                     && descriptor.fields.len() <= 8,
                 "invalid diagnostic template"
             );
             for (name, field) in &descriptor.fields {
                 identifier(name)?;
+                // 生成记录身份和裁决结论是宿主职责，参数名不能仿冒这些结构化字段。
+                ensure!(
+                    !matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "origin"
+                            | "target"
+                            | "request_id"
+                            | "session_id"
+                            | "call_id"
+                            | "generation"
+                            | "position"
+                            | "attempt"
+                            | "workspace"
+                            | "installation"
+                            | "binding"
+                            | "phase"
+                            | "hook"
+                            | "plugin"
+                            | "artifact"
+                            | "version"
+                            | "template"
+                            | "parameters"
+                            | "message"
+                            | "event"
+                            | "code"
+                            | "level"
+                            | "timestamp"
+                            | "node_id"
+                    ),
+                    "reserved diagnostic field"
+                );
                 ensure!(
                     field["type"] == "integer"
                         || field["type"] == "boolean"
-                        || (field["type"] == "string" && field["enum"].is_array()),
+                        || (field["type"] == "string"
+                            && field["enum"].as_array().is_some_and(|values| {
+                                values.iter().all(|value| {
+                                    value
+                                        .as_str()
+                                        .is_some_and(|text| text.len() <= 128 && printable(text))
+                                })
+                            })),
                     "diagnostic fields require a bounded type"
                 );
                 schema::check(
@@ -309,4 +347,14 @@ impl Package {
         );
         Ok(package)
     }
+}
+
+/// 业务作用：保证模板正文与枚举文本在日志收集端保持单行和原有阅读方向。
+///
+/// 参数说明:
+/// - `text`：清单中的固定诊断文本。
+///
+/// 返回：不含控制字符、行段分隔符和双向显示控制符时允许进入模板。
+fn printable(text: &str) -> bool {
+    !text.chars().any(|c|c.is_control()||matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
 }

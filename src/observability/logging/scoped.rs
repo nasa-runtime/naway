@@ -483,6 +483,29 @@ impl Active {
             .cloned()
     }
 
+    /// 业务作用：按业务请求的输出优先级查询过滤规则，不让管理请求的订阅器影响结果。
+    ///
+    /// 参数说明:
+    /// - `module`：产生记录的业务模块。
+    /// - `instance`：本代计划绑定的监听实例。
+    /// - `inspect`：只读查询实际订阅器的动作，参数为输出的范围类别。
+    ///
+    /// 返回：查询结果，不向调用方暴露文件目录或持有输出的句柄。
+    pub(crate) fn inspect<T>(
+        &self,
+        module: Module,
+        instance: &str,
+        inspect: impl FnOnce(&'static str) -> T,
+    ) -> T {
+        let output = self.output(module, Some(instance));
+        let scope = match &output {
+            Some(output) if output.instance => "listener",
+            Some(_) => "module",
+            None => "global",
+        };
+        with_output(&output, || inspect(scope))
+    }
+
     /// 业务作用：记录由具体业务模块产生的事实，有私有实例时仍归属所接受业务的实例。
     ///
     /// 参数说明：
@@ -617,11 +640,11 @@ pub(crate) fn bind_body(output: Option<Arc<Output>>, body: crate::BoxBody) -> cr
     .boxed()
 }
 
-/// 业务作用：对一次同步 body 操作临时安装其原请求的输出身份。
+/// 业务作用：对同步操作临时安装业务输出身份，避免继承调用方所在的其他范围。
 ///
 /// 参数说明：
 /// - `output`：原请求的独立输出，空值为进程兜底。
-/// - `work`：实际读取帧或销毁实体的操作。
+/// - `work`：实际读取帧、销毁实体或查询过滤规则的操作。
 ///
 /// 返回：透明传递业务返回值，原父任务的日志归属在操作退出时恢复。
 fn with_output<T>(output: &Option<Arc<Output>>, work: impl FnOnce() -> T) -> T {

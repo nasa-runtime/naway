@@ -339,9 +339,14 @@ impl Catalog {
     ///
     /// 参数说明:
     /// - `generation`：调用方持有的同代网关版本。
+    /// - `logging`：与发布代一致的日志范围，用于确认每个入口的实际可见级别。
     ///
     /// 返回：本机已发布事实与执行计数，不推断其他节点状态。
-    pub(crate) fn describe(&self, generation: u64) -> Value {
+    pub(crate) fn describe(
+        &self,
+        generation: u64,
+        logging: &crate::observability::logging::scoped::Active,
+    ) -> Value {
         let mut grants = self.grants.clone();
         let mut bindings = self.bindings.clone();
         // 管理快照中的声明不持有永久授权，读面必须合并当前水位和到期事实。
@@ -360,6 +365,11 @@ impl Catalog {
             .routes
             .iter()
             .map(|route| {
+                let policy = logging.inspect(
+                    crate::observability::logging::scoped::Module::Http,
+                    &route.proxy,
+                    diagnostics::Policy::inspect,
+                );
                 let steps = route
                     .plan
                     .steps
@@ -389,7 +399,7 @@ impl Catalog {
                             "faults":counts.faults.describe(),
                             "executor":self.generation.describe(entry),
                             "logs":counts.logs.load(Ordering::Relaxed),
-                            "diagnostics":counts.delivery.describe(),
+                            "diagnostics":counts.delivery.describe(step,&policy),
                             "warn_on_err":entry.warn_on_err,
                             "dropped_logs":counts.dropped_logs.load(Ordering::Relaxed),
                         })

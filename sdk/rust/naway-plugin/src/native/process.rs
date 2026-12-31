@@ -109,13 +109,14 @@ impl Plan {
     ///
     /// 参数说明:
     /// - `request`：已裁剪并设好剩余期限的授权请求。
+    /// - `templates`：本次调用实际启用的模板，计算上限时使用全部获准模板。
     ///
     /// 返回：基础调用或诊断调用的唯一编码。
-    fn encode(&self, request: &v1::InvokeRequest) -> Vec<u8> {
+    fn encode(&self, request: &v1::InvokeRequest, templates: &[String]) -> Vec<u8> {
         if self.limits.diagnostics {
             v1::DiagnosticInvocation {
                 request: Some(request.clone()),
-                enabled_templates: self.templates.clone(),
+                enabled_templates: templates.to_vec(),
                 max_events: 8,
                 max_batch_bytes: self.batch as u32,
             }
@@ -142,9 +143,11 @@ impl Plan {
     pub fn input_limit(&self) -> usize {
         if self.limits.diagnostics {
             // 空嵌套消息已占一个长度字节，最长允许的业务消息还需要两个长度字节。
-            self.limits
-                .input
-                .saturating_sub(self.encode(&v1::InvokeRequest::default()).len() + 2)
+            self.limits.input.saturating_sub(
+                self.encode(&v1::InvokeRequest::default(), &self.templates)
+                    .len()
+                    + 2,
+            )
         } else {
             self.limits.input
         }
@@ -345,6 +348,29 @@ impl Process {
         &mut self,
         request: v1::InvokeRequest,
     ) -> Result<(v1::InvokeReply, Option<Vec<u8>>)> {
+        let plan = self.plan.clone();
+        self.invoke_with_templates(request, &plan.templates).await
+    }
+
+    /// 业务作用：按当前监听启用的模板调用原生授权进程，过滤结果不得扩大准备时冻结的权限。
+    ///
+    /// 参数说明:
+    /// - `request`：仅限已协商的授权请求，包含本次调用身份与剩余期限。
+    /// - `templates`：有效模板子集，空集合也必须沿用已协商的调用协议。
+    ///
+    /// 返回：完整裁决和可独立丢弃的诊断。未批准的模板在投递前拒绝，投递后异常销毁通道。
+    pub async fn invoke_with_templates(
+        &mut self,
+        request: v1::InvokeRequest,
+        templates: &[String],
+    ) -> Result<(v1::InvokeReply, Option<Vec<u8>>)> {
+        crate::unique(templates, self.plan.templates.len())?;
+        ensure!(
+            templates
+                .iter()
+                .all(|name| self.plan.templates.contains(name)),
+            "unknown diagnostic template"
+        );
         ensure!(
             request.plugin == self.plan.image.plugin
                 && request.entry == self.plan.entry
@@ -357,7 +383,7 @@ impl Process {
                 && matches!(request.input, Some(v1::invoke_request::Input::Authorize(_))),
             "invalid native authorization input"
         );
-        let payload = self.plan.encode(&request);
+        let payload = self.plan.encode(&request, templates);
         // 领取后先移出可复用状态。Future 在任何等待点被取消，连接与进程都随局部变量退出。
         let mut live = self.live.take().context("native channel closed")?;
         let exchange = tokio::time::timeout(

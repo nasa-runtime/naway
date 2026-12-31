@@ -128,11 +128,23 @@ impl Delivery for Ticket {
 impl Report {
     /// 业务作用：区分主动诊断的交付状态与宿主确认的故障告警，管理读取不暴露原始日志。
     ///
-    /// 参数说明: 无。
+    /// 参数说明:
+    /// - `step`：提供已批准的模板范围和自动告警开关。
+    /// - `policy`：实际监听当前使用的过滤结果。
     ///
     /// 返回：当前计划步骤累计的计数，进程兜底只证明交给全局输出，不声称文件已写入。
-    pub(super) fn describe(&self) -> Value {
+    pub(super) fn describe(&self, step: &Step, policy: &Policy) -> Value {
+        let granted = &step.binding.contract.diagnostics;
+        let levels: Vec<_> = policy
+            .levels
+            .iter()
+            .copied()
+            .filter(|level| granted.values().any(|item| item.level == *level))
+            .collect();
         json!({
+            "scope":policy.scope,
+            "levels":levels,
+            "warn_enabled":policy.warn && step.binding.warn_on_err,
             "received":self.received.load(Ordering::Relaxed),
             "invalid":self.invalid.load(Ordering::Relaxed),
             "suppressed":self.suppressed.load(Ordering::Relaxed),
@@ -147,6 +159,40 @@ impl Report {
             "write_failed":self.failed.load(Ordering::Relaxed),
             "runtime_warnings":self.warning.load(Ordering::Relaxed),
         })
+    }
+}
+
+pub(super) struct Policy {
+    scope: &'static str,
+    levels: Vec<&'static str>,
+    warn: bool,
+}
+
+/// 业务作用：获取主动诊断允许的级别，同一列表供宿主投影和管理只读查询使用。
+///
+/// 参数说明: 无。
+///
+/// 返回：当前订阅器允许的标准级别，按严重程度递增。
+pub(super) fn levels() -> Vec<&'static str> {
+    ["trace", "debug", "info", "warn", "error"]
+        .into_iter()
+        .filter(|level| enabled(level))
+        .collect()
+}
+
+impl Policy {
+    /// 业务作用：在当前路由的输出上下文中一次性读取过滤结果，供整条计划复用。
+    ///
+    /// 参数说明:
+    /// - `scope`：宿主选中的监听、模块或全局输出。
+    ///
+    /// 返回：主动诊断的候选级别和自动 WARN 是否可投递，不包含原始配置。
+    pub(super) fn inspect(scope: &'static str) -> Self {
+        Self {
+            scope,
+            levels: levels(),
+            warn: tracing::enabled!(target:"naway::extensions::runtime",tracing::Level::WARN),
+        }
     }
 }
 
@@ -176,6 +222,29 @@ fn enabled(level: &str) -> bool {
 }
 
 impl Step {
+    /// 业务作用：在投递前按本次监听的输出规则缩小处理器的诊断模板范围。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：保留授权顺序的模板子集，空集合表示只需返回裁决。
+    #[cfg(feature = "plugin-processor")]
+    pub(super) fn enabled_templates(&self) -> Vec<String> {
+        let entry = &self.binding;
+        entry
+            .grant
+            .log_templates
+            .iter()
+            .filter(|name| {
+                entry
+                    .contract
+                    .diagnostics
+                    .get(*name)
+                    .is_some_and(|descriptor| enabled(&descriptor.level))
+            })
+            .cloned()
+            .collect()
+    }
+
     /// 业务作用：验证主动诊断模板，按当前监听的输出规则交付并保留原授权供后台复验。
     ///
     /// 参数说明:

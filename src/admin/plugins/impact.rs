@@ -231,7 +231,7 @@ pub(super) fn inspect(
             version
         }
     };
-    let report = active.plugins.describe(active.version);
+    let report = active.plugins.describe(active.version, &active.scoped_log);
     let current = selection.references(&report);
     let mut response = json!({
         "scope":"local","boot_id":boot,"generation":active.version,"observed_at_ms":observed,

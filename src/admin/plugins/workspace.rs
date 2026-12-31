@@ -74,7 +74,7 @@ fn overview(
     state: &AdminState,
 ) -> Value {
     let id = &binding.owner.workspace;
-    let mut report = active.plugins.describe(active.version);
+    let mut report = active.plugins.describe(active.version, &active.scoped_log);
     for section in ["installations", "bindings", "routes", "grants"] {
         if let Some(rows) = report[section].as_array_mut() {
             rows.retain(|row| row["workspace"] == *id);

@@ -309,6 +309,23 @@ impl Step {
         entry.contract.validate_input(&view)?;
         let bytes = serde_json::to_vec(&view)?;
         ensure!(bytes.len() <= max, "plugin view exceeds budget");
+        #[cfg(feature = "lua-scripts")]
+        if !entry.contract.diagnostics.is_empty() {
+            // 过滤提示属于宿主控制信息，不能挤占已经确认的业务输入预算。
+            let call = naway_plugin::lua::ScopedInvocation {
+                view,
+                levels: super::diagnostics::levels()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            };
+            let frame = serde_json::to_vec(&call)?;
+            ensure!(
+                frame.len() <= naway_plugin::lua::FRAME_LIMIT,
+                "plugin call exceeds frame limit"
+            );
+            return Ok(frame);
+        }
         Ok(bytes)
     }
 
