@@ -4,7 +4,7 @@ use super::super::explanation::displayable;
 use anyhow::{ensure, Result};
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use naway_plugin::{
-    headers::{protected, ErrorView},
+    headers::{decode_body, protected, ErrorView},
     identifier,
 };
 use serde::{Deserialize, Serialize};
@@ -41,6 +41,10 @@ pub(crate) struct Sample {
     pub(super) upstream: Vec<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) gateway_error: Option<ErrorView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) request_body_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) response_body_base64: Option<String>,
     #[serde(default)]
     pub(super) expect: Expected,
 }
@@ -216,10 +220,19 @@ impl Suite {
                     "unknown expected terminal"
                 );
             }
+            for encoded in sample
+                .request_body_base64
+                .iter()
+                .chain(&sample.response_body_base64)
+            {
+                decode_body(encoded)?;
+            }
             if let Some(error) = sample.gateway_error {
                 ensure!(
                     sample.upstream.is_empty()
                         && sample.fixtures.is_empty()
+                        && sample.request_body_base64.is_none()
+                        && sample.response_body_base64.is_none()
                         && (400..=599).contains(&error.status),
                     "gateway error fixture cannot contain upstream or processor replies"
                 );

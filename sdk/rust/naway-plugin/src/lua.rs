@@ -1,7 +1,8 @@
 //! 在独立工作进程内创建没有外部 I/O 能力的 Lua 环境，每次调用使用全新的状态。
 
-use crate::headers::{Action, Contract, Event, Reply, View};
+use crate::headers::{decode_body, Action, Contract, Event, Reply, View};
 use anyhow::{bail, ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use mlua::{
     chunk::ChunkMode, Function, HookTriggers, Lua, LuaOptions, StdLib, Table, Value, VmState,
 };
@@ -194,6 +195,9 @@ impl Program {
                 json_value(&lua, &serde_json::to_value(lifecycle)?, 0)?,
             )?;
         }
+        if let Some(body) = &view.body_base64 {
+            ctx.raw_set("body", lua.create_string(decode_body(body)?)?)?;
+        }
         ctx.raw_set("config", json_value(&lua, &view.config, 0)?)?;
         if !view.target.is_empty() {
             ctx.raw_set(
@@ -292,6 +296,14 @@ impl Program {
                         "error_code" => {
                             let code = value.as_string().context("error_code must be a string")?;
                             action.error_code = Some(code.to_str()?.to_string());
+                        }
+                        "body" => {
+                            let body = value.as_string().context("body must be a byte string")?;
+                            ensure!(
+                                body.as_bytes().len() <= 96 * 1024,
+                                "body exceeds frame budget"
+                            );
+                            action.body_base64 = Some(STANDARD.encode(body.as_bytes()));
                         }
                         _ => bail!("unsupported result field"),
                     }

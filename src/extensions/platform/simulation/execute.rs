@@ -8,9 +8,10 @@ use super::super::{
 };
 use super::sample::{headers, Expected, Fields, Sample};
 use super::{Control, Ledger, Suite, Trial};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use http::{HeaderMap, StatusCode};
 use naway_plugin::headers::{
-    AttemptOutcome, AttemptResultView, ErrorView, TerminalOutcome, TerminalView,
+    decode_body, AttemptOutcome, AttemptResultView, ErrorView, TerminalOutcome, TerminalView,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -37,6 +38,7 @@ struct Run<'a> {
     stop_retry: bool,
     error: Option<ErrorView>,
     error_code: Option<String>,
+    body: Option<Vec<u8>>,
 }
 
 /// 业务作用：只显示可公开的投影字段，省略不可交付的返回值。
@@ -109,6 +111,36 @@ impl Expected {
 }
 
 impl Run<'_> {
+    /// 业务作用: 使用显式的合成实体复验完整正文策略，复用线上合同和隔离执行器。
+    ///
+    /// 参数说明:
+    /// - `trial`：样本固定的计划与授权快照。
+    /// - `phase`：本次合成的完整实体阶段。
+    /// - `fixture`：调用方明确提供的有界合成字节。
+    /// - `control`：任务终止和撤权信号。
+    ///
+    /// 返回: 仅在阶段成功时回写合成正文结果。无实体或阶段拒绝时不发布暂存内容。
+    async fn entity(
+        &mut self,
+        trial: &Trial,
+        phase: &str,
+        fixture: Option<&str>,
+        control: &Control,
+    ) -> Result<Option<String>, &'static str> {
+        if self.terminal.is_some() || self.error.is_some() {
+            return Ok(None);
+        }
+        let Some(fixture) = fixture else {
+            return Ok(None);
+        };
+        self.body = Some(decode_body(fixture).map_err(|_| "invalid_sample")?);
+        self.phase(trial, phase, control).await?;
+        let result = self.body.take();
+        Ok(result
+            .filter(|_| self.terminal.is_none())
+            .map(|body| STANDARD.encode(body)))
+    }
+
     /// 业务作用: 用合成响应建立一次结果入口，使用和线上一致的只读合同与停止权限。
     ///
     /// 参数说明:
@@ -233,6 +265,7 @@ impl Run<'_> {
                     terminal: self.observed_terminal,
                     result: self.observed_result,
                     error: self.error,
+                    body: self.body.as_deref(),
                     ..InputFacts::default()
                 },
             ) else {
@@ -340,6 +373,9 @@ impl Run<'_> {
                 event["error_code"] = json!(code);
                 self.error_code = Some(code);
             }
+            if let Some(body) = reply.action.body_base64 {
+                self.body = Some(decode_body(&body).map_err(|_| "invalid_body_result")?);
+            }
             self.stop_retry |= stop_retry;
             // 未展示的返回值无法证明相同，跨计划比较必须报告证据不完整。
             self.partially_hidden |= hidden;
@@ -407,6 +443,7 @@ impl Trial {
             stop_retry: false,
             error: sample.gateway_error,
             error_code: None,
+            body: None,
         };
         for reference in &self.plan.references {
             if selected.is_none() && reference["enabled"] == false {
@@ -441,6 +478,14 @@ impl Trial {
             }
             run.phase(self, "request_headers", control).await?;
         }
+        let request_body = run
+            .entity(
+                self,
+                "request_body",
+                sample.request_body_base64.as_deref(),
+                control,
+            )
+            .await?;
         if selected.is_some_and(|id| {
             self.plan.steps.iter().any(|step| {
                 step.binding.binding.id == id && step.binding.binding.phase == "before_attempt"
@@ -520,6 +565,14 @@ impl Trial {
             }
         }
         run.phase(self, "response_headers", control).await?;
+        let response_body = run
+            .entity(
+                self,
+                "response_body",
+                sample.response_body_base64.as_deref(),
+                control,
+            )
+            .await?;
         if self.plan.complete && run.terminal != Some("uncovered") {
             let status = run
                 .status
@@ -563,6 +616,12 @@ impl Trial {
         });
         if let Some(code) = run.error_code {
             result["error_code"] = json!(code);
+        }
+        if let Some(body) = request_body {
+            result["request_body_base64"] = json!(body);
+        }
+        if let Some(body) = response_body {
+            result["response_body_base64"] = json!(body);
         }
         let misses = sample.expect.misses(&result);
         let verdict = if terminal == "uncovered" {

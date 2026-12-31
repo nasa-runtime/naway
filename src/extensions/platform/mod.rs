@@ -33,6 +33,8 @@ use super::condition::ResponseCondition;
 use anyhow::{ensure, Result};
 pub(crate) use compile::{compile, Authority, Preparation};
 pub(crate) use execute::complete::CompleteScope;
+#[cfg(feature = "lua-scripts")]
+pub(crate) use execute::entity::EntityActionError;
 pub(crate) use execute::error::ErrorScope;
 pub(crate) use execute::Call;
 #[cfg(feature = "node-actions")]
@@ -169,6 +171,8 @@ pub(crate) struct Plan {
     attempt_result: bool,
     on_error: bool,
     complete: bool,
+    request_entity: bool,
+    response_entity: bool,
     #[cfg(feature = "plugin-processor")]
     protection: Option<processor::Protection>,
 }
@@ -266,6 +270,20 @@ impl Plan {
     /// 返回：存在明确启用的入口时为真，包含需拒绝的撤权入口。
     pub(crate) fn enabled(&self) -> bool {
         !self.steps.is_empty()
+    }
+
+    /// 业务作用: 供宿主验证请求完整实体的独占处理器与业务保护。
+    /// 参数说明: 无。
+    /// 返回: 路由启用了完整请求实体入口时为真。
+    pub(crate) fn request_entity(&self) -> bool {
+        self.request_entity
+    }
+
+    /// 业务作用: 供宿主避免同时配置多种完整响应变换。
+    /// 参数说明: 无。
+    /// 返回: 路由启用了完整响应实体入口时为真。
+    pub(crate) fn response_entity(&self) -> bool {
+        self.response_entity
     }
 
     /// 业务作用: 只在有请求内入口时创建普通调用上下文。

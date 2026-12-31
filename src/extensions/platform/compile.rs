@@ -1113,9 +1113,11 @@ fn bind(
         "when requires the response phase"
     );
     ensure!(
-        !matches!(binding.phase.as_str(), "prepare" | "route_matched")
-            || binding.failure_mode == FailureMode::Closed,
-        "preparation and route match hooks cannot fail open"
+        !matches!(
+            binding.phase.as_str(),
+            "prepare" | "route_matched" | "request_body" | "response_body"
+        ) || binding.failure_mode == FailureMode::Closed,
+        "preparation, route match and entity hooks cannot fail open"
     );
     ensure!(
         !matches!(
@@ -1279,7 +1281,9 @@ fn plan(
                     | "dispose"
                     | "route_matched"
                     | "request_headers"
+                    | "request_body"
                     | "response_headers"
+                    | "response_body"
                     | "on_error"
                     | "complete"
             ) || cfg!(feature = "plugin-processor")
@@ -1367,7 +1371,10 @@ fn plan(
     // 必需入口要覆盖整条路由的全部方法。管理台可选项与候选门禁必须来自同一判定。
     let can_require = |bound: &Bound| {
         bound.binding.failure_mode == FailureMode::Closed
-            && bound.binding.phase != "prepare"
+            && !matches!(
+                bound.binding.phase.as_str(),
+                "prepare" | "request_body" | "response_body"
+            )
             && bound.when.is_none()
             && route
                 .predicates
@@ -1441,11 +1448,13 @@ fn plan(
         "authorize",
         "admit",
         "request_headers",
+        "request_body",
         "before_attempt",
         "sign_attempt",
         "attempt_result",
         "on_error",
         "response_headers",
+        "response_body",
         "complete",
         "drain",
         "dispose",
@@ -1504,6 +1513,20 @@ fn plan(
             proxy: proxy.to_owned(),
             route: route.id.clone(),
         });
+    let request_entity = active
+        .values()
+        .any(|entry| entry.binding.phase == "request_body");
+    let response_entity = active
+        .values()
+        .any(|entry| entry.binding.phase == "response_body");
+    #[cfg(feature = "plugin-processor")]
+    ensure!(
+        !request_entity
+            || protection
+                .as_ref()
+                .is_none_or(|policy| policy.requirement.signing.is_none()),
+        "request_body cannot change the empty-entity signing contract"
+    );
     let request_steps = steps.iter().any(|step| {
         !matches!(
             step.binding.binding.phase.as_str(),
@@ -1523,6 +1546,8 @@ fn plan(
         attempt_result,
         on_error,
         complete,
+        request_entity,
+        response_entity,
         #[cfg(feature = "plugin-processor")]
         protection,
     })

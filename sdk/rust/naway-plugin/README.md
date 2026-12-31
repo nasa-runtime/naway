@@ -39,6 +39,8 @@ naway-plugin publish label.nwp --namespace team --public-key "$PUBLIC_KEY" --reg
 
 `drain` 和 `dispose` 使用同一个 `ctx.lifecycle` 结构。热更新封闭旧代时投递 `event: draining`，其中 `pending` 是封闭时的执行器租约数量。确认最后一个租约释放后投递 `event: disposed`，并带上原代的 `generation`。
 
+`request_body` 和 `response_body` 在获得正文读取授权后通过二进制 Lua 字符串 `ctx.body` 读取完整表示。具有同方向写权限时可以返回 `{ body = ... }`，独立样本使用 `input.body_base64` 提供字节并以 `body_base64` 核对返回动作。获准的请求正文入口也可以返回 `{ reject = true }`。
+
 `before_attempt` 的 Lua 样本仅在入口声明 `attempt.index.read` 时提供 `input.attempt`。运行时的 `ctx.attempt` 是从 1 开始的单次上游尝试编号。逐次入口只能写入已批准的普通请求头。
 
 对声明 `attempt.result.read` 的 `attempt_result` 样本，`input.result` 包含 `attempt`、`outcome`、`cancelled` 和收到响应头时的 `status`。Lua 通过 `ctx.result` 读取。入口持有 `retry.stop` 时可以返回 `{ stop_retry = true }`，让网关保留这次尝试的结果。

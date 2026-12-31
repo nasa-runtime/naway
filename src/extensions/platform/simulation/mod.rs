@@ -111,6 +111,8 @@ impl Catalog {
                         attempt_result: false,
                         on_error: false,
                         complete: false,
+                        request_entity: false,
+                        response_entity: false,
                         request_steps: false,
                         #[cfg(feature = "plugin-processor")]
                         protection: None,

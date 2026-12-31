@@ -2,6 +2,7 @@
 
 use crate::{empty_object, schema, Diagnostic, Hook, Manifest};
 use anyhow::{ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,6 +30,8 @@ pub struct View {
     pub error: Option<ErrorView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifecycle: Option<LifecycleView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_base64: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -133,6 +136,8 @@ pub struct Action {
     pub stop_retry: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_base64: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -174,6 +179,10 @@ pub struct Contract {
     pub read_error: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_lifecycle: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_body: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub write_body: bool,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub error_codes: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -197,6 +206,8 @@ impl Contract {
         let complete = hook.phase == "complete";
         let attempt_result = hook.phase == "attempt_result";
         let on_error = hook.phase == "on_error";
+        let request_body = hook.phase == "request_body";
+        let response_body = hook.phase == "response_body";
         let prepare = hook.phase == "prepare";
         let notice = matches!(hook.phase.as_str(), "activate" | "drain" | "dispose");
         ensure!(
@@ -205,6 +216,8 @@ impl Contract {
                 || complete
                 || attempt_result
                 || on_error
+                || request_body
+                || response_body
                 || prepare
                 || notice
                 || matches!(hook.phase.as_str(), "request_headers" | "response_headers"),
@@ -235,6 +248,11 @@ impl Contract {
                         | "error.code.select"
                         | "prepare.check"
                         | "generation.read"
+                        | "request.body.read"
+                        | "request.body.write"
+                        | "request.body.reject"
+                        | "response.body.read"
+                        | "response.body.write"
                 ),
                 "unsupported header capability"
             );
@@ -242,7 +260,12 @@ impl Contract {
                 !(capability.starts_with("request.header.")
                     && hook.phase != "request_headers"
                     && !before_attempt
-                    || capability.starts_with("response.") && hook.phase != "response_headers"),
+                    || matches!(
+                        capability.as_str(),
+                        "response.status.read" | "response.header.read" | "response.header.write"
+                    ) && hook.phase != "response_headers"
+                    || capability.starts_with("request.body.") && !request_body
+                    || capability.starts_with("response.body.") && !response_body),
                 "header capability belongs to a different phase"
             );
         }
@@ -293,7 +316,33 @@ impl Contract {
                 "unsupported preparation projection"
             );
         }
-        if matched || complete || attempt_result || on_error || prepare || notice {
+        let read_body = has("request.body.read") || has("response.body.read");
+        let write_body = has("request.body.write") || has("response.body.write");
+        if request_body || response_body {
+            let effect = if !write_body {
+                "read_only"
+            } else if request_body {
+                "request_mutation"
+            } else {
+                "response_mutation"
+            };
+            ensure!(
+                (read_body || has("request.body.reject") && !write_body)
+                    && hook.effects == [effect]
+                    && hook.reads.target.is_empty()
+                    && hook.reads.principal.is_none(),
+                "invalid HTTP entity hook capabilities or effect"
+            );
+        }
+        if matched
+            || complete
+            || attempt_result
+            || on_error
+            || prepare
+            || notice
+            || request_body
+            || response_body
+        {
             ensure!(
                 hook.reads.headers.is_empty()
                     && hook.writes.headers.is_empty()
@@ -360,13 +409,15 @@ impl Contract {
             read_result: attempt_result && has("attempt.result.read"),
             read_error: on_error && has("error.read"),
             read_lifecycle: notice && has("generation.read"),
+            read_body,
+            write_body,
             error_codes: if on_error {
                 hook.reason_codes.iter().cloned().collect()
             } else {
                 BTreeSet::new()
             },
             stop_retry: attempt_result && has("retry.stop"),
-            reject: matched && has("route.reject"),
+            reject: matched && has("route.reject") || request_body && has("request.body.reject"),
         })
     }
 
@@ -444,6 +495,13 @@ impl Contract {
         if let Some(notice) = view.lifecycle {
             ensure!(notice.generation() > 0, "invalid plugin generation");
         }
+        ensure!(
+            view.body_base64.is_some() == self.read_body,
+            "HTTP body outside view"
+        );
+        if let Some(body) = &view.body_base64 {
+            decode_body(body)?;
+        }
         for value in view.target.values() {
             text(value)?;
         }
@@ -478,6 +536,13 @@ impl Contract {
                 .is_none_or(|code| self.error_codes.contains(code)),
             "error code outside grant"
         );
+        if let Some(body) = &action.body_base64 {
+            ensure!(
+                self.write_body && !action.reject,
+                "body action outside grant"
+            );
+            decode_body(body)?;
+        }
         for (name, value) in &action.set_headers {
             ensure!(
                 self.write_headers.contains(name),
@@ -532,6 +597,22 @@ fn slots(
         );
     }
     Ok(())
+}
+
+/// 业务作用: 从有界进程消息中恢复实体字节，原样保留非 UTF-8 内容。
+///
+/// 参数说明:
+/// - `encoded`：约定的标准 Base64 实体表示。
+///
+/// 返回: 正文原始字节，越过协议容量或编码非法时拒绝。
+pub fn decode_body(encoded: &str) -> Result<Vec<u8>> {
+    ensure!(
+        encoded.len() <= 128 * 1024,
+        "HTTP body exceeds frame budget"
+    );
+    STANDARD
+        .decode(encoded)
+        .context("invalid HTTP body encoding")
 }
 
 /// 业务作用：使用 HTTP 可传输的文本子集，避免控制字符或超大值参与头部替换。

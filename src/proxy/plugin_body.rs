@@ -1,0 +1,225 @@
+//! 完整实体入口使用现有 HTTP 收集和重放边界，只有验证完成的表示才进入转发或提交响应。
+
+use super::{
+    collect_http_entity, normalize_content_length, replay_http_entity, EntityReadError,
+    ENTITY_READ_TIMEOUT,
+};
+use crate::extensions::platform::{Call, EntityActionError};
+use crate::io::resp::{BoxBody, BoxError};
+use bytes::Bytes;
+use http::{header, request::Parts, HeaderMap, Method, Response, StatusCode};
+use http_body_util::BodyExt;
+use hyper::body::{Body, Frame, SizeHint};
+use std::{
+    pin::Pin,
+    task::{Context, Poll},
+};
+use tokio::sync::{Semaphore, SemaphorePermit};
+
+static BUFFERED: Semaphore = Semaphore::const_new(64);
+
+struct BufferedEntity {
+    body: BoxBody,
+    _memory: SemaphorePermit<'static>,
+}
+
+impl Body for BufferedEntity {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    /// 业务作用: 原序交付验证完成的实体帧，在最后的发送方释放前保留聚合名额。
+    ///
+    /// 参数说明:
+    /// - `context`：当前下游的帧调度上下文。
+    ///
+    /// 返回: 这份有界实体的下一帧或结束。
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        Pin::new(&mut self.body).poll_frame(context)
+    }
+
+    /// 业务作用: 保持实体终止判断与实际 HTTP 帧一致。
+    /// 参数说明: 无。
+    /// 返回: 没有剩余帧时为真。
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    /// 业务作用: 将已提交实体的长度提示交给传输层。
+    /// 参数说明: 无。
+    /// 返回: 字节范围或适用于带尾部实体的未知上限。
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+pub(super) enum Rejected {
+    Limit,
+    Representation,
+    Read,
+    Deadline,
+    Denied,
+    Unavailable,
+}
+
+impl Rejected {
+    /// 业务作用: 在请求尚未发送时把实体错误映射到明确的下游状态。
+    /// 参数说明: 无。
+    /// 返回: 限额、格式、拒绝和执行器不可用分别使用宿主固定状态。
+    pub(super) fn request_status(&self) -> StatusCode {
+        match self {
+            Self::Limit => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::Representation => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Self::Read => StatusCode::BAD_REQUEST,
+            Self::Deadline => StatusCode::REQUEST_TIMEOUT,
+            Self::Denied => StatusCode::FORBIDDEN,
+            Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        }
+    }
+
+    /// 业务作用: 最终上游表示无法安全提交时保留回源故障与扩展不可用的区分。
+    /// 参数说明: 无。
+    /// 返回: 读取或表示失败映射为 502，扩展不可用映射为 503。
+    pub(super) fn response_status(&self) -> StatusCode {
+        match self {
+            Self::Unavailable | Self::Denied => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Limit | Self::Representation | Self::Read => StatusCode::BAD_GATEWAY,
+            Self::Deadline => StatusCode::GATEWAY_TIMEOUT,
+        }
+    }
+}
+
+/// 业务作用: 在业务发送副本生成前验证和变换完整请求实体，再冻结用于提交的授权。
+///
+/// 参数说明:
+/// - `call`：当前请求的统一插件上下文。
+/// - `parts`：尚未发送的请求头部及发送许可。
+/// - `body`：尚未发送的请求实体所有权。
+/// - `special_protocol`：请求使用独立流式、RPC 或隧道合同。
+///
+/// 返回: 在已声明预算内提交完整表示。失败时调用方必须结束本次请求。
+pub(super) async fn request(
+    call: &mut Call,
+    parts: &mut Parts,
+    body: &mut Option<BoxBody>,
+    special_protocol: bool,
+) -> Result<(), Rejected> {
+    let Some(limit) = call.entity_limit("request_body") else {
+        return Ok(());
+    };
+    if special_protocol || super::has_native_grpc_content_type(&parts.headers) {
+        // 普通正文保护不能因客户端声明专用协议而被绕过。
+        return Err(Rejected::Representation);
+    }
+    let Some(original) = body.take() else {
+        return Ok(());
+    };
+    // 上游开始读取前必须完成完整实体判断，拒绝状态不会产生部分上传。
+    *body = Some(transform(call, "request_body", limit, &mut parts.headers, original).await?);
+    call.include_entity_permissions(parts);
+    Ok(())
+}
+
+/// 业务作用: 在正常无实体响应之外，为最终响应头提交前的完整表示执行隔离处理。
+///
+/// 参数说明:
+/// - `call`：已参加本次请求阶段的插件上下文。
+/// - `method`：原始请求方法。
+/// - `response`：已经选定且尚未提交给客户端的最终响应。
+///
+/// 返回: 暂存结果完整才允许交付。读取失败时由宿主生成受限错误响应。
+pub(super) async fn response(
+    call: &mut Call,
+    method: &Method,
+    response: Response<BoxBody>,
+) -> Result<Response<BoxBody>, Rejected> {
+    let Some(limit) = call.entity_limit("response_body") else {
+        return Ok(response);
+    };
+    if response.status() == StatusCode::SWITCHING_PROTOCOLS
+        || super::is_sse_response(&response)
+        || super::has_native_grpc_content_type(response.headers())
+    {
+        // 升级、事件流与消息帧由独立协议拥有，不能在提交前当作普通实体聚合。
+        return Err(Rejected::Representation);
+    }
+    if *method == Method::HEAD
+        || response.status().is_informational()
+        || matches!(
+            response.status(),
+            StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
+        )
+    {
+        return Ok(response);
+    }
+    let (mut parts, original) = response.into_parts();
+    let body = transform(call, "response_body", limit, &mut parts.headers, original).await?;
+    Ok(Response::from_parts(parts, body))
+}
+
+/// 业务作用: 逐帧强制聚合预算，使用获准投影执行部署方的完整实体策略并重建 HTTP 表示。
+///
+/// 参数说明:
+/// - `call`：本请求固定授权和工作进程。
+/// - `phase`：实际正在执行的完整实体方向。
+/// - `limit`：本方法匹配的所有入口中最严格的输入字节上限。
+/// - `headers`：当前表示的头部。
+/// - `original`：唯一的原始实体流。
+///
+/// 返回: 原表示或完整合规的新表示，失败时没有待发送的部分输出。
+async fn transform(
+    call: &mut Call,
+    phase: &str,
+    limit: usize,
+    headers: &mut HeaderMap,
+    original: BoxBody,
+) -> Result<BoxBody, Rejected> {
+    if original.is_end_stream() {
+        return Ok(original);
+    }
+    // 编码、分段和范围响应不能作为完整原文交付给拥有正文修改权的入口。
+    if headers.contains_key(header::CONTENT_RANGE)
+        || headers
+            .get_all(header::CONTENT_ENCODING)
+            .iter()
+            .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
+    {
+        return Err(Rejected::Representation);
+    }
+    if original.size_hint().lower() > limit as u64 {
+        return Err(Rejected::Limit);
+    }
+    // 未占用聚合内存额度前不读取正文，慢上传也必须使用现有实体读取期限。
+    let memory = BUFFERED.try_acquire().map_err(|_| Rejected::Unavailable)?;
+    let entity = tokio::time::timeout(ENTITY_READ_TIMEOUT, collect_http_entity(original, limit))
+        .await
+        .map_err(|_| Rejected::Deadline)?
+        .map_err(|error| match error {
+            EntityReadError::TooLarge => Rejected::Limit,
+            EntityReadError::Read(_) => Rejected::Read,
+        })?;
+    let mut trailers = entity.trailers;
+    let changed = call
+        .execute_entity(phase, entity.bytes.clone())
+        .await
+        .map_err(|error| match error {
+            EntityActionError::Denied => Rejected::Denied,
+            EntityActionError::Invalid => Rejected::Unavailable,
+        })?;
+    if changed != entity.bytes {
+        // 旧校验和、长度与范围不再适用。宿主根据完整新表示重新决定 HTTP 分帧。
+        super::scripts::clear_entity_metadata(headers);
+        if let Some(fields) = &mut trailers {
+            super::scripts::clear_entity_metadata(fields);
+        } else {
+            normalize_content_length(headers, changed.len());
+        }
+    }
+    Ok(BufferedEntity {
+        body: replay_http_entity(changed, trailers),
+        _memory: memory,
+    }
+    .boxed())
+}

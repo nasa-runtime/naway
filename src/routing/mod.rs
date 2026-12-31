@@ -2016,6 +2016,32 @@ impl Router {
                                     || chain.has_response_body_stream()))),
                     "script and Wasm cannot both own the same body direction"
                 );
+                let plugin_request_entity = c
+                    .plugin_plan
+                    .as_ref()
+                    .is_some_and(|plan| plan.request_entity());
+                let plugin_response_entity = c
+                    .plugin_plan
+                    .as_ref()
+                    .is_some_and(|plan| plan.response_entity());
+                // 完整实体只交给一个所有者。未接入复验的正文保护不能接受后置变更产生的新表示。
+                anyhow::ensure!(
+                    !plugin_request_entity
+                        || (!request_script_body
+                            && request_transform.is_none()
+                            && waf.is_none()
+                            && dlp.is_none()
+                            && c.request_validation.is_none()
+                            && hmac_auth.is_empty()
+                            && c.wasm_plugins.is_empty()),
+                    "request_body plugin conflicts with another entity owner or request protection"
+                );
+                anyhow::ensure!(
+                    !plugin_response_entity
+                        || (!response_script_body && response_transform.is_none() && sub_filters.is_empty()
+                            && response_contract.is_none() && dlp.is_none() && c.wasm_plugins.is_empty()),
+                    "response_body plugin conflicts with another entity owner or response protection"
+                );
                 anyhow::ensure!(
                     !request_script_body || request_transform.is_none(),
                     "request body script conflicts with request transform"

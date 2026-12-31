@@ -16,7 +16,6 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context as TaskContext, Poll},
-    time::Duration,
 };
 
 /// 业务作用：在公共安全门之后执行请求脚本，只在全部成功后允许进入上游并保留响应上下文。
@@ -209,8 +208,8 @@ async fn whole(
         return Err(Failure::Input);
     }
     let collected = tokio::time::timeout(
-        Duration::from_secs(30),
-        super::collect_wasm_box_body(body, limit),
+        super::ENTITY_READ_TIMEOUT,
+        super::collect_http_entity(body, limit),
     )
     .await
     .map_err(|_| Failure::Deadline)?
@@ -229,7 +228,7 @@ async fn whole(
         value
     });
     Ok(Ok(HeldBody {
-        body: super::replay_wasm_body(bytes, trailers),
+        body: super::replay_http_entity(bytes, trailers),
         cancel: tokio_util::sync::CancellationToken::new(),
         _lease: lease,
     }
@@ -241,7 +240,7 @@ async fn whole(
 /// - `headers`：当前实体头或尾部字段。
 ///
 /// 返回：删除旧表示元数据；普通业务字段不变。
-fn clear_entity_metadata(headers: &mut HeaderMap) {
+pub(super) fn clear_entity_metadata(headers: &mut HeaderMap) {
     for name in [
         "content-length",
         "content-md5",

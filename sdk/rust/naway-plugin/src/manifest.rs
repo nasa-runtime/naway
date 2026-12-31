@@ -298,6 +298,7 @@ impl Hook {
         let phase = self.phase.as_str();
         let headers = matches!(phase, "request_headers" | "response_headers");
         let before_attempt = phase == "before_attempt";
+        let body = matches!(phase, "request_body" | "response_body");
         let decision = matches!(
             phase,
             "authenticate" | "authorize" | "admit" | "sign_attempt"
@@ -308,6 +309,7 @@ impl Hook {
             } => {
                 headers
                     || before_attempt
+                    || body
                     || matches!(
                         phase,
                         "prepare"

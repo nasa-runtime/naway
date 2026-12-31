@@ -1,4 +1,4 @@
-//! 请求独占的属性与阶段提交。每个入口只收到已授权的视图，业务正文始终保留在网关。
+//! 请求独占的属性与阶段提交。宿主保留业务消息，只向入口投递已授权的视图。
 
 use super::lifecycle::{Granted, Lease};
 use super::model::FailureMode;
@@ -6,9 +6,11 @@ use super::supervision::Fault;
 use super::trace::Trace;
 use super::{MatchedTarget, Plan, Step, MAX_HEADER_BYTES};
 use anyhow::{ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use naway_plugin::headers::{
-    Action, AttemptResultView, ErrorView, LifecycleView, Reply, TerminalView, View,
+    decode_body, Action, AttemptResultView, ErrorView, LifecycleView, Reply, TerminalView, View,
 };
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
@@ -20,6 +22,8 @@ mod attempt;
 #[cfg(feature = "plugin-processor")]
 pub(super) use attempt::AttemptHooks;
 pub(super) mod complete;
+#[cfg(feature = "lua-scripts")]
+pub(super) mod entity;
 pub(super) mod error;
 #[cfg(feature = "lua-scripts")]
 pub(super) mod notices;
@@ -38,6 +42,7 @@ pub(super) struct InputFacts<'a> {
     pub(super) result: Option<AttemptResultView>,
     pub(super) error: Option<ErrorView>,
     pub(super) lifecycle: Option<LifecycleView>,
+    pub(super) body: Option<&'a [u8]>,
 }
 
 /// 仅在路由有启用入口时创建，跨同一请求的上游重试保留输出，不进连接或共享缓存。
@@ -56,12 +61,13 @@ pub(crate) struct Call {
     stop_retry: bool,
     error: Option<ErrorView>,
     error_code: Option<String>,
+    body: Option<Bytes>,
 }
 
 #[derive(Debug)]
-struct RouteRejected;
+struct RequestRejected;
 
-impl std::fmt::Display for RouteRejected {
+impl std::fmt::Display for RequestRejected {
     /// 业务作用: 将路由门禁拒绝映射为固定宿主结果。
     ///
     /// 参数说明:
@@ -69,11 +75,11 @@ impl std::fmt::Display for RouteRejected {
     ///
     /// 返回: 写入固定错误描述，省略路由参数及业务输出。
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        out.write_str("route matched hook denied")
+        out.write_str("plugin request denied")
     }
 }
 
-impl std::error::Error for RouteRejected {}
+impl std::error::Error for RequestRejected {}
 
 impl Call {
     /// 业务作用：固定路由与方法，先完成请求阶段，再把同一组属性留给最终响应。
@@ -114,13 +120,14 @@ impl Call {
             stop_retry: false,
             error: None,
             error_code: None,
+            body: None,
         };
         if plan.matched_target.is_some() {
             // 仅向命中路由绑定投递固定坐标。门禁拒绝时不执行认证、准入或业务回源。
             call.phase("route_matched", None, &mut parts.headers)
                 .await
                 .map_err(|error| {
-                    if error.is::<RouteRejected>() {
+                    if error.is::<RequestRejected>() {
                         StatusCode::FORBIDDEN
                     } else {
                         StatusCode::SERVICE_UNAVAILABLE
@@ -147,13 +154,24 @@ impl Call {
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         #[cfg(feature = "plugin-processor")]
+        call.include_send_permissions(parts);
+        Ok(call)
+    }
+
+    /// 业务作用: 固定在发送前使用过的请求阶段权限，签名及协议交付前再次核对。
+    ///
+    /// 参数说明:
+    /// - `parts`：携带本次受保护发送许可的请求视图。
+    ///
+    /// 返回: 使用最新的完整许可集合和逐次执行基础。
+    #[cfg(feature = "plugin-processor")]
+    fn include_send_permissions(&self, parts: &mut http::request::Parts) {
         if let Some(guard) = parts.extensions.get_mut::<super::SendGuard>() {
-            guard.include_headers(&call.used);
-            if call.plan.before_attempt || call.plan.attempt_result {
-                guard.attempt_hooks = Some(AttemptHooks::new(&call));
+            guard.include_headers(&self.used);
+            if self.plan.before_attempt || self.plan.attempt_result {
+                guard.attempt_hooks = Some(AttemptHooks::new(self));
             }
         }
-        Ok(call)
     }
 
     /// 业务作用：只在最终响应进入发送流程之前执行一次响应阶段，使用同次请求产生的输出。
@@ -164,7 +182,7 @@ impl Call {
     ///
     /// 返回：所有必需入口完成时采用整组变更，失败时由调用方结束原响应。
     pub(crate) async fn finish(
-        mut self,
+        &mut self,
         status: StatusCode,
         headers: &mut HeaderMap,
     ) -> Result<()> {
@@ -247,6 +265,7 @@ impl Call {
                         attempt: self.attempt.map(|facts| facts.ordinal),
                         result: self.result,
                         error: self.error,
+                        body: self.body.as_deref(),
                         ..InputFacts::default()
                     },
                 )
@@ -297,13 +316,18 @@ impl Call {
                 reject,
                 stop_retry,
                 error_code,
+                body_base64,
             } = reply.action;
             if reject {
                 event.finish("denied");
                 step.metrics.denied.fetch_add(1, Ordering::Relaxed);
                 #[cfg(feature = "admin-grpc")]
                 trial.deny();
-                return Err(RouteRejected.into());
+                return Err(RequestRejected.into());
+            }
+            if let Some(body) = body_base64 {
+                // 正文仍属于本请求的暂存副本，全部步骤成功之前不能向业务端或客户端发布。
+                self.body = Some(Bytes::from(decode_body(&body)?));
             }
             stage_headers(headers, &mut staged, set_headers)?;
             self.outputs[position] = outputs;
@@ -396,6 +420,10 @@ impl Step {
             result: facts.result.filter(|_| entry.contract.read_result),
             error: facts.error.filter(|_| entry.contract.read_error),
             lifecycle: facts.lifecycle.filter(|_| entry.contract.read_lifecycle),
+            body_base64: facts
+                .body
+                .filter(|_| entry.contract.read_body)
+                .map(|body| STANDARD.encode(body)),
         };
         if !entry.contract.read_target.is_empty() {
             let (target, method) = facts.target.context("missing matched route facts")?;

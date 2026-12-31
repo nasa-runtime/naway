@@ -18,6 +18,8 @@ mod layers;
 mod llm_stream;
 mod observation;
 pub use observation::HttpConnection;
+#[cfg(feature = "lua-scripts")]
+mod plugin_body;
 pub(crate) mod request_validation;
 pub(crate) mod response_contract;
 #[cfg(feature = "lua-scripts")]
@@ -2061,7 +2063,32 @@ impl GatewayProxy {
                 .await
                 {
                     Ok(call) => {
-                        plugin_call = Some(Box::new(call));
+                        #[cfg(feature = "lua-scripts")]
+                        let mut call = Box::new(call);
+                        #[cfg(feature = "lua-scripts")]
+                        if let Err(error) = Box::pin(plugin_body::request(
+                            &mut call,
+                            &mut parts,
+                            &mut forward_body,
+                            grpc_request || websocket_upgrade || connect_request || sse_request,
+                        ))
+                        .await
+                        {
+                            // 正文没有完成验证就结束分派，不能由签名或回源读取未批准的上传。
+                            let status = error.request_status();
+                            let kind = match status {
+                                StatusCode::FORBIDDEN => ErrorKind::AccessDenied,
+                                StatusCode::SERVICE_UNAVAILABLE => ErrorKind::PolicyUnavailable,
+                                _ => ErrorKind::InvalidBody,
+                            };
+                            break 'dispatch ErrorScope::classified(
+                                text_status(status.as_u16(), "request entity rejected"),
+                                kind,
+                            );
+                        }
+                        #[cfg(not(feature = "lua-scripts"))]
+                        let call = Box::new(call);
+                        plugin_call = Some(call);
                     }
                     Err(StatusCode::UNAUTHORIZED) => {
                         // 仅已明确的凭据缺失或无效发起挑战，依赖不可用不能被误认为用户需要登录。
@@ -2948,7 +2975,7 @@ impl GatewayProxy {
                     }
                 }
             }
-            if let Some(call) = plugin_call.take() {
+            if let Some(mut call) = plugin_call.take() {
                 // 状态筛选只观察最终响应，旧代请求必须继续使用本次请求已固定的参数和属性。
                 if call
                     .finish(resp.status(), resp.headers_mut())
@@ -2962,6 +2989,36 @@ impl GatewayProxy {
                     if plugin_error.is_some() {
                         // 响应阶段产生新的宿主拒绝时，只能使用尚未消费的映射资格。
                         Box::pin(ErrorScope::apply(&mut plugin_error, &mut resp)).await;
+                    }
+                } else {
+                    #[cfg(feature = "lua-scripts")]
+                    {
+                        // 完整表示的验证发生在最终响应头交付之前，失败时可由宿主选择受保护错误。
+                        resp = match Box::pin(plugin_body::response(
+                            &mut call,
+                            &response_method,
+                            resp,
+                        ))
+                        .await
+                        {
+                            Ok(response) => response,
+                            Err(error) => {
+                                let status = error.response_status();
+                                let mut response = ErrorScope::classified(
+                                    text_status(status.as_u16(), "response entity unavailable"),
+                                    if status == StatusCode::SERVICE_UNAVAILABLE {
+                                        ErrorKind::PolicyUnavailable
+                                    } else {
+                                        ErrorKind::UpstreamFailure
+                                    },
+                                );
+                                if plugin_error.is_some() {
+                                    Box::pin(ErrorScope::apply(&mut plugin_error, &mut response))
+                                        .await;
+                                }
+                                response
+                            }
+                        };
                     }
                 }
             }
@@ -3031,8 +3088,7 @@ impl GatewayProxy {
                     }
                     if !local_response && chain.has_response_body() {
                         let (mut response_parts, response_body) = resp.into_parts();
-                        match collect_wasm_box_body(response_body, chain.response_body_limit())
-                            .await
+                        match collect_http_entity(response_body, chain.response_body_limit()).await
                         {
                             Ok(collected) => match chain
                                 .execute_response_body(
@@ -3061,7 +3117,7 @@ impl GatewayProxy {
                                         );
                                         resp = Response::from_parts(
                                             response_parts,
-                                            replay_wasm_body(bytes, collected.trailers),
+                                            replay_http_entity(bytes, collected.trailers),
                                         );
                                     }
                                 }
@@ -3072,11 +3128,11 @@ impl GatewayProxy {
                                         text_status(500, "Proxy-Wasm response body plugin failed");
                                 }
                             },
-                            Err(WasmBodyError::TooLarge) => {
+                            Err(EntityReadError::TooLarge) => {
                                 self.metrics.inc_wasm_execution(WasmExecutionMetric::Error);
                                 resp = text_status(500, "Proxy-Wasm response body exceeds limit");
                             }
-                            Err(WasmBodyError::Read(error)) => {
+                            Err(EntityReadError::Read(error)) => {
                                 self.metrics.inc_wasm_execution(WasmExecutionMetric::Error);
                                 tracing::warn!(route = %matched.id, %error, "read Proxy-Wasm response body failed");
                                 resp = text_status(500, "Proxy-Wasm response body read failed");
@@ -6084,15 +6140,15 @@ impl GatewayProxy {
             let current = body
                 .take()
                 .expect("request body is owned exactly once by the filter pipeline");
-            let collected = match collect_wasm_box_body(current, plan.max_body_bytes()).await {
+            let collected = match collect_http_entity(current, plan.max_body_bytes()).await {
                 Ok(collected) => collected,
-                Err(WasmBodyError::TooLarge) => {
+                Err(EntityReadError::TooLarge) => {
                     return Some(text_status(
                         413,
                         "external processor request body exceeds limit",
                     ));
                 }
-                Err(WasmBodyError::Read(error)) => {
+                Err(EntityReadError::Read(error)) => {
                     tracing::warn!(route = %route.id, %error, "read inference EPP request body failed");
                     return Some(text_status(400, "invalid request body"));
                 }
@@ -6120,7 +6176,7 @@ impl GatewayProxy {
                     if state.apply_failure(&error) {
                         // 依赖故障放行仍必须重建已经有界读取的原请求体，不能把空实体交给池后端。
                         normalize_content_length(&mut parts.headers, bytes.len());
-                        *body = Some(replay_wasm_body(bytes, collected.trailers));
+                        *body = Some(replay_http_entity(bytes, collected.trailers));
                         tracing::warn!(route = %route.id, %error, "inference EPP request failed open");
                         return None;
                     }
@@ -6151,7 +6207,7 @@ impl GatewayProxy {
                 }
             }
             normalize_content_length(&mut parts.headers, bytes.len());
-            *body = Some(replay_wasm_body(bytes, collected.trailers));
+            *body = Some(replay_http_entity(bytes, collected.trailers));
             if !has_response_phase {
                 session.lock().await.finish();
             }
@@ -6232,15 +6288,15 @@ impl GatewayProxy {
                 let current = body
                     .take()
                     .expect("request body is owned exactly once by the filter pipeline");
-                let collected = match collect_wasm_box_body(current, plan.max_body_bytes()).await {
+                let collected = match collect_http_entity(current, plan.max_body_bytes()).await {
                     Ok(collected) => collected,
-                    Err(WasmBodyError::TooLarge) => {
+                    Err(EntityReadError::TooLarge) => {
                         return Some(text_status(
                             413,
                             "external processor request body exceeds limit",
                         ));
                     }
-                    Err(WasmBodyError::Read(error)) => {
+                    Err(EntityReadError::Read(error)) => {
                         tracing::warn!(route = %route.id, %error, "read ext_proc request body failed");
                         return Some(text_status(400, "invalid request body"));
                     }
@@ -6310,7 +6366,7 @@ impl GatewayProxy {
                     }
                 }
                 normalize_content_length(&mut parts.headers, bytes.len());
-                *body = Some(replay_wasm_body(bytes, trailers));
+                *body = Some(replay_http_entity(bytes, trailers));
                 if !has_response_phase {
                     session.lock().await.finish();
                 }
@@ -6586,12 +6642,12 @@ impl GatewayProxy {
                     || response_trailers =>
             {
                 let (mut parts, body) = response.into_parts();
-                let collected = match collect_wasm_box_body(body, plan.max_body_bytes()).await {
+                let collected = match collect_http_entity(body, plan.max_body_bytes()).await {
                     Ok(collected) => collected,
-                    Err(WasmBodyError::TooLarge) => {
+                    Err(EntityReadError::TooLarge) => {
                         return text_status(500, "external processor response body exceeds limit");
                     }
-                    Err(WasmBodyError::Read(error)) => {
+                    Err(EntityReadError::Read(error)) => {
                         tracing::warn!(route = %route.id, %error, "read ext_proc response body failed");
                         return text_status(500, "external processor response body read failed");
                     }
@@ -6666,7 +6722,7 @@ impl GatewayProxy {
                 let metadata = shared.lock().await.metadata();
                 parts.extensions.insert(metadata);
                 shared.lock().await.finish();
-                Response::from_parts(parts, replay_wasm_body(bytes, trailers))
+                Response::from_parts(parts, replay_http_entity(bytes, trailers))
             }
             crate::config::model::ExtProcBodyModeCfg::None => {
                 let metadata = shared.lock().await.metadata();
@@ -7917,12 +7973,12 @@ impl GatewayProxy {
             let collected = match collect_wasm_forward_body(current, policy.max_body_bytes()).await
             {
                 Ok(collected) => collected,
-                Err(WasmBodyError::TooLarge) => {
+                Err(EntityReadError::TooLarge) => {
                     self.metrics
                         .inc_opa_decision(OpaDecisionMetric::InvalidInput);
                     return Some(text_status(413, "OPA request body exceeds limit"));
                 }
-                Err(WasmBodyError::Read(error)) => {
+                Err(EntityReadError::Read(error)) => {
                     self.metrics
                         .inc_opa_decision(OpaDecisionMetric::InvalidInput);
                     tracing::warn!(route = %route.id, %error, "read OPA request body failed");
@@ -7931,7 +7987,7 @@ impl GatewayProxy {
             };
             // 同一已验证字节同时进入 policy input 与后续业务管线；先重建 body，任何后续短路都不会
             // 留下半消费状态，成功路径也不会把策略读取变成上游 body 丢失。
-            *forward_body = Some(replay_wasm_body(
+            *forward_body = Some(replay_http_entity(
                 collected.bytes.clone(),
                 collected.trailers,
             ));
@@ -12885,12 +12941,15 @@ async fn extract_saml_post_response(
     Ok(response)
 }
 
-struct WasmCollectedBody {
+#[cfg(feature = "lua-scripts")]
+const ENTITY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct CollectedHttpEntity {
     bytes: Bytes,
     trailers: Option<http::HeaderMap>,
 }
 
-enum WasmBodyError {
+enum EntityReadError {
     TooLarge,
     Read(anyhow::Error),
 }
@@ -12946,11 +13005,11 @@ async fn enforce_wasm_request_body(
         .expect("request body is owned exactly once by Wasm/validation/forward pipeline");
     let collected = match collect_wasm_forward_body(current, chain.request_body_limit()).await {
         Ok(collected) => collected,
-        Err(WasmBodyError::TooLarge) => {
+        Err(EntityReadError::TooLarge) => {
             metrics.inc_wasm_execution(WasmExecutionMetric::Error);
             return Some(text_status(413, "Proxy-Wasm request body exceeds limit"));
         }
-        Err(WasmBodyError::Read(error)) => {
+        Err(EntityReadError::Read(error)) => {
             metrics.inc_wasm_execution(WasmExecutionMetric::Error);
             tracing::warn!(route = %route.id, %error, "read Proxy-Wasm request body failed");
             return Some(text_status(400, "invalid request body"));
@@ -12971,7 +13030,7 @@ async fn enforce_wasm_request_body(
                 metrics.inc_wasm_execution(WasmExecutionMetric::Continue);
                 let bytes = execution.body.unwrap_or_default();
                 normalize_content_length(&mut parts.headers, bytes.len());
-                *body = Some(replay_wasm_body(bytes, collected.trailers));
+                *body = Some(replay_http_entity(bytes, collected.trailers));
                 *response_snapshot = chain.capture_request_head(parts, scheme).map(Box::new);
                 None
             }
@@ -12994,8 +13053,8 @@ async fn enforce_wasm_request_body(
 async fn collect_wasm_forward_body(
     body: forward::ForwardBody,
     max_body_bytes: usize,
-) -> Result<WasmCollectedBody, WasmBodyError> {
-    collect_wasm_box_body(body, max_body_bytes).await
+) -> Result<CollectedHttpEntity, EntityReadError> {
+    collect_http_entity(body, max_body_bytes).await
 }
 
 /// 业务作用：为显式扩展逐 frame 收集实体，在复制下一片前执行累计字节硬门并保留有界 trailers。
@@ -13005,22 +13064,22 @@ async fn collect_wasm_forward_body(
 /// - `max_body_bytes`：非零聚合上限。
 ///
 /// 返回：单 data frame 保持原 Bytes；多 frame 才合并；多份 trailers 或读错返回 Read。
-async fn collect_wasm_box_body(
+async fn collect_http_entity(
     mut body: BoxBody,
     max_body_bytes: usize,
-) -> Result<WasmCollectedBody, WasmBodyError> {
+) -> Result<CollectedHttpEntity, EntityReadError> {
     let mut total = 0usize;
     let mut single: Option<Bytes> = None;
     let mut merged: Option<BytesMut> = None;
     let mut trailers = None;
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|error| {
-            WasmBodyError::Read(anyhow::anyhow!("read Proxy-Wasm body frame: {error}"))
+            EntityReadError::Read(anyhow::anyhow!("read HTTP entity frame: {error}"))
         })?;
         if frame.is_data() {
             // 尾部之后的数据不属于合法 HTTP 实体，不能在重放时重排成另一份可接受的输入。
             if trailers.is_some() {
-                return Err(WasmBodyError::Read(anyhow::anyhow!(
+                return Err(EntityReadError::Read(anyhow::anyhow!(
                     "body data after trailers"
                 )));
             }
@@ -13029,9 +13088,9 @@ async fn collect_wasm_box_body(
                 .expect("is_data guarantees data conversion");
             total = total
                 .checked_add(data.len())
-                .ok_or(WasmBodyError::TooLarge)?;
+                .ok_or(EntityReadError::TooLarge)?;
             if total > max_body_bytes {
-                return Err(WasmBodyError::TooLarge);
+                return Err(EntityReadError::TooLarge);
             }
             if let Some(buffer) = merged.as_mut() {
                 buffer.extend_from_slice(&data);
@@ -13046,7 +13105,7 @@ async fn collect_wasm_box_body(
             }
         } else if frame.is_trailers() {
             if trailers.is_some() {
-                return Err(WasmBodyError::Read(anyhow::anyhow!(
+                return Err(EntityReadError::Read(anyhow::anyhow!(
                     "Proxy-Wasm body contains multiple trailer frames"
                 )));
             }
@@ -13058,14 +13117,14 @@ async fn collect_wasm_box_body(
                     .sum::<usize>()
                     > 8192
             {
-                return Err(WasmBodyError::Read(anyhow::anyhow!(
+                return Err(EntityReadError::Read(anyhow::anyhow!(
                     "body trailer budget exceeded"
                 )));
             }
             trailers = Some(value);
         }
     }
-    Ok(WasmCollectedBody {
+    Ok(CollectedHttpEntity {
         bytes: merged.map(BytesMut::freeze).or(single).unwrap_or_default(),
         trailers,
     })
@@ -13356,7 +13415,7 @@ async fn process_ext_proc_stream_trailers(
 /// - `trailers`：是收集时保留的单份 trailers。
 ///
 /// 返回：无 trailers 时返回零额外流对象的 full body；有 trailers 时按 data→trailers 顺序重放。
-fn replay_wasm_body(bytes: Bytes, trailers: Option<http::HeaderMap>) -> BoxBody {
+fn replay_http_entity(bytes: Bytes, trailers: Option<http::HeaderMap>) -> BoxBody {
     let Some(trailers) = trailers else {
         return full_body(bytes);
     };

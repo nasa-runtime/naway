@@ -55,6 +55,7 @@ impl ErrorScope {
                     stop_retry: false,
                     error: None,
                     error_code: None,
+                    body: None,
                 })
             });
         Some(Self {

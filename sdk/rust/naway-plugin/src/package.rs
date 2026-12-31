@@ -127,6 +127,8 @@ impl Package {
                     | "dispose"
                     | "route_matched"
                     | "request_headers"
+                    | "request_body"
+                    | "response_body"
                     | "before_attempt"
                     | "attempt_result"
                     | "response_headers"
