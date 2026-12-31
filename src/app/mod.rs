@@ -591,10 +591,17 @@ pub(super) async fn run() -> Result<()> {
         gateway::control::xds_server::Manager::new(snap.clone(), admin_audit.clone());
     #[cfg(feature = "xds-server")]
     let initial_xds_server = xds_server_manager.prepare(&initial_snapshot).await?;
-    // 所有资源准备完成但尚未接流；持久文件记录先与初始候选核对并结束，失败不能开放监听。
-    config_history.complete_local_publication(&initial_snapshot)?;
-    // 初始 ArcSwap 已装配且资源全部准备完成，先确认原动作效果；失败保留方向并拒绝首次接流。
-    config_history.confirm_action_publication(&initial_snapshot)?;
+    if initial_snapshot.startup_open() {
+        // 本机权威已完成资源准备，先核对持久文件方向及原操作，再开放监听。
+        config_history.complete_local_publication(&initial_snapshot)?;
+        config_history.confirm_action_publication(&initial_snapshot)?;
+    }
+    #[cfg(feature = "admin-grpc")]
+    {
+        // 集群目标先接通独立管理通道。首次许可、预热和持久确认完成前，业务分派门始终关闭。
+        initial_management.commit().await;
+        management.start_revocations(&admin_state);
+    }
     let (proxy_log, stream_log) = listener_supervisor.install_initial(
         initial_snapshot.as_ref(),
         bound_proxies,
@@ -607,8 +614,7 @@ pub(super) async fn run() -> Result<()> {
     initial_xds_server.commit();
     #[cfg(feature = "admin-grpc")]
     {
-        // 所有业务监听已经安装，管理接流和主动上报才获得当前运行事实的发布权。
-        initial_management.commit().await;
+        // 监听已安装才可上报实际运行事实，未完成启动确认时继续报告不可接流。
         management.start_reporter(&admin_state);
     }
     drop(initial_snapshot);

@@ -266,7 +266,7 @@ impl Catalog {
     ///
     /// 参数说明: 无。
     ///
-    /// 返回：本机模式为空。同步模式区分正在追赶、等待权威和有效许可。
+    /// 返回：本机模式为空。同步模式区分正在追赶、等待权威、启动恢复和有效许可。
     pub(in crate::extensions::platform) fn sync_status(&self) -> Option<Value> {
         let replica = self.control.replica.as_ref()?;
         let local = replica.state.lock();
@@ -279,6 +279,8 @@ impl Catalog {
             "offline_seconds":replica.deployment.seconds,
             "status":if local.snapshot_end>0 {
                 "catching_up"
+            } else if until.is_some() && !self.startup_open() {
+                "recovering"
             } else if until.is_some() {
                 "leased"
             } else {

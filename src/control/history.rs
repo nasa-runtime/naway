@@ -39,6 +39,7 @@ pub struct ConfigHistory {
 }
 
 struct ConfigHistoryState {
+    startup_pending: bool,
     max_events: usize,
     next_event_id: u64,
     events: VecDeque<ConfigHistoryEvent>,
@@ -227,12 +228,17 @@ impl ConfigHistory {
         Ok(())
     }
 
-    /// 业务作用：文件写锁内再次复验节点目录，避免构建后出现的未知记录被管理写入绕过。
+    /// 业务作用：文件写锁内再次复验启动状态和节点目录，避免管理写入覆盖未核实的原文件。
     ///
     /// 参数说明: 无。
     ///
-    /// 返回：目录证据完整或未启用journal时成功；异常拒绝任何后续文件替换。
+    /// 返回：首次发布已结束且目录证据完整或无需目录时成功，异常拒绝普通文件替换。
     fn require_journal_ready(&self) -> Result<()> {
+        // 普通写者必须让出未确认的原文，恢复路径在自己的独占事务中核实原方向。
+        anyhow::ensure!(
+            !self.inner.lock().startup_pending,
+            "configuration startup pending"
+        );
         #[cfg(feature = "node-journal")]
         if let Some(journal) = self.node_journal.get() {
             return journal.require_idle();
@@ -277,6 +283,7 @@ impl ConfigHistory {
         Self {
             candidate_fingerprint: None,
             inner: Arc::new(Mutex::new(ConfigHistoryState {
+                startup_pending: false,
                 max_events: max_events.max(1),
                 next_event_id: 1,
                 events: VecDeque::new(),
@@ -303,12 +310,19 @@ impl ConfigHistory {
         }
     }
 
-    /// 业务作用：记录启动时初始配置版本。
+    /// 业务作用：登记初始配置，等待管理同步的候选在首次确认前不提供成功事件或回滚入口。
     ///
     /// 参数说明：
     /// - `cfg_path`: 初始配置路径。
-    /// - `snap`: 已上线的初始快照。
+    /// - `snap`：已装配的初始快照。
+    ///
+    /// 返回：本机权威立即归档，集群恢复期间仅阻止普通文件写入。
     pub fn record_initial(&self, cfg_path: &Path, snap: &GatewaySnapshot) {
+        if !snap.startup_open() {
+            // 原方向仍可能因撤权或文件变化被拒绝，不能把未发布版本显示为成功。
+            self.inner.lock().startup_pending = true;
+            return;
+        }
         self.record_success("initial", cfg_path, 0, snap);
     }
 

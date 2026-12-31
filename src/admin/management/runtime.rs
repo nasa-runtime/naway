@@ -356,6 +356,22 @@ impl Manager {
         self.publication.write()
     }
 
+    /// 业务作用：在业务监听开放前绑定管理恢复入口，独立同步不占用普通节点上报和动作通道。
+    ///
+    /// 参数说明:
+    /// - `state`：本进程的管理身份、初始快照与文件事务。
+    ///
+    /// 返回：首次调用启动同步任务，重复调用沿用同一条连接。
+    pub fn start_revocations(&self, state: &Arc<AdminState>) {
+        #[cfg(feature = "admin-operations-pgsql")]
+        self.owner.get_or_init(|| Arc::downgrade(state));
+        self.revocation_client.get_or_init(|| {
+            AbortOnDropHandle::new(tokio::spawn(super::revocations::client::run(
+                Arc::downgrade(state),
+            )))
+        });
+    }
+
     /// 业务作用：启动唯一主动报告任务，多个管理监听不会复制节点上报连接。
     ///
     /// 参数说明：
@@ -363,19 +379,12 @@ impl Manager {
     ///
     /// 返回：仅首次启动任务；任务等待时只保留弱引用，避免状态生命周期循环。
     pub fn start_reporter(&self, state: &Arc<AdminState>) {
-        #[cfg(feature = "admin-operations-pgsql")]
-        self.owner.get_or_init(|| Arc::downgrade(state));
+        self.start_revocations(state);
         if let Some(sync) = &self.file_sync {
             sync.bind(state);
         }
         self.reporter.get_or_init(|| {
             AbortOnDropHandle::new(tokio::spawn(reporter::run(Arc::downgrade(state))))
-        });
-        // 独立驱动在业务接流前即可取得水位，普通心跳或动作队列阻塞不影响续租。
-        self.revocation_client.get_or_init(|| {
-            AbortOnDropHandle::new(tokio::spawn(super::revocations::client::run(
-                Arc::downgrade(state),
-            )))
         });
     }
 

@@ -209,12 +209,12 @@ impl Generation {
         state.clock.as_ref()?.ticket().ok()
     }
 
-    /// 业务作用：在同一连续租期内完成整代准备后开放接流，禁止迟到的预热结果替代新代。
+    /// 业务作用：在同一连续租期内确认整代准备，禁止迟到的预热结果替代新代。
     ///
     /// 参数说明:
     /// - `epoch`：启动本轮准备时取得的许可。
     ///
-    /// 返回：所有未撤权槽均有就绪执行器时允许请求进入，否则仍保持关闭。
+    /// 返回：所有未撤权槽均有就绪执行器时允许后续发布确认，业务入口仍受首次发布门限制。
     #[cfg(all(
         feature = "admin-grpc",
         any(feature = "lua-scripts", feature = "plugin-processor")
@@ -223,7 +223,7 @@ impl Generation {
         let mut state = self.registry.write();
         let commit = state.commit.clone();
         let _gate = commit.read();
-        // 准备时可能经历了换代、撤权或断线，最后一次检查和准入开放必须不可分割。
+        // 准备时可能经历了换代、撤权或断线，最后一次检查和整代就绪必须不可分割。
         ensure!(
             state.waiting
                 && !state.closed
@@ -333,7 +333,7 @@ impl Generation {
             || state
                 .clock
                 .as_ref()
-                .is_some_and(|clock| clock.ticket().is_err())
+                .is_some_and(|clock| clock.business().is_err())
         {
             return None;
         }
@@ -588,7 +588,7 @@ impl Generation {
                 epoch: state
                     .clock
                     .as_ref()
-                    .map(|clock| clock.ticket())
+                    .map(|clock| clock.business())
                     .transpose()?,
                 slot: state
                     .active
@@ -748,12 +748,64 @@ impl Drop for Permit<'_> {
 }
 
 impl Catalog {
+    /// 业务作用：判断当前启动是否已越过首次持久发布门，后续失联单独按请求需要复核租约。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：本机权威或本进程已核实初始发布时为真，进程重启后必须重新核实。
+    pub(crate) fn startup_open(&self) -> bool {
+        #[cfg(feature = "admin-grpc")]
+        if let Some(replica) = &self.control.replica {
+            return replica.clock.published.load(Ordering::Acquire);
+        }
+        true
+    }
+
+    /// 业务作用：核对首次预热、持久文件决定和原操作收据后，允许本进程分派业务。
+    ///
+    /// 参数说明:
+    /// - `current`：复验当前管理身份、监听和已装配快照仍然有效。
+    /// - `complete`：在文件事务内核对原效果并持久确认，不持有请求或撤权锁。
+    ///
+    /// 返回：已确认或尚待预热时不改变状态，确认失败、换代或失权时保留关闭并返回错误。
+    #[cfg(feature = "admin-grpc")]
+    pub(crate) fn confirm_startup(
+        &self,
+        current: impl Fn() -> bool,
+        complete: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let Some(replica) = &self.control.replica else {
+            return Ok(());
+        };
+        if self.startup_open() || !self.prepared() {
+            return Ok(());
+        }
+        let epoch = replica.clock.ticket()?;
+        // 慢盘核对不能阻止应急撤权，旧快照也不得为新配置签发成功收据。
+        ensure!(current(), "plugin startup snapshot changed");
+        complete()?;
+        let _gate = self.control.commit.write();
+        // 只有原租期连续有效才能接流，确认途中失权时必须由下一次同步重验当前方向。
+        ensure!(current() && epoch.valid(), "plugin startup lease expired");
+        replica.clock.published.store(true, Ordering::Release);
+        Ok(())
+    }
+
     /// 业务作用：由当前执行代引出节点插件接流条件，监听和证书的独立恢复不得覆盖插件保护态。
     ///
     /// 参数说明: 无。
     ///
     /// 返回：当前代具备连续租约、完成预热且所有仍获准的原生执行池健康时为真。
     pub(crate) fn traffic_ready(&self) -> bool {
+        self.startup_open() && self.prepared()
+    }
+
+    /// 业务作用：确定当前执行代能否进行初次发布确认，预热完成不能替代持久收据。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：执行代未退役、同步和预热完成且所需原生执行池可用时为真。
+    pub(crate) fn prepared(&self) -> bool {
         let state = self.generation.registry.read();
         if state.closed {
             return false;

@@ -238,6 +238,10 @@ impl Journal {
             .as_ref()
             .context("node action files are absent")?;
         // 发布前和真实可见后的确认共用此门，文件同步不能被解释成执行计划已接流。
+        ensure!(
+            action.intent.plugin.is_none() || snapshot.plugins.prepared(),
+            "plugin action execution pool is not ready"
+        );
         action
             .intent
             .require_plan(snapshot, files.direction == Direction::Forward)?;

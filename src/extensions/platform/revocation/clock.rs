@@ -5,7 +5,10 @@ use anyhow::{ensure, Context, Result};
 use arc_swap::ArcSwapOption;
 use parking_lot::RwLock;
 use std::{
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
@@ -13,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Default)]
 pub(in crate::extensions::platform) struct Clock {
     current: ArcSwapOption<Epoch>,
+    pub(in crate::extensions::platform) published: AtomicBool,
 }
 
 pub(in crate::extensions::platform) struct Epoch {
@@ -69,6 +73,19 @@ impl Epoch {
 }
 
 impl Clock {
+    /// 业务作用：将执行器预热许可和本次启动的业务准入分开，未确认原方向前不给请求签发许可。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：已完成首次持久确认且租约仍连续有效时返回本次请求的许可，其他情况拒绝。
+    pub(in crate::extensions::platform) fn business(&self) -> Result<Arc<Epoch>> {
+        ensure!(
+            self.published.load(Ordering::Acquire),
+            "plugin startup publication pending"
+        );
+        self.ticket()
+    }
+
     /// 业务作用：只在持久前缀相同且源端签名有效时发布本机短期资格。
     ///
     /// 参数说明:

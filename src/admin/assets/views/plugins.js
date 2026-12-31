@@ -483,7 +483,9 @@ export function mount(root, session, openReviews, focus = {}) {
             ? "许可截止 " + new Date(sync.lease_until_ms).toLocaleTimeString()
             : sync.status === "catching_up"
               ? "正在追赶至 " + sync.snapshot_end
-              : "等待同步，插件暂停接流");
+              : sync.status === "recovering"
+                ? "同步完成，等待执行器和原发布确认"
+                : "等待同步，插件暂停接流");
       }
       if (unresolved) {
         status.textContent += " · 上次提案回执待核实，请查看审批队列。";

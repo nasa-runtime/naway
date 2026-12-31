@@ -136,8 +136,15 @@ async fn exchange(
     // RPC 成功不代表签发成功，先验证挑战和签名再接触节点权威。
     issuer.verify_revocations(&request, &answer)?;
     let manager = state.management.clone();
+    let history = state.config_history.clone();
+    let listeners = state.ready.clone();
     tokio::task::spawn_blocking(move || {
-        active.plugins.accept_revocations(
+        let current = || {
+            !manager.stopping.is_cancelled()
+                && runtime::unix_seconds() < expires
+                && Arc::ptr_eq(&manager.snapshots.load_full(), &active)
+        };
+        let more = active.plugins.accept_revocations(
             Delivery {
                 request,
                 answer,
@@ -145,12 +152,14 @@ async fn exchange(
                 wall,
             },
             &active.admin_audit.signing_key,
-            || {
-                !manager.stopping.is_cancelled()
-                    && runtime::unix_seconds() < expires
-                    && Arc::ptr_eq(&manager.snapshots.load_full(), &active)
-            },
-        )
+            current,
+        )?;
+        // 分页、等待监听和异步预热时只更新管理事实，不得提前确认为可接流的原操作效果。
+        let publishable = || current() && listeners.load(std::sync::atomic::Ordering::Acquire);
+        if !more && !active.startup_open() && publishable() && active.plugins.prepared() {
+            history.complete_plugin_startup(&active, publishable)?;
+        }
+        Ok(more)
     })
     .await?
 }

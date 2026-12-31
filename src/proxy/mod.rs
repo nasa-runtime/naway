@@ -1250,6 +1250,13 @@ impl GatewayProxy {
         } = ingress;
         let started = Instant::now();
         self.metrics.inc_request();
+        if !snap.startup_open() {
+            // 首次发布尚未确认时逐请求拒绝，复用连接的新流和无插件兜底路由也不能先访问上游。
+            let resp = text_status(503, "gateway recovery pending");
+            self.metrics.inc_response(resp.status().as_u16());
+            self.metrics.observe_request_duration(started.elapsed());
+            return Ok(resp);
+        }
         let request_id = self.next_request_id();
         let downstream_version = req.version();
         let websocket_upgrade = is_h1_websocket_upgrade(&req);

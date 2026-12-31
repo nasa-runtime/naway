@@ -3,6 +3,47 @@
 use super::*;
 
 impl ConfigHistory {
+    /// 业务作用：管理通道同步完成后在文件事务中重新核实启动快照，避免恢复期间被另一项写入替代。
+    ///
+    /// 参数说明:
+    /// - `snapshot`：本进程已装配并完成执行器预热的初始快照。
+    /// - `current`：复验监听、管理身份和活动快照。
+    ///
+    /// 返回：原方向、文件和本次启动确认均有效后允许开放，证据变化时保留原决定并拒绝业务。
+    #[cfg(feature = "admin-grpc")]
+    pub(crate) fn complete_plugin_startup(
+        &self,
+        snapshot: &GatewaySnapshot,
+        current: impl Fn() -> bool,
+    ) -> Result<()> {
+        let _transaction = self.file_transaction.write();
+        snapshot.plugins.confirm_startup(current, || {
+            // 失联可能持续很久，文件在启动之后被替换时不能为内存中的旧计划确认效果。
+            anyhow::ensure!(
+                snapshot.config_fingerprint.is_some()
+                    && crate::config::config_fingerprint(&snapshot.source_config_path).ok()
+                        == snapshot.config_fingerprint,
+                "plugin startup configuration changed"
+            );
+            self.complete_local_publication(snapshot)?;
+            self.confirm_action_publication(snapshot)
+        })?;
+        if snapshot.startup_open() && self.inner.lock().startup_pending {
+            // 文件事务尚未放开。按本次实际接纳的快照登记历史，禁止新候选抢先归档同一版本。
+            let prepared = self.prepare_archive(snapshot);
+            let archive = self.publish_archive(snapshot.version, prepared, || {});
+            self.record_published(
+                "initial",
+                &snapshot.source_config_path,
+                0,
+                snapshot,
+                archive,
+            );
+            self.inner.lock().startup_pending = false;
+        }
+        Ok(())
+    }
+
     /// 业务作用：在共享文件事务中读取待发布动作，内容相同不能跳过尚未确认的持久方向。
     ///
     /// 参数说明: 无。

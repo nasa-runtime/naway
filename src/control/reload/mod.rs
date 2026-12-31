@@ -541,6 +541,17 @@ async fn apply_reload_input(
     // 覆盖对方已经 ACK/审计的快照，破坏“先完整构建、后单点发布”的控制面 fencing。
     let apply_guard = Arc::new(runtime.apply_coordinator.lock_owned().await);
     let old_version = version.load(Ordering::Relaxed);
+    if !snap.load().startup_open() {
+        // 原文件决定尚未与本次启动绑定，不能用普通热更新越过首次发布确认。
+        history.record_rejected(
+            trigger,
+            cfg_path,
+            old_version,
+            old_version,
+            "plugin startup publication pending",
+        );
+        return false;
+    }
     let Some(next) = old_version.checked_add(1) else {
         tracing::error!(old_version, trigger, "config version space exhausted");
         history.record_rejected(
@@ -586,6 +597,11 @@ async fn apply_reload_input(
         let candidate = loaded.and_then(|snapshot| {
             // 永久节点目录的绑定先于任何资源准备；普通文件热更也不能跨越该启动权威。
             history.validate_candidate(&snapshot)?;
+            // 首次启用同步必须经过进程启动恢复，不把仍处于等待状态的候选发布到活动监听。
+            anyhow::ensure!(
+                snapshot.startup_open(),
+                "plugin synchronization requires restart"
+            );
             anyhow::ensure!(
                 fingerprint.is_some() && snapshot.config_fingerprint == fingerprint,
                 "configuration changed during candidate build"

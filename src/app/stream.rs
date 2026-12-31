@@ -403,6 +403,11 @@ pub(super) fn spawn_stream_udp_loop(
                     }
                 };
             let snapshot = state.snap.load_full();
+            if !snapshot.startup_open() {
+                // 与请求入口共享启动资格，未确认原方向前不把报文送入任何会话。
+                state.metrics.inc_stream_udp_drop();
+                continue;
+            }
             let Some(runtime) = current_stream_runtime(&snapshot, &bound_runtime.id) else {
                 // 入口已经退休时不得以旧配置新建会话；既有会话只按自己的冻结配置结束。
                 state.metrics.inc_stream_udp_drop();
@@ -503,6 +508,11 @@ pub(super) fn create_udp_session(
     resource_budget: Arc<Semaphore>,
 ) {
     let snapshot = state.snap.load_full();
+    if !snapshot.startup_open() {
+        // 首包排队后按当前发布资格复核，不能借已绑定套接字提前建立业务会话。
+        state.metrics.inc_stream_udp_drop();
+        return;
+    }
     let Some(runtime) = snapshot
         .stream_listeners
         .iter()
@@ -920,6 +930,11 @@ pub(super) fn spawn_stream_connection(
     state: StreamPlaneState,
 ) {
     let snapshot = state.snap.load_full();
+    if !snapshot.startup_open() {
+        // 管理恢复阶段不建立业务上游，连通已绑定的 TCP 端口不代表发布完成。
+        state.metrics.inc_stream_error();
+        return;
+    }
     let Some(runtime) = snapshot
         .stream_listeners
         .iter()

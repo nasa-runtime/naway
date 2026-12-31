@@ -888,6 +888,15 @@ impl ProxyRuntime {
 }
 
 impl GatewaySnapshot {
+    /// 业务作用：为所有业务协议提供同一启动门，管理与恢复入口仍可独立工作。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：当前进程已完成必要的插件启动确认时为真，在线撤权仍由各条路由单独复核。
+    pub fn startup_open(&self) -> bool {
+        self.plugins.startup_open()
+    }
+
     /// 业务作用：在候选业务开放前验证该代的范围日志均可独立写入。
     ///
     /// 参数说明：
