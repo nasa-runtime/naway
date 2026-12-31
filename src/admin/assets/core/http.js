@@ -53,12 +53,12 @@ export async function request(path, options = {}) {
   const method = (options.method ?? "GET").toUpperCase();
   const proposalAction =
     method === "POST" &&
-    /^\/api\/operations\/proposals\/[0-9a-f]{32}\/(?:preview|review|execute)$/.test(
+    /^\/api\/operations\/proposals\/[0-9a-f]{32}\/(?:preview|review|execute|plugin-recovery)$/.test(
       target.pathname,
     );
   const pluginReview =
     method === "GET" &&
-    /^\/api\/operations\/proposals\/[0-9a-f]{32}\/plugin-review$/.test(
+    /^\/api\/operations\/proposals\/[0-9a-f]{32}\/plugin-(?:review|recovery)$/.test(
       target.pathname,
     );
   const modulePath = /^\/api\/config\/modules\/[A-Za-z0-9_.-]+\.ya?ml(?:\/(?:format|dry-run))?$/;
@@ -259,9 +259,30 @@ export async function request(path, options = {}) {
       let resolveOriginalKey;
       let notDispatched;
       let blocked;
+      let recoveryReason;
       try {
         const payload = JSON.parse(chunks.join(""));
         const declared = payload.error;
+        if (
+          proposalAction &&
+          target.pathname.endsWith("/plugin-recovery") &&
+          response.status === 409 &&
+          declared === "plugin_recovery_blocked"
+        ) {
+          // 失败提示只翻译封闭协议固定原因，不能把节点内容混入管理界面。
+          const reasons = {
+            operation_changed: "原操作或目标已变化",
+            workflow_changed: "原工作流在取证期间发生了变化",
+            target_unknown: "仍有原节点的证据未知",
+            target_changed: "原节点证据已变化",
+            blocking_unproven: "持久封闭证据不足",
+            effect_mismatch: "节点收据与原工作流结果不同",
+            review_changed: "复核内容已变化",
+          };
+          if (Object.hasOwn(reasons, payload.reason)) {
+            recoveryReason = reasons[payload.reason];
+          }
+        }
         // 只接收放行接口的固定错误字段，禁止将任意节点输出作为页面操作提示。
         if (
           proposalAction &&
@@ -392,6 +413,9 @@ export async function request(path, options = {}) {
               : `管理请求未完成（HTTP ${response.status}）。`,
       );
       failure.status = response.status;
+      if (recoveryReason) {
+        failure.message = recoveryReason + "，请重新读取原提案并核对证据。";
+      }
       failure.code = code;
       failure.blocked = blocked;
       failure.operationMayHaveCompleted = operationMayHaveCompleted;

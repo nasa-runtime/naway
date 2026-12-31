@@ -490,6 +490,10 @@ export function mount(root, session, fixedDomain = "", focus = {}) {
         canReadReview: grants?.["plugin-reviews"]?.includes("read"),
         canApprove: grants?.["plugin-reviews"]?.includes("write"),
         canDeploy: grants?.plugins?.includes("write"),
+        canReadRecovery:
+          grants?.plugins?.includes("read") &&
+          grants?.["plugin-recovery"]?.includes("read"),
+        canClose: grants?.["plugin-recovery"]?.includes("write"),
 
         accept_proposals: accepting,
 
@@ -501,8 +505,51 @@ export function mount(root, session, fixedDomain = "", focus = {}) {
       review,
       execute,
       preview,
+      recoverPlugin,
     );
     controls();
+  }
+
+  /**
+   * 业务作用：在当前提案和集群内回查原操作。封闭每次只提交用户确认的一个动作，随后回读持久进度。
+   * 参数说明:
+   * - `id`：已通过原目标校验的操作或子批次。
+   * - `payload`：本次审核、批准或执行的有限请求，缺省仅回读证据。
+   * 返回：通过当前会话和原集群复核的证据。超时或失权时清除旧结论，禁止自动续发。
+   */
+  async function recoverPlugin(id, payload) {
+    if (!/^[a-f0-9]{32}$/.test(id) || !detailRecord) {
+      return null;
+    }
+    const selected = detailRecord;
+    return run(async (signal, guard) => {
+      const address = path("/" + id + "/plugin-recovery");
+      status.textContent = "正在核实原操作 " + id;
+      if (payload) {
+        const { data } = await request(address, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(payload),
+          signal,
+        });
+        guard();
+        if (
+          checked(data).operation_id !== id ||
+          (payload.recovery_id &&
+            (payload.recovery_id !== data.recovery_id ||
+              payload.review_sha256 !== data.review_sha256))
+        ) {
+          throw new Error("处置响应身份不符，请重新核对原操作。");
+        }
+      }
+      const { data } = await request(address, { signal });
+      guard();
+      if (selected !== detailRecord || checked(data).operation_id !== id) {
+        throw new Error("原发布身份已变化，请重新读取。");
+      }
+      status.textContent = "已回读原操作，请核对每台节点的实际证据。";
+      return data;
+    });
   }
 
   /**

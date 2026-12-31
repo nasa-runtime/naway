@@ -2,6 +2,7 @@ import { element } from "../../core/dom.js";
 import { field } from "./form.js";
 import { renderExecution } from "./execution.js";
 import { previewView, sameTarget } from "./preview.js";
+import { recoveryPanel } from "./recovery.js";
 
 const digest = /^[a-f0-9]{64}$/;
 const phases = {
@@ -328,6 +329,7 @@ function progress(root, record, value) {
  * - `review`：按原意图批准、拒绝或取消的请求。
  * - `execute`：按双摘要和可选的父修订操作工作流。
  * - `preview`：显式发起整组节点预检。
+ * - `recover`：按已核实的子批次取证和提交独立封闭动作。
  * 返回：与提案页共用的授权、执行回填和离开清理句柄。
  */
 export function pluginDetail(
@@ -338,6 +340,7 @@ export function pluginDetail(
   review,
   execute,
   preview,
+  recover,
 ) {
   let alive = true;
   let busy = false;
@@ -349,6 +352,8 @@ export function pluginDetail(
   acknowledgement.type = "checkbox";
   const body = element("section", "", "proposal-list");
   const progressRoot = element("section", "", "proposal-execution");
+  const recoveryRoot = element("section", "", "proposal-execution");
+  const recovery = recoveryPanel(recoveryRoot, record, access, recover);
   const previewRoot = element("section", "", "proposal-preview");
   const panel = previewView(previewRoot, record);
   const tools = element("div", "", "monitor-toolbar");
@@ -399,6 +404,7 @@ export function pluginDetail(
     field("已核对本次操作的原目标、差异和摘要", acknowledgement),
     actions,
     progressRoot,
+    recoveryRoot,
   );
 
   /**
@@ -551,10 +557,12 @@ export function pluginDetail(
     },
     lock: (locked) => {
       busy = locked;
+      recovery.lock(locked);
       update();
     },
     clear: () => {
       alive = false;
+      recovery.clear();
       panel.clear();
       forget();
       root.replaceChildren();
@@ -575,6 +583,7 @@ export function pluginDetail(
     execution: (value) => {
       if (alive) {
         const latest = progress(progressRoot, record, value);
+        recovery.update(value);
         if (stage?.revision !== latest?.revision) {
           acknowledgement.checked = false;
         }

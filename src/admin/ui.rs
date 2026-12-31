@@ -227,6 +227,10 @@ pub(super) fn asset(path: &str, state: &AdminState) -> Option<Response<BoxBody>>
             "application/javascript; charset=utf-8",
             include_bytes!("assets/views/operations/plugins.js"),
         ),
+        "/ui/views/operations/recovery.js" => (
+            "application/javascript; charset=utf-8",
+            include_bytes!("assets/views/operations/recovery.js"),
+        ),
         "/ui/views/operations/draft/editor.js" => (
             "text/javascript; charset=utf-8",
             include_bytes!("assets/views/operations/draft/editor.js"),

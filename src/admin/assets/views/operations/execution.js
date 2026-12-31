@@ -88,7 +88,8 @@ export function renderExecution(root, record, value) {
   ).length;
   if (
     released !== value.released_count ||
-    (value.lifecycle === "complete" && released !== value.target_count)
+    (["complete", "closed_blocked"].includes(value.lifecycle) &&
+      released !== value.target_count)
   ) {
     throw new Error("释放统计与完整目标事实不一致。");
   }
@@ -98,6 +99,16 @@ export function renderExecution(root, record, value) {
       "p",
       `业务：${value.business_status} · 控制：${value.control_state} · 执行：${value.lifecycle}`,
     ),
+    ...(["closing_blocked", "closed_blocked"].includes(value.lifecycle)
+      ? [
+          element(
+            "p",
+            "原工作流已永久停发，原业务状态为 " +
+              value.workflow_status +
+              "。封闭不计为发布成功或完整补偿。",
+          ),
+        ]
+      : []),
     element(
       "p",
       `原目标 ${value.target_count} 个 · 已释放 ${released}/${value.target_count} · 当前步骤 ${value.current_step ?? "无"}`,
