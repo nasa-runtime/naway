@@ -221,7 +221,7 @@ export function mount(root, session, openReviews, focus = {}) {
   const heading = element("h2", "变更草稿");
   const note = element(
     "p",
-    "仅改动选中的对象。预检不会写入配置文件。审批后主文档按两空格重新编码，原注释不保留。",
+    "预检只核对声明、依赖与容量，不启动插件或写入配置。审批后主文档按两空格重新编码，原注释不保留。",
     "subtle",
   );
   controls.append(preflight, propose, clear);
@@ -565,6 +565,10 @@ export function mount(root, session, openReviews, focus = {}) {
       }
       preview.replaceChildren(
         element("h3", "本机预检通过"),
+        element(
+          "p",
+          "静态检查已完成。执行器启动与远端握手将在独立复核通过后验证。",
+        ),
         entries,
         element(
           "p",

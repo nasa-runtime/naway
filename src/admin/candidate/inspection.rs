@@ -86,7 +86,15 @@ pub(in crate::admin) async fn inspect_guarded<C: Send + 'static, T: Send + 'stat
             let mut workspace =
                 Workspace::create(&real, permit).map_err(|_| BuildError::Workspace)?;
             workspace.write(&docs).map_err(|_| BuildError::Workspace)?;
-            let built = load_documents(&real, workspace.documents(), version, &active, &history);
+            // 原目标预览没有执行许可，节点只证明本机可物化的计划与资源上限。
+            let built = load_documents(
+                &real,
+                workspace.documents(),
+                version,
+                &active,
+                &history,
+                super::Preparation::Inspect,
+            );
             let inspected = built.map(|candidate| inspect(&owner, &active, &candidate));
             // 即使候选构建失败也先完成真实清理；清理未确认会关闭该容量域，不继续积累候选原文。
             workspace.cleanup().map_err(|_| BuildError::Workspace)?;

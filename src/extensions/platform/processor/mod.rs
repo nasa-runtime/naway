@@ -15,7 +15,7 @@ pub(crate) use invoke::{Attempt, SendGuard};
 pub(super) use policy::{check_grant, check_resources, diagnostic_contract, Decision, Protection};
 pub(super) use quota::{validate_quotas, Book};
 pub(crate) use remote::signing_dependencies;
-pub(super) use remote::{start, Deployment, Deployments, Remote};
+pub(super) use remote::{prepare, Deployment, Deployments, Remote};
 pub(super) use signing::validate_targets;
 
 const DIAGNOSTICS: &str = "diagnostics.batch.v1";

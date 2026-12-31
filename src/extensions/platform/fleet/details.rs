@@ -1,6 +1,6 @@
 //! 节点明细是固定字段的管理投影，不允许将参数、部署地址或进程句柄透传给控制端。
 
-use super::super::Catalog;
+use super::super::{inventory::Object, Catalog, Kind};
 use crate::control::ownership::Owner;
 use anyhow::{ensure, Context, Result};
 use naway_plugin::identifier;
@@ -238,8 +238,14 @@ impl Catalog {
         {
             let id = row["id"].as_str().context("plugin installation missing")?;
             let lock = self
-                .locks
-                .get(&(workspace.to_owned(), id.to_owned()))
+                .inventory
+                .hashes
+                .get(&Object {
+                    kind: Kind::Installation,
+                    workspace: workspace.to_owned(),
+                    proxy: String::new(),
+                    id: id.to_owned(),
+                })
                 .context("installation lock missing")?;
             let runtime = if !row["native"].is_null() {
                 Runtime::Native

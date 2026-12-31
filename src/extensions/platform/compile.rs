@@ -22,6 +22,14 @@ use std::sync::Arc;
 type Key = (String, String);
 type Index<T> = BTreeMap<Key, T>;
 
+/// 管理候选只能沿用现役执行资格，或持有绑定两代完整计划与撤权水位的独立批准。
+#[derive(Clone, Copy)]
+pub(crate) enum Preparation {
+    Inspect,
+    Current,
+    Approved([u8; 32]),
+}
+
 struct Installed<'a> {
     spec: &'a Installation,
     package: &'a Package,
@@ -47,15 +55,15 @@ struct Registry<'a> {
 /// - `cfg`：所有静态来源与生成路由已物化的候选。
 /// - `directory`：固定的受管制品路径根。
 /// - `ownership`：同代工作区和路由权威。
-/// - `active`：管理候选允许采用的已发布准备资格，直接部署时由部署方提供批准文件。
+/// - `authority`：管理候选的活动基线和准备资格，直接部署使用本机受信文件。
 /// - `audit_key`：节点固定的审计材料，用于确认本机撤权顺序。
 ///
-/// 返回：与实际执行步骤一致的只读管理目录；任何未解析引用都会中断整代构建。
+/// 返回：已核对依赖的管理目录。静态候选关闭接流，批准内容漂移时在启动执行器前拒绝。
 pub(crate) fn compile(
     cfg: &mut GatewayConfig,
     directory: &Path,
     ownership: &OwnershipCatalog,
-    active: Option<&Catalog>,
+    authority: Option<(&Catalog, Preparation)>,
     audit_key: &str,
 ) -> Result<Arc<Catalog>> {
     if cfg.schema_version != Some(5) {
@@ -141,7 +149,7 @@ pub(crate) fn compile(
     );
     registry.catalog.unified = true;
     registry.catalog.inventory.collect(spec)?;
-    if let Some(active) = active {
+    if let Some((active, _)) = authority {
         // 新增或扩大原生权限自身尚待审批，不能借候选握手先运行库的构造函数。
         registry.catalog.validate_preparation(active)?;
     }
@@ -149,11 +157,28 @@ pub(crate) fn compile(
     super::processor::validate_quotas(&registry.catalog, &cfg.runtime_state.rate_limiter)?;
     #[cfg(feature = "plugin-processor")]
     super::processor::validate_targets(&registry.catalog, &cfg.upstreams)?;
-    // 所有路由结构和依赖边通过后才为可接流入口准备资源。未启用安装永远不收到业务调用。
+    // 审阅只能计算声明与容量。只有未改变插件的常规构建、受信部署或逐项吻合的批准才能启动执行器。
+    let start = match authority {
+        None => true,
+        Some((_, Preparation::Inspect)) => false,
+        Some((active, Preparation::Current)) => active.same_inventory(&registry.catalog),
+        Some((active, Preparation::Approved(lock))) => {
+            ensure!(
+                active.transition_lock(&registry.catalog) == lock,
+                "plugin approval no longer matches the plan"
+            );
+            true
+        }
+    };
     #[cfg(feature = "lua-scripts")]
-    registry.start_workers()?;
+    registry.prepare_workers(start)?;
     #[cfg(feature = "plugin-processor")]
-    super::processor::start(&registry.catalog)?;
+    super::processor::prepare(&registry.catalog, start)?;
+    if !start {
+        // 不分配任何执行槽位，避免只读快照在误用时以空链通过授权。
+        registry.catalog.generation.restrict_to_review();
+        return Ok(Arc::new(registry.catalog));
+    }
     // 同一绑定可以挂在不同路由，冻结逐路由的占用来源后才允许向请求签发租约。
     registry.catalog.generation.link(&registry.catalog)?;
     Ok(Arc::new(registry.catalog))
@@ -450,18 +475,20 @@ impl<'a> Registry<'a> {
             schema::merge(&mut effective, &item.config);
             schema::validate(&package.schema, &effective, false)?;
             let identity = (item.workspace.clone(), item.id.clone());
-            #[cfg(feature = "admin-grpc")]
-            {
-                // 将配置默认值、部署映射和本机选片锁定在同一次安装中，节点观察只交付摘要。
-                let lock = digest(&serde_json::to_vec(&(
+            // 安装未挂载时也要锁定默认值、部署映射及本机选片，预审、批准和节点观察共用同一身份。
+            self.catalog.inventory.record(
+                super::Kind::Installation,
+                &item.workspace,
+                "",
+                &item.id,
+                &(
                     item,
                     &effective,
                     &selection,
                     #[cfg(feature = "plugin-processor")]
                     deployment.as_deref(),
-                ))?);
-                self.catalog.locks.insert(identity.clone(), lock);
-            }
+                ),
+            )?;
             let installed = Installed {
                 spec: item,
                 package,
@@ -609,18 +636,20 @@ impl<'a> Registry<'a> {
         Ok(())
     }
 
-    /// 业务作用：仅为实际启用的绑定准备受限进程，同一绑定在同一授权内复用池。
+    /// 业务作用：按已启用的唯一绑定核算 Lua 进程总量，只有取得准备资格的计划才建立受限进程。
     ///
-    /// 参数说明: 无。
+    /// 参数说明:
+    /// - `start`：本代是否取得执行资格，静态审阅只检查材料与容量。
     ///
-    /// 返回：工作进程全部就绪后才允许发布；已撤权入口不再执行初始化代码。
+    /// 返回：容量或材料不满足时拒绝，正式准备还要求全部工作进程就绪。
     #[cfg(feature = "lua-scripts")]
-    fn start_workers(&self) -> Result<()> {
+    fn prepare_workers(&self, start: bool) -> Result<()> {
         let mut capacity = 0;
+        let mut seen = BTreeSet::new();
         for route in &self.catalog.routes {
             for step in &route.plan.steps {
                 let bound = &step.binding;
-                if bound.blocked() || bound.slot.get().is_some() {
+                if bound.blocked() || !seen.insert((&bound.binding.workspace, &bound.binding.id)) {
                     continue;
                 }
                 #[cfg(feature = "plugin-processor")]
@@ -637,11 +666,15 @@ impl<'a> Registry<'a> {
                 else {
                     anyhow::bail!("unavailable plugin runtime");
                 };
-                // 启动前再次取得准备资格，并将尚未登记的进程计入撤权回收范围。
+                let script = package.file(file)?;
+                if !start {
+                    continue;
+                }
+                // 在创建进程前取得本授权的准备许可，撤权可唤醒并终止尚未交付的进程。
                 let _opening = bound.access.preparing()?;
                 let pool = super::worker::prepare(
                     &bound.access,
-                    package.file(file)?,
+                    script,
                     &bound.contract,
                     &bound.grant.limits,
                     bound.binding.timeout_ms,

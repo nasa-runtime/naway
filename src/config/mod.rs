@@ -1186,6 +1186,7 @@ pub fn load_snapshot_with_dynamic(
         cfg_path,
         version,
         dynamic_upstreams,
+        None,
         #[cfg(feature = "config-providers")]
         crate::control::providers::Input::default(),
     )
@@ -1207,7 +1208,28 @@ pub(crate) fn load_snapshot_with_providers(
     dynamic_upstreams: Arc<DynamicUpstreamStore>,
     input: crate::control::providers::Input,
 ) -> Result<GatewaySnapshot> {
-    load_snapshot_input(cfg_path, version, dynamic_upstreams, input)
+    load_snapshot_input(cfg_path, version, dynamic_upstreams, None, input)
+}
+
+/// 业务作用：从活动来源重读文档和模块，在现有插件授权下进行静态审阅。
+///
+/// 参数说明:
+/// - `active`：确定文件根、现役授权和动态来源的活动快照。
+/// - `version`：本轮检查使用的候选快照版本。
+///
+/// 返回：只用于报告差异的候选，来源不一致时拒绝，禁止启动插件或替换业务目录。
+pub(crate) fn inspect_snapshot(active: &GatewaySnapshot, version: u64) -> Result<GatewaySnapshot> {
+    load_snapshot_input(
+        &active.source_config_path,
+        version,
+        DynamicUpstreamStore::new(),
+        Some(&active.plugins),
+        #[cfg(feature = "config-providers")]
+        crate::control::providers::Input {
+            previous: active.providers.clone(),
+            observation: None,
+        },
+    )
 }
 
 /// 业务作用：加载同源本地文档并把可选来源证据交给唯一语义构建器。
@@ -1216,6 +1238,7 @@ pub(crate) fn load_snapshot_with_providers(
 /// - `cfg_path`：主配置路径。
 /// - `version`：候选快照版本。
 /// - `dynamic_upstreams`：共享动态实例目录。
+/// - `inspection`：静态审阅使用的现役插件目录，受信加载不提供。
 /// - `input`：显式来源观测与控制面输入。
 ///
 /// 返回：完整快照或拒绝原因，函数自身不开放路由。
@@ -1223,6 +1246,7 @@ fn load_snapshot_input(
     cfg_path: &Path,
     version: u64,
     dynamic_upstreams: Arc<DynamicUpstreamStore>,
+    inspection: Option<&crate::extensions::platform::Catalog>,
     #[cfg(feature = "config-providers")] input: crate::control::providers::Input,
 ) -> Result<GatewaySnapshot> {
     let main = source_identity::Document::read(cfg_path)?;
@@ -1243,7 +1267,7 @@ fn load_snapshot_input(
         version,
         dynamic_upstreams,
         loaded,
-        None,
+        inspection.map(|catalog| (catalog, crate::extensions::platform::Preparation::Inspect)),
         #[cfg(feature = "config-providers")]
         input,
     )?;
@@ -1265,7 +1289,7 @@ fn load_snapshot_input(
 /// - `version`：是候选版本
 /// - `dynamic_upstreams`：是发现事实源
 /// - `loaded`：完成分层合并的配置及同一次读取跟踪到的本地来源。
-/// - `active_plugins`：管理候选准备前可使用的已发布插件授权。受信部署直接使用已落盘的授权。
+/// - `active_plugins`：管理候选的插件基线和执行资格。受信部署使用已落盘的授权。
 /// - `provider_input`：提供同代来源目录与待验证的新观测。
 ///
 /// 返回：全部运行态计划和资源预算合法时返回快照；任一依赖或安全门失败时返回错误。
@@ -1275,7 +1299,10 @@ fn build_snapshot_from_config(
     version: u64,
     dynamic_upstreams: Arc<DynamicUpstreamStore>,
     loaded: LoadedYml<GatewayConfig>,
-    active_plugins: Option<&crate::extensions::platform::Catalog>,
+    active_plugins: Option<(
+        &crate::extensions::platform::Catalog,
+        crate::extensions::platform::Preparation,
+    )>,
     #[cfg(feature = "config-providers")] provider_input: crate::control::providers::Input,
 ) -> Result<GatewaySnapshot> {
     let mut cfg = loaded.value;

@@ -67,7 +67,14 @@ pub(super) fn load(
     active: &GatewaySnapshot,
     history: &crate::control::history::ConfigHistory,
 ) -> Result<GatewaySnapshot> {
-    let built = super::load_documents(real, documents, version, active, history)?;
+    let built = super::load_documents(
+        real,
+        documents,
+        version,
+        active,
+        history,
+        super::Preparation::Current,
+    )?;
     ensure!(
         crate::control::reload::remote_bootstrap_change(active, &built).is_none(),
         "node candidate changes local bootstrap authority"

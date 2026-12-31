@@ -313,13 +313,14 @@ static DRIVER: LazyLock<std::io::Result<TokioRuntime>> = LazyLock::new(|| {
         .build()
 });
 
-/// 业务作用：所有本地引用校验成功后再并发协商已启用的处理器，单个失败使候选整体退出。
+/// 业务作用：核算已启用处理器的通道与进程预算，获得执行资格后再并发协商。
 ///
 /// 参数说明:
 /// - `catalog`：尚未接收请求的同代计划。
+/// - `start`：是否允许连接服务和启动本机执行器。
 ///
-/// 返回：只有全部可用时才登记各入口。未挂载、显式停用和已撤权的入口没有业务或准备调用。
-pub(in crate::extensions::platform) fn start(catalog: &Catalog) -> Result<()> {
+/// 返回：静态审阅仅确认容量，正式准备要求全部握手成功后才登记各入口。
+pub(in crate::extensions::platform) fn prepare(catalog: &Catalog, start: bool) -> Result<()> {
     let mut seen = BTreeSet::new();
     let mut pending: Vec<_> = catalog
         .routes
@@ -343,6 +344,10 @@ pub(in crate::extensions::platform) fn start(catalog: &Catalog) -> Result<()> {
     let sizes = super::native::allocate(&pending)?;
     #[cfg(not(feature = "native-plugins"))]
     let sizes = std::iter::repeat(0usize);
+    // 审阅阶段到此已完成同一套分配检查，禁止用待批准的配置触发网络握手或加载原生库。
+    if !start {
+        return Ok(());
+    }
     let driver = DRIVER
         .as_ref()
         .map_err(|_| anyhow::anyhow!("processor runtime unavailable"))?;

@@ -25,8 +25,8 @@ pub(crate) struct Object {
     pub(crate) kind: Kind,
     pub(crate) workspace: String,
     #[serde(skip_serializing_if = "str::is_empty")]
-    proxy: String,
-    id: String,
+    pub(super) proxy: String,
+    pub(super) id: String,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -78,7 +78,7 @@ impl Inventory {
             )?;
         }
         for item in &spec.installations {
-            self.record(Kind::Installation, &item.workspace, "", &item.id, item)?;
+            // 安装摘要已在选片、服务解析与默认配置合并后记录，此处保留换版方向所需的信息。
             let (_, version) = item
                 .plugin
                 .rsplit_once('@')
@@ -355,6 +355,30 @@ impl Catalog {
     /// 返回：每个声明及其有效计划均相同才为真，活动计数不参与比较。
     pub(crate) fn same_inventory(&self, other: &Self) -> bool {
         self.inventory == other.inventory
+    }
+
+    /// 业务作用：冻结从当前安装到目标安装的完整语义，防止原文相同但依赖或撤权顺序已改变。
+    ///
+    /// 参数说明:
+    /// - `next`：已解析配置、部署、授权、制品和路由计划的目标目录。
+    ///
+    /// 返回：按完整业务身份排序的两代承诺，不含进程号、运行计数或材料明文。
+    pub(crate) fn transition_lock(&self, next: &Self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+
+        let mut hash = Sha256::new();
+        hash.update(b"naway.plugins.transition");
+        for catalog in [self, next] {
+            hash.update([u8::from(catalog.unified)]);
+            hash.update(catalog.revocation_watermark().to_be_bytes());
+            hash.update((catalog.inventory.hashes.len() as u64).to_be_bytes());
+            for entry in &catalog.inventory.hashes {
+                let material = serde_json::to_vec(&entry).expect("plugin object identity");
+                hash.update((material.len() as u64).to_be_bytes());
+                hash.update(material);
+            }
+        }
+        hash.finalize().into()
     }
 
     /// 业务作用：把整组候选与当前生效事实按域、对象和路由做双向比较，覆盖删除和间接换版。

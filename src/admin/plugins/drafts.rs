@@ -287,7 +287,13 @@ async fn execute(
             return plain(StatusCode::PRECONDITION_FAILED, "workspace changed\n");
         }
     }
-    let candidate = match candidate::build_main(state, source.clone()).await {
+    let candidate = match candidate::build_main(
+        state,
+        source.clone(),
+        crate::extensions::platform::Preparation::Inspect,
+    )
+    .await
+    {
         Ok(candidate) => candidate,
         Err(candidate::BuildError::Invalid(message)) => {
             // 仅发布稳定的准备失败类别，通用错误或来自制品的任意字符串均不回显。
@@ -343,6 +349,7 @@ async fn execute(
     }
     let review = approval::Review {
         body: source,
+        lock: active.plugins.transition_lock(&candidate.plugins),
         binding: binding.cloned(),
         difference: changes.into(),
         key: naway_plugin::digest(context.as_bytes()),
@@ -356,6 +363,7 @@ async fn execute(
             StatusCode::OK,
             json!({
                 "ok":true,"scope":"local","applied":false,"preview_digest":digest,
+                "inspection":"static","execution_verified":false,
                 "generation":active.version,"binding_ids":edited.binding_ids,"changes":review.difference.as_ref(),
                 "can_submit":approval::can_propose(who,&review.difference,binding),
                 "expires_at_ms":expiry,"required_approvals":1,"comments_preserved":false
@@ -368,13 +376,5 @@ async fn execute(
             "preflight is missing or no longer matches\n",
         );
     }
-    approval::submit(
-        state,
-        parts,
-        who,
-        review.body,
-        &active,
-        watermark,
-        review.difference.to_vec(),
-    )
+    approval::submit(state, parts, who, &active, review)
 }

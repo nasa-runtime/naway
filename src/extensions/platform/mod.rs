@@ -19,7 +19,7 @@ mod worker;
 
 use super::condition::ResponseCondition;
 use anyhow::{ensure, Result};
-pub(crate) use compile::compile;
+pub(crate) use compile::{compile, Preparation};
 pub(crate) use execute::Call;
 #[cfg(feature = "admin-grpc")]
 pub(crate) use fleet::{details::Directory, Evidence};
@@ -93,8 +93,6 @@ pub(crate) fn compilation_error(error: anyhow::Error) -> anyhow::Error {
 pub(crate) struct Catalog {
     #[cfg(feature = "admin-grpc")]
     layout: std::sync::OnceLock<fleet::Layout>,
-    #[cfg(feature = "admin-grpc")]
-    locks: BTreeMap<(String, String), String>,
     inventory: inventory::Inventory,
     control: Arc<revocation::Control>,
     accesses: BTreeMap<(String, String), Arc<revocation::Access>>,

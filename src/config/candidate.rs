@@ -1,6 +1,7 @@
 //! 原文候选的物理读取位置与真实部署依赖根。
 
 use super::*;
+use crate::extensions::platform::Preparation;
 
 #[cfg(feature = "node-actions")]
 pub(crate) mod dependencies;
@@ -92,6 +93,26 @@ pub(crate) fn load_documents(
     version: u64,
     active: Option<&GatewaySnapshot>,
 ) -> Result<GatewaySnapshot> {
+    load_with_plugins(cfg_path, documents, version, active, Preparation::Current)
+}
+
+/// 业务作用：对管理候选显式传递插件准备权限，共用主配置合并、依赖解析及原文身份检查。
+///
+/// 参数说明:
+/// - `cfg_path`：部署主文档的真实路径。
+/// - `documents`：待验证的隔离文档组。
+/// - `version`：候选快照的本地版本。
+/// - `active`：已发布目录与来源，独立的本机加载可不提供此项。
+/// - `preparation`：本次管理操作允许的插件执行范围。
+///
+/// 返回：解析成功的快照，静态审阅不会启动执行器，来源或审批不符时拒绝。
+pub(crate) fn load_with_plugins(
+    cfg_path: &Path,
+    documents: Documents<'_>,
+    version: u64,
+    active: Option<&GatewaySnapshot>,
+    preparation: Preparation,
+) -> Result<GatewaySnapshot> {
     // 三文档归档与回滚不拥有模块目录，不能把入口覆盖为单份配置或承诺未归档模块的回滚。
     anyhow::ensure!(
         !super::modules::is_manifest(cfg_path) && !super::modules::is_manifest(documents.gateway),
@@ -114,7 +135,7 @@ pub(crate) fn load_documents(
         version,
         DynamicUpstreamStore::new(),
         loaded,
-        active.map(|snapshot| snapshot.plugins.as_ref()),
+        active.map(|snapshot| (snapshot.plugins.as_ref(), preparation)),
         #[cfg(feature = "config-providers")]
         crate::control::providers::Input {
             previous: active.and_then(|snapshot| snapshot.providers.clone()),
@@ -202,7 +223,7 @@ pub(crate) fn load_named_modules(
         version,
         DynamicUpstreamStore::new(),
         loaded,
-        Some(&active.plugins),
+        Some((&active.plugins, Preparation::Current)),
         #[cfg(feature = "config-providers")]
         crate::control::providers::Input {
             previous: active.providers.clone(),
@@ -318,7 +339,7 @@ pub(crate) fn load_replicated_named(
         version,
         DynamicUpstreamStore::new(),
         loaded,
-        Some(&active.plugins),
+        Some((&active.plugins, Preparation::Current)),
         #[cfg(feature = "config-providers")]
         crate::control::providers::Input {
             previous: active.providers.clone(),

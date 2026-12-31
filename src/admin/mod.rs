@@ -8914,7 +8914,13 @@ async fn dry_run_submitted_config(req: AdminRequest, state: Arc<AdminState>) -> 
         Ok(body) => body,
         Err(response) => return *response,
     };
-    match candidate::build_main(&state, candidate_body).await {
+    match candidate::build_main(
+        &state,
+        candidate_body,
+        crate::extensions::platform::Preparation::Inspect,
+    )
+    .await
+    {
         Ok(candidate) => {
             let active = state.snap.load_full();
             if !active.plugins.same_inventory(&candidate.plugins)
@@ -9076,6 +9082,8 @@ fn dry_run_snapshot_response(state: &AdminState, candidate: GatewaySnapshot) -> 
             "ok": true,
             "summary": candidate.summary(),
             "applied": false,
+            "plugin_inspection": "static",
+            "plugin_execution_verified": false,
             "listener_prepare_required": listener_prepare_required,
         }),
     )

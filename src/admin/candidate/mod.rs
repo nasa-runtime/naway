@@ -20,6 +20,7 @@ use super::AdminState;
 use crate::config::candidate::Documents;
 use crate::config::GatewaySnapshot;
 use crate::control::history::ArchivedDocs;
+use crate::extensions::platform::Preparation;
 pub(super) use admission::Admission;
 pub(super) use error::BuildError;
 #[cfg(feature = "node-actions")]
@@ -28,7 +29,7 @@ pub(super) use inspection::{inspect_archived, DocumentKind};
 use workspace::Workspace;
 
 enum Input {
-    Main(Bytes),
+    Main(Bytes, Preparation),
     Documents(ArchivedDocs),
 }
 
@@ -48,24 +49,7 @@ pub(super) async fn build_current(state: &AdminState) -> Result<GatewaySnapshot,
     let history = state.config_history.clone();
     permit
         .spawn(move |_| {
-            history.with_stable_local_files(|| {
-                #[cfg(feature = "config-providers")]
-                {
-                    crate::config::load_snapshot_with_providers(
-                        &current.source_config_path,
-                        version,
-                        crate::upstream::DynamicUpstreamStore::new(),
-                        crate::control::providers::Input {
-                            previous: current.providers.clone(),
-                            observation: None,
-                        },
-                    )
-                }
-                #[cfg(not(feature = "config-providers"))]
-                {
-                    crate::config::load_snapshot(&current.source_config_path, version)
-                }
-            })
+            history.with_stable_local_files(|| crate::config::inspect_snapshot(&current, version))
         })
         .await
         .map_err(|_| BuildError::Worker)?
@@ -89,16 +73,18 @@ pub(super) async fn build(
     build_owned(state, permit, Input::Documents(docs.clone())).await
 }
 
-/// 业务作用：使主文档发布与dry-run沿用同一私有工作区和真实任务预算，取消不遗失清理owner。
+/// 业务作用：让主文档预检和发布沿用同一私有工作区与构建预算，同时区分静态审阅和执行资格。
 ///
 /// 参数说明：
 /// - `state`：提供真实部署根、活动快照和共享候选容量。
-/// - `bytes`：已接收的主文档Bytes，不复制正文或改写YAML。
+/// - `bytes`：已接收的主文档原文，保留提交时的实际字节。
+/// - `preparation`：本次操作允许启动的插件范围。
 ///
 /// 返回：完整候选；超限、忙碌、非法或内部失败均不写活动配置。
 pub(super) async fn build_main(
     state: &AdminState,
     bytes: Bytes,
+    preparation: Preparation,
 ) -> Result<GatewaySnapshot, BuildError> {
     if bytes.len() > crate::config::document::MAX_DOCUMENT_BYTES {
         return Err(BuildError::Invalid(
@@ -106,7 +92,7 @@ pub(super) async fn build_main(
         ));
     }
     let permit = state.candidate_builds.acquire()?;
-    build_owned(state, permit, Input::Main(bytes)).await
+    build_owned(state, permit, Input::Main(bytes, preparation)).await
 }
 
 /// 业务作用：用与普通发布共用的有限构建槽，独立验证某个具名模块及完整依赖。
@@ -328,19 +314,19 @@ async fn build_owned(
         .spawn(move |permit| {
             let mut workspace =
                 Workspace::create(&real, permit).map_err(|_| BuildError::Workspace)?;
-            let documents = match &input {
-                Input::Main(bytes) => {
+            let (documents, preparation) = match &input {
+                Input::Main(bytes, preparation) => {
                     workspace
                         .write_main(bytes)
                         .map_err(|_| BuildError::Workspace)?;
-                    workspace.main_document()
+                    (workspace.main_document(), *preparation)
                 }
                 Input::Documents(docs) => {
                     workspace.write(docs).map_err(|_| BuildError::Workspace)?;
-                    workspace.documents()
+                    (workspace.documents(), Preparation::Current)
                 }
             };
-            let built = load_documents(&real, documents, version, &active, &history);
+            let built = load_documents(&real, documents, version, &active, &history, preparation);
             workspace.cleanup().map_err(|_| BuildError::Workspace)?;
             built.map_err(|error| BuildError::Invalid(error.to_string()))
         })
@@ -366,6 +352,7 @@ async fn build_owned(
 /// - `version`：候选版本。
 /// - `active`：当前来源、中心开关和进程日志 owner。
 /// - `history`：发布前复验永久节点绑定的文件事务。
+/// - `preparation`：静态审阅、现役执行资格或已经批准的计划承诺。
 ///
 /// 返回：语义合法且不改变启动权威的完整快照；失败保留活动状态。
 fn load_documents(
@@ -374,8 +361,15 @@ fn load_documents(
     version: u64,
     active: &GatewaySnapshot,
     history: &crate::control::history::ConfigHistory,
+    preparation: Preparation,
 ) -> Result<GatewaySnapshot> {
-    let built = crate::config::candidate::load_documents(real, documents, version, Some(active))?;
+    let built = crate::config::candidate::load_with_plugins(
+        real,
+        documents,
+        version,
+        Some(active),
+        preparation,
+    )?;
     // 管理候选不能先修改事实源再由reload拒绝跨节点或跨集群的身份变化。
     history.validate_candidate(&built)?;
     // 中心切换和日志 writer 都属于进程启动权威，审批与落盘之前必须拒绝热替换。
