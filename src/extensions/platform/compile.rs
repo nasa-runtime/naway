@@ -302,7 +302,18 @@ pub(crate) fn compile(
     ))]
     let prepare = start;
     #[cfg(feature = "lua-scripts")]
-    registry.prepare_workers(prepare)?;
+    {
+        if registry.catalog.routes.iter().any(|record| {
+            record
+                .plan
+                .steps
+                .iter()
+                .any(|step| matches!(step.binding.binding.phase.as_str(), "drain" | "dispose"))
+        }) {
+            registry.catalog.generation.observe_retirement();
+        }
+        registry.prepare_workers(prepare)?;
+    }
     #[cfg(feature = "plugin-processor")]
     super::processor::prepare(&registry.catalog, prepare)?;
     if !start {
@@ -1109,7 +1120,7 @@ fn bind(
     ensure!(
         !matches!(
             binding.phase.as_str(),
-            "activate" | "complete" | "attempt_result" | "on_error"
+            "activate" | "drain" | "dispose" | "complete" | "attempt_result" | "on_error"
         ) || binding.failure_mode == FailureMode::Open,
         "observer and error hooks must not gate delivery"
     );
@@ -1264,6 +1275,8 @@ fn plan(
                 phase.as_str(),
                 "prepare"
                     | "activate"
+                    | "drain"
+                    | "dispose"
                     | "route_matched"
                     | "request_headers"
                     | "response_headers"
@@ -1434,6 +1447,8 @@ fn plan(
         "on_error",
         "response_headers",
         "complete",
+        "drain",
+        "dispose",
     ] {
         let count = active
             .values()
@@ -1492,7 +1507,7 @@ fn plan(
     let request_steps = steps.iter().any(|step| {
         !matches!(
             step.binding.binding.phase.as_str(),
-            "prepare" | "activate" | "complete" | "on_error"
+            "prepare" | "activate" | "complete" | "on_error" | "drain" | "dispose"
         )
     });
     Ok(Plan {

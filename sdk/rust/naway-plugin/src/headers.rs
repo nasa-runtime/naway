@@ -37,6 +37,33 @@ pub enum LifecycleView {
     Activated {
         generation: u64,
     },
+    Draining {
+        generation: u64,
+        pending: usize,
+    },
+    Disposed {
+        generation: u64,
+    },
+}
+
+impl LifecycleView {
+    /// 业务作用: 从同一版本事实读取宿主快照编号，避免通知与诊断分别标记不同代。
+    /// 参数说明: 无。
+    /// 返回: 当前通知对应的快照编号。
+    pub fn generation(self) -> u64 {
+        match self {
+            Self::Activated {
+                generation,
+            }
+            | Self::Draining {
+                generation,
+                ..
+            }
+            | Self::Disposed {
+                generation,
+            } => generation,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -171,7 +198,7 @@ impl Contract {
         let attempt_result = hook.phase == "attempt_result";
         let on_error = hook.phase == "on_error";
         let prepare = hook.phase == "prepare";
-        let activate = hook.phase == "activate";
+        let notice = matches!(hook.phase.as_str(), "activate" | "drain" | "dispose");
         ensure!(
             matched
                 || before_attempt
@@ -179,7 +206,7 @@ impl Contract {
                 || attempt_result
                 || on_error
                 || prepare
-                || activate
+                || notice
                 || matches!(hook.phase.as_str(), "request_headers" | "response_headers"),
             "unsupported HTTP hook phase"
         );
@@ -250,13 +277,13 @@ impl Contract {
             "prepare check capability must match its phase"
         );
         ensure!(
-            !has("generation.read") || activate,
-            "generation observation requires activate"
+            !has("generation.read") || notice,
+            "generation observation requires a notice phase"
         );
-        if activate {
+        if notice {
             ensure!(
                 hook.reads.target.is_empty(),
-                "activation has no request target"
+                "generation notice has no request target"
             );
         }
         if prepare {
@@ -266,7 +293,7 @@ impl Contract {
                 "unsupported preparation projection"
             );
         }
-        if matched || complete || attempt_result || on_error || prepare || activate {
+        if matched || complete || attempt_result || on_error || prepare || notice {
             ensure!(
                 hook.reads.headers.is_empty()
                     && hook.writes.headers.is_empty()
@@ -332,7 +359,7 @@ impl Contract {
             read_terminal: complete && has("terminal.read"),
             read_result: attempt_result && has("attempt.result.read"),
             read_error: on_error && has("error.read"),
-            read_lifecycle: activate && has("generation.read"),
+            read_lifecycle: notice && has("generation.read"),
             error_codes: if on_error {
                 hook.reason_codes.iter().cloned().collect()
             } else {
@@ -414,11 +441,8 @@ impl Contract {
             view.lifecycle.is_some() == self.read_lifecycle,
             "generation facts outside view"
         );
-        if let Some(LifecycleView::Activated {
-            generation,
-        }) = view.lifecycle
-        {
-            ensure!(generation > 0, "invalid plugin generation");
+        if let Some(notice) = view.lifecycle {
+            ensure!(notice.generation() > 0, "invalid plugin generation");
         }
         for value in view.target.values() {
             text(value)?;

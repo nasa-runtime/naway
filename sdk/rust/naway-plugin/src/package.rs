@@ -123,6 +123,8 @@ impl Package {
                 hook.phase.as_str(),
                 "prepare"
                     | "activate"
+                    | "drain"
+                    | "dispose"
                     | "route_matched"
                     | "request_headers"
                     | "before_attempt"

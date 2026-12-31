@@ -1417,7 +1417,7 @@ async fn apply_reload_input(
                 let publish = || {
                     // 同一提交点关闭旧入口并同步在途撤权，反向启动的业务门仍由管理通道确认。
                     let previous_plugins = snap.load().plugins.clone();
-                    previous_plugins.handover(&new_snap.plugins, || {
+                    previous_plugins.handover(&new_snap.plugins, old_version, || {
                         snap.store(new_snap.clone());
                     });
                 };

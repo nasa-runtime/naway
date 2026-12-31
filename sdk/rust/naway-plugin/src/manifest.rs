@@ -312,6 +312,8 @@ impl Hook {
                         phase,
                         "prepare"
                             | "activate"
+                            | "drain"
+                            | "dispose"
                             | "route_matched"
                             | "complete"
                             | "attempt_result"
@@ -379,6 +381,8 @@ impl Hook {
                 phase,
                 "prepare"
                     | "activate"
+                    | "drain"
+                    | "dispose"
                     | "route_matched"
                     | "complete"
                     | "attempt_result"

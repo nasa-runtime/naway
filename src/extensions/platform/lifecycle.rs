@@ -13,6 +13,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
+#[cfg(feature = "lua-scripts")]
+mod retirement;
+
 type Key = (String, String);
 
 #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
@@ -42,6 +45,8 @@ struct Registry {
     revoked: BTreeSet<Key>,
     active: Vec<Arc<Slot>>,
     draining: Vec<Weak<Slot>>,
+    #[cfg(feature = "lua-scripts")]
+    retirement: Option<Arc<retirement::Counter>>,
     commit: Arc<RwLock<()>>,
 }
 
@@ -170,6 +175,58 @@ pub(super) struct Lease {
     pub(super) book: Arc<super::processor::Book>,
     pub(super) slots: Vec<Option<Granted>>,
     commit: Arc<RwLock<()>>,
+    #[cfg(feature = "lua-scripts")]
+    retirement: Option<Arc<retirement::Counter>>,
+}
+
+#[cfg(feature = "lua-scripts")]
+pub(super) struct NoticeLease {
+    pub(super) granted: Granted,
+    commit: Arc<RwLock<()>>,
+}
+
+#[cfg(feature = "lua-scripts")]
+impl NoticeLease {
+    /// 业务作用: 读写通知视图时复验原版本的观察权限，退役期间也不跨越撤权。
+    /// 参数说明: 无。
+    /// 返回: 观察权仍有效时持有同步读门。失权后停止投递或丢弃回包。
+    pub(super) fn validate(&self) -> Result<parking_lot::RwLockReadGuard<'_, ()>> {
+        let guard = self.commit.read();
+        ensure!(self.granted.valid(), "plugin notice grant revoked");
+        Ok(guard)
+    }
+}
+
+#[cfg(feature = "lua-scripts")]
+impl Registry {
+    /// 业务作用: 从持有的代登记表锁内冻结观察入口，不计入它观测的业务排空占用。
+    ///
+    /// 参数说明:
+    /// - `bound`：对应绑定已签名且批准的入口。
+    ///
+    /// 返回: 本代连续权限与准备资源可用时提供观察许可。
+    fn notice(&self, bound: &Bound) -> Option<NoticeLease> {
+        if bound.blocked() {
+            return None;
+        }
+        let slot = self.active.get(*bound.slot.get()?)?.clone();
+        #[cfg(feature = "admin-grpc")]
+        let epoch = self
+            .clock
+            .as_ref()
+            .map(|clock| clock.business())
+            .transpose()
+            .ok()?;
+        let granted = Granted {
+            slot,
+            #[cfg(feature = "admin-grpc")]
+            epoch,
+        };
+        Some(NoticeLease {
+            granted,
+            commit: self.commit.clone(),
+        })
+    }
 }
 
 pub(super) struct Granted {
@@ -562,7 +619,7 @@ impl Generation {
     ///
     /// 返回：按计划位置排列的独占请求视图，换代已经封闭或槽位不完整时整组拒绝。
     pub(super) fn acquire(&self, plan: &Arc<Plan>, method: &http::Method) -> Result<Lease> {
-        self.acquire_for(plan, Some(method), None)
+        self.acquire_for(plan, method, None)
     }
 
     /// 业务作用: 为终态观察单独冻结入口，观察权失效不阻断业务链。
@@ -577,7 +634,7 @@ impl Generation {
         plan: &Arc<Plan>,
         method: &http::Method,
     ) -> Result<Lease> {
-        self.acquire_for(plan, Some(method), Some("complete"))
+        self.acquire_for(plan, method, Some("complete"))
     }
 
     /// 业务作用: 为逐次结果分配独立的观察资格，避免结果入口撤权时停止业务路由。
@@ -589,7 +646,7 @@ impl Generation {
     /// 返回: 只持有本路由逐次结果的可用槽位。
     #[cfg(feature = "plugin-processor")]
     pub(super) fn acquire_results(&self, plan: &Arc<Plan>, method: &http::Method) -> Result<Lease> {
-        self.acquire_for(plan, Some(method), Some("attempt_result"))
+        self.acquire_for(plan, method, Some("attempt_result"))
     }
 
     /// 业务作用: 将宿主错误的映射许可与业务处理许可隔开，映射故障无需撤销原错误响应。
@@ -600,32 +657,44 @@ impl Generation {
     ///
     /// 返回: 仅含错误映射入口的请求快照。
     pub(super) fn acquire_error(&self, plan: &Arc<Plan>, method: &http::Method) -> Result<Lease> {
-        self.acquire_for(plan, Some(method), Some("on_error"))
+        self.acquire_for(plan, method, Some("on_error"))
     }
 
     /// 业务作用: 为已公布的版本冻结只读通知权限，不使用任何客户端请求身份。
     ///
     /// 参数说明:
-    /// - `plan`：发布时与入口装配一致的执行计划。
+    /// - `bound`：发布时已装配且通过授权的绑定。
     ///
-    /// 返回: 获批版本观察入口的独立租约。撤权或代已封闭时不能取得执行权。
+    /// 返回: 已开放的版本才可以取得通知许可。
     #[cfg(feature = "lua-scripts")]
-    pub(super) fn acquire_activation(&self, plan: &Arc<Plan>) -> Result<Lease> {
-        self.acquire_for(plan, None, Some("activate"))
+    pub(super) fn activation_notice(&self, bound: &Bound) -> Option<NoticeLease> {
+        let state = self.registry.read();
+        if state.closed {
+            return None;
+        }
+        state.notice(bound)
+    }
+
+    /// 业务作用: 只在配置了退役入口的代维护实际业务占用数量。
+    /// 参数说明: 无。
+    /// 返回: 发布前登记独立的排空计数，不为常规路由增加计数路径。
+    #[cfg(feature = "lua-scripts")]
+    pub(super) fn observe_retirement(&self) {
+        self.registry.write().retirement = Some(Arc::default());
     }
 
     /// 业务作用: 按调用所处的生命周期冻结槽位，并让发布及撤权与租约签发互斥。
     ///
     /// 参数说明:
     /// - `plan`：已命中的路由计划。
-    /// - `method`：本次请求的可信方法。版本通知没有请求方法。
+    /// - `method`：本次请求的可信方法。
     /// - `observer`：指定独立的只读观察阶段，为空时冻结参与请求处理的槽位。
     ///
     /// 返回: 位置固定的可用槽位；必需请求入口失权时整组拒绝。
     fn acquire_for(
         &self,
         plan: &Arc<Plan>,
-        method: Option<&http::Method>,
+        method: &http::Method,
         observer: Option<&str>,
     ) -> Result<Lease> {
         let state = self.registry.read();
@@ -640,14 +709,20 @@ impl Generation {
                 || {
                     !matches!(
                         phase,
-                        "prepare" | "activate" | "complete" | "attempt_result" | "on_error"
+                        "prepare"
+                            | "activate"
+                            | "drain"
+                            | "dispose"
+                            | "complete"
+                            | "attempt_result"
+                            | "on_error"
                     )
                 },
                 |wanted| phase == wanted,
             );
             // 观察权单独撤销。受保护业务的必要权限不受只读槽位状态影响。
             if !selected
-                || method.is_some_and(|method| !bound.methods.contains(method.as_str()))
+                || !bound.methods.contains(method.as_str())
                 || observer.is_some() && bound.access.blocked()
             {
                 slots.push(None);
@@ -684,12 +759,25 @@ impl Generation {
                 step.reservations.fetch_add(1, Ordering::AcqRel);
             }
         }
+        #[cfg(feature = "lua-scripts")]
+        let retirement = state
+            .retirement
+            .as_ref()
+            .filter(|_| slots.iter().any(Option::is_some))
+            .cloned();
+        #[cfg(feature = "lua-scripts")]
+        if let Some(counter) = &retirement {
+            // 在签发读门内登记现有请求，旧代封闭后不会出现销毁看不到的新占用。
+            counter.enter();
+        }
         Ok(Lease {
             plan: plan.clone(),
             #[cfg(feature = "plugin-processor")]
             book: state.book.clone(),
             slots,
             commit: state.commit.clone(),
+            #[cfg(feature = "lua-scripts")]
+            retirement,
         })
     }
 
@@ -742,6 +830,12 @@ impl Drop for Lease {
                 step.reservations.fetch_sub(1, Ordering::AcqRel);
                 step.binding.access.held.fetch_sub(1, Ordering::AcqRel);
             }
+        }
+        #[cfg(feature = "lua-scripts")]
+        if let Some(counter) = self.retirement.take() {
+            // 先归还实际执行器，再通知最后一项业务租约已经退出。
+            self.slots.clear();
+            counter.leave();
         }
     }
 }
@@ -948,10 +1042,13 @@ impl Catalog {
     ///
     /// 参数说明:
     /// - `next`：所有构建和监听检查都已通过的待发布目录。
+    /// - `old_version`：即将停止接流的实际快照编号。
     /// - `publish`：唯一的活动快照交换，不做阻塞 I/O。
     ///
     /// 返回：外部仅能看到已有在途租约或新代入口；空闲旧池在阻塞线程回收。
-    pub(crate) fn handover(&self, next: &Self, publish: impl FnOnce()) {
+    pub(crate) fn handover(&self, next: &Self, old_version: u64, publish: impl FnOnce()) {
+        #[cfg(not(feature = "lua-scripts"))]
+        let _ = old_version;
         if Arc::ptr_eq(&self.generation, &next.generation) {
             publish();
             return;
@@ -966,6 +1063,13 @@ impl Catalog {
         }
         let commit = old.commit.clone();
         let barrier = commit.write();
+        #[cfg(feature = "lua-scripts")]
+        let retirement = if self.startup_open() {
+            // 在封闭旧代及搬走槽位前固定通知对象，只有真正发布后才允许对外通知。
+            retirement::Batch::capture(self, &old, old_version)
+        } else {
+            None
+        };
         #[cfg(feature = "node-actions")]
         if !self.startup_open() {
             // 补偿前后共用撤权时钟。新代完成首次确认时，旧监听仍可能持有未发布的正向配置。
@@ -1012,6 +1116,10 @@ impl Catalog {
         drop(new);
         drop(old);
         drop(authorities);
+        #[cfg(feature = "lua-scripts")]
+        if let Some(retirement) = retirement {
+            retirement.schedule();
+        }
         // 进程退出和 wait 不能占住发布锁。仍有请求持有的槽位在最后一次请求释放时自然退休。
         if !retired.is_empty() {
             tokio::task::spawn_blocking(move || {

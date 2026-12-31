@@ -12,6 +12,8 @@ const phases = {
   route_matched: "路由匹配后",
   prepare: "候选准备",
   activate: "发布后通知",
+  drain: "旧代排空",
+  dispose: "旧代结束",
   before_attempt: "每次回源前",
   attempt_result: "单次回源结果",
   on_error: "网关错误映射",

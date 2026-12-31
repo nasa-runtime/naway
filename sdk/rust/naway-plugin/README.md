@@ -37,6 +37,8 @@ naway-plugin publish label.nwp --namespace team --public-key "$PUBLIC_KEY" --reg
 
 `activate` 是发布后的版本通知。声明 `generation.read` 的本地样本可用 `input.lifecycle` 提供 `event: activated` 和 `generation`。已开放的网关版本通过 `ctx.lifecycle` 投递同一结构。
 
+`drain` 和 `dispose` 使用同一个 `ctx.lifecycle` 结构。热更新封闭旧代时投递 `event: draining`，其中 `pending` 是封闭时的执行器租约数量。确认最后一个租约释放后投递 `event: disposed`，并带上原代的 `generation`。
+
 `before_attempt` 的 Lua 样本仅在入口声明 `attempt.index.read` 时提供 `input.attempt`。运行时的 `ctx.attempt` 是从 1 开始的单次上游尝试编号。逐次入口只能写入已批准的普通请求头。
 
 对声明 `attempt.result.read` 的 `attempt_result` 样本，`input.result` 包含 `attempt`、`outcome`、`cancelled` 和收到响应头时的 `status`。Lua 通过 `ctx.result` 读取。入口持有 `retry.stop` 时可以返回 `{ stop_retry = true }`，让网关保留这次尝试的结果。
