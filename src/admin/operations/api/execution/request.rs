@@ -21,6 +21,13 @@ use std::{
 #[serde(deny_unknown_fields)]
 struct Confirmation {
     candidate_sha256: String,
+    #[serde(default)]
+    plugin_review_sha256: Option<String>,
+}
+
+struct Confirmed {
+    candidate: [u8; 32],
+    plugin_review: Option<[u8; 32]>,
 }
 
 /// 业务作用：以原提案和原摘要创建唯一执行，并将当前请求主体纳入持久审计与提交门。
@@ -43,17 +50,17 @@ pub(in crate::admin::operations::api) async fn execute(
         Action::Write,
     )?;
     authority::running(context.state, context.store, context.snapshot)?;
-    let digest = confirmation(context.request, bytes)?;
+    let confirmed = confirmation(context.request, bytes)?;
     let record = context.store.read(&context.query.scope.key, id).await?;
     if record.domain != context.query.domain.identity().0 {
         return Err(Error::Missing);
     }
     // 单一候选摘要无法证明执行者确认了每个节点的文件与插件计划。
-    if record.candidate_sha256 != hex(&digest)
+    if record.candidate_sha256 != hex(&confirmed.candidate)
         || record
             .targets
             .iter()
-            .any(|target| target.plugin_batch.is_some())
+            .any(|target| target.plugin_batch.is_some() != confirmed.plugin_review.is_some())
     {
         return Err(Error::Conflict);
     }
@@ -108,7 +115,8 @@ pub(in crate::admin::operations::api) async fn execute(
                 id,
                 scope: &context.query.scope.key,
                 domain: context.query.domain,
-                digest: &digest,
+                digest: &confirmed.candidate,
+                plugin_review: confirmed.plugin_review,
             },
             &authorize,
         )
@@ -135,14 +143,14 @@ pub(in crate::admin::operations::api) async fn execute(
     }))
 }
 
-/// 业务作用：限制执行确认只携带原摘要，避免写入口接受新目标、正文或协议歧义。
+/// 业务作用：限制执行确认只携带原候选与必要的审阅摘要，避免写入口接受新目标、正文或协议歧义。
 ///
 /// 参数说明：
 /// - request：实际请求头。
 /// - bytes：有界确认原文。
 ///
-/// 返回：规范 SHA-256；未知或重复字段、内容类型和非小写摘要均拒绝。
-fn confirmation(request: &http::request::Parts, bytes: &[u8]) -> Result<[u8; 32], Error> {
+/// 返回：规范候选摘要及可选的整组插件审批摘要，未知字段、重复字段或编码不合规范时拒绝。
+fn confirmation(request: &http::request::Parts, bytes: &[u8]) -> Result<Confirmed, Error> {
     let mut types = request.headers.get_all(http::header::CONTENT_TYPE).iter();
     let content_type = types
         .next()
@@ -158,26 +166,17 @@ fn confirmation(request: &http::request::Parts, bytes: &[u8]) -> Result<[u8; 32]
         return Err(Error::Invalid);
     }
     let confirmation: Confirmation = serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?;
-    let raw = confirmation.candidate_sha256.as_bytes();
-    if raw.len() != 64
-        || !raw
-            .iter()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-    {
-        return Err(Error::Invalid);
-    }
-    let mut digest = [0; 32];
-    for (output, pair) in digest.iter_mut().zip(raw.chunks_exact(2)) {
-        let value = |byte: u8| {
-            if byte <= b'9' {
-                byte - b'0'
-            } else {
-                byte - b'a' + 10
-            }
-        };
-        *output = (value(pair[0]) << 4) | value(pair[1]);
-    }
-    Ok(digest)
+    let read = |value: &str| {
+        crate::admin::plugins::change::execution::digest(value).map_err(|_| Error::Invalid)
+    };
+    Ok(Confirmed {
+        candidate: read(&confirmation.candidate_sha256)?,
+        plugin_review: confirmation
+            .plugin_review_sha256
+            .as_deref()
+            .map(read)
+            .transpose()?,
+    })
 }
 
 /// 业务作用：限制请求等待时间，同时沿用不会被请求取消截断的强制审计写入。

@@ -27,6 +27,25 @@ pub(crate) struct Intent {
     pub creator: String,
     pub reviewer: String,
     pub authority_sha256: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<Box<PluginApproval>>,
+}
+
+/// 目标按共享动作编辑原文时，文件和可启动的计划必须同时受这份批准约束。
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PluginApproval {
+    pub review_sha256: [u8; 32],
+    pub proof_sha256: [u8; 32],
+    pub authority_sha256: [u8; 32],
+    pub document_bytes: u32,
+    pub document_sha256: [u8; 32],
+    pub documents_sha256: [u8; 32],
+    pub previous_revision: [u8; 32],
+    pub revision: [u8; 32],
+    pub transition_sha256: [u8; 32],
+    pub authority_transition_sha256: [u8; 32],
+    pub batch: u16,
 }
 
 /// 当前投递的权威声明，不能代替原意图或跨会话复用。
@@ -66,6 +85,65 @@ pub(crate) struct Validated {
 }
 
 impl Intent {
+    /// 业务作用：对 journal 将要落盘的字节实施独立的长度和摘要校验。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：插件变更返回本节点获批的主文档身份，整份文档命令沿用其正文身份。
+    pub(crate) fn document(&self) -> (u32, [u8; 32]) {
+        match self.plugin.as_deref() {
+            Some(approval) => (approval.document_bytes, approval.document_sha256),
+            None => (self.candidate_bytes, self.candidate_sha256),
+        }
+    }
+
+    /// 业务作用：在准备、决定文件方向和发布时分别验证整组文档和实际插件修订，避免文件一致却使用不同权限。
+    ///
+    /// 参数说明:
+    /// - `snapshot`：本次参与决定的实际配置快照。
+    /// - `forward`：正向要求已批准的目标，反向要求原基线。
+    ///
+    /// 返回：完整文档操作不附加插件约束；插件动作只有对应方向的文件、计划和撤权顺序均相符才通过。
+    pub(crate) fn require_plan(
+        &self,
+        snapshot: &crate::config::GatewaySnapshot,
+        forward: bool,
+    ) -> Result<()> {
+        let Some(approval) = &self.plugin else {
+            return Ok(());
+        };
+        let docs = snapshot
+            .document_identity
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("plugin action document identity unavailable"))?;
+        let revision = if forward {
+            ensure!(
+                docs.gateway() == (approval.document_bytes.into(), approval.document_sha256)
+                    && docs.digest() == &approval.documents_sha256,
+                "plugin action documents differ"
+            );
+            approval.revision
+        } else {
+            let baseline = NodeBaseline::from_parts(
+                self.baseline.cluster_id.clone(),
+                self.baseline.store_id.clone(),
+                self.baseline.node_admission_epoch.parse()?,
+                docs.digest(),
+            );
+            ensure!(
+                baseline == self.baseline,
+                "plugin action original documents differ"
+            );
+            approval.previous_revision
+        };
+        // 撤权推进后原文可以相同，但已不再拥有原计划的接流资格。
+        ensure!(
+            snapshot.plugins.unified() && snapshot.plugins.revision().digest() == revision,
+            "plugin action plan changed"
+        );
+        Ok(())
+    }
+
     /// 业务作用：给跨 attempt 与发行者不变的业务意图建立身份，防止同一效果改绑正文或目标。
     ///
     /// 参数说明: 无。
@@ -122,6 +200,32 @@ impl Intent {
             &self.authority_sha256,
         ] {
             field_digest(&mut digest, field);
+        }
+        if let Some(approval) = &self.plugin {
+            // 插件证据只扩展网关命令的签名域。完整文档保留原编码，使持久收据跨启动可核验。
+            ensure!(
+                self.domain == Domain::Gateway
+                    && (1..=self.target_count).contains(&u32::from(approval.batch))
+                    && (1..=crate::config::document::MAX_DOCUMENT_BYTES)
+                        .contains(&(approval.document_bytes as usize)),
+                "invalid plugin action approval"
+            );
+            for field in [
+                b"naway.node.plugin.approval".as_slice(),
+                &approval.review_sha256,
+                &approval.proof_sha256,
+                &approval.authority_sha256,
+                &approval.document_bytes.to_be_bytes(),
+                &approval.document_sha256,
+                &approval.documents_sha256,
+                &approval.previous_revision,
+                &approval.revision,
+                &approval.transition_sha256,
+                &approval.authority_transition_sha256,
+                &approval.batch.to_be_bytes(),
+            ] {
+                field_digest(&mut digest, field);
+            }
         }
         Ok(digest.finalize().into())
     }

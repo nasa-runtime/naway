@@ -134,3 +134,49 @@ impl Catalog {
         })
     }
 }
+
+/// 业务作用：把报告与目标物化时看到的安装、计划、授权和独立撤权顺序绑定为一个原修订。
+///
+/// 参数说明:
+/// - `inventory`：包含本机受信部署和制品选片的安装清单摘要。
+/// - `plan`：实际引用、保护要求和执行顺序摘要。
+/// - `grants`：已生效授权及信任域摘要。
+/// - `revocations`：按顺序生效的独立阻断集合摘要。
+/// - `watermark`：同一次观察取得的撤权水位。
+///
+/// 返回：固定长度的配置承诺，运行时调用和在途数量不影响其身份。
+#[cfg(feature = "node-actions")]
+pub(crate) fn revision(
+    inventory: &[u8],
+    plan: &[u8],
+    grants: &[u8],
+    revocations: &[u8],
+    watermark: u64,
+) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"naway.plugin.revision");
+    hash.update(inventory);
+    hash.update(plan);
+    hash.update(grants);
+    hash.update(revocations);
+    hash.update(watermark.to_be_bytes());
+    hash.finalize().into()
+}
+
+#[cfg(feature = "node-actions")]
+impl Revision {
+    /// 业务作用：按同一配置承诺核对节点预检、文件决定和重新接流的实际计划。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：覆盖计划、安装、授权与当前撤权顺序的稳定身份。
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        revision(
+            &self.inventory,
+            &self.plan,
+            &self.grants,
+            &self.revocations,
+            self.watermark,
+        )
+    }
+}

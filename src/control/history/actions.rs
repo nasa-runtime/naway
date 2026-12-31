@@ -53,18 +53,20 @@ impl ConfigHistory {
     /// 业务作用：用正常构建器完成待恢复方向的依赖复验，没有节点动作时保持一次构建。
     ///
     /// 参数说明：
-    /// - `build`：不发布快照的同版本完整构建器。
+    /// - `build`：按 journal 提供的插件执行约束进行同版本完整构建，不发布快照。
     ///
     /// 返回：完整候选，动作身份或依赖变化拒绝；调用方仍须持文件事务并执行正常资源准备。
     pub(crate) fn build_action_candidate(
         &self,
-        mut build: impl FnMut() -> Result<GatewaySnapshot>,
+        mut build: impl FnMut(
+            Option<crate::extensions::platform::Authority<'static>>,
+        ) -> Result<GatewaySnapshot>,
     ) -> Result<GatewaySnapshot> {
         #[cfg(feature = "node-actions")]
         if let Some(journal) = self.node_journal.get() {
-            return journal.build_action_candidate(build);
+            return journal.build_guarded_candidate(build);
         }
-        build()
+        build(None)
     }
 
     /// 业务作用：把管理监控的实际进程身份交给动作 owner，避免节点报告与效果收据使用两份 boot。

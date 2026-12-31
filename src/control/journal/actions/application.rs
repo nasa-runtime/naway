@@ -121,6 +121,10 @@ impl Journal {
                 && dependencies::capture(input.candidate, input.documents)? == proof,
             "node action rebuilt dependencies differ"
         );
+        // 文件方向一旦持久化，恢复只能按同一批准重建，先验证正向或补偿计划。
+        command
+            .intent
+            .require_plan(input.candidate, direction == Direction::Forward)?;
         let mut next = action.clone();
         let plan = next
             .files

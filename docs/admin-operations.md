@@ -132,7 +132,7 @@ naway --config /data/naway/naway.yml --admin-operations-migrate admin
 `limit=1..100` 和 `after` 游标，响应的 `next_after` 为空表示本次读取没有后续项。
 游标按随机身份排序，不表示时间顺序，也不冻结整个分页期间的新提交。列表和单项均设置 `Cache-Control: no-store`。
 
-`GET /api/operations/proposals/{id}/candidate` 返回保存的原始 YAML 字节，类型为
+`GET /api/operations/proposals/{id}/candidate` 为完整文档提案返回保存的原始 YAML 字节，类型为
 `application/yaml; charset=utf-8`，`ETag` 为 `"sha256-摘要"`，并设置 `no-store` 和 `nosniff`。
 读取要求当前范围的读权限，并且是仍有写权限的创建者或当前审阅者；普通查看者和另一位工作区操作员
 不能读取原文。原文可能包含提交者输入的秘密；读取不解析 SecretSource、不展开占位符，也不重新编码 YAML。
@@ -143,7 +143,7 @@ naway --config /data/naway/naway.yml --admin-operations-migrate admin
 此接口不创建提案，不要求重新发送候选，在受理关闭后仍可读取。`404` 只表示没有当前可见的保留记录，
 不能证明另一请求尚在提交的事务已经回滚；不能因此自动换键或换代。
 
-`POST /api/operations/proposals/{id}/review` 接收：
+完整文档提案的 `POST /api/operations/proposals/{id}/review` 接受以下确认。批准[插件变更](plugin-proposals.md)还要确认整组预检证据。
 
 ```json
 {"decision":"approve","candidate_sha256":"已明确确认的候选 SHA-256"}
@@ -322,7 +322,7 @@ Outbox dispatcher 或节点动作；还须启用下面的执行能力并建立�
 `accept_proposals` 只控制新提案和审阅，不控制已有执行。
 
 显式提交 `POST /api/operations/proposals/{id}/execute?domain=sentinel`，工作区同时携带原
-`workspace`。请求要求 `Content-Type: application/json`，正文最多 256 字节，仅允许一个字段：
+`workspace`。请求要求 `Content-Type: application/json`，正文最多 256 字节。以下示例适用于完整文档，插件变更还必须携带 `plugin_review_sha256`。
 
 ```json
 {"candidate_sha256":"原提案的完整小写 SHA-256"}

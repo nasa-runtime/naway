@@ -1,5 +1,6 @@
 //! 集群插件意图只携带业务动作与冻结身份，节点自己的主文档始终在节点内物化。
 
+pub(in crate::admin) mod execution;
 mod proof;
 pub(in crate::admin) use proof::Proof;
 
@@ -8,9 +9,9 @@ use crate::control::{
     actions::authorization::Scope,
     ownership::{Binding, PLATFORM},
 };
+use crate::extensions::platform::revision;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 // NUL 不是合法的 YAML 主文档起始字符。未实现该类型的目标无法将意图误解为完整配置。
@@ -40,33 +41,6 @@ pub(in crate::admin) struct Change {
     authority: [u8; 32],
     pub originals: BTreeMap<String, Origin>,
     intent: edit::Intent,
-}
-
-/// 业务作用：把报告与目标物化时看到的安装、计划、授权和独立撤权顺序绑定为一个原修订。
-///
-/// 参数说明:
-/// - `inventory`：包含本机受信部署和制品选片的安装清单摘要。
-/// - `plan`：实际引用、保护要求和执行顺序摘要。
-/// - `grants`：已生效授权及信任域摘要。
-/// - `revocations`：按顺序生效的独立阻断集合摘要。
-/// - `watermark`：同一次观察取得的撤权水位。
-///
-/// 返回：固定长度的配置承诺，运行时调用和在途数量不影响其身份。
-pub(in crate::admin) fn revision(
-    inventory: &[u8],
-    plan: &[u8],
-    grants: &[u8],
-    revocations: &[u8],
-    watermark: u64,
-) -> [u8; 32] {
-    let mut hash = Sha256::new();
-    hash.update(b"naway.plugin.revision");
-    hash.update(inventory);
-    hash.update(plan);
-    hash.update(grants);
-    hash.update(revocations);
-    hash.update(watermark.to_be_bytes());
-    hash.finalize().into()
 }
 
 /// 业务作用：按持久提案的范围冻结完整权限，普通网关动作的历史权限掩码不覆盖插件管理权。
@@ -168,23 +142,7 @@ impl Change {
             snapshot.admin_auth.rbac_enabled && self.authority == authority(snapshot, &self.scope)?,
             "plugin authority changed"
         );
-        let user = snapshot
-            .admin_auth
-            .principals
-            .iter()
-            .find(|user| user.id.as_ref() == principal)
-            .context("plugin principal unavailable")?;
-        let permissions = if self.scope == PLATFORM {
-            user.permission_bits()
-        } else {
-            snapshot
-                .ownership
-                .plugin_permissions(&self.intent.workspace, principal)
-        };
-        Ok(AdminIdentity {
-            principal_id: user.id.clone(),
-            permissions: Some(permissions),
-        })
+        execution::identity(snapshot, &self.scope, principal)
     }
 
     /// 业务作用：复核业务作用域、原目标、创建者和唯一写集合，防止跨工作区引用或改变已决定的批次。

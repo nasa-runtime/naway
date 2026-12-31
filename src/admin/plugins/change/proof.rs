@@ -1,7 +1,7 @@
 //! 节点审阅仅返回业务身份和摘要，不回传原始文档、租户参数或受信部署文件。
 
 use super::{approval, revision, Change, GatewaySnapshot};
-use crate::extensions::platform::{Kind, Revision};
+use crate::extensions::platform::Kind;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -37,6 +37,7 @@ pub(in crate::admin) struct Proof {
     pub revocations_sha256: String,
     pub revocation_watermark: u64,
     pub transition_sha256: String,
+    pub authority_transition_sha256: String,
     pub batch: u16,
     changes: Vec<Delta>,
 }
@@ -54,22 +55,6 @@ pub(in crate::admin) fn hex(bytes: &[u8; 32]) -> String {
         write!(&mut value, "{byte:02x}").expect("write to string");
     }
     value
-}
-
-/// 业务作用：把只读候选或接流目录的静态证据还原为报告中的同一原修订。
-///
-/// 参数说明:
-/// - `value`：一次不可变目录及撤权观察。
-///
-/// 返回：可直接与冻结节点身份对照的修订摘要。
-fn identity(value: &Revision) -> [u8; 32] {
-    revision(
-        &value.inventory,
-        &value.plan,
-        &value.grants,
-        &value.revocations,
-        value.watermark,
-    )
 }
 
 /// 业务作用：在节点重放前检查接流代的原修订，不允许从已退役的执行代构造新审批。
@@ -112,7 +97,7 @@ impl Change {
         let after = next.plugins.revision();
         // 插件批准不包含对启动权威、其它项目、独立撤权顺序或既有签发内容的修改权。
         ensure!(
-            original.revision == identity(&before)
+            original.revision == before.digest()
                 && before.watermark == after.watermark
                 && before.revocations == after.revocations
                 && crate::control::reload::shared_bootstrap_change(active, next).is_none()
@@ -145,13 +130,18 @@ impl Change {
             documents_sha256: hex(docs.digest()),
             previous_revision: hex(&original.revision),
             previous_plan_sha256: hex(&before.plan),
-            revision: hex(&identity(&after)),
+            revision: hex(&after.digest()),
             plan_sha256: hex(&after.plan),
             inventory_sha256: hex(&after.inventory),
             grants_sha256: hex(&after.grants),
             revocations_sha256: hex(&after.revocations),
             revocation_watermark: after.watermark,
             transition_sha256: hex(&active.plugins.transition_lock(&next.plugins)),
+            authority_transition_sha256: hex(&super::execution::authority_transition(
+                &self.authority,
+                &super::authority(next, &self.scope)?,
+                &after.digest(),
+            )),
             batch: original.batch,
             changes: diff
                 .into_iter()
@@ -194,6 +184,7 @@ impl Proof {
                 &self.grants_sha256,
                 &self.revocations_sha256,
                 &self.transition_sha256,
+                &self.authority_transition_sha256,
             ]
             .into_iter()
             .all(|digest| {

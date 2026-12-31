@@ -19,10 +19,10 @@ mod worker;
 
 use super::condition::ResponseCondition;
 use anyhow::{ensure, Result};
-pub(crate) use compile::{compile, Preparation};
+pub(crate) use compile::{compile, Authority, Preparation};
 pub(crate) use execute::Call;
 #[cfg(feature = "node-actions")]
-pub(crate) use fleet::Revision;
+pub(crate) use fleet::revision;
 #[cfg(feature = "admin-grpc")]
 pub(crate) use fleet::{details::Directory, Evidence};
 pub(crate) use inventory::{Difference, Kind};

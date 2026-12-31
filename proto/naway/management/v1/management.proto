@@ -833,6 +833,23 @@ message ActionIntent {
   string creator = 14;
   string reviewer = 15;
   bytes authority_sha256 = 16;
+  // 有此声明时 candidate 是共享变更，落盘字节仅由目标按原文生成。
+  PluginApproval plugin_approval = 17;
+}
+
+// 整组审批与本节点的结果共同纳入业务签名，换交付会话不能改变其中任何一项。
+message PluginApproval {
+  bytes review_sha256 = 1;
+  bytes proof_sha256 = 2;
+  bytes authority_sha256 = 3;
+  uint32 document_bytes = 4;
+  bytes document_sha256 = 5;
+  bytes documents_sha256 = 6;
+  bytes previous_revision = 7;
+  bytes revision = 8;
+  bytes transition_sha256 = 9;
+  uint32 batch = 10;
+  bytes authority_transition_sha256 = 11;
 }
 
 // 当前 session 和接收 boot 只约束此次交付，不改变稳定业务意图。

@@ -41,6 +41,19 @@ pub(super) fn encode_intent(intent: Intent) -> protocol::ActionIntent {
         creator: intent.creator,
         reviewer: intent.reviewer,
         authority_sha256: intent.authority_sha256.to_vec(),
+        plugin_approval: intent.plugin.map(|value| protocol::PluginApproval {
+            review_sha256: value.review_sha256.to_vec(),
+            proof_sha256: value.proof_sha256.to_vec(),
+            authority_sha256: value.authority_sha256.to_vec(),
+            document_bytes: value.document_bytes,
+            document_sha256: value.document_sha256.to_vec(),
+            documents_sha256: value.documents_sha256.to_vec(),
+            previous_revision: value.previous_revision.to_vec(),
+            revision: value.revision.to_vec(),
+            transition_sha256: value.transition_sha256.to_vec(),
+            authority_transition_sha256: value.authority_transition_sha256.to_vec(),
+            batch: value.batch.into(),
+        }),
     }
 }
 
@@ -85,6 +98,27 @@ pub(super) fn decode_intent(intent: protocol::ActionIntent) -> Result<Intent, St
         creator: intent.creator,
         reviewer: intent.reviewer,
         authority_sha256: fixed(intent.authority_sha256)?,
+        plugin: intent
+            .plugin_approval
+            .map(|value| -> Result<_, Status> {
+                Ok(Box::new(crate::control::actions::command::PluginApproval {
+                    review_sha256: fixed(value.review_sha256)?,
+                    proof_sha256: fixed(value.proof_sha256)?,
+                    authority_sha256: fixed(value.authority_sha256)?,
+                    document_bytes: value.document_bytes,
+                    document_sha256: fixed(value.document_sha256)?,
+                    documents_sha256: fixed(value.documents_sha256)?,
+                    previous_revision: fixed(value.previous_revision)?,
+                    revision: fixed(value.revision)?,
+                    transition_sha256: fixed(value.transition_sha256)?,
+                    authority_transition_sha256: fixed(value.authority_transition_sha256)?,
+                    batch: value
+                        .batch
+                        .try_into()
+                        .map_err(|_| Status::invalid_argument("invalid plugin batch"))?,
+                }))
+            })
+            .transpose()?,
     })
 }
 

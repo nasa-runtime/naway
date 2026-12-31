@@ -108,11 +108,13 @@ impl Journal {
         );
         let bytes =
             input.files.desired[index].context("node preparation original candidate is absent")?;
+        // 插件命令投递的是动作，落盘的是本节点生成的主文档，二者各自使用签名中的独立身份。
+        let (length, digest) = command.intent.document();
         ensure!(
-            bytes.len() == command.intent.candidate_bytes as usize
-                && Sha256::digest(bytes)[..] == command.intent.candidate_sha256,
+            bytes.len() == length as usize && Sha256::digest(bytes)[..] == digest,
             "node preparation candidate integrity differs"
         );
+        command.intent.require_plan(candidate, true)?;
         input.require_dependencies(candidate)?;
         let Preparation {
             command,
@@ -216,6 +218,7 @@ impl Preparation<'_> {
 ///
 /// 返回：版本、完整指纹与三文档 SHA 全部一致时成功；缺证据或漂移拒绝。
 pub(super) fn require_baseline(command: &Command, active: &GatewaySnapshot) -> Result<()> {
+    command.intent.require_plan(active, false)?;
     let identity = active
         .document_identity
         .as_ref()

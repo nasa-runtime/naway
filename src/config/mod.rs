@@ -1223,7 +1223,10 @@ pub(crate) fn inspect_snapshot(active: &GatewaySnapshot, version: u64) -> Result
         &active.source_config_path,
         version,
         DynamicUpstreamStore::new(),
-        Some(&active.plugins),
+        Some(crate::extensions::platform::Authority::Active(
+            &active.plugins,
+            crate::extensions::platform::Preparation::Inspect,
+        )),
         #[cfg(feature = "config-providers")]
         crate::control::providers::Input {
             previous: active.providers.clone(),
@@ -1238,15 +1241,15 @@ pub(crate) fn inspect_snapshot(active: &GatewaySnapshot, version: u64) -> Result
 /// - `cfg_path`：主配置路径。
 /// - `version`：候选快照版本。
 /// - `dynamic_upstreams`：共享动态实例目录。
-/// - `inspection`：静态审阅使用的现役插件目录，受信加载不提供。
+/// - `active_plugins`：管理预检权威或已决定文件方向的计划承诺，普通部署不提供。
 /// - `input`：显式来源观测与控制面输入。
 ///
 /// 返回：完整快照或拒绝原因，函数自身不开放路由。
-fn load_snapshot_input(
+pub(crate) fn load_snapshot_input(
     cfg_path: &Path,
     version: u64,
     dynamic_upstreams: Arc<DynamicUpstreamStore>,
-    inspection: Option<&crate::extensions::platform::Catalog>,
+    active_plugins: Option<crate::extensions::platform::Authority<'_>>,
     #[cfg(feature = "config-providers")] input: crate::control::providers::Input,
 ) -> Result<GatewaySnapshot> {
     let main = source_identity::Document::read(cfg_path)?;
@@ -1267,7 +1270,7 @@ fn load_snapshot_input(
         version,
         dynamic_upstreams,
         loaded,
-        inspection.map(|catalog| (catalog, crate::extensions::platform::Preparation::Inspect)),
+        active_plugins,
         #[cfg(feature = "config-providers")]
         input,
     )?;
@@ -1299,10 +1302,7 @@ fn build_snapshot_from_config(
     version: u64,
     dynamic_upstreams: Arc<DynamicUpstreamStore>,
     loaded: LoadedYml<GatewayConfig>,
-    active_plugins: Option<(
-        &crate::extensions::platform::Catalog,
-        crate::extensions::platform::Preparation,
-    )>,
+    active_plugins: Option<crate::extensions::platform::Authority<'_>>,
     #[cfg(feature = "config-providers")] provider_input: crate::control::providers::Input,
 ) -> Result<GatewaySnapshot> {
     let mut cfg = loaded.value;

@@ -66,6 +66,11 @@ impl Store {
         if initial
             && (address.boot != intent.original_boot_id
                 || entry.baseline.as_deref() != Some(&intent.baseline)
+                // 必须由同一心跳明确声明能执行，旧节点不能因支持普通网关动作而被选中。
+                || intent.plugin.as_ref().is_some_and(|approval| {
+                    entry.plugins.revision() != Some(approval.previous_revision)
+                        || entry.plugins.evidence.as_ref().is_none_or(|proof| !proof.execution)
+                })
                 || !entry.facts.as_ref().is_some_and(|facts| {
                     facts.config_version == intent.base_version
                         && facts

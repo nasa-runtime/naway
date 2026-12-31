@@ -93,7 +93,13 @@ impl<'a> Authority<'a> {
             return Err(Error::Unavailable);
         }
         let plan = running(self.state, store, &self.snapshot)?;
-        current(self.state, &self.snapshot, intent, principal)?;
+        // 发行端若同时为目标，接流后必须核对本机的已批准文件，不能借首个远程节点的结果续权。
+        let own = frozen
+            .targets
+            .iter()
+            .find(|item| item.node_id == plan.node_id)
+            .unwrap_or(intent);
+        current(self.state, &self.snapshot, own, principal)?;
         if initial {
             for target in &frozen.targets {
                 if target.node_id == plan.node_id {
@@ -133,6 +139,12 @@ impl<'a> Authority<'a> {
             || self.snapshot.version != intent.base_version
             || self.snapshot.config_fingerprint != Some(intent.base_fingerprint)
             || baseline.as_ref() != &intent.baseline
+            || intent.plugin.as_ref().is_some_and(|approved| {
+                self.snapshot.plugins.revision().digest() != approved.previous_revision
+                    || self.snapshot.admin_management.as_ref().is_none_or(|plan| {
+                        !plan.plugin_inventory_enabled() || !plan.previews_enabled
+                    })
+            })
         {
             return Err(Error::Conflict);
         }
@@ -155,13 +167,16 @@ fn current(
     intent: &Intent,
     principal: Option<&str>,
 ) -> Result<(), Error> {
+    // 普通配置写权不能替代逐项目插件授权，后台投递也要复查原双人资格。
+    crate::admin::plugins::change::execution::authorize(snapshot, intent, principal)
+        .map_err(|_| Error::Denied)?;
     let scope = Scope::parse(&intent.scope).ok_or(Error::Denied)?;
     if !state.mode.full_control_plane()
         || !Arc::ptr_eq(&state.snap.load_full(), snapshot)
         || !snapshot.admin_auth.enabled
         || !snapshot.admin_auth.rbac_enabled
         || intent.creator == intent.reviewer
-        || scope.authority(snapshot) != Some(intent.authority_sha256)
+        || (intent.plugin.is_none() && scope.authority(snapshot) != Some(intent.authority_sha256))
         || !scope.allows(snapshot, &intent.creator, intent.domain, Action::Write)
         || !scope.allows(snapshot, &intent.reviewer, intent.domain, Action::Review)
         || principal.is_some_and(|principal| {

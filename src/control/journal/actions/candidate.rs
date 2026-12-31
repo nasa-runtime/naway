@@ -8,66 +8,187 @@ use crate::{
     },
     control::journal::{storage, Journal},
 };
+use crate::{
+    control::{actions::command::Intent, journal::local::Direction},
+    extensions::platform::Authority,
+};
 use anyhow::{ensure, Context, Result};
 
+struct Guard {
+    revision: u64,
+    dependencies: [u8; 32],
+    required: bool,
+    goal: Option<(Intent, bool)>,
+}
+
+impl Guard {
+    /// 业务作用：从本次唯一方向取得已批准的执行计划，禁止新进程按磁盘内容重新推导许可。
+    ///
+    /// 参数说明:
+    /// - `start`：首次静态验证为假，文件和依赖吻合后才允许正式准备。
+    ///
+    /// 返回：插件命令给出对应方向的精确执行资格，普通文件动作沿用原加载语义。
+    fn authority(&self, start: bool) -> Option<Authority<'static>> {
+        let (intent, forward) = self.goal.as_ref()?;
+        let approval = intent.plugin.as_ref()?;
+        Some(Authority::Decision {
+            revision: if *forward {
+                approval.revision
+            } else {
+                approval.previous_revision
+            },
+            start,
+        })
+    }
+
+    /// 业务作用：同时检查文件来源、插件计划和所有已有依赖，防止首次启动时用已漂移的环境接流。
+    ///
+    /// 参数说明:
+    /// - `snapshot`：刚刚从本机文件构建的静态或正式快照。
+    ///
+    /// 返回：计划、原文与依赖均符合持久证明时通过，否则不可继续发布。
+    fn matches(&self, snapshot: &GatewaySnapshot) -> bool {
+        self.goal
+            .as_ref()
+            .is_none_or(|(intent, forward)| intent.require_plan(snapshot, *forward).is_ok())
+            && capture(snapshot).is_ok_and(|proof| proof == self.dependencies)
+    }
+}
+
 impl Journal {
-    /// 业务作用：在持久方向恢复时复用正常构建器重建实际候选，避免只在编译结束后读取一次文件证明。
+    /// 业务作用：保留完整文档动作的自定义构建入口，插件受批结果只能通过支持计划约束的构建器重建。
     ///
-    /// 参数说明：
-    /// - `build`：同一版本、动态来源与部署根的正常语义构建器，不能开放监听或发布快照。
+    /// 参数说明:
+    /// - `build`：同一版本、动态来源与部署根的完整文档构建器，不开放监听。
     ///
-    /// 返回：普通状态只构建一次；未决方向要求重建前后证明均匹配。启动接纳旧所有权证据不足时先撤销覆盖权。
+    /// 返回：普通文件构建和依赖复验成功时给出快照，缺少逐节点执行资格的构建器不能恢复插件动作。
     pub fn build_action_candidate(
         &self,
         mut build: impl FnMut() -> Result<GatewaySnapshot>,
     ) -> Result<GatewaySnapshot> {
-        let first = build()?;
-        let guard = {
-            let storage = self.storage.lock();
-            self.verify_expected(storage.as_ref())?;
-            let Some(current) = storage.as_ref() else {
-                return Ok(first);
-            };
-            let Some(action) = current.action() else {
-                return Ok(first);
-            };
-            let required = matches!(action.stage, Stage::Forward | Stage::Backward);
-            let adopting = self.action_boot.get().is_none()
-                && matches!(action.stage, Stage::Applied | Stage::Reverted)
-                && action.publication.as_ref().is_some_and(|value| value.owned);
-            if !required && !adopting {
-                return Ok(first);
-            }
-            (current.revision(), expected_dependencies(action)?, required)
-        };
-        let before = capture(&first);
-        if !before.is_ok_and(|proof| proof == guard.1) {
-            // 未决文件方向不允许降级；旧已完成效果只能失去覆盖权，不能阻止普通有效配置启动。
+        self.build_guarded_candidate(|authority| {
             ensure!(
-                !guard.2,
+                authority.is_none(),
+                "plugin action requires a plan-aware loader"
+            );
+            build()
+        })
+    }
+
+    /// 业务作用：在进程启动时按 journal 的文件方向重建已决定的插件计划，执行器启动前复查归档身份。
+    ///
+    /// 参数说明:
+    /// - `path`：本机永久存储绑定的主配置路径。
+    /// - `dynamic`：首个运行代与后续发现服务共享的动态节点目录。
+    ///
+    /// 返回：可进入后续启动检查的首个快照，任何未能证明的插件方向均拒绝启动。
+    pub fn load_initial_snapshot(
+        &self,
+        path: &std::path::Path,
+        dynamic: std::sync::Arc<crate::upstream::DynamicUpstreamStore>,
+    ) -> Result<GatewaySnapshot> {
+        self.build_guarded_candidate(|authority| {
+            crate::config::load_snapshot_input(
+                path,
+                1,
+                dynamic.clone(),
+                authority,
+                #[cfg(feature = "config-providers")]
+                crate::control::providers::Input::default(),
+            )
+        })
+    }
+
+    /// 业务作用：先取得原操作的方向和计划，再以同一版本重建并复验依赖，文件决定未发布前不开放业务。
+    ///
+    /// 参数说明:
+    /// - `build`：接受插件准备约束的完整语义构建器。
+    ///
+    /// 返回：未决方向和受批计划需要重建前后证明均匹配；已失去普通文档覆盖权时先撤销该权利。
+    pub(crate) fn build_guarded_candidate(
+        &self,
+        mut build: impl FnMut(Option<Authority<'static>>) -> Result<GatewaySnapshot>,
+    ) -> Result<GatewaySnapshot> {
+        let Some(guard) = self.action_guard()? else {
+            return build(None);
+        };
+        // 静态检查时尚未获得运行资格，失败时不得将这份仅供审阅的快照作为可接流配置返回。
+        let first = build(guard.authority(false))?;
+        if !guard.matches(&first) {
+            ensure!(
+                !guard.required && guard.goal.is_none(),
                 "node action dependencies differ before candidate build"
             );
-            self.withdraw_action_ownership(guard.0)?;
+            self.withdraw_action_ownership(guard.revision)?;
             return Ok(first);
         }
         drop(first);
-        let candidate = build()?;
-        let stable = capture(&candidate).is_ok_and(|proof| proof == guard.1);
-        if !stable {
+        self.require_revision(guard.revision)?;
+        let candidate = build(guard.authority(true))?;
+        if !guard.matches(&candidate) {
             ensure!(
-                !guard.2,
+                !guard.required && guard.goal.is_none(),
                 "node action dependencies changed during candidate build"
             );
-            self.withdraw_action_ownership(guard.0)?;
+            self.withdraw_action_ownership(guard.revision)?;
         } else {
-            let storage = self.storage.lock();
-            self.verify_expected(storage.as_ref())?;
-            ensure!(
-                storage.as_ref().map(storage::Snapshot::revision) == Some(guard.0),
-                "node action changed during candidate build"
-            );
+            self.require_revision(guard.revision)?;
         }
         Ok(candidate)
+    }
+
+    /// 业务作用：在启动接纳旧覆盖权或提交未决方向时复制不可变证据，耗时的准备过程不占用存储锁。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：需要按原操作复验的方向和依赖，无持久决定时为空，存储事实不完整时拒绝。
+    fn action_guard(&self) -> Result<Option<Guard>> {
+        let storage = self.storage.lock();
+        self.verify_expected(storage.as_ref())?;
+        let Some(current) = storage.as_ref() else {
+            return Ok(None);
+        };
+        let Some(action) = current.action() else {
+            return Ok(None);
+        };
+        let required = matches!(action.stage, Stage::Forward | Stage::Backward);
+        let adopting = self.action_boot.get().is_none()
+            && matches!(action.stage, Stage::Applied | Stage::Reverted)
+            && action.publication.as_ref().is_some_and(|value| value.owned);
+        if !required && !adopting {
+            return Ok(None);
+        }
+        let direction = action
+            .files
+            .as_ref()
+            .context("node action files unavailable")?
+            .direction;
+        Ok(Some(Guard {
+            revision: current.revision(),
+            dependencies: expected_dependencies(action)?,
+            required,
+            goal: action
+                .intent
+                .plugin
+                .as_ref()
+                .map(|_| (action.intent.clone(), direction == Direction::Forward)),
+        }))
+    }
+
+    /// 业务作用：防止构建期间发生的方向或存储换代沿用前一次静态校验。
+    ///
+    /// 参数说明:
+    /// - `revision`：取得计划约束时的 journal 修订。
+    ///
+    /// 返回：当前持久事实与原修订相同才允许继续，不一致时重新按真实决定处理。
+    fn require_revision(&self, revision: u64) -> Result<()> {
+        let storage = self.storage.lock();
+        self.verify_expected(storage.as_ref())?;
+        ensure!(
+            storage.as_ref().map(storage::Snapshot::revision) == Some(revision),
+            "node action changed during candidate build"
+        );
+        Ok(())
     }
 
     /// 业务作用：启动重建不能证实原效果的依赖时先持久撤销所有权，不允许稍后文件恢复原值重新取得覆盖资格。

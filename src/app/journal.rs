@@ -86,18 +86,21 @@ impl Prepared {
     /// 业务作用：启动初始快照沿用正常构建器，存在持久文件方向时额外复验冻结依赖。
     ///
     /// 参数说明：
-    /// - `build`：固定版本及动态来源的初始构建器，不开放业务监听。
+    /// - `path`：进程启动选定的本机主配置路径。
+    /// - `dynamic`：本次启动与发现服务共享的动态节点目录。
     ///
     /// 返回：完整初始快照；动作依赖变化拒绝启动，没有动作时保持一次构建。
     pub(super) fn build(
         &self,
-        mut build: impl FnMut() -> Result<gateway::config::GatewaySnapshot>,
+        path: &std::path::Path,
+        dynamic: std::sync::Arc<gateway::upstream::DynamicUpstreamStore>,
     ) -> Result<gateway::config::GatewaySnapshot> {
         #[cfg(feature = "node-actions")]
         if let Some(owner) = &self.owner {
-            return owner.build_action_candidate(build);
+            // 尚未加载首个执行器，须先按原操作核对旧节点可能留下的文件决定。
+            return owner.load_initial_snapshot(path, dynamic);
         }
-        build()
+        gateway::config::load_snapshot_with_dynamic(path, 1, dynamic)
     }
 
     /// 业务作用：初始快照必须与已持有的永久目录身份一致，不能先启动发现或开放监听再检查。

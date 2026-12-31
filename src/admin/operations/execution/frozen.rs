@@ -3,6 +3,7 @@
 use crate::{
     admin::operations::{
         model::{Domain, Error, Target},
+        plugin_reviews::{self, Verified},
         workflow::dispatch::Pending,
     },
     control::actions::{command::Intent, definition},
@@ -15,6 +16,7 @@ use std::sync::Arc;
 
 pub(in crate::admin::operations) struct Frozen {
     pub(in crate::admin::operations) body: Bytes,
+    pub(in crate::admin::operations) review_deadline: Option<i64>,
     pub(in crate::admin::operations) targets: Vec<Intent>,
     pub(in crate::admin::operations) definition: Arc<WorkflowDefinition>,
 }
@@ -36,11 +38,13 @@ impl Frozen {
     /// 业务作用：把受当前事务保护的原审批行转换成有界执行意图，不补选节点或重编码候选。
     ///
     /// 参数说明：
+    /// - `db`：读取原操作和逐节点审阅证据的同一连接。
     /// - `row`：显式选择原提案身份、审批、候选和目标字段的数据库行。
     /// - `cluster`：共享存储已绑定的唯一集群。
     ///
     /// 返回：正文只保留一份 Bytes 的冻结执行；旧零代际、缺基线或不完整审批不获得执行资格。
-    pub(in crate::admin::operations) fn from_row(
+    pub(in crate::admin::operations) async fn from_row(
+        db: &mut sqlx::PgConnection,
         row: &PgRow,
         cluster: &str,
     ) -> Result<Self, Error> {
@@ -59,7 +63,21 @@ impl Frozen {
             })
         })()
         .map_err(|_| Error::Unavailable)?;
-        Self::build(source, cluster)
+        let review = if source.body.first() == Some(&0) {
+            // 节点文件只能取自原提案封存的整组证据，不允许按现有成员或在线状态补算。
+            let item = plugin_reviews::load(db, cluster, &source.scope, &source.id).await?;
+            if item.seal.approved_at_ms.is_none()
+                || item.record.creator != source.creator
+                || item.record.admission_epoch != source.epoch as u64
+                || item.record.change_sha256 != super::super::model::hex(&source.digest)
+            {
+                return Err(Error::Conflict);
+            }
+            Some(item)
+        } else {
+            None
+        };
+        Self::build(source, cluster, review)
     }
 
     /// 业务作用：复验固定字节、完整目标顺序和基线身份，让旧记录的可读性与执行资格分开判定。
@@ -67,11 +85,11 @@ impl Frozen {
     /// 参数说明：
     /// - `source`：同一持久记录的原始有界字段。
     /// - `cluster`：当前不可变执行命名空间。
+    /// - `review`：插件变更专有的完整审批与原审阅结果。
     ///
     /// 返回：每目标唯一 Intent 与共享原文；任何目标缺席、乱序、跨集群或摘要不符都拒绝整体构造。
-    fn build(source: Source, cluster: &str) -> Result<Self, Error> {
-        // 文档命令只能携带完整配置，类型化意图不能被当作所有节点通用的一份文件。
-        if source.epoch <= 0 || source.reviewer.is_none() || source.body.first() == Some(&0) {
+    fn build(source: Source, cluster: &str, review: Option<Verified>) -> Result<Self, Error> {
+        if source.epoch <= 0 || source.reviewer.is_none() {
             return Err(Error::Conflict);
         }
         if source.body.is_empty()
@@ -89,6 +107,25 @@ impl Frozen {
         };
         let targets: Vec<Target> =
             serde_json::from_slice(&source.targets).map_err(|_| Error::Unavailable)?;
+        // 整份文档与类型化操作必须互斥。单批工作流没有放行下一批的权威。
+        if targets
+            .iter()
+            .any(|target| target.plugin_batch.is_some() != review.is_some())
+            || review.as_ref().is_some_and(|item| {
+                domain != Domain::Gateway
+                    || item.record.targets.len() != targets.len()
+                    || item
+                        .record
+                        .targets
+                        .iter()
+                        .zip(&targets)
+                        .any(|(row, target)| {
+                            row.target != *target || row.target.plugin_batch != Some(1)
+                        })
+            })
+        {
+            return Err(Error::Conflict);
+        }
         let definition = definition::cached(targets.len()).map_err(|_| Error::Unavailable)?;
         if targets
             .windows(2)
@@ -116,7 +153,26 @@ impl Frozen {
             {
                 return Err(Error::Unavailable);
             }
+            let plugin = if let Some(verified) = &review {
+                let proof = verified.record.targets[index]
+                    .diff
+                    .plugin_change
+                    .as_deref()
+                    .ok_or(Error::Unavailable)?;
+                let seal =
+                    crate::admin::plugins::change::execution::digest(&verified.seal.review_sha256)
+                        .map_err(|_| Error::Unavailable)?;
+                Some(Box::new(
+                    verified
+                        .change
+                        .approval(seal, proof)
+                        .map_err(|_| Error::Unavailable)?,
+                ))
+            } else {
+                None
+            };
             let intent = Intent {
+                plugin,
                 operation_id: source.id.clone(),
                 proposal_epoch: source.epoch as u64,
                 target_index: index as u32,
@@ -140,6 +196,7 @@ impl Frozen {
         }
         Ok(Self {
             body: source.body.into(),
+            review_deadline: review.map(|item| item.seal.expires_at_ms),
             targets: intents,
             definition,
         })

@@ -1,7 +1,7 @@
 //! 原文候选的物理读取位置与真实部署依赖根。
 
 use super::*;
-use crate::extensions::platform::Preparation;
+use crate::extensions::platform::{Authority as PluginAuthority, Preparation};
 
 #[cfg(feature = "node-actions")]
 pub(crate) mod dependencies;
@@ -135,7 +135,7 @@ pub(crate) fn load_with_plugins(
         version,
         DynamicUpstreamStore::new(),
         loaded,
-        active.map(|snapshot| (snapshot.plugins.as_ref(), preparation)),
+        active.map(|snapshot| PluginAuthority::Active(&snapshot.plugins, preparation)),
         #[cfg(feature = "config-providers")]
         crate::control::providers::Input {
             previous: active.and_then(|snapshot| snapshot.providers.clone()),
@@ -223,7 +223,10 @@ pub(crate) fn load_named_modules(
         version,
         DynamicUpstreamStore::new(),
         loaded,
-        Some((&active.plugins, Preparation::Current)),
+        Some(PluginAuthority::Active(
+            &active.plugins,
+            Preparation::Current,
+        )),
         #[cfg(feature = "config-providers")]
         crate::control::providers::Input {
             previous: active.providers.clone(),
@@ -339,7 +342,10 @@ pub(crate) fn load_replicated_named(
         version,
         DynamicUpstreamStore::new(),
         loaded,
-        Some((&active.plugins, Preparation::Current)),
+        Some(PluginAuthority::Active(
+            &active.plugins,
+            Preparation::Current,
+        )),
         #[cfg(feature = "config-providers")]
         crate::control::providers::Input {
             previous: active.providers.clone(),

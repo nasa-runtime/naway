@@ -282,6 +282,8 @@ impl Admission {
                 && !current.config_source.nacos.enabled,
             "node action current authority changed"
         );
+        // 即使已有收据或已换会话，投递和释放也不能借原主体名继续使用已撤销的插件权限。
+        crate::admin::plugins::change::execution::authorize(&current, intent, None)?;
         let scope = Scope::parse(&intent.scope).context("node action scope is unavailable")?;
         ensure!(
             scope.allows(

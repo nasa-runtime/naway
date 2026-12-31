@@ -19,7 +19,6 @@ use tokio::net::TcpListener;
 use tracing::{info, warn};
 
 use gateway::admin;
-use gateway::config::load_snapshot_with_dynamic;
 use gateway::control::reload;
 use gateway::observability::access_log::AccessLogger;
 use gateway::observability::metrics::Metrics;
@@ -84,7 +83,7 @@ pub(super) async fn run() -> Result<()> {
     let dynamic_upstreams = DynamicUpstreamStore::new();
     let discovery = NacosDiscoveryManager::with_metrics(dynamic_upstreams.clone(), metrics.clone());
     let mut snapshot = node_journal
-        .build(|| load_snapshot_with_dynamic(&cfg_path, 1, dynamic_upstreams.clone()))
+        .build(&cfg_path, dynamic_upstreams.clone())
         .with_context(|| format!("load initial config from {}", cfg_path.display()))?;
     node_journal.validate(&snapshot)?;
     #[cfg(feature = "admin-grpc")]

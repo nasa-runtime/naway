@@ -72,14 +72,14 @@ impl Cache {
 }
 
 impl Store {
-    /// 业务作用：从同一已提交查询取得原冻结执行和被外键保留的正文，不按当前节点目录重建候选。
+    /// 业务作用：从共享库取得原冻结执行、受保护的正文与不可替换的审阅证据，不按当前节点目录重建候选。
     ///
     /// 参数说明：
     /// - id：当前集群内精确操作身份。
     ///
     /// 返回：复验摘要、定义和全部原目标后的单份共享正文；已释放或不完整记录不获得新的交付资格。
     async fn load_execution(&self, id: &str) -> Result<Arc<Frozen>, Error> {
-        let row = self.read_query(async {
+        let (row, frozen) = self.read_query(async {
             let mut connection = Reading::acquire(&self.pool).await?;
             let row = sqlx::query(
                 "SELECT e.operation_id AS id,e.admission_epoch,e.scope,e.domain,e.creator,e.reviewer,e.authority,\
@@ -87,10 +87,16 @@ impl Store {
                 FROM naway_delivery_executions e JOIN naway_operation_proposals p ON p.cluster_id=e.cluster_id AND p.id=e.operation_id \
                 WHERE e.cluster_id=$1 AND e.operation_id=$2 AND e.state<>'complete'"
             ).bind(&self.plan.config.cluster_id).bind(id).fetch_optional(connection.as_mut()).await?;
+            let result = match row {
+                Some(row) => {
+                    let frozen = Frozen::from_row(connection.as_mut(), &row, &self.plan.config.cluster_id).await;
+                    frozen.map(|value| (row, value))
+                }
+                None => Err(Error::Missing),
+            };
             connection.release().await;
-            Ok(row)
-        }).await?.ok_or(Error::Missing)?;
-        let frozen = Frozen::from_row(&row, &self.plan.config.cluster_id)?;
+            Ok(result)
+        }).await??;
         let count: i16 = row
             .try_get("target_count")
             .map_err(|_| Error::Unavailable)?;

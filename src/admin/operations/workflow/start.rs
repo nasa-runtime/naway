@@ -16,6 +16,7 @@ pub(in crate::admin::operations) struct Request<'a> {
     pub(in crate::admin::operations) scope: &'a str,
     pub(in crate::admin::operations) domain: Domain,
     pub(in crate::admin::operations) digest: &'a [u8; 32],
+    pub(in crate::admin::operations) plugin_review: Option<[u8; 32]>,
 }
 
 pub(in crate::admin::operations) struct Started {
@@ -50,7 +51,8 @@ impl Store {
                     "WHERE p.cluster_id=$1 AND p.scope=$2 AND p.domain=$3 AND p.id=$4 FOR UPDATE OF p"
                 )).bind(&self.plan.config.cluster_id).bind(request.scope).bind(request.domain.identity().0).bind(request.id)
                     .fetch_optional(connection.as_mut()).await.map_err(|_| Error::Unavailable)?.ok_or(Error::Missing)?;
-                let frozen = Frozen::from_row(&row, &self.plan.config.cluster_id)?;
+                // 同一提案锁内重算审阅与所有目标，仅以操作者提供的摘要作交叉确认。
+                let frozen = Frozen::from_row(connection.as_mut(), &row, &self.plan.config.cluster_id).await?;
                 if !row.try_get::<bool, _>("execution_matches").map_err(|_| Error::Unavailable)? {
                     return Err(Error::Unavailable);
                 }
@@ -61,7 +63,9 @@ impl Store {
                 let now: i64 = row.try_get("now_ms").map_err(|_| Error::Unavailable)?;
                 (Arc::new(frozen), existing, started, state, expires, now)
             };
-            if frozen.targets[0].candidate_sha256 != *request.digest {
+            if frozen.targets[0].candidate_sha256 != *request.digest
+                || frozen.targets[0].plugin.as_ref().map(|value| value.review_sha256) != request.plugin_review
+            {
                 return Err(Error::Conflict);
             }
             authorize(&frozen, false)?;
@@ -85,7 +89,8 @@ impl Store {
             if started || state != "approved" {
                 return Err(Error::Conflict);
             }
-            if now >= expires {
+            // 期限只约束首次取得执行资格，已有持久决定按原摘要查证，不能因期限届满重新选目标。
+            if now >= expires || frozen.review_deadline.is_some_and(|deadline| now >= deadline) {
                 return Err(Error::Expired);
             }
             // 全部冻结目标必须在持久创建之前仍具原基线；这里不下发 Prepare 或等待任何网络动作。

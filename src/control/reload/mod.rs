@@ -19,8 +19,6 @@ use naml::watch::{YmlWatchEvent, YmlWatchKind, YmlWatcher};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch, Mutex, MutexGuard};
 
-#[cfg(not(feature = "config-providers"))]
-use crate::config::load_snapshot_with_dynamic;
 use crate::config::model::{NacosConfigSourceCfg, ReloadCfg};
 use crate::config::{config_fingerprint, resolve_relative, ConfigWatchPlan, GatewaySnapshot};
 use crate::control::history::ConfigHistory;
@@ -560,11 +558,12 @@ async fn apply_reload_input(
         let loaded = {
             let mut previous = snap.load().providers.clone();
             let mut observation = input.observation;
-            history.build_action_candidate(|| {
-                let candidate = crate::config::load_snapshot_with_providers(
+            history.build_action_candidate(|authority| {
+                let candidate = crate::config::load_snapshot_input(
                     cfg_path,
                     next,
                     runtime.dynamic_upstreams.clone(),
+                    authority,
                     crate::control::providers::Input {
                         previous: previous.clone(),
                         observation: observation.take(),
@@ -576,8 +575,13 @@ async fn apply_reload_input(
             })
         };
         #[cfg(not(feature = "config-providers"))]
-        let loaded = history.build_action_candidate(|| {
-            load_snapshot_with_dynamic(cfg_path, next, runtime.dynamic_upstreams.clone())
+        let loaded = history.build_action_candidate(|authority| {
+            crate::config::load_snapshot_input(
+                cfg_path,
+                next,
+                runtime.dynamic_upstreams.clone(),
+                authority,
+            )
         });
         let candidate = loaded.and_then(|snapshot| {
             // 永久节点目录的绑定先于任何资源准备；普通文件热更也不能跨越该启动权威。

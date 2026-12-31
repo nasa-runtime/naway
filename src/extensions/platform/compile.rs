@@ -28,6 +28,19 @@ pub(crate) enum Preparation {
     Inspect,
     Current,
     Approved([u8; 32]),
+    #[cfg(feature = "node-actions")]
+    Restore([u8; 32]),
+}
+
+/// 直接部署不携带管理约束。已有持久文件决定的首启和重载必须使用同一计划身份。
+#[derive(Clone, Copy)]
+pub(crate) enum Authority<'a> {
+    Active(&'a Catalog, Preparation),
+    #[cfg(feature = "node-actions")]
+    Decision {
+        revision: [u8; 32],
+        start: bool,
+    },
 }
 
 struct Installed<'a> {
@@ -63,10 +76,16 @@ pub(crate) fn compile(
     cfg: &mut GatewayConfig,
     directory: &Path,
     ownership: &OwnershipCatalog,
-    authority: Option<(&Catalog, Preparation)>,
+    authority: Option<Authority<'_>>,
     audit_key: &str,
 ) -> Result<Arc<Catalog>> {
     if cfg.schema_version != Some(5) {
+        #[cfg(feature = "node-actions")]
+        // 插件文件决定不能通过缺失统一目录绕过已批准的执行计划。
+        ensure!(
+            !matches!(authority, Some(Authority::Decision { .. })),
+            "plugin action requires a unified configuration"
+        );
         // 保有独立阻断记录的节点不得借旧配置切换到不认识该水位的执行路径。
         if cfg!(unix) && directory.join(super::storage::CHECKPOINT).try_exists()? {
             anyhow::bail!("plugin authority requires a unified configuration");
@@ -149,7 +168,7 @@ pub(crate) fn compile(
     );
     registry.catalog.unified = true;
     registry.catalog.inventory.collect(spec)?;
-    if let Some((active, _)) = authority {
+    if let Some(Authority::Active(active, _)) = authority {
         // 新增或扩大原生权限自身尚待审批，不能借候选握手先运行库的构造函数。
         registry.catalog.validate_preparation(active)?;
     }
@@ -160,9 +179,32 @@ pub(crate) fn compile(
     // 审阅只能计算声明与容量。只有未改变插件的常规构建、受信部署或逐项吻合的批准才能启动执行器。
     let start = match authority {
         None => true,
-        Some((_, Preparation::Inspect)) => false,
-        Some((active, Preparation::Current)) => active.same_inventory(&registry.catalog),
-        Some((active, Preparation::Approved(lock))) => {
+        #[cfg(feature = "node-actions")]
+        Some(Authority::Decision {
+            revision,
+            start,
+        }) => {
+            // 已决定方向的实际加载不再持有原目录，按正向或回退修订逐次复核再给予启动资格。
+            ensure!(
+                registry.catalog.revision().digest() == revision,
+                "plugin action no longer matches the committed plan"
+            );
+            start
+        }
+        Some(Authority::Active(_, Preparation::Inspect)) => false,
+        #[cfg(feature = "node-actions")]
+        Some(Authority::Active(_, Preparation::Restore(revision))) => {
+            // 回退材料来自原操作的持久基线，当前撤权和受信部署仍必须与原计划相符。
+            ensure!(
+                registry.catalog.revision().digest() == revision,
+                "plugin rollback plan differs"
+            );
+            true
+        }
+        Some(Authority::Active(active, Preparation::Current)) => {
+            active.same_inventory(&registry.catalog)
+        }
+        Some(Authority::Active(active, Preparation::Approved(lock))) => {
             ensure!(
                 active.transition_lock(&registry.catalog) == lock,
                 "plugin approval no longer matches the plan"

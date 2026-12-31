@@ -237,6 +237,10 @@ impl Journal {
             .files
             .as_ref()
             .context("node action files are absent")?;
+        // 发布前和真实可见后的确认共用此门，文件同步不能被解释成执行计划已接流。
+        action
+            .intent
+            .require_plan(snapshot, files.direction == Direction::Forward)?;
         local::require_snapshot(files, snapshot)?;
         local::apply::preflight(&self.root, files)?;
         local::apply::require_goal(files)?;

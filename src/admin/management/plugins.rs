@@ -62,7 +62,11 @@ pub(super) fn encode(value: Evidence, plan: &super::Plan) -> PluginEvidence {
         native_compiled: cfg!(feature = "native-plugins"),
         inventory_query: true,
         preview: plan.report_plugins && plan.previews_enabled && value.unified,
-        execution: false,
+        execution: cfg!(feature = "node-actions")
+            && plan.report_plugins
+            && plan.previews_enabled
+            && plan.actions_enabled
+            && value.unified,
         revocation: false,
     }
 }
@@ -77,7 +81,7 @@ impl Observation {
         if !self.enabled || !self.supported || !value.unified || !value.preview {
             return None;
         }
-        Some(crate::admin::plugins::change::revision(
+        Some(crate::extensions::platform::revision(
             &value.inventory_sha256,
             &value.plan_sha256,
             &value.grants_sha256,

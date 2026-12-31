@@ -185,12 +185,12 @@ fn execute(
     journal.read_action(command)
 }
 
-/// 业务作用：以原领域字节夹住完整候选构建和依赖证明，再持久准备，不触碰活动配置。
+/// 业务作用：校验共享正文、逐节点物化和执行计划后持久准备，活动文件保持原样。
 ///
 /// 参数说明：
 /// - `state`：真实部署根及初始化边界。
 /// - `work`：当前签名、许可与原活动实例。
-/// - `body`：只替换签名领域的原始字节。
+/// - `body`：签名领域的完整文档或有独立审批的共享插件变更。
 /// - `permit`：工作区的真实清理 owner。
 /// - `journal`：已持唯一文件事务的持久动作 owner。
 ///
@@ -216,7 +216,7 @@ fn prepare(
         .context("config version space exhausted")?;
     let mut workspace = Workspace::create(&state.cfg_path, permit)?;
     let result = (|| -> Result<()> {
-        node_policy::require_scope(work, &body)?;
+        let (body, change) = node_policy::materialize(state, work, body)?;
         let baseline = dependencies::capture(
             active,
             Documents {
@@ -226,25 +226,22 @@ fn prepare(
         )?;
         let documents =
             workspace.write_domain(command.intent.domain, &body, &active.document_paths)?;
-        let first = node_policy::load(
-            &state.cfg_path,
-            documents,
-            version,
-            active,
-            &state.config_history,
-        )?;
+        let first = node_policy::load(state, work, documents, version, false)?;
         let proof = dependencies::capture(&first, documents)?;
-        let candidate = node_policy::load(
-            &state.cfg_path,
-            documents,
-            version,
-            active,
-            &state.config_history,
-        )?;
+        if let Some(change) = &change {
+            // 静态结果与批准必须逐项吻合，权限也要在申请执行器资源前重新确认。
+            node_policy::verify(change, work, &first)?;
+            work.authorize(state, true)?;
+        }
+        drop(first);
+        let candidate = node_policy::load(state, work, documents, version, true)?;
         ensure!(
             dependencies::capture(&candidate, documents)? == proof,
             "node candidate dependencies changed during build"
         );
+        if let Some(change) = &change {
+            node_policy::verify(change, work, &candidate)?;
+        }
         let mut desired = [None; 3];
         desired[match command.intent.domain {
             Domain::InterfaceGuard => 0,
@@ -306,24 +303,15 @@ fn apply(state: &AdminState, work: &Work, permit: &Permit, journal: &Journal) ->
     workspace.write_files(&mut materials.files)?;
     let result = (|| -> Result<()> {
         let documents = workspace.documents();
-        let first = node_policy::load(
-            &state.cfg_path,
-            documents,
-            version,
-            active,
-            &state.config_history,
-        )?;
+        let first = node_policy::load(state, work, documents, version, false)?;
         ensure!(
             dependencies::capture(&first, documents)? == materials.dependencies_sha256,
             "node action frozen dependencies changed"
         );
-        let candidate = node_policy::load(
-            &state.cfg_path,
-            documents,
-            version,
-            active,
-            &state.config_history,
-        )?;
+        drop(first);
+        // 应用或补偿不能借准备阶段的许可启动新一代执行器。
+        work.authorize(state, true)?;
+        let candidate = node_policy::load(state, work, documents, version, true)?;
         journal.decide_action_files(
             Application {
                 command,
