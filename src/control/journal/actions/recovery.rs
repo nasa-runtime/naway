@@ -1,4 +1,4 @@
-//! 取证只读真实提交的原方向与文件。不把当前健康、相同文档或空槽转换成业务成功。
+//! 取证和双人封闭共用同一文件事实。不把当前健康、相同文档或空槽转换成业务成功。
 
 use crate::{
     config::{
@@ -13,7 +13,7 @@ use crate::{
         },
         journal::{
             local::{self, Direction},
-            Journal,
+            storage, Journal,
         },
     },
 };
@@ -21,42 +21,59 @@ use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 
 impl Journal {
-    /// 业务作用：按本节点唯一持久意图读取原决定、最后可证效果、阻断水位与未决项。
+    /// 业务作用：核实原决定、可证效果与未决项。仅双人明确批准的同一证据可以关闭原代际。
     ///
     /// 参数说明:
-    /// - `release`：已经通过发行签名、当前会话和独立取证权限复验的有限请求。
+    /// - `release`：已经通过独立发行签名、当前会话和用途权限复验的有限请求。
     /// - `snapshot`：与本次文件事务同时固定的活动或受限管理快照。
     /// - `authority`：本次项目权限的承诺，人员或委派调整后不能沿用旧证据。
+    /// - `authorize`：在持久关闭前复验当前会话、租约窗口及双方资格。
     ///
-    /// 返回：原节点、存储和受理代际均成立时给出脱敏事实，不修改 head、租约或业务收据。
-    pub(crate) fn recovery_evidence(
+    /// 返回：查询只给出脱敏事实，封闭必须在 head 持久提交后返回原收据，失败不推断成功。
+    pub(crate) fn recover_plugin(
         &self,
         release: &Release,
         snapshot: &GatewaySnapshot,
         authority: &[u8; 32],
+        mut authorize: impl FnMut() -> Result<()>,
     ) -> Result<Evidence> {
         let request = release
             .recovery()
             .context("missing plugin recovery purpose")?;
         let intent = &release.intent;
-        let checked =
-            release.validate(definition::cached(intent.target_count as usize)?.as_ref())?;
+        let definition = definition::cached(intent.target_count as usize)?;
+        let checked = release.validate(&definition)?;
         let boot = self.action_boot.get().context("node boot missing")?;
         self.validate_snapshot(snapshot)?;
-        let storage = self.storage.lock();
+        let mut storage = self.storage.lock();
         self.verify_expected(storage.as_ref())?;
         let current = storage.as_ref().context("node journal not initialized")?;
-        current.require_no_material()?;
         // 即使同名节点和文件都未变化，新的受理代际也不能替旧操作生成证据。
         ensure!(
             intent.node_id == self.identity.node_id
                 && intent.baseline.cluster_id == self.identity.cluster_id
                 && intent.baseline.store_id == self.identity.store_id
-                && intent.baseline.node_admission_epoch == current.admission_epoch().to_string()
                 && release.delivery.receiving_boot_id == *boot
-                && current.local().is_none()
                 && snapshot.plugins.unified(),
             "recovery target identity differs"
+        );
+        let epoch = intent.baseline.node_admission_epoch.parse::<u64>()?;
+        if epoch < current.admission_epoch() {
+            // 回执丢失后只重查原封闭，不清理材料、不触碰后续持有者，也不借新代际推断旧结果。
+            let prior = current
+                .closure()
+                .context("plugin closure receipt unavailable")?;
+            prior.digest(intent)?;
+            if request.close.is_some() {
+                prior.require_receipt(intent, request, release.delivery.fence)?;
+            }
+            authorize()?;
+            return Ok(prior.clone());
+        }
+        current.require_no_material()?;
+        ensure!(
+            epoch == current.admission_epoch() && current.local().is_none(),
+            "plugin recovery epoch unavailable"
         );
         let action = current.action();
         if let Some(record) = action {
@@ -112,7 +129,7 @@ impl Journal {
                 .to_owned(),
             None => "vacant".to_owned(),
         };
-        let evidence = Evidence {
+        let mut evidence = Evidence {
             journal_revision: current.revision(),
             stage,
             direction: files.map(|_| {
@@ -126,6 +143,10 @@ impl Journal {
             owned: published.is_some_and(|value| value.owned),
             pending: action.map_or(0, |record| record.admissions.len() as u8),
             receipts: action.map_or(0, |record| record.receipts.len() as u8),
+            effects: action
+                .map(|record| super::release::effects(record, &definition))
+                .transpose()?
+                .unwrap_or([None; 4]),
             documents_match,
             dependencies_match,
             plan_matches: intent.require_plan(snapshot, forward).is_ok(),
@@ -134,6 +155,7 @@ impl Journal {
             revision_sha256: hex(&revision),
             record_sha256: format!("{:x}", Sha256::digest(serde_json::to_vec(&action)?)),
             authority_sha256: hex(authority),
+            closed: None,
         };
         // 不拼接取证期间不同水位、手工替换过的文件或另一份持久记录。
         self.verify_expected(storage.as_ref())?;
@@ -142,6 +164,31 @@ impl Journal {
             "plugin recovery facts changed"
         );
         evidence.digest(intent)?;
+        if request.close.is_some() {
+            // 先比较原审阅内容和持久撤权，不能让暂时不可用或过期的授权充当永久封闭。
+            evidence.seal(intent, request, release.delivery.fence)?;
+            if let Some(plan) = action.and_then(|record| record.files.as_ref()) {
+                local::apply::cleanup(&self.root, plan)?;
+            }
+            // 清理已失去作用的同目录暂存后再复验原文件和写权。正式正文仍由原 head 保留。
+            ensure!(
+                matches()
+                    && snapshot.plugins.revision().digest() == revision
+                    && snapshot.plugins.grants_blocked(&request.workspace),
+                "plugin closure facts changed"
+            );
+            authorize()?;
+            let next = storage::closure::commit_blocked(
+                &self.root,
+                &self.identity,
+                current,
+                release,
+                evidence.clone(),
+            )?;
+            // 原代际、封闭证据和租约水位已共同持久化，才允许回收正文。
+            *storage = Some(next);
+            local::bodies::clear(&self.root)?;
+        }
         Ok(evidence)
     }
 }

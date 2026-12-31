@@ -91,7 +91,7 @@ impl Offer {
         let checked = release
             .validate(&definition)
             .map_err(|_| Status::invalid_argument("invalid node release"))?;
-        if request.closed == release.recovery().is_some()
+        if request.closed != release.closes_epoch()
             || request.plugin_evidence.is_empty() != release.recovery().is_none()
             || request.release_id != checked.message
             || request.intent_sha256.as_slice() != checked.intent_sha256
@@ -111,6 +111,15 @@ impl Offer {
             value
                 .digest(&release.intent)
                 .map_err(|_| Status::invalid_argument("invalid recovery binding"))?;
+            if let Some(approval) = release
+                .recovery()
+                .filter(|operation| operation.close.is_some())
+            {
+                // 网络回应的关闭位须由原复核与原节点持久声明共同证明。
+                value
+                    .require_receipt(&release.intent, approval, release.delivery.fence)
+                    .map_err(|_| Status::invalid_argument("invalid plugin closure receipt"))?;
+            }
             Some(value)
         } else {
             None

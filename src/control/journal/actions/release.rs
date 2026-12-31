@@ -54,6 +54,14 @@ impl Journal {
         let epoch: u64 = release.intent.baseline.node_admission_epoch.parse()?;
         authorize()?;
         if epoch < current.admission_epoch() {
+            // 封闭事实不能被迟到的普通终态请求解释为发布成功或完整补偿。
+            ensure!(
+                current
+                    .closure()
+                    .and_then(|value| value.closed.as_ref())
+                    .is_none_or(|closed| closed.epoch != epoch),
+                "plugin closure requires its original receipt"
+            );
             // 旧代际只读确认不得触碰新决定；先前关闭后清理中断，仅在当前完全无引用时继续回收。
             if current.action().is_none() && current.local().is_none() {
                 local::bodies::clear(&self.root)?;
@@ -107,6 +115,42 @@ fn require_terminal(
     definition: &WorkflowDefinition,
     terminal: &Terminal,
 ) -> Result<()> {
+    let outcomes = effects(action, definition)?;
+    let [prepare, apply, undo_prepare, undo_apply] = outcomes;
+    let success = Some(Outcome::Succeeded);
+    let safe = match terminal {
+        Terminal::Recovery(_) => false,
+        Terminal::Completed => {
+            action.stage == Stage::Applied
+                && action.admissions.is_empty()
+                && outcomes == [success, success, None, None]
+        }
+        Terminal::Compensated => {
+            (action.stage == Stage::Rejected
+                && action.admissions.is_empty()
+                && outcomes == [Some(Outcome::Rejected), None, None, None])
+                || (action.stage == Stage::Compensated
+                    && matches!(prepare, Some(Outcome::Succeeded | Outcome::Rejected))
+                    && undo_prepare == success
+                    && (apply != success || undo_apply == success)
+                    && (action.admissions.is_empty() || undo_apply == success))
+        }
+    };
+    ensure!(safe, "node terminal release lacks safe effect evidence");
+    Ok(())
+}
+
+/// 业务作用：按同一效果顺序核实原收据与未受理证明，供普通终态判定和独立取证共同使用。
+///
+/// 参数说明:
+/// - `action`：当前 head 已验证的原动作。
+/// - `definition`：由冻结目标总数重建的工作流定义。
+///
+/// 返回：准备、应用、撤销准备和撤销应用的稳定事实。空位保持未知，重复或矛盾事实一律拒绝。
+pub(super) fn effects(
+    action: &Record,
+    definition: &WorkflowDefinition,
+) -> Result<[Option<Outcome>; 4]> {
     let mut outcomes = [None; 4];
     for receipt in &action.receipts {
         let verified = receipt.validate(&action.intent, definition)?;
@@ -131,26 +175,5 @@ fn require_terminal(
         );
         outcomes[slot] = Some(Outcome::Rejected);
     }
-    let [prepare, apply, undo_prepare, undo_apply] = outcomes;
-    let success = Some(Outcome::Succeeded);
-    let safe = match terminal {
-        Terminal::Recovery(_) => false,
-        Terminal::Completed => {
-            action.stage == Stage::Applied
-                && action.admissions.is_empty()
-                && outcomes == [success, success, None, None]
-        }
-        Terminal::Compensated => {
-            (action.stage == Stage::Rejected
-                && action.admissions.is_empty()
-                && outcomes == [Some(Outcome::Rejected), None, None, None])
-                || (action.stage == Stage::Compensated
-                    && matches!(prepare, Some(Outcome::Succeeded | Outcome::Rejected))
-                    && undo_prepare == success
-                    && (apply != success || undo_apply == success)
-                    && (action.admissions.is_empty() || undo_apply == success))
-        }
-    };
-    ensure!(safe, "node terminal release lacks safe effect evidence");
-    Ok(())
+    Ok(outcomes)
 }

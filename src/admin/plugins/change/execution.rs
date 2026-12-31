@@ -66,9 +66,9 @@ pub(super) fn identity(
 /// 参数说明:
 /// - `snapshot`：当前已认证的管理权限和项目目录。
 /// - `scope`：原提案的权限范围。
-/// - `request`：受发行签名约束的原操作取证请求。
+/// - `request`：受发行签名约束的原操作取证或封闭请求。
 ///
-/// 返回：当前主体有原范围读取和插件恢复取证权限时给出权限图摘要，归属或资格缺失则拒绝。
+/// 返回：读取需独立取证权，封闭还须两位不同主体均有当前的处置权，任一资格缺失则拒绝。
 pub(in crate::admin) fn recover(
     snapshot: &GatewaySnapshot,
     scope: &str,
@@ -89,12 +89,21 @@ pub(in crate::admin) fn recover(
                 || scope.strip_prefix("workspace.") == Some(request.workspace.as_str())),
         "plugin recovery ownership changed"
     );
-    let actor = identity(snapshot, scope, &request.principal)?;
-    ensure!(
-        actor.allows(AdminResource::PluginRecovery, AdminAction::Read)
-            && actor.allows(AdminResource::Plugins, AdminAction::Read),
-        "plugin recovery access denied"
-    );
+    for principal in std::iter::once(&request.principal)
+        .chain(request.close.as_ref().map(|approval| &approval.reviewer))
+    {
+        // 原审批、撤权及平台成员身份均不能替代本次处置的双人资格。
+        let actor = identity(snapshot, scope, principal)?;
+        ensure!(
+            actor.allows(AdminResource::PluginRecovery, AdminAction::Read)
+                && actor.allows(AdminResource::Plugins, AdminAction::Read)
+                && request.close.as_ref().is_none_or(|approval| {
+                    approval.reviewer != request.principal
+                        && actor.allows(AdminResource::PluginRecovery, AdminAction::Write)
+                }),
+            "plugin recovery access denied"
+        );
+    }
     authority(snapshot, scope)
 }
 
@@ -192,6 +201,7 @@ impl Change {
             workspace: self.workspace().to_owned(),
             owner: self.binding.as_ref().map(|binding| binding.owner.clone()),
             principal: principal.to_owned(),
+            close: None,
         }
     }
 

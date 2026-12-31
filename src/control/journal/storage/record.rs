@@ -62,6 +62,9 @@ pub(super) struct State {
     pub(super) action: Option<super::super::actions::model::Record>,
     #[cfg(feature = "node-actions")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) plugin_closure: Option<Box<crate::control::actions::recovery::Evidence>>,
+    #[cfg(feature = "node-actions")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) material_fence: Option<super::super::material::Fence>,
     #[cfg(feature = "node-actions")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -92,6 +95,8 @@ impl State {
             highest_fence: 0,
             #[cfg(feature = "node-actions")]
             action: None,
+            #[cfg(feature = "node-actions")]
+            plugin_closure: None,
             #[cfg(feature = "node-actions")]
             material_fence: None,
             #[cfg(feature = "node-actions")]
@@ -125,6 +130,9 @@ impl State {
         }
         #[cfg(feature = "node-actions")]
         {
+            if let Some(evidence) = &self.plugin_closure {
+                evidence.validate_history(self.closed_epoch, self.highest_fence, self.revision)?;
+            }
             if let Some(fence) = &self.runtime_fence {
                 fence.validate()?;
             }

@@ -57,18 +57,20 @@ impl Work {
     /// 参数说明：
     /// - state：提供当前授权、唯一文件事务及永久 journal 的节点。
     ///
-    /// 返回：仅普通终态可确认已关闭，查询只返回当前证据。取消等待不提前释放阻塞工作容量。
+    /// 返回：普通终态和双人封闭须确认已持久关闭，查询只返回证据。取消等待不提前释放阻塞工作容量。
     pub(super) async fn close(mut self, state: Arc<AdminState>) -> Result<Self> {
         self.authorize(&state)?;
         tokio::task::spawn_blocking(move || {
             state.config_history.with_node_action(|journal| {
                 if let Some(authority) = self.admission.recheck_release(&state, &self.release)? {
-                    // 查询永不经过终态释放函数，即使已经找到成功收据也不退还占位。
-                    self.evidence = Some(journal.recovery_evidence(
+                    // 只有签名中的独立处置目的能改变受理代际，不能根据证据内容自动执行封闭。
+                    self.evidence = Some(journal.recover_plugin(
                         &self.release,
                         &state.snap.load(),
                         &authority,
+                        || self.authorize(&state),
                     )?);
+                    self.closed = self.release.closes_epoch();
                 } else {
                     journal.release_action(&self.release, || self.authorize(&state))?;
                     self.closed = true;
@@ -88,7 +90,7 @@ impl Work {
     /// 返回：绑定原意图、存储、代际与签名摘要的有限回报，证据和用途不一致则拒绝。
     pub(super) fn receipt(&self) -> Result<protocol::ReleaseResultRequest> {
         ensure!(
-            self.closed != self.evidence.is_some()
+            self.closed == self.release.closes_epoch()
                 && self.evidence.is_some() == self.release.recovery().is_some(),
             "node release evidence missing"
         );

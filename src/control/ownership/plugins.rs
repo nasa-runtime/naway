@@ -169,7 +169,8 @@ pub(super) fn validate_permissions(workspace: &WorkspaceCfg) -> Result<()> {
                     (Resource::Plugins | Resource::Routes, Operation::Write) => Action::Write,
                     (Resource::Plugins, Operation::Rollback) => Action::Rollback,
                     (Resource::PluginReviews, Operation::Write) => Action::Review,
-                    (Resource::PluginGrants, Operation::EmergencyKill) => Action::Delegate,
+                    (Resource::PluginGrants, Operation::EmergencyKill)
+                    | (Resource::PluginRecovery, Operation::Write) => Action::Delegate,
                     _ => anyhow::bail!("plugin action cannot be delegated to a workspace"),
                 };
                 let bit = permission_bit(grant.resource, action);
@@ -192,6 +193,7 @@ pub(super) fn validate_permissions(workspace: &WorkspaceCfg) -> Result<()> {
             (Resource::Plugins, Operation::Rollback),
             (Resource::PluginGrants, Operation::EmergencyKill),
             (Resource::PluginReviews, Operation::Write),
+            (Resource::PluginRecovery, Operation::Write),
         ] {
             ensure!(
                 bits & permission_bit(resource, action) == 0

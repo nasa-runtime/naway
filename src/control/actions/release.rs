@@ -39,6 +39,16 @@ impl Release {
         }
     }
 
+    /// 业务作用：明确回报是否必须证明原代际已持久关闭，防止查询结果被解释为释放。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：普通终态与双人封闭均要求关闭证明，仅取证请求不允许关闭。
+    pub(crate) fn closes_epoch(&self) -> bool {
+        self.recovery()
+            .is_none_or(|request| request.close.is_some())
+    }
+
     /// 业务作用：将原业务意图、安全终态和当前投递绑定到独立签名域，释放不能冒充业务执行结果。
     ///
     /// 参数说明：
@@ -53,9 +63,15 @@ impl Release {
                 // 使用独立用途和协议号。旧读者只认识普通终态，不能把恢复查询当作释放。
                 ensure!(self.schema == 2, "plugin recovery schema differs");
                 request.validate(&self.intent, &self.delivery)?;
-                digest.update(b"naway-plugin-recovery-query\0");
+                let purpose = if request.close.is_some() {
+                    digest.update(b"naway-plugin-recovery-close\0");
+                    4
+                } else {
+                    digest.update(b"naway-plugin-recovery-query\0");
+                    3
+                };
                 field_digest(&mut digest, &serde_json::to_vec(request)?);
-                3
+                purpose
             }
             terminal => {
                 ensure!(

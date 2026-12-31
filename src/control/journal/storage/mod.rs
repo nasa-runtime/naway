@@ -2,6 +2,8 @@
 
 #[cfg(feature = "node-actions")]
 pub(super) mod actions;
+#[cfg(feature = "node-actions")]
+pub(super) mod closure;
 mod install;
 #[cfg(feature = "node-actions")]
 pub(super) mod material;

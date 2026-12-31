@@ -1,8 +1,14 @@
 //! 原操作取证只核对当前持久事实。查询不占用投递租约，也不能代替审批或业务收据。
 
-use super::command::{Delivery, Intent};
+mod closure;
+
+use super::{
+    command::{Delivery, Intent},
+    receipt::Outcome,
+};
 use crate::control::ownership::{Owner, PLATFORM};
 use anyhow::{ensure, Result};
+pub(crate) use closure::Approval;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -12,6 +18,8 @@ pub(crate) struct Request {
     pub workspace: String,
     pub owner: Option<Owner>,
     pub principal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close: Option<Approval>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,6 +32,7 @@ pub(crate) struct Evidence {
     pub owned: bool,
     pub pending: u8,
     pub receipts: u8,
+    pub effects: [Option<Outcome>; 4],
     pub documents_match: bool,
     pub dependencies_match: bool,
     pub plan_matches: bool,
@@ -32,6 +41,8 @@ pub(crate) struct Evidence {
     pub revision_sha256: String,
     pub record_sha256: String,
     pub authority_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<closure::Closed>,
 }
 
 impl Request {
@@ -56,10 +67,21 @@ impl Request {
                             && !owner.tenant.is_empty()
                             && !owner.environment.is_empty()
                     })
-                && crate::config::operations::token(&self.principal, 128)
-                && delivery.fence == 0,
+                && crate::config::operations::token(&self.principal, 128),
             "plugin recovery request differs"
         );
+        if let Some(approval) = &self.close {
+            // 查询签名没有任何写水位，封闭必须由仍在独立审批期限内的新投递授权。
+            approval.validate(&self.principal)?;
+            ensure!(
+                (1..=i64::MAX as u64).contains(&delivery.fence)
+                    && delivery.issued_at_ms >= approval.approved_at_ms
+                    && delivery.expires_at_ms <= approval.expires_at_ms,
+                "plugin closure authority expired"
+            );
+        } else {
+            ensure!(delivery.fence == 0, "plugin query cannot carry a lease");
+        }
         Ok(())
     }
 }
@@ -72,6 +94,25 @@ impl Evidence {
     ///
     /// 返回：有限字段及固定宽度摘要均合法时给出本次证据的独立承诺，未知状态或损坏字段拒绝。
     pub(crate) fn digest(&self, intent: &Intent) -> Result<String> {
+        let fingerprint = intent.fingerprint()?;
+        if let Some(receipt) = &self.closed {
+            ensure!(
+                receipt.intent_sha256 == fingerprint
+                    && receipt.epoch.to_string() == intent.baseline.node_admission_epoch,
+                "plugin closure target differs"
+            );
+            self.validate_history(receipt.epoch, receipt.fence, u64::MAX)?;
+        }
+        self.digest_for(&fingerprint)
+    }
+
+    /// 业务作用：复算完整节点证据，使已持久的原收据也能脱离业务正文进行校验。
+    ///
+    /// 参数说明:
+    /// - `fingerprint`：原始受理意图摘要，包含节点、存储、代际和业务目标。
+    ///
+    /// 返回：仅规范的有界事实产生可审阅的摘要，缺失的结果不会被填成成功。
+    fn digest_for(&self, fingerprint: &[u8; 32]) -> Result<String> {
         ensure!(
             self.journal_revision > 0
                 && matches!(
@@ -110,7 +151,7 @@ impl Evidence {
         );
         let mut hash = Sha256::new();
         hash.update(b"naway.plugin.recovery.evidence\0");
-        hash.update(intent.fingerprint()?);
+        hash.update(fingerprint);
         hash.update(serde_json::to_vec(self)?);
         Ok(format!("{:x}", hash.finalize()))
     }
