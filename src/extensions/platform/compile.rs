@@ -147,7 +147,8 @@ pub(crate) fn compile(
             && spec.installations.len() <= 512
             && spec.bindings.len() <= 2048
             && spec.route_requirements.len() <= 4096
-            && spec.revocations.len() <= 1024,
+            && spec.revocations.len() <= 1024
+            && spec.templates.len() <= super::templates::MAX_TEMPLATES,
         "plugin inventory exceeds budget"
     );
     // 先接入独立于候选的阻断顺序，之后才允许签发本代任何许可。
@@ -191,6 +192,16 @@ pub(crate) fn compile(
         },
     };
     registry.load_packages(spec, directory)?;
+    for template in &spec.templates {
+        // 模板引用已验证的同代制品。发布模板自身不准备执行器，也不扩大任何现有授权。
+        ensure!(
+            template.workspace == crate::control::ownership::PLATFORM
+                || ownership.binding(&template.workspace).is_some(),
+            "unknown template workspace"
+        );
+        template.validate(&registry.packages)?;
+        registry.catalog.templates.push(template.summary());
+    }
     registry.authorize(spec, ownership)?;
     registry
         .catalog

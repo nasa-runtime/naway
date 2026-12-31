@@ -460,6 +460,18 @@ fn read(
     if path == "/api/plugins/drafts/context" {
         return drafts::context(active, identity, None);
     }
+    if path == "/api/plugins/templates" {
+        if !identity.allows(AdminResource::PluginArtifacts, AdminAction::Read) {
+            return plain(
+                StatusCode::FORBIDDEN,
+                "plugin artifact read permission required\n",
+            );
+        }
+        return json(
+            StatusCode::OK,
+            json!({"generation": active.version, "templates": active.plugins.templates}),
+        );
+    }
     let mut report = active.plugins.describe(active.version, &active.scoped_log);
     report["boot_id"] = json!(boot);
     let can_edit = approval::available(active)

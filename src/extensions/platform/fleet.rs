@@ -73,7 +73,7 @@ impl Catalog {
                 Kind::Route | Kind::Requirement | Kind::Binding | Kind::Installation => {
                     plan.update(&material);
                 }
-                Kind::Diagnostics | Kind::Artifact => {}
+                Kind::Diagnostics | Kind::Artifact | Kind::Template => {}
             }
         }
         Layout {

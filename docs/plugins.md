@@ -108,6 +108,37 @@ proxies:
 
 新安装继承原安装参数。当前路由引用的该安装全部步骤以及依赖它们的消费者会得到独立绑定。预检返回新绑定 ID、受影响的路由和候选计划摘要。旧安装的其他使用者不变。远端版本重新指定 `service_ref`，原生版本重新指定 `native`。同摘要可拆分为独立安装，切换到较低版本还需插件回退权限。
 
+### 发布并复制执行链模板
+
+平台管理端可通过插件草稿的 `publish_template` 操作登记 `extensions.templates` 中的模板版本。发布一份声明不会安装包或启用入口。同一工作区用 `id` 和语义化 `version` 标识一份模板。在线候选须保留已登记的版本和原内容。新内容使用新版本。
+
+模板按 `steps` 的键固定步骤身份。每个步骤在 `package` 中声明发布命名空间、包含精确版本的 `plugin` 和完整 `artifact` 摘要。入口使用已有的 `phase`、`entry`、`timeout_ms`、`failure_mode`、`order`、`methods` 和响应条件 `when`。输入通过 `inputs.<名称>.step` 和 `inputs.<名称>.output` 指向同模板的生产者。可用 `optional: true` 允许安装者省略步骤。必选步骤的生产者也须是必选步骤。
+
+`GET /api/plugins/templates` 需要插件和制品读取权，返回版本和步骤摘要。管理者以 `copy_template` 为每条实际路由选定安装、授权和参数。下例复制已发布模板中的一个必选步骤。
+
+```json
+{
+  "operation": "copy_template",
+  "template": "content-labels",
+  "version": "1.0.0",
+  "id": "guide-labels",
+  "placements": [
+    {
+      "target": {"proxy": "public", "route": "guide"},
+      "steps": {
+        "show-language": {
+          "installation": "labels",
+          "grant": "labels-guide",
+          "overrides": {"fallback": "fr-FR"}
+        }
+      }
+    }
+  ]
+}
+```
+
+模板的 `config` 为绑定参数，`overridable_paths` 以完整 JSON Pointer 约束安装者可设置的字段。包和本地授权仍须允许实际写入，数组按整个字段传递。绑定 ID 取决于工作区、复制 ID、原目标及稳定步骤 ID。预检验证实际目标的所有权、安装、入口授权、参数、数据依赖和既有保护要求。候选经独立审批才会生效。复制结果是逐路由显式绑定，之后发布同系列模板不会改动已复制的路由。
+
 ### 查看实际执行顺序和参数来源
 
 在管理台的“路由执行链”展开路由，选择“解释条件”。静态解释列出阶段、依赖来源、顺序值、方法和状态条件。未提供上游响应时，响应条件保持待定。点击“查看绑定定义”可定位到当前工作区的绑定。解释过程不会调用入口或增加调用计数。

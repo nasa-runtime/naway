@@ -18,6 +18,7 @@ pub(crate) enum Kind {
     Requirement,
     Revocation,
     Diagnostics,
+    Template,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -105,6 +106,15 @@ impl Inventory {
         }
         for item in &spec.revocations {
             self.record(Kind::Revocation, &item.workspace, "", &item.grant, item)?;
+        }
+        for template in &spec.templates {
+            self.record(
+                Kind::Template,
+                &template.workspace,
+                "",
+                &template.key(),
+                template,
+            )?;
         }
         if spec.diagnostics.warn_on_err {
             self.record(
@@ -284,6 +294,15 @@ impl Catalog {
     /// 返回：同版制品和撤权事实一致、实际装载的原生入口均有批准时通过。未启用入口保留静态送审资格。
     pub(super) fn validate_preparation(&self, active: &Self) -> Result<()> {
         self.validate_blocked(active)?;
+        // 历史版本仍可能被关联路由引用。整份原文的送审和回退也不能借删除再登记改写版本。
+        for (key, value) in &active.inventory.hashes {
+            if key.kind == Kind::Template {
+                anyhow::ensure!(
+                    self.inventory.hashes.get(key) == Some(value),
+                    "template_version_conflict"
+                );
+            }
+        }
         // 手写原文、历史候选与结构化表单使用同一版本约束。移动文件不改变签名内容身份。
         let versions = active
             .artifacts

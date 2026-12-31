@@ -19,6 +19,7 @@ pub(crate) mod revocation;
 pub(crate) mod simulation;
 pub(crate) mod storage;
 mod supervision;
+pub(crate) mod templates;
 mod trace;
 #[cfg(all(
     feature = "admin-grpc",
@@ -60,6 +61,7 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 pub(crate) fn preparation_reason(reason: &str) -> Option<&'static str> {
     const CODES: &[&str] = &[
         "artifact_version_conflict",
+        "template_version_conflict",
         "blocked_plugin_change",
         "blocked_route_requires_replacement",
         "plugin_revocation_required",
@@ -135,6 +137,7 @@ pub(crate) struct Catalog {
     grants: Vec<Value>,
     bindings: Vec<Value>,
     routes: Vec<RouteRecord>,
+    pub(crate) templates: Vec<Value>,
 }
 
 struct RouteRecord {

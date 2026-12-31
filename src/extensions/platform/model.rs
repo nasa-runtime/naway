@@ -19,6 +19,8 @@ pub struct Extensions {
     pub route_requirements: Vec<RouteRequirement>,
     pub revocations: Vec<Revocation>,
     pub diagnostics: Diagnostics,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub templates: Vec<super::templates::Template>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

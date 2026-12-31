@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 mod fork;
+mod template;
 
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -23,6 +24,15 @@ pub(super) struct Intent {
 #[derive(Deserialize, serde::Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Action {
+    PublishTemplate {
+        template: crate::extensions::platform::templates::Template,
+    },
+    CopyTemplate {
+        template: String,
+        version: String,
+        id: String,
+        placements: Vec<template::Placement>,
+    },
     RegisterArtifact {
         namespace: String,
         plugin: String,
@@ -172,6 +182,23 @@ pub(super) fn apply(baseline: &str, intent: &Intent, limit: usize) -> Result<Edi
     for (index, action) in intent.actions.iter().enumerate() {
         let ext = &mut doc["extensions"];
         match action {
+            Action::PublishTemplate {
+                template: definition,
+            } => template::publish(ext, owner, definition)?,
+            Action::CopyTemplate {
+                template,
+                version,
+                id,
+                placements,
+            } => {
+                ids.extend(template::materialize(
+                    &mut doc, intent, index, template, version, id, placements,
+                )?);
+                ensure!(
+                    serde_json::to_vec(&doc)?.len() <= limit,
+                    "template expansion exceeds document capacity"
+                );
+            }
             Action::RegisterArtifact {
                 namespace,
                 plugin,
@@ -788,6 +815,12 @@ impl Intent {
             Action::RegisterArtifact {
                 ..
             }
+            | Action::PublishTemplate {
+                ..
+            }
+            | Action::CopyTemplate {
+                ..
+            }
             | Action::RequestGrant {
                 ..
             }
@@ -821,6 +854,13 @@ impl Intent {
         let mut keys = BTreeSet::new();
         for action in &self.actions {
             let object = match action {
+                Action::PublishTemplate {
+                    template,
+                } => json!(["template", template.key()]),
+                Action::CopyTemplate {
+                    id,
+                    ..
+                } => json!(["template_copy", id]),
                 Action::Install {
                     id,
                     ..
