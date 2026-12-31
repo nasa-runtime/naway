@@ -113,12 +113,22 @@ impl Store {
                 || (lifecycle == "complete" && released != values.len()) {
                 return Err(Error::Unavailable);
             }
+            let stopped = instance.control_state == nasa::saga::ControlState::Paused
+                && self.plugin_stopped(&instance).await?;
+            // complete 仅代表容量已经退还，原工作流仍按暂停前的业务事实显示，不能据此宣布发布成功。
+            let (phase, outcome) = match (stopped, lifecycle) {
+                (true, "complete") => ("closed_blocked", "CLOSED_BLOCKED"),
+                (true, "releasing") => ("closing_blocked", "CLOSING_BLOCKED"),
+                (true, _) => return Err(Error::Unavailable),
+                _ => (lifecycle, instance.status.as_str()),
+            };
             let view = json!({
                 "operation_id": id,
                 "cluster_id": self.plan.config.cluster_id,
                 "execution_started": started,
-                "lifecycle": lifecycle,
-                "business_status": instance.status.as_str(),
+                "lifecycle": phase,
+                "business_status": outcome,
+                "workflow_status": instance.status.as_str(),
                 "control_state": instance.control_state.as_str(),
                 "direction": instance.direction.as_str(),
                 "current_step": instance.current_step.as_ref().map(|step| step.as_str()),
@@ -221,4 +231,47 @@ fn step_view(step: &SagaStepRow) -> Value {
         "resolution": step.resolution_status.as_str(),
         "cancel": step.cancel_status.as_str()
     })
+}
+
+impl Store {
+    /// 业务作用：区分普通管理暂停与原操作不可恢复的停发，供执行展示和命令撤下共用同一依据。
+    ///
+    /// 参数说明:
+    /// - `instance`：调用方一致性事务已核实身份和定义的 NASA 实例。
+    ///
+    /// 返回：停发记录与原工作流两个版本及双人决议一致时才为真，结构缺失保留旧行为，矛盾时拒绝。
+    pub(in crate::admin::operations) async fn plugin_stopped(
+        &self,
+        instance: &nasaga_backend::SagaInstanceRow,
+    ) -> Result<bool, Error> {
+        if !self.plugin_recovery_installed {
+            return Ok(false);
+        }
+        let mut db = nasa::tx::pgsql::mandatory_conn_for(DATASOURCE)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        let stop: Option<(i64, i64, bool)> = sqlx::query_as(
+            "SELECT s.instance_version,s.control_version,
+                (r.workflow_sha256=s.workflow_sha256 AND r.reviewer IS NOT NULL)
+             FROM naway_plugin_stops s JOIN naway_plugin_recoveries r
+                USING (cluster_id,operation_id,recovery_id)
+             WHERE s.cluster_id=$1 AND s.operation_id=$2",
+        )
+        .bind(&self.plan.config.cluster_id)
+        .bind(instance.saga_id.as_str())
+        .fetch_optional(db.as_mut())
+        .await
+        .map_err(|_| Error::Unavailable)?;
+        match stop {
+            None => Ok(false),
+            Some((version, control, true))
+                if instance.control_state == nasa::saga::ControlState::Paused
+                    && version as u64 == instance.version
+                    && control as u64 == instance.control_version =>
+            {
+                Ok(true)
+            }
+            _ => Err(Error::Unavailable),
+        }
+    }
 }

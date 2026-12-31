@@ -40,7 +40,9 @@ async fn next(store: &Store, review: &Verified, revision: i64) -> Result<(u16, i
                  ON run.cluster_id=r.cluster_id AND run.proposal_id=r.proposal_id
                    AND run.batch=r.batch AND run.operation_id IS NOT NULL
                JOIN naway_delivery_executions e ON e.cluster_id=r.cluster_id AND e.operation_id=run.operation_id
+               JOIN saga_instance i ON i.tenant_id=e.cluster_id AND i.saga_id=e.operation_id
                WHERE r.revision=$3 AND r.action NOT IN ('freeze','pause') AND r.batch<r.batch_count
+                 AND i.control_state='ACTIVE' AND i.status='COMPLETED'
                  AND e.state='complete' AND floor(extract(epoch FROM clock_timestamp())*1000)::bigint<$4")
             .bind(&record.cluster_id).bind(&record.proposal_id).bind(revision).bind(record.expires_at_ms)
             .fetch_optional(connection.as_mut()).await?;

@@ -20,13 +20,15 @@ pub(super) struct Choice {
 /// - `review`：已按完整原目标复验的父记录。
 /// - `previous`：已经放行的最后一个批次。
 ///
-/// 返回：前序每个目标的两份成功收据及释放均可查时通过，未决、拒绝或补偿时拒绝下一批。
+/// 返回：原工作流完成且前序每个目标的两份成功收据和释放均可查时通过，封闭或补偿拒绝下一批。
 async fn released(db: &mut PgConnection, review: &Verified, previous: u16) -> Result<(), Error> {
     let actual: Vec<(i16,String)> = sqlx::query_as(
         "SELECT r.batch,t.node_id FROM naway_plugin_rollouts r
          JOIN naway_delivery_executions e ON e.cluster_id=r.cluster_id AND e.operation_id=r.operation_id
          JOIN naway_delivery_targets t ON t.cluster_id=e.cluster_id AND t.operation_id=e.operation_id
+         JOIN saga_instance i ON i.tenant_id=e.cluster_id AND i.saga_id=e.operation_id
          WHERE r.cluster_id=$1 AND r.proposal_id=$2 AND e.state='complete' AND t.released
+           AND i.control_state='ACTIVE' AND i.status='COMPLETED'
            AND t.prepare_outcome='SUCCEEDED' AND t.apply_outcome='SUCCEEDED'
            AND t.prepare_compensation IS NULL AND t.apply_compensation IS NULL
            AND NOT EXISTS (SELECT 1 FROM naway_delivery_slots s WHERE s.cluster_id=t.cluster_id AND s.node_id=t.node_id)

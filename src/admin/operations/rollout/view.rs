@@ -35,10 +35,12 @@ pub(in crate::admin::operations) async fn read(
     }
     let rows = sqlx::query(
         "SELECT r.batch,r.operation_id,e.state,t.node_id,t.target_index,t.released,t.prepare_outcome,
+                (i.control_state='ACTIVE' AND i.status='COMPLETED') AS published,
                 t.apply_outcome,t.prepare_compensation,t.apply_compensation,t.store_id,t.node_epoch::text AS epoch
          FROM naway_plugin_rollouts r
          JOIN naway_delivery_executions e ON r.cluster_id=e.cluster_id AND r.operation_id=e.operation_id
          JOIN naway_delivery_targets t ON t.cluster_id=e.cluster_id AND t.operation_id=e.operation_id
+         JOIN saga_instance i ON i.tenant_id=e.cluster_id AND i.saga_id=e.operation_id
          WHERE r.cluster_id=$1 AND r.proposal_id=$2 ORDER BY r.batch,t.target_index LIMIT 129")
         .bind(cluster).bind(id).fetch_all(db).await.map_err(|_| Error::Unavailable)?;
     let mut ordered = BTreeMap::new();
@@ -117,7 +119,10 @@ pub(in crate::admin::operations) async fn read(
         }
         released += usize::from(closed);
         complete &= state == "complete" && closed;
+        // 全部节点退还容量也可能源于封闭。只有原工作流完成，父发布才允许进入观察。
+        let published: bool = row.try_get("published").map_err(|_| Error::Unavailable)?;
         failed |= state == "halted"
+            || (state == "complete" && !published)
             || undo_prepare.is_some()
             || undo_apply.is_some()
             || prepare.as_deref().is_some_and(|v| v != "SUCCEEDED")

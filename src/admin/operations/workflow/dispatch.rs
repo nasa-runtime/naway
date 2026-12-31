@@ -158,7 +158,16 @@ impl Pending {
                 if matching.next().is_some() {
                     return Err(Error::Unavailable);
                 }
-                eligibility::classify(self, &instance, row, attempt)
+                let disposition = eligibility::classify(self, &instance, row, attempt)?;
+                if disposition == Disposition::Deferred
+                    && self.family == Family::Configuration
+                    && instance.control_state == nasa::saga::ControlState::Paused
+                    && store.plugin_stopped(&instance).await?
+                {
+                    // 只撤下已永久停发的原命令。一般暂停仍然保留投递责任，不会在此生成结果。
+                    return Ok(Disposition::Retired);
+                }
+                Ok(disposition)
             }))
             .await
     }
