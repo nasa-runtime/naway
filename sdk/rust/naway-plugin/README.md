@@ -33,6 +33,8 @@ naway-plugin publish label.nwp --namespace team --public-key "$PUBLIC_KEY" --reg
 
 `route_matched` 的 Lua 样本在 `input.target` 提供 `reads.target` 声明的全部字段，业务入口通过 `ctx.target` 读取。具有 `route.reject` 的入口可以返回 `{ reject = true }`，并在样本的 `expected` 中核对该动作。路由匹配入口不能改写头、选择其它路由或放宽原保护。
 
+`before_attempt` 的 Lua 样本仅在入口声明 `attempt.index.read` 时提供 `input.attempt`。运行时的 `ctx.attempt` 是从 1 开始的单次上游尝试编号。逐次入口只能写入已批准的普通请求头。
+
 Lua 源码返回一个接收 `ctx` 的函数。每次调用在独立工作进程内使用新的 Lua 状态，默认不提供文件、网络和动态装载。`ctx.status` 需要 `response.status.read`，`ctx.config` 是只读来源的局部副本，`ctx.null` 表示显式空值。`ctx.values` 保存每个获准头的完整值序列，`ctx.headers` 只保留单值字段。返回 `nil` 表示无变更，也可同时返回 `set_headers` 和 `outputs`。任一变更不合法，整个动作都不生效。
 
 声明 `property.read` 或 `property.write` 后，可通过 `inputs`、`outputs` 将本地名称指向 `contracts` 中的文本枚举，如 `content/format@1`。输入从 `ctx.inputs` 读取，必需槽位逐项校验。声明 `log.emit` 与 `diagnostics` 后可以调用 `ctx.log.info("processed", {count = 1})`。第一个参数是已登记模板 ID，级别和全部字段需与模板一致。无效或超额诊断独立丢弃。

@@ -94,6 +94,44 @@ impl Attempt {
         }
     }
 
+    /// 业务作用: 判断当前尝试是否需要运行独立的普通字段策略。
+    /// 参数说明: 无。
+    /// 返回: 未绑定逐次入口时跳过额外异步调度。
+    pub(crate) fn has_before_headers(&self) -> bool {
+        self.guard.before_attempt.is_some()
+    }
+
+    /// 业务作用: 只在调用许可和剩余预算内处理本次独立头部，记录稍后提交必须重新核对的全部授权。
+    ///
+    /// 参数说明:
+    /// - `headers`：尚未写入受管身份和签名的实际业务副本。
+    /// - `ordinal`：本次选址对应的业务尝试编号。
+    /// - `deadline`：这个实例预留的有效截止点。
+    ///
+    /// 返回: 完成普通字段变更并固定许可。超期或失权时不签名、不发送。
+    pub(crate) async fn before_headers(
+        &mut self,
+        headers: &mut http::HeaderMap,
+        ordinal: usize,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
+        ensure!(self.stage == Stage::Reserved, "attempt already prepared");
+        let Some(hooks) = self.guard.before_attempt.clone() else {
+            return Ok(());
+        };
+        if let Some(limit) = deadline {
+            self.guard.expires = self.guard.expires.min(limit);
+        }
+        // 失权优先于就绪结果。新入口一旦交付结果，还须纳入签名和同步发送的复验。
+        let used = tokio::select! {
+            biased;
+            _ = self.closed() => anyhow::bail!("attempt authority lost"),
+            result = hooks.write(ordinal, self.event.attempt(), headers) => result?,
+        };
+        self.guard.include_headers(&used);
+        Ok(())
+    }
+
     /// 业务作用：在最后的普通头变换后覆盖身份，按预留实例逐次请求模板选择并封存签名。
     ///
     /// 参数说明:

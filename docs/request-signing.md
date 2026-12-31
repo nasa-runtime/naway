@@ -98,7 +98,7 @@ Naway-HMAC-SHA256 template_id:key_id:target_ref:request_id:attempt_id:issued_ms:
 - HTTP/2 回源转给 HTTP/1 客户端时，如果非空定长响应的最后一段数据早于结束标志到达，网关只暂存这一帧，确认流结束后再交付。之前的数据照常流式传输。该处理同时适用于普通路由和受保护路由。
 - 沿用 `proxies[].limits` 下的 `pool_max_connections_per_upstream`、`pool_max_per_upstream`、`pool_idle_timeout_ms`、`keepalive_requests` 和 `h2_connection_shards_per_upstream`。同一实例的物理连接上限跨代共享。`pool_max_per_upstream: 0` 禁止保留空闲连接。`keepalive_requests: 1` 让每次分配独占一代。
 
-网关在可选的 `sign_attempt` 完成后等待发送端就绪。无论新建还是复用，提交前都要复核本次已使用的授权、TLS 身份和剩余期限。检查通过后只向协议层提交一次。收到业务上游的响应头后，才可对该响应执行 `response_headers`。等待期间撤权或签名过期返回 503，已交付的请求无法通过撤权撤回。
+普通字段可通过 [逐次绑定](plugins.md#在每次业务尝试上设置普通头) 写入本次副本。网关随后完成受管头和可选的 `sign_attempt`，再等待发送端就绪。无论新建还是复用，提交前都要复核本次已使用的授权、TLS 身份和剩余期限。检查通过后只向协议层提交一次。收到业务上游的响应头后，才可对该响应执行 `response_headers`。等待期间撤权或签名过期返回 503，已交付的请求无法通过撤权撤回。
 
 ## 重试与观测
 

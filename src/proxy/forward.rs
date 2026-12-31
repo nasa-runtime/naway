@@ -3089,6 +3089,28 @@ impl super::GatewayProxy {
                 "upstream TLS client identity is no longer valid"
             )));
         }
+        #[cfg(feature = "plugin-processor")]
+        let mut protected = parts
+            .extensions
+            .remove::<crate::extensions::platform::SendGuard>()
+            .map(crate::extensions::platform::Attempt::new);
+        #[cfg(feature = "plugin-processor")]
+        if let Some(attempt) = protected
+            .as_mut()
+            .filter(|attempt| attempt.has_before_headers())
+        {
+            // 逐次普通头先完成，再由宿主处理追踪、用量与身份字段，避免派生副本取得受管字段的写权。
+            if Box::pin(attempt.before_headers(
+                &mut parts.headers,
+                ctx.attempt,
+                backend_deadline.map(TokioInstant::into_std),
+            ))
+            .await
+            .is_err()
+            {
+                return Err(ForwardError::PluginDecision);
+            }
+        }
         // 在用户 request-header 规则之后创建 client span：传播头由网关最终盖章，避免 retry
         // 复用 server span-id。只修改几个 header，不 clone HeaderMap 或请求 body。
         let client_trace = ctx
@@ -3107,12 +3129,8 @@ impl super::GatewayProxy {
             capture.strip_request(&mut parts.headers);
         }
         #[cfg(feature = "plugin-processor")]
-        let protected = if let Some(guard) = parts
-            .extensions
-            .remove::<crate::extensions::platform::SendGuard>()
-        {
+        if let Some(attempt) = protected.as_mut() {
             // 签名必须看到所有受管字段的最终值。签名失败不能算作业务尝试或影响上游健康。
-            let mut attempt = crate::extensions::platform::Attempt::new(guard);
             if reservation.protocol.is_cgi()
                 || reservation.protocol == UpstreamProtocol::H3
                 || Box::pin(attempt.prepare(
@@ -3129,10 +3147,7 @@ impl super::GatewayProxy {
                 }
                 return Err(ForwardError::PluginDecision);
             }
-            Some(attempt)
-        } else {
-            None
-        };
+        }
         #[cfg(feature = "plugin-processor")]
         let guarded = protected.is_some();
         #[cfg(not(feature = "plugin-processor"))]

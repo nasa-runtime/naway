@@ -297,6 +297,7 @@ impl Hook {
     fn validate(&self, package: &Manifest) -> Result<()> {
         let phase = self.phase.as_str();
         let headers = matches!(phase, "request_headers" | "response_headers");
+        let before_attempt = phase == "before_attempt";
         let decision = matches!(
             phase,
             "authenticate" | "authorize" | "admit" | "sign_attempt"
@@ -304,7 +305,7 @@ impl Hook {
         let compatible = match &package.runtime {
             Runtime::Lua {
                 ..
-            } => headers || phase == "route_matched",
+            } => headers || before_attempt || phase == "route_matched",
             Runtime::Http {
                 ..
             } => headers,
@@ -391,8 +392,8 @@ impl Hook {
                 || !matches!(&package.runtime, Runtime::Native{abi,..} if abi.ends_with("/v1")),
             "native diagnostic operation requires a compatible ABI"
         );
-        if headers {
-            let prefix = if phase == "request_headers" {
+        if headers || before_attempt {
+            let prefix = if phase == "request_headers" || before_attempt {
                 "request"
             } else {
                 "response"

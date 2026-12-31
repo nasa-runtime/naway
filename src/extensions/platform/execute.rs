@@ -13,7 +13,19 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "plugin-processor")]
+mod attempt;
+#[cfg(feature = "plugin-processor")]
+pub(super) use attempt::BeforeAttempt;
+
+#[derive(Clone, Copy)]
+struct AttemptFacts {
+    ordinal: u32,
+    trace: Option<u32>,
+}
+
 /// 仅在路由有启用入口时创建，跨同一请求的上游重试保留输出，不进连接或共享缓存。
+#[derive(Clone)]
 pub(crate) struct Call {
     trace: Trace,
     request: String,
@@ -23,6 +35,7 @@ pub(crate) struct Call {
     used: Vec<bool>,
     method: Method,
     outputs: Vec<BTreeMap<String, String>>,
+    attempt: Option<AttemptFacts>,
 }
 
 #[derive(Debug)]
@@ -76,6 +89,7 @@ impl Call {
             used: vec![false; plan.steps.len()],
             method: parts.method.clone(),
             outputs: vec![BTreeMap::new(); plan.steps.len()],
+            attempt: None,
         };
         if plan.matched_target.is_some() {
             // 仅向命中路由绑定投递固定坐标。门禁拒绝时不执行认证、准入或业务回源。
@@ -111,6 +125,9 @@ impl Call {
         #[cfg(feature = "plugin-processor")]
         if let Some(guard) = parts.extensions.get_mut::<super::SendGuard>() {
             guard.include_headers(&call.used);
+            if call.plan.before_attempt {
+                guard.before_attempt = Some(BeforeAttempt::new(&call));
+            }
         }
         Ok(call)
     }
@@ -145,6 +162,7 @@ impl Call {
         headers: &mut HeaderMap,
     ) -> Result<()> {
         let mut staged: Option<HeaderMap> = None;
+        let attempt = self.attempt.and_then(|facts| facts.trace);
         for (position, step) in self.plan.steps.iter().enumerate() {
             let entry = &step.binding;
             if entry.binding.phase != phase {
@@ -158,7 +176,7 @@ impl Call {
                     .is_some_and(|condition| !status.is_some_and(|code| condition.matches(code)))
             {
                 self.trace
-                    .span("binding", Some(position), None)
+                    .span("binding", Some(position), attempt)
                     .finish("condition_not_matched");
                 step.metrics.skipped.fetch_add(1, Ordering::Relaxed);
                 ensure!(
@@ -170,7 +188,7 @@ impl Call {
             // 撤权先于任何数据投影，失败开放也无权把数据交给已撤销的入口。
             if entry.blocked() {
                 self.trace
-                    .span("binding", Some(position), None)
+                    .span("binding", Some(position), attempt)
                     .finish("revoked");
                 step.metrics.denied.fetch_add(1, Ordering::Relaxed);
                 anyhow::bail!("plugin grant revoked");
@@ -180,9 +198,9 @@ impl Call {
                 request: &self.request,
                 generation: self.generation,
                 position,
-                attempt: None,
+                attempt,
             };
-            let event = self.trace.span("binding", Some(position), None);
+            let event = self.trace.span("binding", Some(position), attempt);
             let slot = self.lease.slots[position]
                 .as_ref()
                 .context("plugin slot unavailable")?;
@@ -200,6 +218,7 @@ impl Call {
                         .matched_target
                         .as_ref()
                         .map(|target| (target, self.method.as_str())),
+                    self.attempt.map(|facts| facts.ordinal),
                 )
                 .inspect_err(|_| {
                     event.finish("projection_failed");
@@ -312,6 +331,7 @@ impl Step {
     /// - `headers`：本阶段当前的已验证字段。
     /// - `outputs`：前驱在本请求内提交的具名结果。
     /// - `target`：宿主固定的路由坐标与实际方法。
+    /// - `attempt`：本次上游尝试的宿主编号。
     ///
     /// 返回：按入口预算编码的完整视图；头部非法、输入缺失或超限均在外呼前拒绝。
     pub(super) fn encode(
@@ -320,6 +340,7 @@ impl Step {
         headers: &HeaderMap,
         outputs: &[BTreeMap<String, String>],
         target: Option<(&MatchedTarget, &str)>,
+        attempt: Option<u32>,
     ) -> Result<Vec<u8>> {
         let entry = &self.binding;
         let max = entry.grant.limits.max_input_bytes;
@@ -332,6 +353,7 @@ impl Step {
             inputs: BTreeMap::new(),
             headers: BTreeMap::new(),
             target: BTreeMap::new(),
+            attempt: attempt.filter(|_| entry.contract.read_attempt),
         };
         if !entry.contract.read_target.is_empty() {
             let (target, method) = target.context("missing matched route facts")?;

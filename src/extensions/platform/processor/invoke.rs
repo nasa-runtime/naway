@@ -38,6 +38,8 @@ struct Principal {
 /// 仅携带上游发送需要的最小事实，不把整个业务主体或客户端凭据放入转发副本。
 #[derive(Clone)]
 pub(crate) struct SendGuard {
+    pub(in crate::extensions::platform) before_attempt:
+        Option<super::super::execute::BeforeAttempt>,
     trace: Trace,
     lease: Arc<Lease>,
     used: Arc<[bool]>,
@@ -522,6 +524,7 @@ pub(in crate::extensions::platform) async fn authorize(
         return Err(FAILED);
     }
     parts.extensions.insert(SendGuard {
+        before_attempt: None,
         trace,
         lease: lease.clone(),
         used: Arc::from(&*used),

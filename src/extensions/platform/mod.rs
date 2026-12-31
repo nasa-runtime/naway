@@ -159,6 +159,7 @@ pub(crate) struct Plan {
     steps: Vec<Step>,
     required: BTreeSet<String>,
     matched_target: Option<MatchedTarget>,
+    before_attempt: bool,
     #[cfg(feature = "plugin-processor")]
     protection: Option<processor::Protection>,
 }

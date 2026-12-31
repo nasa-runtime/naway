@@ -168,6 +168,9 @@ impl Program {
         let (lua, function) = self.prepare()?;
         let ctx = lua.create_table()?;
         ctx.raw_set("status", view.status)?;
+        if let Some(attempt) = view.attempt {
+            ctx.raw_set("attempt", attempt)?;
+        }
         ctx.raw_set("config", json_value(&lua, &view.config, 0)?)?;
         if !view.target.is_empty() {
             ctx.raw_set(

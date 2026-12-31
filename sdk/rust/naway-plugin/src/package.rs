@@ -121,7 +121,7 @@ impl Package {
             }
             if matches!(
                 hook.phase.as_str(),
-                "route_matched" | "request_headers" | "response_headers"
+                "route_matched" | "request_headers" | "before_attempt" | "response_headers"
             ) {
                 let templates = if hook.requires.iter().any(|cap| cap == "log.emit") {
                     manifest.diagnostics.keys().cloned().collect()

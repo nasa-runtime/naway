@@ -19,6 +19,8 @@ pub struct View {
     pub config: Value,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub target: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +64,8 @@ pub struct Contract {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub read_target: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_attempt: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reject: bool,
 }
 
@@ -76,8 +80,11 @@ impl Contract {
     /// 返回：可在进程间独立复核的有限合同；不适用的阶段与受保护头被拒绝。
     pub fn compile(manifest: &Manifest, hook: &Hook, enabled_logs: &[String]) -> Result<Self> {
         let matched = hook.phase == "route_matched";
+        let before_attempt = hook.phase == "before_attempt";
         ensure!(
-            matched || matches!(hook.phase.as_str(), "request_headers" | "response_headers"),
+            matched
+                || before_attempt
+                || matches!(hook.phase.as_str(), "request_headers" | "response_headers"),
             "unsupported HTTP hook phase"
         );
         let has = |cap: &str| hook.requires.iter().any(|name| name == cap);
@@ -97,15 +104,22 @@ impl Contract {
                         | "property.write"
                         | "route.reject"
                         | "request.target.read"
+                        | "attempt.index.read"
                 ),
                 "unsupported header capability"
             );
             ensure!(
-                !(capability.starts_with("request.header.") && hook.phase != "request_headers"
+                !(capability.starts_with("request.header.")
+                    && hook.phase != "request_headers"
+                    && !before_attempt
                     || capability.starts_with("response.") && hook.phase != "response_headers"),
                 "header capability belongs to a different phase"
             );
         }
+        ensure!(
+            !has("attempt.index.read") || before_attempt,
+            "attempt index requires before_attempt"
+        );
         if matched {
             ensure!(
                 hook.reads.headers.is_empty()
@@ -168,6 +182,7 @@ impl Contract {
             outputs: slots(&hook.outputs)?,
             diagnostics,
             read_target: hook.reads.target.iter().cloned().collect(),
+            read_attempt: before_attempt && has("attempt.index.read"),
             reject: matched && has("route.reject"),
         })
     }
@@ -189,6 +204,10 @@ impl Contract {
         ensure!(
             view.target.keys().eq(self.read_target.iter()),
             "target fields outside view"
+        );
+        ensure!(
+            view.attempt.is_some() == self.read_attempt && view.attempt != Some(0),
+            "attempt index outside view"
         );
         for value in view.target.values() {
             text(value)?;

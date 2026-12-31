@@ -91,6 +91,12 @@ return { reject = true }
 
 入口使用 `effects: [read_only]`，绑定使用 `failure_mode: closed`。可用 `config.read` 读取批准的配置路径。要读取 `ctx.target`，需声明 `request.target.read`，并让 `reads.target` 与授权的 `target_fields` 一致。可投影的字段为 `workspace`、`proxy`、`route` 和 `method`。该入口无法读取请求头、凭据、主体或上游地址，也无法更改路由和保护要求。异常、超时或未获准的动作按 503 结束。
 
+### 在每次业务尝试上设置普通头
+
+已启用插件身份保护的普通 HTTP 路由可绑定位于隔离 Lua 的 `before_attempt`。网关选定本次业务实例后，入口只修改该尝试的普通头副本。使用 `attempt.index.read` 可读取从 1 开始的 `ctx.attempt`。
+
+宿主在该阶段之后完成受管头和逐次签名。本次用过的授权会在签名和业务提交时复验。重试从同一逻辑请求的已验证属性开始，每次独立处理，前一次的逐次头或输出不进入下一次尝试及最终响应。该阶段失败时，本次业务尚未发送。
+
 * `config_defaults`、安装配置和获准的绑定覆盖依次合成。对象按键合并，数组整体替换。绑定只能写入包与 Grant 都明确列出的 `overridable_paths`。入口只读到 `reads.config` 在 `config_read` 内的投影。
 * `request_headers` 在生成上游发送副本前执行，`response_headers` 在业务重试完成后执行。`when` 只在响应阶段接受 `response.status` 的 `eq`、`in`、闭区间 `range` 与 `all`、`any`、`not` 组合。不命中时不编码、不调用，后续入口仍可执行。
 * 生产者在清单声明 `outputs: { selected: content/language@1 }`，消费者声明 `inputs: { locale: content/language@1 }`。两份清单的 `contracts` 必须登记相同的枚举。Grant 分别授予 `property.write` 和 `property.read` 并列出 `outputs: [selected]` 和 `inputs: [locale]`。消费者绑定通过 `inputs: { locale: { installation: languages, entry: choose, output: selected } }` 连接生产者。有多个候选时再指定 `binding`。

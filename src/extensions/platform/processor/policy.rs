@@ -67,6 +67,7 @@ pub(in crate::extensions::platform) fn diagnostic_contract(
         outputs: BTreeMap::new(),
         diagnostics,
         read_target: BTreeSet::new(),
+        read_attempt: false,
         reject: false,
     })
 }

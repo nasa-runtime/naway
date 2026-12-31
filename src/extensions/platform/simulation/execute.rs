@@ -23,6 +23,7 @@ struct Run<'a> {
     calls: usize,
     simulated_calls: usize,
     partially_hidden: bool,
+    attempt: Option<u32>,
 }
 
 /// 业务作用：只显示可公开的投影字段，省略不可交付的返回值。
@@ -183,6 +184,7 @@ impl Run<'_> {
                     .matched_target
                     .as_ref()
                     .map(|target| (target, self.sample.method.as_str())),
+                self.attempt,
             ) else {
                 self.record(index, step, "projection_failed", "host");
                 self.terminal = Some("failed");
@@ -232,6 +234,9 @@ impl Run<'_> {
             event["projection"] = json!({"headers":headers,"inputs":visible(&view.inputs),"status":view.status,"config_position":index});
             if !view.target.is_empty() {
                 event["projection"]["target"] = json!(visible(&view.target));
+            }
+            if let Some(attempt) = view.attempt {
+                event["projection"]["attempt"] = json!(attempt);
             }
             let reply = match result {
                 Ok(reply) => reply,
@@ -321,6 +326,7 @@ impl Trial {
             calls: 0,
             simulated_calls: 0,
             partially_hidden: false,
+            attempt: None,
         };
         for reference in &self.plan.references {
             if selected.is_none() && reference["enabled"] == false {
@@ -342,6 +348,16 @@ impl Trial {
         #[cfg(not(feature = "plugin-processor"))]
         let _ = ledger;
         run.phase(self, "request_headers", control).await?;
+        if selected.is_some_and(|id| {
+            self.plan.steps.iter().any(|step| {
+                step.binding.binding.id == id && step.binding.binding.phase == "before_attempt"
+            })
+        }) {
+            // 单入口样本显式走一次独立尝试。没有调用真实选址或签名的资格。
+            run.attempt = Some(1);
+            run.phase(self, "before_attempt", control).await?;
+            run.attempt = None;
+        }
         let wants_response = selected.is_none()
             || self.plan.steps.iter().any(|step| {
                 let spec = &step.binding.binding;
@@ -350,12 +366,33 @@ impl Trial {
         if run.terminal.is_none() && wants_response {
             if selected.is_none() {
                 for (attempt, status) in sample.upstream.iter().enumerate() {
+                    let original = self
+                        .plan
+                        .before_attempt
+                        .then(|| (run.request.clone(), run.outputs.clone()));
+                    if original.is_some() {
+                        run.attempt =
+                            Some(u32::try_from(attempt + 1).map_err(|_| "invalid_sample")?);
+                        run.phase(self, "before_attempt", control).await?;
+                    }
                     #[cfg(feature = "plugin-processor")]
-                    if !run.sign(self, attempt) {
+                    if run.terminal.is_none() {
+                        run.sign(self, attempt);
+                    }
+                    if run.terminal.is_none() {
+                        run.attempts.push(json!({
+                            "attempt": attempt + 1, "status": status, "source": "fixture",
+                            "request_headers": observed(&run.request),
+                        }));
+                    }
+                    if let Some((request, outputs)) = original {
+                        run.request = request;
+                        run.outputs = outputs;
+                        run.attempt = None;
+                    }
+                    if run.terminal.is_some() {
                         break;
                     }
-                    run.attempts
-                        .push(json!({"attempt":attempt+1,"status":status,"source":"fixture","request_headers":observed(&run.request)}));
                 }
             }
             if run.terminal.is_none() {

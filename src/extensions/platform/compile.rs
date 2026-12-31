@@ -1259,7 +1259,7 @@ fn plan(
             ) || cfg!(feature = "plugin-processor")
                 && matches!(
                     phase.as_str(),
-                    "authenticate" | "authorize" | "admit" | "sign_attempt"
+                    "authenticate" | "authorize" | "admit" | "before_attempt" | "sign_attempt"
                 ),
             "unsupported phase {phase}"
         );
@@ -1293,6 +1293,14 @@ fn plan(
         .collect();
     #[cfg(feature = "plugin-processor")]
     let protection = super::processor::Protection::compile(proxy, route, requirement, &active)?;
+    let before_attempt = active
+        .values()
+        .any(|entry| entry.binding.phase == "before_attempt");
+    #[cfg(feature = "plugin-processor")]
+    ensure!(
+        !before_attempt || protection.is_some(),
+        "before_attempt requires a protected HTTP route"
+    );
     #[cfg(feature = "plugin-processor")]
     let required = required
         .into_iter()
@@ -1356,6 +1364,8 @@ fn plan(
                 producer.binding.failure_mode == FailureMode::Closed
                     && producer.when.is_none()
                     && entry.methods.is_subset(&producer.methods)
+                    && (producer.binding.phase != "before_attempt"
+                        || entry.binding.phase == "before_attempt")
                     && !(entry.binding.phase == "request_headers"
                         && producer.binding.phase == "response_headers"),
                 "property producer can be skipped or runs too late"
@@ -1375,6 +1385,7 @@ fn plan(
         "authorize",
         "admit",
         "request_headers",
+        "before_attempt",
         "sign_attempt",
         "response_headers",
     ] {
@@ -1435,6 +1446,7 @@ fn plan(
         steps,
         required,
         matched_target,
+        before_attempt,
         #[cfg(feature = "plugin-processor")]
         protection,
     })
