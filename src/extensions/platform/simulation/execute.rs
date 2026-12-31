@@ -233,6 +233,7 @@ impl Run<'_> {
                     terminal: self.observed_terminal,
                     result: self.observed_result,
                     error: self.error,
+                    ..InputFacts::default()
                 },
             ) else {
                 self.record(index, step, "projection_failed", "host");

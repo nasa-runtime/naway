@@ -117,6 +117,8 @@ pub(crate) struct Catalog {
     #[cfg(feature = "lua-scripts")]
     trial_sources: BTreeMap<String, Arc<[u8]>>,
     traces: std::sync::OnceLock<Arc<trace::Book>>,
+    #[cfg(feature = "lua-scripts")]
+    activated: std::sync::atomic::AtomicBool,
     #[cfg(feature = "node-actions")]
     decision: Option<[u8; 32]>,
     #[cfg(feature = "node-actions")]

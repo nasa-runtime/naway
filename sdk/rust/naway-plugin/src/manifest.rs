@@ -310,7 +310,12 @@ impl Hook {
                     || before_attempt
                     || matches!(
                         phase,
-                        "prepare" | "route_matched" | "complete" | "attempt_result" | "on_error"
+                        "prepare"
+                            | "activate"
+                            | "route_matched"
+                            | "complete"
+                            | "attempt_result"
+                            | "on_error"
                     )
             }
             Runtime::Http {
@@ -372,7 +377,12 @@ impl Hook {
         ensure!(
             !matches!(
                 phase,
-                "prepare" | "route_matched" | "complete" | "attempt_result" | "on_error"
+                "prepare"
+                    | "activate"
+                    | "route_matched"
+                    | "complete"
+                    | "attempt_result"
+                    | "on_error"
             ) || (self.reads.principal.is_none() && self.effects == ["read_only"]),
             "preparation, route match, result and error hooks must be read only"
         );

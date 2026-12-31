@@ -1469,6 +1469,9 @@ async fn apply_reload_input(
                 );
                 return false;
             }
+            #[cfg(feature = "lua-scripts")]
+            // 只有成功交换快照后才提供发布通知资格，不让等待启动的管理快照提前开流。
+            new_snap.notify_plugins_published();
             #[cfg(feature = "xds-client")]
             if let Some(prepared) = prepared_xds {
                 // 快照已关闭旧 authority 的业务语义；立即撤销旧 task，

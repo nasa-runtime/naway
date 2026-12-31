@@ -56,6 +56,12 @@ impl ConfigHistory {
             );
             self.inner.lock().startup_pending = false;
         }
+        #[cfg(feature = "lua-scripts")]
+        {
+            // 通知必须晚于持久确认和启动门开放，无需在外部文件事务内派发。
+            drop(_transaction);
+            snapshot.notify_plugins_published();
+        }
         Ok(())
     }
 

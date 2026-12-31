@@ -897,6 +897,14 @@ impl GatewaySnapshot {
         self.plugins.startup_open()
     }
 
+    /// 业务作用: 将宿主已实际发布的版本提交给受限通知入口。
+    /// 参数说明: 无。
+    /// 返回: 符合接流条件的当前代安排独立回调，未开放的启动快照继续等待确认。
+    #[cfg(feature = "lua-scripts")]
+    pub fn notify_plugins_published(&self) {
+        self.plugins.notify_activation(self.version);
+    }
+
     /// 业务作用：在候选业务开放前验证该代的范围日志均可独立写入。
     ///
     /// 参数说明：

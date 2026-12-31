@@ -27,6 +27,16 @@ pub struct View {
     pub result: Option<AttemptResultView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ErrorView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<LifecycleView>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LifecycleView {
+    Activated {
+        generation: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -135,6 +145,8 @@ pub struct Contract {
     pub read_result: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_error: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_lifecycle: bool,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub error_codes: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -159,6 +171,7 @@ impl Contract {
         let attempt_result = hook.phase == "attempt_result";
         let on_error = hook.phase == "on_error";
         let prepare = hook.phase == "prepare";
+        let activate = hook.phase == "activate";
         ensure!(
             matched
                 || before_attempt
@@ -166,6 +179,7 @@ impl Contract {
                 || attempt_result
                 || on_error
                 || prepare
+                || activate
                 || matches!(hook.phase.as_str(), "request_headers" | "response_headers"),
             "unsupported HTTP hook phase"
         );
@@ -193,6 +207,7 @@ impl Contract {
                         | "error.read"
                         | "error.code.select"
                         | "prepare.check"
+                        | "generation.read"
                 ),
                 "unsupported header capability"
             );
@@ -234,6 +249,16 @@ impl Contract {
             has("prepare.check") == prepare,
             "prepare check capability must match its phase"
         );
+        ensure!(
+            !has("generation.read") || activate,
+            "generation observation requires activate"
+        );
+        if activate {
+            ensure!(
+                hook.reads.target.is_empty(),
+                "activation has no request target"
+            );
+        }
         if prepare {
             // 准备发生在候选变为活动代之前，配置验证不能读取业务路由或产生外部通知。
             ensure!(
@@ -241,7 +266,7 @@ impl Contract {
                 "unsupported preparation projection"
             );
         }
-        if matched || complete || attempt_result || on_error || prepare {
+        if matched || complete || attempt_result || on_error || prepare || activate {
             ensure!(
                 hook.reads.headers.is_empty()
                     && hook.writes.headers.is_empty()
@@ -307,6 +332,7 @@ impl Contract {
             read_terminal: complete && has("terminal.read"),
             read_result: attempt_result && has("attempt.result.read"),
             read_error: on_error && has("error.read"),
+            read_lifecycle: activate && has("generation.read"),
             error_codes: if on_error {
                 hook.reason_codes.iter().cloned().collect()
             } else {
@@ -383,6 +409,16 @@ impl Contract {
                 (400..=599).contains(&error.status),
                 "invalid gateway error status"
             );
+        }
+        ensure!(
+            view.lifecycle.is_some() == self.read_lifecycle,
+            "generation facts outside view"
+        );
+        if let Some(LifecycleView::Activated {
+            generation,
+        }) = view.lifecycle
+        {
+            ensure!(generation > 0, "invalid plugin generation");
         }
         for value in view.target.values() {
             text(value)?;

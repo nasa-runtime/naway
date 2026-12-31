@@ -617,6 +617,11 @@ pub(super) async fn run() -> Result<()> {
         // 监听已安装才可上报实际运行事实，未完成启动确认时继续报告不可接流。
         management.start_reporter(&admin_state);
     }
+    #[cfg(feature = "lua-scripts")]
+    if run_mode.runs_data() {
+        // 初始监听已交付。远端受管快照仍由实际启动确认路径通知。
+        initial_snapshot.notify_plugins_published();
+    }
     drop(initial_snapshot);
 
     #[cfg(feature = "xds-client")]

@@ -97,6 +97,12 @@ return { reject = true }
 
 静态预检检查声明、范围和资源预算，正式准备才调用 Lua。候选启动和延后的受管准备使用同一检查。函数成功返回空动作时允许完成准备。执行失败、超限或准备期间失权会拒绝候选，已发布的计划继续使用其原有的业务授权。
 
+### 观察版本开放
+
+`activate` 在候选实际开放接流后通知隔离 Lua。入口声明 `effects: [read_only]`，绑定使用 `failure_mode: open`。授予 `generation.read` 后，`ctx.lifecycle.event` 为 `activated`，`ctx.lifecycle.generation` 为已开放的快照编号。入口可以读取获准的配置和发出已登记的诊断。多个路由共享的同一绑定每代只安排一次。
+
+冷启动和热更新都在实际发布后安排通知。远端受管启动等待首次持久确认。通知失败、授权撤销或通知容量已满时，网关继续执行已发布的业务计划。
+
 ### 在每次业务尝试上设置普通头
 
 已启用插件身份保护的普通 HTTP 路由可绑定位于隔离 Lua 的 `before_attempt`。网关选定本次业务实例后，入口只修改该尝试的普通头副本。使用 `attempt.index.read` 可读取从 1 开始的 `ctx.attempt`。
@@ -113,7 +119,7 @@ return { reject = true }
 
 一条普通 HTTP 路由可以绑定一个隔离 Lua `on_error`。宿主在响应提交前投递自己确认的认证、保护、请求正文或回源错误。入口使用 `effects: [read_only]` 和 `failure_mode: open`。授予 `error.read` 后可读取 `ctx.error.kind` 和 `ctx.error.status`。入口接收稳定的类别和状态，业务凭据、正文及后端异常文本不进入调用视图。
 
-授予 `error.code.select` 后，入口可以返回 `{ error_code = "LOGIN_REQUIRED" }`。错误码必须在签名清单的 `reason_codes` 中声明。网关以 JSON 交付所选错误码，保留本次错误状态、`WWW-Authenticate` 和 `Retry-After` 等响应头。已启用错误映射的路由会保护宿主拒绝，使静态错误页不能改写其状态。仅配置错误和终态入口的普通路由可同时使用固定错误页。上游主动返回的错误继续按路由原有响应策略处理。映射超时、失权或返回未声明的错误码时，交付原来的宿主错误。
+授予 `error.code.select` 后，入口可以返回 `{ error_code = "LOGIN_REQUIRED" }`。错误码必须在签名清单的 `reason_codes` 中声明。网关以 JSON 交付所选错误码，保留本次错误状态、`WWW-Authenticate` 和 `Retry-After` 等响应头。已启用错误映射的路由会保护宿主拒绝，使静态错误页不能改写其状态。普通路由中的错误和终态入口可与固定错误页共存，前提是该路由没有请求或响应变更入口。上游主动返回的错误继续按路由原有响应策略处理。映射超时、失权或返回未声明的错误码时，交付原来的宿主错误。
 
 ### 观察 HTTP 请求终态
 

@@ -122,6 +122,7 @@ impl Package {
             if matches!(
                 hook.phase.as_str(),
                 "prepare"
+                    | "activate"
                     | "route_matched"
                     | "request_headers"
                     | "before_attempt"

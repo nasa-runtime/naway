@@ -7,7 +7,9 @@ use super::trace::Trace;
 use super::{MatchedTarget, Plan, Step, MAX_HEADER_BYTES};
 use anyhow::{ensure, Context, Result};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
-use naway_plugin::headers::{Action, AttemptResultView, ErrorView, Reply, TerminalView, View};
+use naway_plugin::headers::{
+    Action, AttemptResultView, ErrorView, LifecycleView, Reply, TerminalView, View,
+};
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -19,6 +21,8 @@ mod attempt;
 pub(super) use attempt::AttemptHooks;
 pub(super) mod complete;
 pub(super) mod error;
+#[cfg(feature = "lua-scripts")]
+pub(super) mod notices;
 
 #[derive(Clone, Copy)]
 struct AttemptFacts {
@@ -33,6 +37,7 @@ pub(super) struct InputFacts<'a> {
     pub(super) terminal: Option<TerminalView>,
     pub(super) result: Option<AttemptResultView>,
     pub(super) error: Option<ErrorView>,
+    pub(super) lifecycle: Option<LifecycleView>,
 }
 
 /// 仅在路由有启用入口时创建，跨同一请求的上游重试保留输出，不进连接或共享缓存。
@@ -390,6 +395,7 @@ impl Step {
             terminal: facts.terminal.filter(|_| entry.contract.read_terminal),
             result: facts.result.filter(|_| entry.contract.read_result),
             error: facts.error.filter(|_| entry.contract.read_error),
+            lifecycle: facts.lifecycle.filter(|_| entry.contract.read_lifecycle),
         };
         if !entry.contract.read_target.is_empty() {
             let (target, method) = facts.target.context("missing matched route facts")?;

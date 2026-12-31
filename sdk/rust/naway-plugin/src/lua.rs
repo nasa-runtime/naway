@@ -188,6 +188,12 @@ impl Program {
                 json_value(&lua, &serde_json::to_value(result)?, 0)?,
             )?;
         }
+        if let Some(lifecycle) = view.lifecycle {
+            ctx.raw_set(
+                "lifecycle",
+                json_value(&lua, &serde_json::to_value(lifecycle)?, 0)?,
+            )?;
+        }
         ctx.raw_set("config", json_value(&lua, &view.config, 0)?)?;
         if !view.target.is_empty() {
             ctx.raw_set(

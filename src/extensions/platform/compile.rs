@@ -1109,7 +1109,7 @@ fn bind(
     ensure!(
         !matches!(
             binding.phase.as_str(),
-            "complete" | "attempt_result" | "on_error"
+            "activate" | "complete" | "attempt_result" | "on_error"
         ) || binding.failure_mode == FailureMode::Open,
         "observer and error hooks must not gate delivery"
     );
@@ -1263,6 +1263,7 @@ fn plan(
             matches!(
                 phase.as_str(),
                 "prepare"
+                    | "activate"
                     | "route_matched"
                     | "request_headers"
                     | "response_headers"
@@ -1421,6 +1422,7 @@ fn plan(
     let mut scheduled = BTreeMap::new();
     for phase in [
         "prepare",
+        "activate",
         "route_matched",
         "authenticate",
         "authorize",
@@ -1490,7 +1492,7 @@ fn plan(
     let request_steps = steps.iter().any(|step| {
         !matches!(
             step.binding.binding.phase.as_str(),
-            "prepare" | "complete" | "on_error"
+            "prepare" | "activate" | "complete" | "on_error"
         )
     });
     Ok(Plan {
