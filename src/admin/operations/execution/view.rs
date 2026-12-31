@@ -113,13 +113,18 @@ impl Store {
                 || (lifecycle == "complete" && released != values.len()) {
                 return Err(Error::Unavailable);
             }
-            let stopped = instance.control_state == nasa::saga::ControlState::Paused
-                && self.plugin_stopped(&instance).await?;
+            let stop = if instance.control_state == nasa::saga::ControlState::Paused {
+                self.plugin_stop(&instance).await?
+            } else {
+                None
+            };
             // complete 仅代表容量已经退还，原工作流仍按暂停前的业务事实显示，不能据此宣布发布成功。
-            let (phase, outcome) = match (stopped, lifecycle) {
-                (true, "complete") => ("closed_blocked", "CLOSED_BLOCKED"),
-                (true, "releasing") => ("closing_blocked", "CLOSING_BLOCKED"),
-                (true, _) => return Err(Error::Unavailable),
+            let (phase, outcome) = match (stop.as_deref(), lifecycle) {
+                (Some("restore"), "complete") => ("restored", "RESTORED"),
+                (Some("restore"), "releasing") => ("restoring", "RESTORING"),
+                (Some("close_blocked"), "complete") => ("closed_blocked", "CLOSED_BLOCKED"),
+                (Some("close_blocked"), "releasing") => ("closing_blocked", "CLOSING_BLOCKED"),
+                (Some(_), _) => return Err(Error::Unavailable),
                 _ => (lifecycle, instance.status.as_str()),
             };
             let view = json!({
@@ -239,20 +244,24 @@ impl Store {
     /// 参数说明:
     /// - `instance`：调用方一致性事务已核实身份和定义的 NASA 实例。
     ///
-    /// 返回：停发记录与原工作流两个版本及双人决议一致时才为真，结构缺失保留旧行为，矛盾时拒绝。
-    pub(in crate::admin::operations) async fn plugin_stopped(
+    /// 返回：永久停发、实例和控制版本及独立批准都吻合时给出当前处置用途，普通暂停为空，矛盾时拒绝。
+    pub(in crate::admin::operations) async fn plugin_stop(
         &self,
         instance: &nasaga_backend::SagaInstanceRow,
-    ) -> Result<bool, Error> {
+    ) -> Result<Option<String>, Error> {
         if !self.plugin_recovery_installed {
-            return Ok(false);
+            return Ok(None);
         }
         let mut db = nasa::tx::pgsql::mandatory_conn_for(DATASOURCE)
             .await
             .map_err(|_| Error::Unavailable)?;
-        let stop: Option<(i64, i64, bool)> = sqlx::query_as(
+        let stop: Option<(i64, i64, bool, Option<String>)> = sqlx::query_as(
             "SELECT s.instance_version,s.control_version,
-                (r.workflow_sha256=s.workflow_sha256 AND r.reviewer IS NOT NULL)
+                (r.workflow_sha256=s.workflow_sha256 AND r.reviewer IS NOT NULL),
+                (SELECT COALESCE(convert_from(a.evidence,'UTF8')::jsonb->>'disposition','close_blocked')
+                 FROM naway_plugin_recoveries a WHERE a.cluster_id=s.cluster_id
+                    AND a.operation_id=s.operation_id AND a.workflow_sha256=s.workflow_sha256
+                    AND a.state IN ('approved','closed_blocked','restored'))
              FROM naway_plugin_stops s JOIN naway_plugin_recoveries r
                 USING (cluster_id,operation_id,recovery_id)
              WHERE s.cluster_id=$1 AND s.operation_id=$2",
@@ -263,13 +272,14 @@ impl Store {
         .await
         .map_err(|_| Error::Unavailable)?;
         match stop {
-            None => Ok(false),
-            Some((version, control, true))
+            None => Ok(None),
+            Some((version, control, true, Some(disposition)))
                 if instance.control_state == nasa::saga::ControlState::Paused
+                    && matches!(disposition.as_str(), "close_blocked" | "restore")
                     && version as u64 == instance.version
                     && control as u64 == instance.control_version =>
             {
-                Ok(true)
+                Ok(Some(disposition))
             }
             _ => Err(Error::Unavailable),
         }

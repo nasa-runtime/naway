@@ -212,11 +212,23 @@ impl Store {
                     return Err(Error::Conflict);
                 }
                 if let Some((decision, _)) = closure {
-                    // 只有原分母和永久停发均已复验才写入业务封闭结论，不改写 NASA 状态或任何一步。
-                    let changed=sqlx::query("UPDATE naway_plugin_recoveries SET state='closed_blocked'
-                         WHERE cluster_id=$1 AND operation_id=$2 AND review_sha256=$3 AND state='approved'")
-                        .bind(&self.plan.config.cluster_id).bind(&intent.operation_id).bind(&decision.digest)
-                        .execute(connection.as_mut()).await.map_err(|_|Error::Unavailable)?;
+                    // 全部原目标均有相应用途的收据才提交结论，不能改写 NASA 状态或任何一步。
+                    let outcome = if decision.review.disposition.closure() {
+                        "closed_blocked"
+                    } else {
+                        "restored"
+                    };
+                    let changed = sqlx::query(
+                        "UPDATE naway_plugin_recoveries SET state=$4
+                         WHERE cluster_id=$1 AND operation_id=$2 AND review_sha256=$3 AND state='approved'"
+                    )
+                    .bind(&self.plan.config.cluster_id)
+                    .bind(&intent.operation_id)
+                    .bind(&decision.digest)
+                    .bind(outcome)
+                    .execute(connection.as_mut())
+                    .await
+                    .map_err(|_| Error::Unavailable)?;
                     if changed.rows_affected() != 1 {
                         return Err(Error::Conflict);
                     }

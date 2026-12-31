@@ -27,6 +27,8 @@ pub(super) struct Installed {
     #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
     pub plugin_recovery: bool,
     #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+    pub plugin_restore: bool,
+    #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
     pub plugin_rollouts: bool,
     pub workflow: bool,
     pub delivery: bool,
@@ -172,6 +174,7 @@ async fn gate_inner(
     allow_legacy_workflow: bool,
 ) -> anyhow::Result<Installed> {
     let installed = installed_tail(pool).await?;
+    let with_plugin_restore = installed >= 18 || (apply && with_workflow);
     let with_plugin_recovery = installed >= 17 || (apply && with_workflow);
     let with_plugin_revocations = installed >= 16 || (apply && with_workflow);
     // 仅显式工作流迁移可以扩展旧库。既有文档提案仍能使用原合同，插件审阅单独检查安装状态。
@@ -369,6 +372,15 @@ async fn gate_inner(
             false,
         ));
     }
+    if with_plugin_restore {
+        migrations.push(sqlx::migrate::Migration::new(
+            18,
+            "plugin recovery compensation".into(),
+            sqlx::migrate::MigrationType::Simple,
+            plugin_recovery::RESTORE.into_sql_str(),
+            false,
+        ));
+    }
     let migrator = Migrator::with_migrations(migrations);
     let settings = MigrationSettings {
         mode: if apply {
@@ -383,7 +395,9 @@ async fn gate_inner(
         nasa::migration::pgsql::run_gate(pool, &plan.config.schema, &migrator, &settings).await
     {
         // 等待迁移锁期间另一入口可能已提交更长合同；只按已提交事实重新选择，未知尾部仍拒绝。
-        let selected = if with_plugin_recovery {
+        let selected = if with_plugin_restore {
+            18
+        } else if with_plugin_recovery {
             17
         } else if with_plugin_revocations {
             16
@@ -413,7 +427,7 @@ async fn gate_inner(
             4
         };
         let committed = installed_tail(pool).await?;
-        if committed > selected && committed <= 17 {
+        if committed > selected && committed <= 18 {
             return Box::pin(gate_inner(pool, plan, apply, false, allow_legacy_workflow)).await;
         }
         return Err(error.into());
@@ -527,6 +541,8 @@ async fn gate_inner(
         plugin_reviews: with_plugin_reviews,
         #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
         plugin_recovery: with_plugin_recovery,
+        #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+        plugin_restore: with_plugin_restore,
         workflow: with_workflow,
         delivery: with_delivery,
         certificates: with_certificates,

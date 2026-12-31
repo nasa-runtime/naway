@@ -63,7 +63,14 @@ impl Release {
                 // 使用独立用途和协议号。旧读者只认识普通终态，不能把恢复查询当作释放。
                 ensure!(self.schema == 2, "plugin recovery schema differs");
                 request.validate(&self.intent, &self.delivery)?;
-                let purpose = if request.close.is_some() {
+                let purpose = if request
+                    .close
+                    .as_ref()
+                    .is_some_and(|approval| !approval.disposition.closure())
+                {
+                    digest.update(b"naway-plugin-recovery-restore\0");
+                    5
+                } else if request.close.is_some() {
                     digest.update(b"naway-plugin-recovery-close\0");
                     4
                 } else {

@@ -57,7 +57,7 @@ impl Work {
     /// 参数说明：
     /// - state：提供当前授权、唯一文件事务及永久 journal 的节点。
     ///
-    /// 返回：普通终态和双人封闭须确认已持久关闭，查询只返回证据。取消等待不提前释放阻塞工作容量。
+    /// 返回：普通终态和独立处置须确认已持久关闭，查询只返回证据。等待反向发布期间不返回关闭收据。
     pub(super) async fn close(mut self, state: Arc<AdminState>) -> Result<Self> {
         self.authorize(&state)?;
         tokio::task::spawn_blocking(move || {
@@ -75,17 +75,20 @@ impl Work {
                         .ok();
                     self.authorize(&state)?;
                     // 只有签名中的独立处置目的能改变受理代际，不能根据证据内容自动执行封闭。
-                    self.evidence = Some(
-                        journal.recover_plugin(
-                            &self.release,
-                            &snapshot,
-                            previous
-                                .as_ref()
-                                .map(|(candidate, digest)| (candidate, *digest)),
-                            &authority,
-                            || self.authorize(&state),
-                        )?,
-                    );
+                    self.evidence = journal.recover_plugin(
+                        &self.release,
+                        &snapshot,
+                        previous
+                            .as_ref()
+                            .map(|(candidate, digest)| (candidate, *digest)),
+                        &authority,
+                        || self.authorize(&state),
+                    )?;
+                    if self.evidence.is_none() {
+                        // 反向决定已经持久，接流只能由正常发布者完成。保留原槽等待同一操作回查。
+                        super::execution::request_reload()?;
+                        anyhow::bail!("plugin restoration awaits publication");
+                    }
                     self.closed = self.release.closes_epoch();
                 } else {
                     journal.release_action(&self.release, || self.authorize(&state))?;

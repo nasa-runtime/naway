@@ -19,6 +19,7 @@ struct Guard {
     dependencies: [u8; 32],
     required: bool,
     goal: Option<(Intent, bool)>,
+    restoration: Option<[u8; 32]>,
 }
 
 impl Guard {
@@ -32,7 +33,9 @@ impl Guard {
         let (intent, forward) = self.goal.as_ref()?;
         let approval = intent.plugin.as_ref()?;
         Some(Authority::Decision {
-            revision: if *forward {
+            revision: if let Some(revision) = self.restoration {
+                revision
+            } else if *forward {
                 approval.revision
             } else {
                 approval.previous_revision
@@ -48,10 +51,15 @@ impl Guard {
     ///
     /// 返回：计划、原文与依赖均符合持久证明时通过，否则不可继续发布。
     fn matches(&self, snapshot: &GatewaySnapshot) -> bool {
-        self.goal
-            .as_ref()
-            .is_none_or(|(intent, forward)| intent.require_plan(snapshot, *forward).is_ok())
-            && capture(snapshot).is_ok_and(|proof| proof == self.dependencies)
+        self.goal.as_ref().is_none_or(|(intent, forward)| {
+            if let Some(revision) = self.restoration {
+                return !*forward
+                    && intent.require_documents(snapshot, false).is_ok()
+                    && snapshot.plugins.unified()
+                    && snapshot.plugins.revision().digest() == revision;
+            }
+            intent.require_plan(snapshot, *forward).is_ok()
+        }) && capture(snapshot).is_ok_and(|proof| proof == self.dependencies)
     }
 }
 
@@ -163,6 +171,16 @@ impl Journal {
         let Some(action) = current.action() else {
             return Ok(None);
         };
+        if let Some(pending) = current.restoration() {
+            // 只替换反向运行资格。原目标身份和历史撤权顺序仍从原工作流验证，不重写原审批。
+            return Ok(Some(Guard {
+                revision: current.revision(),
+                dependencies: action.baseline_dependencies_sha256,
+                required: true,
+                goal: Some((action.intent.clone(), false)),
+                restoration: Some(pending.baseline()?.revision),
+            }));
+        }
         let required = matches!(action.stage, Stage::Forward | Stage::Backward);
         let adopting = self.action_boot.get().is_none()
             && matches!(action.stage, Stage::Applied | Stage::Reverted)
@@ -178,6 +196,7 @@ impl Journal {
         Ok(Some(Guard {
             revision: current.revision(),
             dependencies: expected_dependencies(action)?,
+            restoration: None,
             required,
             goal: action
                 .intent

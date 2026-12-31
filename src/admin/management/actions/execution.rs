@@ -53,12 +53,22 @@ pub(super) async fn finish(
         EffectState::Pending(Stage::Forward | Stage::Backward)
     ) {
         // 文件落位不等于资源已发布；只有现有 reload worker 能准备监听并发布唯一活动快照。
-        // SAFETY: 只向本进程发送 SIGHUP，不解引用指针，信号处理器沿用已有有界事件通道。
-        ensure!(
-            unsafe { libc::kill(std::process::id() as i32, libc::SIGHUP) } == 0,
-            "node reload signal unavailable"
-        );
+        request_reload()?;
     }
     work.authorize(&state, false)?;
     Ok((work, outcome))
+}
+
+/// 业务作用：通知唯一配置发布者核实已提交的文件方向，普通命令与独立补偿共用资源准备流程。
+///
+/// 参数说明: 无。
+///
+/// 返回：仅表明已通知发布者，失败和取消都不得解释为发布完成。
+pub(super) fn request_reload() -> Result<()> {
+    // SAFETY: 只向当前进程发送 SIGHUP，不解引用指针，信号处理器沿用已有有界事件通道。
+    ensure!(
+        unsafe { libc::kill(std::process::id() as i32, libc::SIGHUP) } == 0,
+        "node reload signal unavailable"
+    );
+    Ok(())
 }

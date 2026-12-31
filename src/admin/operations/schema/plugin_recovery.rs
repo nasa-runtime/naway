@@ -18,6 +18,16 @@ pub(super) const MIGRATION: &str = concat!(
     ") AS initial_shape;\n"
 );
 
+pub(super) const RESTORE: &str = concat!(
+    "DO $$ BEGIN IF (SELECT shape FROM naway_plugin_recovery_schema WHERE singleton) IS DISTINCT FROM (",
+    include_str!("../sql/plugin_recovery_shape.sql"),
+    ") THEN RAISE EXCEPTION 'operations schema differs before plugin restoration'; END IF; END $$;\n",
+    include_str!("../sql/plugin_restore.sql"),
+    "\nUPDATE naway_plugin_recovery_schema SET shape = (",
+    include_str!("../sql/plugin_recovery_shape.sql"),
+    ") WHERE singleton;\n"
+);
+
 pub(super) const SHAPE: &str = concat!(
     "SELECT shape::text FROM (",
     include_str!("../sql/plugin_recovery_shape.sql"),

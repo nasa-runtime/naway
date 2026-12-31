@@ -9,6 +9,8 @@ mod install;
 pub(super) mod material;
 mod record;
 #[cfg(feature = "node-actions")]
+pub(super) mod restore;
+#[cfg(feature = "node-actions")]
 pub(super) mod runtime;
 
 use super::{filesystem::Root, identity::Identity};
@@ -113,13 +115,13 @@ impl Snapshot {
     ///
     /// 参数说明: 无。
     ///
-    /// 返回：没有材料或运行态记录时成功；任何保留阶段都拒绝，不依据终态猜测释放许可。
+    /// 返回：没有材料、运行态记录或独立补偿决定时成功，保留阶段禁止普通动作接管。
     #[cfg(feature = "node-actions")]
     pub(super) fn require_no_material(&self) -> Result<()> {
         self.require_no_runtime()?;
         ensure!(
-            self.material().is_none(),
-            "node journal retains material authority"
+            self.material().is_none() && self.restoration().is_none(),
+            "node journal retains separate recovery or material authority"
         );
         Ok(())
     }

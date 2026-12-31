@@ -1,4 +1,4 @@
-//! 双人封闭只接受完整原目标证据，提交、批准和投递是三个独立可回查的动作。
+//! 双人处置只接受完整原目标证据，提交、批准和投递是三个独立可回查的动作。
 
 mod delivery;
 
@@ -16,6 +16,7 @@ use crate::{
         plugins::change::execution::identity,
     },
     config::model::{AdminAction, AdminResource},
+    control::actions::recovery::Disposition,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -29,6 +30,8 @@ use std::{
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Operation {
     Propose {
+        #[serde(default)]
+        disposition: Disposition,
         candidate_sha256: String,
         workflow_sha256: String,
         evidence_sha256: Vec<String>,
@@ -137,11 +140,16 @@ async fn execute(
     let status = context.store.inspect_recovery(frozen).await?;
     match operation {
         Operation::Propose {
+            disposition,
             candidate_sha256,
             workflow_sha256,
             evidence_sha256,
             reason,
         } => {
+            // 只有明确装有独立补偿事务的发行端可以受理恢复旧版本的意图。
+            if !disposition.closure() && !context.store.plugin_restore_installed {
+                return Err(Error::Unavailable);
+            }
             if candidate_sha256 != hex(&frozen.targets[0].candidate_sha256)
                 || Some(&workflow_sha256) != status.workflow_sha256.as_ref()
                 || evidence_sha256.len() != frozen.targets.len()
@@ -167,6 +175,7 @@ async fn execute(
                 }
             }
             let submission = Submission {
+                disposition,
                 creator: context.principal.into(),
                 authority_sha256: writer(context, request)?,
                 workflow_sha256,
@@ -247,6 +256,10 @@ pub(in crate::admin::operations::api) async fn write(
     let (frozen, request) = original(context, id).await?;
     writer(context, &request)?;
     let action = match &operation {
+        Operation::Propose {
+            disposition: Disposition::Restore,
+            ..
+        } => "propose_restore",
         Operation::Propose {
             ..
         } => "propose",

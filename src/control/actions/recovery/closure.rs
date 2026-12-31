@@ -1,6 +1,6 @@
 //! 封闭只确认原受理代际不会再执行，不改变该代的任何业务效果。
 
-use super::{Evidence, Request};
+use super::{Disposition, Evidence, Request};
 use crate::control::actions::{command::Intent, receipt::Outcome};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Approval {
+    #[serde(default, skip_serializing_if = "Disposition::closure")]
+    pub disposition: Disposition,
     pub recovery_id: String,
     pub review_sha256: String,
     pub reviewer: String,
@@ -33,7 +35,7 @@ impl Approval {
     /// - `creator`：原恢复提案的提交人，禁止自行复核。
     ///
     /// 返回：两位主体不同、摘要规范且有效期有限时成功。实际投递还须检查当前时刻和权限。
-    pub(super) fn validate(&self, creator: &str) -> Result<()> {
+    pub(in crate::control) fn validate(&self, creator: &str) -> Result<()> {
         ensure!(
             self.reviewer != creator
                 && crate::config::operations::token(creator, 128)
@@ -61,12 +63,13 @@ impl Approval {
 }
 
 impl Evidence {
-    /// 业务作用：要求本机已经封闭所有相关授权且文件方向无歧义，未决效果不允许被解释为成功。
+    /// 业务作用：要求原效果与文件方向明确，补偿只能回到仍获准的原基线，封闭必须证明项目已阻断。
     ///
-    /// 参数说明: 无。
+    /// 参数说明:
+    /// - `disposition`：两位操作人员共同复核的唯一处置方向。
     ///
-    /// 返回：只能在原计划的真实文档、依赖及效果均可验证时封闭，保护态或准备被打断时保留占位。
-    pub(crate) fn require_blocked(&self) -> Result<()> {
+    /// 返回：仅当该方向的原文、依赖、效果和当前运行资格同时可证时通过，未知状态保留占位。
+    pub(crate) fn require_disposition(&self, disposition: Disposition) -> Result<()> {
         let [prepare, apply, undo_prepare, undo_apply] = self.effects;
         let succeeded = Some(Outcome::Succeeded);
         // 已经发布的动作必须仍有覆盖权。未提交的方向只保留不确定性，不补造发布证明。
@@ -92,6 +95,11 @@ impl Evidence {
                     && (!self.published || self.owned)
                     && undo_apply != succeeded
             }
+            "restoring" => {
+                self.direction.as_deref() == Some("backward")
+                    && prepare == succeeded
+                    && (!self.published || self.owned)
+            }
             "applied" => {
                 self.direction.as_deref() == Some("forward")
                     && self.owned
@@ -111,9 +119,13 @@ impl Evidence {
             }
             _ => false,
         };
+        let permitted = match disposition {
+            Disposition::CloseBlocked => self.grants_blocked,
+            Disposition::Restore => self.baseline.is_some() && !self.grants_blocked,
+        };
         ensure!(
-            self.grants_blocked && self.documents_match && self.dependencies_match && consistent,
-            "plugin target lacks durable blocking evidence"
+            permitted && self.documents_match && self.dependencies_match && consistent,
+            "plugin target lacks recovery evidence"
         );
         Ok(())
     }
@@ -128,7 +140,7 @@ impl Evidence {
     /// 返回：证据与复核时完全一致才追加收据，失败不触碰持久代际。
     pub(crate) fn seal(&mut self, intent: &Intent, request: &Request, fence: u64) -> Result<()> {
         let approval = request.close.as_ref().context("missing closure approval")?;
-        self.require_blocked()?;
+        self.require_disposition(approval.disposition)?;
         ensure!(
             self.closed.is_none() && self.digest(intent)? == approval.evidence_sha256,
             "plugin closure evidence changed"
@@ -159,12 +171,13 @@ impl Evidence {
     ) -> Result<()> {
         let approval = request.close.as_ref().context("missing closure approval")?;
         let closed = self.closed.as_ref().context("missing closure receipt")?;
-        self.require_blocked()?;
+        self.require_disposition(closed.approval.disposition)?;
         closed.approval.validate(&closed.creator)?;
         let mut before = self.clone();
         before.closed = None;
         ensure!(
-            closed.epoch.to_string() == intent.baseline.node_admission_epoch
+            closed.approval.disposition == approval.disposition
+                && closed.epoch.to_string() == intent.baseline.node_admission_epoch
                 && closed.intent_sha256 == intent.fingerprint()?
                 && closed.fence > 0
                 && closed.fence <= fence
@@ -187,7 +200,7 @@ impl Evidence {
     /// 返回：原证据逐项复算一致且早于当前 head 时成功，不根据过期审批重新授予执行权。
     pub(crate) fn validate_history(&self, epoch: u64, fence: u64, revision: u64) -> Result<()> {
         let closed = self.closed.as_ref().context("missing closure receipt")?;
-        self.require_blocked()?;
+        self.require_disposition(closed.approval.disposition)?;
         closed.approval.validate(&closed.creator)?;
         let mut before = self.clone();
         before.closed = None;

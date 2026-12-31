@@ -38,7 +38,7 @@ async fn load(db: &mut PgConnection, frozen: &Frozen, access: Access) -> Result<
         "SELECT scope,recovery_id,creator,reason_digest,reviewer,review_sha256,workflow_sha256,
            evidence,created_at_ms,expires_at_ms,approved_at_ms,state
          FROM naway_plugin_recoveries WHERE cluster_id=$1 AND operation_id=$2
-            AND state IN ('proposed','approved','closed_blocked') ORDER BY recovery_id LIMIT 3"
+            AND state IN ('proposed','approved','closed_blocked','restored') ORDER BY recovery_id LIMIT 3"
     ))
     .bind(&first.baseline.cluster_id)
     .bind(&first.operation_id)
@@ -68,6 +68,8 @@ async fn load(db: &mut PgConnection, frozen: &Frozen, access: Access) -> Result<
     {
         let review: Review = serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
         if review.cluster_id != first.baseline.cluster_id
+            || (state == "restored" && review.disposition.closure())
+            || (state == "closed_blocked" && !review.disposition.closure())
             || review.operation_id != first.operation_id
             || review.scope != scope
             || first.scope != scope
@@ -159,8 +161,7 @@ impl Store {
             let facts = workflow::project(db.as_mut(), frozen, Access::Observe).await?;
             if let Some(approved) = &inspection.approved {
                 approved.review.check(frozen, &facts, true)?;
-                if (approved.state == "closed_blocked") != facts.closed.iter().all(Option::is_some)
-                {
+                if (approved.state != "approved") != facts.closed.iter().all(Option::is_some) {
                     return Err(Error::Conflict);
                 }
             } else if facts.version.stopped {
@@ -200,7 +201,7 @@ impl Store {
             if records
                 .approved
                 .as_ref()
-                .is_some_and(|d| d.state == "closed_blocked" || d.review.expires_at_ms > now)
+                .is_some_and(|d| d.state != "approved" || d.review.expires_at_ms > now)
             {
                 return Err(Error::Conflict);
             }
@@ -210,6 +211,7 @@ impl Store {
             }
             let first = &frozen.targets[0];
             let review = Review {
+                disposition: submission.disposition,
                 cluster_id: first.baseline.cluster_id.clone(),
                 scope: first.scope.clone(),
                 operation_id: first.operation_id.clone(),
@@ -230,6 +232,7 @@ impl Store {
                         return Err(Error::Conflict);
                     }
                     if old.reason_digest == review.reason_digest
+                        && old.disposition == review.disposition
                         && old.targets == review.targets
                         && old.version == review.version
                         && old.authority_sha256 == review.authority_sha256

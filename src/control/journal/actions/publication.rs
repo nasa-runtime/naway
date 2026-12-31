@@ -34,9 +34,10 @@ impl Journal {
         let Some(current) = storage.as_ref() else {
             return Ok(false);
         };
-        Ok(current
-            .action()
-            .is_some_and(|action| matches!(action.stage, Stage::Forward | Stage::Backward))
+        Ok(current.restoration().is_some()
+            || current
+                .action()
+                .is_some_and(|action| matches!(action.stage, Stage::Forward | Stage::Backward))
             || current.material().is_some_and(|material| {
                 matches!(
                     material.stage,
@@ -81,6 +82,11 @@ impl Journal {
         let Some(action) = storage.as_ref().and_then(storage::Snapshot::action) else {
             return Ok(false);
         };
+        if let Some(pending) = storage.as_ref().and_then(storage::Snapshot::restoration) {
+            // 文件落位后复验真正准备发布的反向执行代。收据只能由后续独立投递确认。
+            self.require_restored(action, pending, snapshot)?;
+            return Ok(true);
+        }
         match action.stage {
             Stage::Preparing | Stage::Protected => {
                 anyhow::bail!("node action does not permit snapshot publication")
@@ -148,6 +154,10 @@ impl Journal {
         let Some(action) = storage.as_ref().and_then(storage::Snapshot::action) else {
             return Ok(());
         };
+        if let Some(pending) = storage.as_ref().and_then(storage::Snapshot::restoration) {
+            // 独立补偿不结算原工作流的申请，即使原方向未曾发布也不能生成对应业务收据。
+            return self.require_restored(action, pending, snapshot);
+        }
         if !matches!(
             action.stage,
             Stage::Forward | Stage::Backward | Stage::Applied | Stage::Reverted

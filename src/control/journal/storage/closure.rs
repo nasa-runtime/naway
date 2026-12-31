@@ -1,4 +1,4 @@
-//! 封闭收据和代际推进共用唯一 head。原工作流未知结果不能转换成普通终态。
+//! 独立处置收据和代际推进共用唯一 head。原工作流未知结果不能转换成普通终态。
 
 use super::{commit, Identity, Root, Snapshot};
 use crate::control::actions::{recovery::Evidence, release::Release};
@@ -15,7 +15,7 @@ impl Snapshot {
     }
 }
 
-/// 业务作用：以同一次持久发布退役原动作并记录其最后可证效果，拒绝所有迟到的旧写入。
+/// 业务作用：以同一次持久发布退役原动作及反向决定并记录其最后可证效果，拒绝迟到的旧写入。
 ///
 /// 参数说明:
 /// - `root`：唯一持有的节点目录。
@@ -25,22 +25,29 @@ impl Snapshot {
 /// - `evidence`：在文件事务内重新取得并签定关闭事实的本机证据。
 ///
 /// 返回：新 head 完成持久同步后返回。失败时调用方不得释放共享占位或清除正文。
-pub(in crate::control::journal) fn commit_blocked(
+pub(in crate::control::journal) fn commit_recovery(
     root: &Root,
     identity: &Identity,
     current: &Snapshot,
     release: &Release,
     evidence: Evidence,
 ) -> Result<Snapshot> {
-    current.require_no_material()?;
+    if current.restoration().is_none() {
+        current.require_no_material()?;
+    }
     let intent = &release.intent;
     let fence = release.delivery.fence;
     let request = release.recovery().context("missing plugin recovery")?;
     evidence.require_receipt(intent, request, fence)?;
-    // 原收据在完整文件检查之后仍可能被迟到的投递推进，任何变化必须回到复核。
+    // 反向决定只允许比原复核多出一次已证明的持久转换，其余变化必须回到复核。
+    let decided = current.restoration().is_some_and(|pending| {
+        let mut approved = evidence.clone();
+        approved.closed = None;
+        pending.request == *request && pending.evidence == approved
+    });
     ensure!(
         current.local().is_none()
-            && current.revision() == evidence.journal_revision
+            && (current.revision() == evidence.journal_revision || decided)
             && current.admission_epoch().to_string() == intent.baseline.node_admission_epoch
             && current
                 .action()
@@ -63,6 +70,7 @@ pub(in crate::control::journal) fn commit_blocked(
         .context("node journal admission epoch exhausted")?;
     state.closed_epoch = current.admission_epoch();
     state.action = None;
+    state.plugin_restore = None;
     state.highest_fence = fence;
     state.plugin_closure = Some(Box::new(evidence));
     commit(root, identity, current, state)

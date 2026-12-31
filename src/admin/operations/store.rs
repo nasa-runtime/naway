@@ -26,6 +26,8 @@ pub struct Store {
     pub(super) plugin_rollouts_installed: bool,
     #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
     pub(super) plugin_recovery_installed: bool,
+    #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+    pub(super) plugin_restore_installed: bool,
     pub(super) delivery_installed: bool,
     pub(super) certificates_installed: bool,
     pub(super) material_impact_installed: bool,
@@ -168,6 +170,8 @@ impl Store {
             plugin_rollouts_installed: installed.plugin_rollouts,
             #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
             plugin_recovery_installed: installed.plugin_recovery,
+            #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+            plugin_restore_installed: installed.plugin_restore,
             delivery_installed: installed.delivery,
             certificates_installed: installed.certificates,
             material_impact_installed: installed.material_impact,

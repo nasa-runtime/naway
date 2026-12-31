@@ -28,13 +28,14 @@ use super::{
 };
 use crate::control::actions::{
     command::Intent,
-    recovery::{Approval, Evidence, Request},
+    recovery::{Approval, Disposition, Evidence, Request},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use workflow::Facts;
 
 pub(super) struct Submission {
+    pub disposition: Disposition,
     pub creator: String,
     pub reason_digest: String,
     pub authority_sha256: String,
@@ -45,6 +46,8 @@ pub(super) struct Submission {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Review {
+    #[serde(default, skip_serializing_if = "Disposition::closure")]
+    pub disposition: Disposition,
     cluster_id: String,
     operation_id: String,
     scope: String,
@@ -118,9 +121,23 @@ impl Review {
         }
         for (index, (proof, intent)) in self.targets.iter().zip(&frozen.targets).enumerate() {
             proof.digest(intent).map_err(|_| Error::Unavailable)?;
-            proof
-                .require_blocked()
-                .map_err(|_| Error::Recovery("blocking_unproven", Some(index as u16)))?;
+            // 已确认收据不允许改写用途。补偿还须逐节点绑定原审批真正观察到的撤权顺序。
+            if proof
+                .closed
+                .as_ref()
+                .is_some_and(|closed| closed.approval.disposition != self.disposition)
+                || (!self.disposition.closure()
+                    && proof.baseline.as_ref().map(|value| &value.origin)
+                        != frozen.origins.get(index))
+                || proof.require_disposition(self.disposition).is_err()
+            {
+                let reason = if self.disposition.closure() {
+                    "blocking_unproven"
+                } else {
+                    "baseline_unproven"
+                };
+                return Err(Error::Recovery(reason, Some(index as u16)));
+            }
             // 已落库的正向和补偿结果都要与节点相同，缺回执的槽只记录实际已知内容。
             if facts.effects[index]
                 .iter()
@@ -169,6 +186,7 @@ impl Decision {
             "workflow_sha256":review.version.workflow_sha256,
             "evidence_sha256":digests,
             "reason_digest":review.reason_digest,
+            "disposition":review.disposition,
             "state":self.state,
             "creator":review.creator,
             "reviewer":self.reviewer,
@@ -201,6 +219,7 @@ impl Decision {
             principal: review.creator.clone(),
             origin: evidence.baseline.as_ref().map(|baseline| baseline.origin),
             close: Some(Approval {
+                disposition: review.disposition,
                 recovery_id: review.recovery_id.clone(),
                 reviewer: self.reviewer.clone().ok_or(Error::Denied)?,
                 review_sha256: self.digest.clone(),

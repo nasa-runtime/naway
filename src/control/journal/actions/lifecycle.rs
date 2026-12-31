@@ -83,6 +83,12 @@ impl Journal {
         }
         // 可见 head 不代表前次目录同步已经完成，恢复写入和确定拒绝前必须确认原持久权威。
         storage::confirm(&self.root, &self.identity, current)?;
+        if let Some(pending) = current.restoration() {
+            // 复核已将文件权交给反向决定。原工作流记录仍按旧方向保存，绝不能再按它写回新版本。
+            let plan = pending.plan(action)?;
+            local::apply::run(&self.root, &plan)?;
+            return Ok(true);
+        }
         match action.stage {
             Stage::Preparing => {
                 let mut next = action.clone();

@@ -8,7 +8,7 @@ use crate::{
     control::{
         actions::{
             definition,
-            recovery::{hex, Baseline, Evidence},
+            recovery::{hex, Baseline, Disposition, Evidence},
             release::Release,
         },
         journal::{
@@ -21,7 +21,45 @@ use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 
 impl Journal {
-    /// 业务作用：核实原决定、可证效果与未决项。仅双人明确批准的同一证据可以关闭原代际。
+    /// 业务作用：在正常发布和持久确认两端验证同一反向计划，原工作流的效果不随补偿而改变。
+    ///
+    /// 参数说明:
+    /// - `action`：唯一原操作中保存的文件和依赖身份。
+    /// - `pending`：代替正向写权的独立复核决定。
+    /// - `snapshot`：本次发布实际使用的完整执行代。
+    ///
+    /// 返回：原始文档、依赖、资源、归属与当前撤权水位一致时通过。证据失效时保持原占位。
+    pub(super) fn require_restored(
+        &self,
+        action: &super::model::Record,
+        pending: &storage::restore::Pending,
+        snapshot: &GatewaySnapshot,
+    ) -> Result<()> {
+        let plan = pending.plan(action)?;
+        local::require_snapshot(&plan, snapshot)?;
+        local::apply::preflight(&self.root, &plan)?;
+        local::apply::require_goal(&plan)?;
+        let source = &snapshot.source_config_path;
+        let dependencies = dependencies::capture(
+            snapshot,
+            Documents {
+                gateway: source,
+                sidecars: None,
+            },
+        )?;
+        // 文件指纹只说明落位身份，不能越过当前投运资格与依赖复验。
+        ensure!(
+            snapshot.config_fingerprint == Some(action.intent.base_fingerprint)
+                && crate::config::config_fingerprint(source).ok() == snapshot.config_fingerprint
+                && snapshot.plugins.prepared()
+                && &Baseline::prove(&action.intent, &pending.request, snapshot, dependencies)?
+                    == pending.baseline()?,
+            "plugin restoration differs from reviewed baseline"
+        );
+        Ok(())
+    }
+
+    /// 业务作用：核实原决定、效果与未决项。双人批准的补偿和封闭分别复验，不得转换用途。
     ///
     /// 参数说明:
     /// - `release`：已经通过独立发行签名、当前会话和用途权限复验的有限请求。
@@ -30,7 +68,7 @@ impl Journal {
     /// - `authority`：本次项目权限的承诺，人员或委派调整后不能沿用旧证据。
     /// - `authorize`：在持久关闭前复验当前会话、租约窗口及双方资格。
     ///
-    /// 返回：查询只给出脱敏事实，封闭必须在 head 持久提交后返回原收据，失败不推断成功。
+    /// 返回：查询给出脱敏事实，处置只在持久完成后返回原收据。空表示反向文件需经正常发布后再查。
     pub(crate) fn recover_plugin(
         &self,
         release: &Release,
@@ -38,7 +76,7 @@ impl Journal {
         original: Option<(&GatewaySnapshot, [u8; 32])>,
         authority: &[u8; 32],
         mut authorize: impl FnMut() -> Result<()>,
-    ) -> Result<Evidence> {
+    ) -> Result<Option<Evidence>> {
         let request = release
             .recovery()
             .context("missing plugin recovery purpose")?;
@@ -70,9 +108,12 @@ impl Journal {
                 prior.require_receipt(intent, request, release.delivery.fence)?;
             }
             authorize()?;
-            return Ok(prior.clone());
+            return Ok(Some(prior.clone()));
         }
-        current.require_no_material()?;
+        let pending = current.restoration();
+        if pending.is_none() {
+            current.require_no_material()?;
+        }
         ensure!(
             epoch == current.admission_epoch() && current.local().is_none(),
             "plugin recovery epoch unavailable"
@@ -84,9 +125,14 @@ impl Journal {
                 "recovery target belongs to another operation"
             );
         }
-        let files = action
-            .and_then(|record| record.files.as_ref())
-            .filter(|plan| plan.direction != Direction::Preparing);
+        let reverse = pending
+            .map(|decision| decision.plan(action.context("original action missing")?))
+            .transpose()?;
+        let files = reverse.as_ref().or_else(|| {
+            action
+                .and_then(|record| record.files.as_ref())
+                .filter(|plan| plan.direction != Direction::Preparing)
+        });
         let forward = files.is_some_and(|plan| plan.direction == Direction::Forward);
         let documents = snapshot
             .document_identity
@@ -99,6 +145,13 @@ impl Journal {
                 && crate::config::config_fingerprint(source).ok() == snapshot.config_fingerprint
         };
         let stable = matches();
+        if !stable && pending.is_some_and(|decision| &decision.request == request) {
+            // 上次可能在一组文件落位途中中断。仅原决定可补齐相同方向，绝不能自动核销原执行。
+            let plan = reverse.as_ref().context("missing restoration direction")?;
+            authorize()?;
+            local::apply::run(&self.root, plan)?;
+            return Ok(None);
+        }
         let actual = dependencies::capture(
             snapshot,
             Documents {
@@ -142,6 +195,7 @@ impl Journal {
                 Baseline::prove(intent, request, candidate, digest).ok()
             });
         let stage = match action {
+            Some(_) if pending.is_some() => "restoring".to_owned(),
             Some(record) => serde_json::to_value(record.stage)?
                 .as_str()
                 .context("invalid recovery stage")?
@@ -184,21 +238,76 @@ impl Journal {
             "plugin recovery facts changed"
         );
         evidence.digest(intent)?;
-        if request.close.is_some() {
-            // 先比较原审阅内容和持久撤权，不能让暂时不可用或过期的授权充当永久封闭。
+        if let Some(approval) = &request.close {
+            let restoring = approval.disposition == Disposition::Restore;
+            if restoring && forward {
+                // 只准从仍持有的正向文件退回经新审批的旧基线，反向决定必须先于任何文件替换。
+                let decision = storage::restore::Pending {
+                    request: request.clone(),
+                    evidence,
+                };
+                let plan = decision.plan(action.context("missing original action")?)?;
+                local::apply::preflight(&self.root, &plan)?;
+                let (candidate, deps) = previous.context("original plugin documents missing")?;
+                local::require_snapshot(&plan, candidate)?;
+                ensure!(
+                    &Baseline::prove(intent, request, candidate, deps)? == decision.baseline()?
+                        && matches()
+                        && snapshot.plugins.revision().digest() == revision,
+                    "plugin compensation changed before decision"
+                );
+                authorize()?;
+                let next = storage::restore::decide(
+                    &self.root,
+                    &self.identity,
+                    current,
+                    release,
+                    decision,
+                )?;
+                *storage = Some(next);
+                local::apply::run(&self.root, &plan)?;
+                return Ok(None);
+            }
+            if restoring {
+                if let Some(decision) = pending.filter(|decision| &decision.request == request) {
+                    // 完成的条件是原审批所指的执行代已经发布，不能把文件准备当成投运。
+                    self.require_restored(
+                        action.context("missing original action")?,
+                        decision,
+                        snapshot,
+                    )?;
+                    evidence = decision.evidence.clone();
+                }
+                ensure!(
+                    snapshot.startup_open()
+                        && snapshot.plugins.traffic_ready()
+                        && snapshot.config_fingerprint == Some(intent.base_fingerprint)
+                        && evidence.baseline.as_ref()
+                            == Some(&Baseline::prove(intent, request, snapshot, actual)?),
+                    "plugin baseline is not active"
+                );
+            }
             evidence.seal(intent, request, release.delivery.fence)?;
-            if let Some(plan) = action.and_then(|record| record.files.as_ref()) {
+            if let Some(plan) = reverse
+                .as_ref()
+                .or_else(|| action.and_then(|record| record.files.as_ref()))
+            {
                 local::apply::cleanup(&self.root, plan)?;
             }
             // 清理已失去作用的同目录暂存后再复验原文件和写权。正式正文仍由原 head 保留。
             ensure!(
                 matches()
                     && snapshot.plugins.revision().digest() == revision
-                    && snapshot.plugins.grants_blocked(&request.workspace),
+                    && if restoring {
+                        snapshot.plugins.traffic_ready()
+                            && snapshot.plugins.baseline_allowed(&request.workspace)
+                    } else {
+                        snapshot.plugins.grants_blocked(&request.workspace)
+                    },
                 "plugin closure facts changed"
             );
             authorize()?;
-            let next = storage::closure::commit_blocked(
+            let next = storage::closure::commit_recovery(
                 &self.root,
                 &self.identity,
                 current,
@@ -209,6 +318,6 @@ impl Journal {
             *storage = Some(next);
             local::bodies::clear(&self.root)?;
         }
-        Ok(evidence)
+        Ok(Some(evidence))
     }
 }

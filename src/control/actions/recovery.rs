@@ -12,6 +12,26 @@ pub(crate) use closure::Approval;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+/// 同一复核不能互换两种处置。历史封闭记录没有显式用途，始终只允许封闭。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Disposition {
+    #[default]
+    CloseBlocked,
+    Restore,
+}
+
+impl Disposition {
+    /// 业务作用：保持既有封闭签名和历史证据的规范编码，补偿必须显式携带独立用途。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：只有不能恢复授权或文件的纯封闭操作可以省略用途字段。
+    pub(crate) fn closure(&self) -> bool {
+        matches!(self, Self::CloseBlocked)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
@@ -39,6 +59,7 @@ pub(crate) struct Baseline {
     pub origin: Origin,
     pub documents: [u8; 32],
     pub dependencies: [u8; 32],
+    pub authority: [u8; 32],
     pub revision: [u8; 32],
     pub watermark: u64,
 }
@@ -108,6 +129,14 @@ impl Baseline {
         );
         Ok(Self {
             origin,
+            authority: super::authorization::Scope::parse(&intent.scope)
+                .and_then(|scope| {
+                    scope.authority_through(
+                        snapshot,
+                        crate::config::model::AdminResource::PluginRecovery,
+                    )
+                })
+                .context("plugin baseline ownership missing")?,
             documents: *snapshot
                 .document_identity
                 .as_ref()
@@ -150,6 +179,7 @@ impl Request {
             approval.validate(&self.principal)?;
             ensure!(
                 (1..=i64::MAX as u64).contains(&delivery.fence)
+                    && (approval.disposition.closure() || self.origin.is_some())
                     && delivery.issued_at_ms >= approval.approved_at_ms
                     && delivery.expires_at_ms <= approval.expires_at_ms,
                 "plugin closure authority expired"
@@ -206,6 +236,7 @@ impl Evidence {
                         | "applied"
                         | "backward"
                         | "reverted"
+                        | "restoring"
                         | "rejected"
                         | "compensated"
                         | "protected"

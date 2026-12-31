@@ -215,6 +215,7 @@ pub(super) async fn read(
         "proposed":status.proposed.as_ref().map(|entry| entry.summary(&frozen)).transpose()?,
         "approved":status.approved.as_ref().map(|entry| entry.summary(&frozen)).transpose()?,
         "closed_count":status.closed.iter().filter(|v|v.is_some()).count(),
+        "restore_enabled":context.store.plugin_restore_installed,
         "write_enabled":context.store.plugin_recovery_installed && close::writer(context,&request).is_ok(),
     }))
 }

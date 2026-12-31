@@ -65,6 +65,9 @@ pub(super) struct State {
     pub(super) plugin_closure: Option<Box<crate::control::actions::recovery::Evidence>>,
     #[cfg(feature = "node-actions")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) plugin_restore: Option<Box<super::restore::Pending>>,
+    #[cfg(feature = "node-actions")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) material_fence: Option<super::super::material::Fence>,
     #[cfg(feature = "node-actions")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -97,6 +100,8 @@ impl State {
             action: None,
             #[cfg(feature = "node-actions")]
             plugin_closure: None,
+            #[cfg(feature = "node-actions")]
+            plugin_restore: None,
             #[cfg(feature = "node-actions")]
             material_fence: None,
             #[cfg(feature = "node-actions")]
@@ -161,7 +166,19 @@ impl State {
                 self.highest_fence <= i64::MAX as u64,
                 "node journal fence exceeds bounds"
             );
-            if let Some(action) = &self.action {
+            if let Some(pending) = &self.plugin_restore {
+                // 补偿拥有新租约，原动作按其自身水位保留原封不动的受理与收据。
+                let original = self
+                    .action
+                    .as_ref()
+                    .context("restoration lost original action")?;
+                ensure!(
+                    self.local_publication.is_none(),
+                    "overlapping plugin compensation"
+                );
+                original.validate(identity, self.admission_epoch, original.fence)?;
+                pending.validate(original, self.highest_fence, self.revision)?;
+            } else if let Some(action) = &self.action {
                 action.validate(identity, self.admission_epoch, self.highest_fence)?;
                 // 两种文件事务共用六正文槽；只有明确丢弃正文权威的动作可与本地决定并存。
                 ensure!(
