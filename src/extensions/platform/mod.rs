@@ -8,6 +8,8 @@ mod fleet;
 mod inventory;
 mod lifecycle;
 pub mod model;
+#[cfg(feature = "admin-grpc")]
+mod observation;
 #[cfg(feature = "plugin-processor")]
 mod processor;
 mod references;
@@ -28,6 +30,8 @@ pub(crate) use fleet::{details::Directory, Evidence};
 pub(crate) use inventory::{Difference, Kind};
 use model::{Binding, Grant};
 use naway_plugin::headers::Contract;
+#[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+pub(crate) use observation::Samples;
 #[cfg(feature = "plugin-processor")]
 pub(crate) use processor::{signing_dependencies, Attempt, SendGuard};
 use serde_json::{json, Value};
@@ -138,6 +142,8 @@ struct Step {
 
 #[derive(Default)]
 struct Stats {
+    #[cfg(feature = "admin-grpc")]
+    recent: observation::Meter,
     faults: supervision::Counters,
     calls: AtomicU64,
     continued: AtomicU64,

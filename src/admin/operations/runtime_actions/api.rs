@@ -781,7 +781,10 @@ fn failure(error: Error) -> Response<BoxBody> {
         Error::Invalid => (StatusCode::BAD_REQUEST, "invalid_runtime_action"),
         Error::Conflict => (StatusCode::CONFLICT, "runtime_action_condition_changed"),
         #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
-        Error::Rollout(..) => (StatusCode::CONFLICT, "runtime_action_condition_changed"),
+        Error::Rollout(..)
+        | Error::Threshold {
+            ..
+        } => (StatusCode::CONFLICT, "runtime_action_condition_changed"),
         Error::Capacity => (StatusCode::TOO_MANY_REQUESTS, "runtime_action_capacity"),
         Error::Missing => (StatusCode::NOT_FOUND, "not_found"),
         Error::Denied => (StatusCode::FORBIDDEN, "forbidden"),

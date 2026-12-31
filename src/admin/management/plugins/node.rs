@@ -112,9 +112,20 @@ fn collect(
         return Err(Outcome::Changed);
     }
     let owner = authorize(state, active, query)?;
+    let window = query.rollout_window_seconds;
+    // 不接受临时缩短的取样要求，也不能把普通清单当成有观察窗的放行凭据。
+    if window != 0
+        && window
+            != active
+                .ownership
+                .plugin_rollout(&query.workspace)
+                .window_seconds
+    {
+        return Err(Outcome::Changed);
+    }
     let page = active
         .plugins
-        .plugin_directory(&query.workspace, owner.as_ref())
+        .plugin_directory(&query.workspace, owner.as_ref(), window)
         .map_err(|_| Outcome::Capacity)?;
     let bytes = serde_json::to_vec(&page).map_err(|_| Outcome::Capacity)?;
     if bytes.len() > MAX_BYTES {

@@ -45,6 +45,8 @@ struct Window {
 
 #[derive(Default)]
 pub(super) struct Usage {
+    #[cfg(feature = "admin-grpc")]
+    recent: super::super::observation::Meter,
     backend: OnceLock<(String, String)>,
     accepted: AtomicU64,
     units: AtomicU64,
@@ -272,6 +274,23 @@ impl Book {
 }
 
 impl Protection {
+    /// 业务作用：为分批发布绑定额度策略、共享后端身份与同窗判定结果，禁止将本机计数当成共享余额。
+    ///
+    /// 参数说明:
+    /// - `seconds`：原工作区配置冻结的观测窗。
+    ///
+    /// 返回：有额度策略时提供一致性摘要和近期结果。没有额度要求时为空，不输出主体或分桶键。
+    #[cfg(feature = "admin-grpc")]
+    pub(in crate::extensions::platform) fn quota_samples(
+        &self,
+        seconds: u32,
+    ) -> Option<(String, super::super::observation::Samples)> {
+        let quota = self.requirement.quota.as_ref()?;
+        let contract =
+            serde_json::to_vec(&(quota, self.usage.backend.get())).expect("quota contract");
+        Some((digest(&contract), self.usage.recent.samples(seconds)))
+    }
+
     /// 业务作用：只对已经生效的强制策略提供路由计量观测，区分没有策略与尚未使用。
     ///
     /// 参数说明: 无。
@@ -321,13 +340,19 @@ impl Usage {
             .as_ref()
             .and_then(|value| value.tighter_limit)
             .unwrap_or(charge.quota.limit);
+        #[cfg(feature = "admin-grpc")]
+        let trial = self.recent.start();
         match self.decide(lease, used, &charge, limit, cost).await {
             Ok(true) => {
+                #[cfg(feature = "admin-grpc")]
+                trial.pass();
                 self.accepted.fetch_add(1, Ordering::Relaxed);
                 self.units.fetch_add(cost, Ordering::Relaxed);
                 Ok(())
             }
             Ok(false) => {
+                #[cfg(feature = "admin-grpc")]
+                trial.deny();
                 self.rejected.fetch_add(1, Ordering::Relaxed);
                 Err(StatusCode::TOO_MANY_REQUESTS)
             }

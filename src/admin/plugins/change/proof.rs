@@ -164,6 +164,59 @@ impl Change {
 }
 
 impl Proof {
+    /// 业务作用：用实际安装锁核实批前原件或批后结果，安装、删除和未绑定实例都不能依赖调用数推断。
+    ///
+    /// 参数说明:
+    /// - `directory`：同一审批域的完整节点投影。
+    /// - `applied`：本节点是否应已完成获批换代。
+    ///
+    /// 返回：所有变更实例的存在性、版本及安装摘要与本批方向逐项一致时为真。
+    #[cfg(feature = "admin-operations-workflow-pgsql")]
+    pub(in crate::admin) fn matches_installations(
+        &self,
+        directory: &crate::extensions::platform::Directory,
+        applied: bool,
+    ) -> bool {
+        self.changes
+            .iter()
+            .filter(|item| item.kind == Kind::Installation)
+            .all(|item| {
+                let installed = directory.installations.iter().find(|row| row.id == item.id);
+                let (lock, plugin) = if applied {
+                    (&item.after, &item.next_plugin)
+                } else {
+                    (&item.before, &item.previous_plugin)
+                };
+                installed.map(|row| &row.lock_digest) == lock.as_ref()
+                    && installed.map(|row| &row.plugin) == plugin.as_ref()
+            })
+    }
+
+    /// 业务作用：限定需要核对业务样本的路由入口集合，不能借用其它项目或无关热点路由的流量。
+    ///
+    /// 参数说明:
+    /// - `instance`：安装身份。
+    /// - `binding`：实际引用的绑定。
+    /// - `proxy`：所属代理。
+    /// - `route`：路由稳定身份。
+    ///
+    /// 返回：安装或绑定发生变动、或完整路由计划已改变时为真。
+    #[cfg(feature = "admin-operations-workflow-pgsql")]
+    pub(in crate::admin) fn affects(
+        &self,
+        instance: &str,
+        binding: &str,
+        proxy: &str,
+        route: &str,
+    ) -> bool {
+        self.changes.iter().any(|item| match item.kind {
+            Kind::Installation => item.id == instance,
+            Kind::Binding => item.id == binding,
+            Kind::Route => item.proxy == proxy && item.id == route,
+            _ => false,
+        })
+    }
+
     /// 业务作用：对本机结果与跨节点结果执行一致的摘要、唯一性及完整响应预算检查。
     /// 参数说明: 无。
     /// 返回：摘要规范、具有有效变化且整份证据可在限额内交付时为真，绝不截断差异。

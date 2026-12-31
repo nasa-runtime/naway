@@ -116,6 +116,23 @@ pub(in crate::admin::operations::api) async fn execute(
     // 完整持久审计先于任何执行创建；取消等待不能截断已经开始的审计追加。
     persist_audit(context, audit.clone()).await?;
     let authority = Authority::new(context.state, Arc::clone(context.snapshot)).await;
+    // 持有共享推进锁期间不得等待节点回包。入事务后仍须核实原修订和全部观察未失效。
+    let gate = if multiple {
+        Some(
+            Gate::new(
+                &authority,
+                context.principal,
+                context.store,
+                &context.query.scope.key,
+                id,
+                confirmed.plugin_review,
+                confirmed.rollout,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     let authorize = |frozen: &crate::admin::operations::execution::frozen::Frozen, initial| {
         authority.check(context.store, frozen, initial, Some(context.principal))
     };
@@ -128,11 +145,7 @@ pub(in crate::admin::operations::api) async fn execute(
                 domain: context.query.domain,
                 digest: &confirmed.candidate,
                 plugin_review: confirmed.plugin_review,
-                gate: multiple.then_some(Gate {
-                    principal: context.principal,
-                    authority: &authority,
-                    directive: confirmed.rollout,
-                }),
+                gate,
             },
             &authorize,
         )

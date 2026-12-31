@@ -141,6 +141,7 @@ pub(in crate::admin::plugins) async fn list(
         authority,
         filter: serde_json::to_string(&(&query.filter, query.limit)).expect("inventory filters"),
         local_generation: generation,
+        rollout_window_seconds: 0,
     };
     let (view, offset) = match state
         .management

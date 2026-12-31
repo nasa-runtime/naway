@@ -535,7 +535,10 @@ fn failure(error: Error) -> Response<BoxBody> {
         Error::Invalid => (StatusCode::BAD_REQUEST, "invalid_certificate_proposal"),
         Error::Conflict => (StatusCode::CONFLICT, "certificate_proposal_conflict"),
         #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
-        Error::Rollout(..) => (StatusCode::CONFLICT, "certificate_proposal_conflict"),
+        Error::Rollout(..)
+        | Error::Threshold {
+            ..
+        } => (StatusCode::CONFLICT, "certificate_proposal_conflict"),
         Error::Capacity => (
             StatusCode::TOO_MANY_REQUESTS,
             "certificate_proposal_capacity",

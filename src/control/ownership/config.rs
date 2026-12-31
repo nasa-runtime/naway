@@ -27,10 +27,44 @@ pub struct WorkspaceCfg {
     /// 仅在该工作区的插件入口生效。成员角色是权限上限，不自动授予任何插件职责。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub plugin_permissions: BTreeMap<String, Vec<crate::config::model::AdminGrantCfg>>,
+    /// 由平台设置并随分批提案一同冻结，执行请求不能临时放宽工作区的业务放行条件。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_rollout: Option<PluginRollout>,
     /// 平台授权的集群读取节点身份；空列表不提供工作区集群视图，不能由委派动作扩大。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cluster_nodes: Vec<String>,
     pub quota: QuotaCfg,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PluginRollout {
+    pub window_seconds: u32,
+    pub min_samples: u32,
+    pub max_error_ppm: u32,
+    pub max_denial_increase_ppm: u32,
+    pub max_p99_us: u32,
+    pub max_p99_increase_us: u32,
+    pub min_spare_percent: u32,
+}
+
+impl Default for PluginRollout {
+    /// 业务作用：为未声明灰度策略的工作区保留统一的最小业务观察要求。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：逐入口的样本、故障、拒绝、耗时及容量门槛。没有流量时不能放行已启用入口。
+    fn default() -> Self {
+        Self {
+            window_seconds: 30,
+            min_samples: 20,
+            max_error_ppm: 10_000,
+            max_denial_increase_ppm: 20_000,
+            max_p99_us: 200_000,
+            max_p99_increase_us: 50_000,
+            min_spare_percent: 10,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

@@ -1,6 +1,6 @@
 //! 节点明细是固定字段的管理投影，不允许将参数、部署地址或进程句柄透传给控制端。
 
-use super::super::{inventory::Object, Catalog, Kind};
+use super::super::{inventory::Object, observation::Samples, Catalog, Kind};
 use crate::control::ownership::Owner;
 use anyhow::{ensure, Context, Result};
 use naway_plugin::identifier;
@@ -24,11 +24,11 @@ pub(crate) struct Installed {
     pub(crate) workspace: String,
     pub(crate) id: String,
     namespace: String,
-    plugin: String,
+    pub(crate) plugin: String,
     artifact: String,
-    lock_digest: String,
+    pub(crate) lock_digest: String,
     runtime: Runtime,
-    routes: Vec<Route>,
+    pub(crate) routes: Vec<Route>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -41,22 +41,33 @@ enum Runtime {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Route {
-    proxy: String,
-    route: String,
-    binding: String,
+pub(crate) struct Route {
+    pub(crate) proxy: String,
+    pub(crate) route: String,
+    pub(crate) binding: String,
     phase: String,
     entry: String,
     plan_digest: String,
     required: bool,
-    enabled: bool,
-    prepared: bool,
-    revoked: bool,
+    pub(crate) enabled: bool,
+    pub(crate) prepared: bool,
+    pub(crate) revoked: bool,
     reservations: u64,
-    calls: u64,
+    pub(crate) calls: u64,
     skipped: u64,
     errors: u64,
     denied: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) observation: Option<Observation>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Observation {
+    pub(crate) recent: Samples,
+    pub(crate) in_flight: usize,
+    pub(crate) limit: usize,
+    pub(crate) quota: Option<(String, Samples)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -135,6 +146,20 @@ impl Directory {
             identifier(&item.namespace)?;
             for link in &item.routes {
                 links += 1;
+                if let Some(view) = &link.observation {
+                    // 允许切换容量时实际占用暂时超过新上限，由发布门禁判为没有余量。
+                    ensure!(
+                        link.prepared
+                            && view.recent.valid()
+                            && view.limit > 0
+                            && view.quota.as_ref().is_none_or(|(key, samples)| {
+                                digest(key)
+                                    && samples.valid()
+                                    && samples.window_seconds == view.recent.window_seconds
+                            }),
+                        "plugin observation invalid"
+                    );
+                }
                 ensure!(
                     uses.insert((&link.proxy, &link.route, &link.binding))
                         && digest(&link.plan_digest)
@@ -219,12 +244,14 @@ impl Catalog {
     /// 参数说明:
     /// - `workspace`：签名读取的唯一工作区。
     /// - `owner`：委托读取时必须吻合的租户和环境，平台读取为空。
+    /// - `seconds`：已签名的业务观测窗，普通清单使用零值。
     ///
     /// 返回：只含该域的完整观察，超量、缺少安装锁或执行代失效时拒绝交付，不返回部分结果。
     pub(crate) fn plugin_directory(
         &self,
         workspace: &str,
         owner: Option<&Owner>,
+        seconds: u32,
     ) -> Result<Directory> {
         let (pools, _, _) = self
             .generation
@@ -313,6 +340,29 @@ impl Catalog {
                         .and_then(|step| step.binding.slot.get())
                         .and_then(|index| pools.get(*index))
                         .is_some_and(|pool| pool.ready);
+                let observation = if prepared && seconds > 0 {
+                    let active = step.context("missing active plugin")?;
+                    let (in_flight, limit) = self
+                        .generation
+                        .capacity(&active.binding)
+                        .context("missing active plugin capacity")?;
+                    #[cfg(feature = "plugin-processor")]
+                    let quota = record
+                        .plan
+                        .protection
+                        .as_ref()
+                        .and_then(|p| p.quota_samples(seconds));
+                    #[cfg(not(feature = "plugin-processor"))]
+                    let quota = None;
+                    Some(Observation {
+                        recent: active.metrics.recent.samples(seconds),
+                        in_flight,
+                        limit,
+                        quota,
+                    })
+                } else {
+                    None
+                };
                 item.routes.push(Route {
                     proxy: record.proxy.clone(),
                     route: record.route.clone(),
@@ -323,6 +373,7 @@ impl Catalog {
                     required: record.plan.required.contains(id),
                     enabled: reference["enabled"] == true,
                     prepared,
+                    observation,
                     revoked: blocked,
                     reservations: step.map_or(0, |s| s.reservations.load(Ordering::Acquire) as u64),
                     calls: step.map_or(0, |s| s.metrics.calls.load(Ordering::Relaxed)),

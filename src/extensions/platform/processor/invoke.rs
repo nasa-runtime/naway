@@ -357,6 +357,8 @@ pub(in crate::extensions::platform) async fn authorize(
             }
         };
         let started = Instant::now();
+        #[cfg(feature = "admin-grpc")]
+        let trial = step.metrics.recent.start();
         let response = ctx.call(step, slot, entry, position, input, started).await;
         let _gate = lease.validate(used).map_err(|_| FAILED)?;
         let (verdict, logs) = response.map_err(|fault| step.processor_fault(fault))?;
@@ -377,6 +379,8 @@ pub(in crate::extensions::platform) async fn authorize(
                         .all(|item| values.iter().any(|value| value.as_str() == Some(item)))
                     {
                         step.metrics.denied.fetch_add(1, Ordering::Relaxed);
+                        #[cfg(feature = "admin-grpc")]
+                        trial.deny();
                         return Err(StatusCode::FORBIDDEN);
                     }
                 }
@@ -385,6 +389,8 @@ pub(in crate::extensions::platform) async fn authorize(
             // 凭据缺失已在本机判定。远端收到令牌后再声明缺失属于协议冲突，不得变成登录挑战。
             ("authenticate", Verdict::Invalid(_)) => {
                 step.metrics.denied.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "admin-grpc")]
+                trial.deny();
                 return Err(StatusCode::UNAUTHORIZED);
             }
             ("authorize", Verdict::Allow(_)) => {}
@@ -406,6 +412,8 @@ pub(in crate::extensions::platform) async fn authorize(
                 if entry.hook.reason_codes.contains(&denial.reason_code) =>
             {
                 step.metrics.denied.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "admin-grpc")]
+                trial.deny();
                 return Err(StatusCode::FORBIDDEN);
             }
             (_, Verdict::Failure(failure)) => {
@@ -418,6 +426,8 @@ pub(in crate::extensions::platform) async fn authorize(
             }
             _ => return Err(step.processor_fault(Fault::InvalidReply)),
         }
+        #[cfg(feature = "admin-grpc")]
+        trial.pass();
         step.metrics.continued.fetch_add(1, Ordering::Relaxed);
     }
     let principal = principal.ok_or(FAILED)?;

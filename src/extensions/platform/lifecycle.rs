@@ -226,6 +226,25 @@ impl Generation {
         Some((pools, draining, digest.finalize().into()))
     }
 
+    /// 业务作用：按真实授权组读取本代共享调用容量，多条路由不得将共享余量各自计为独享资源。
+    ///
+    /// 参数说明:
+    /// - `bound`：本代计划已经链接的入口。
+    ///
+    /// 返回：当前占用和实际并发上限，槽位缺席或本代已经封闭时返回空。
+    #[cfg(feature = "admin-grpc")]
+    pub(super) fn capacity(&self, bound: &Bound) -> Option<(usize, usize)> {
+        let state = self.registry.read();
+        if state.closed {
+            return None;
+        }
+        let authority = &state.active.get(*bound.slot.get()?)?.authority;
+        Some((
+            authority.used.load(Ordering::Acquire),
+            authority.limit.load(Ordering::Acquire),
+        ))
+    }
+
     /// 业务作用：展示当前执行槽的授权占用与执行器健康，不读取工作进程环境或业务数据。
     ///
     /// 参数说明:

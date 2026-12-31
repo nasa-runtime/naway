@@ -209,6 +209,7 @@ fn freeze(context: &Context<'_>, input: Draft) -> Result<Response<BoxBody>, Erro
     let response = serde_json::json!({
         "draft_id": id, "scope": query.scope.key, "domain": "gateway", "cluster_id": cluster,
         "change_sha256": hex(&candidate.digest), "targets": frozen,
+        "rollout_policy": change.rollout,
         "expires_in_seconds": LIFETIME.as_secs(), "published": false, "inspection_required": true
     });
     let mut drafts = context.store.plugin_drafts.0.lock();

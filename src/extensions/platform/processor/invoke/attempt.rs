@@ -247,6 +247,9 @@ impl Signer {
             generation: self.generation,
             deadline: Some(guard.expires),
         };
+        // 每次实际发送的签名独立计入观察，不能在冻结主体投影时提前算作成功。
+        #[cfg(feature = "admin-grpc")]
+        let trial = step.metrics.recent.start();
         let reply = ctx
             .call(step, slot, entry, self.position, input, started)
             .await;
@@ -265,6 +268,8 @@ impl Signer {
                 .find(|item| item.id == plan.template_id),
             Verdict::Deny(reason) if entry.hook.reason_codes.contains(&reason.reason_code) => {
                 step.metrics.denied.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "admin-grpc")]
+                trial.deny();
                 anyhow::bail!("signature denied");
             }
             Verdict::Failure(failure) => {
@@ -289,6 +294,8 @@ impl Signer {
             attempt: &attempt,
             expires: guard.expires,
         })?;
+        #[cfg(feature = "admin-grpc")]
+        trial.pass();
         step.metrics.continued.fetch_add(1, Ordering::Relaxed);
         Ok(expires)
     }

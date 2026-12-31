@@ -601,6 +601,22 @@ fn failure(error: Error) -> Response<BoxBody> {
                 }),
             ));
         }
+        #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+        Error::Threshold {
+            target,
+            reason,
+            observed,
+            limit,
+        } => {
+            return private(admin::json(
+                StatusCode::CONFLICT,
+                serde_json::json!({
+                    "error":"rollout_blocked", "reason":reason, "target_index":target,
+                    "observed":observed, "limit":limit, "actions":["observe","pause","freeze"],
+                    "execution_supported":execution::supported()
+                }),
+            ));
+        }
         Error::Capacity => (StatusCode::TOO_MANY_REQUESTS, "proposal_capacity"),
         Error::Missing => (StatusCode::NOT_FOUND, "not_found"),
         Error::Denied => (StatusCode::FORBIDDEN, "forbidden"),

@@ -266,6 +266,8 @@ message PluginInventoryQuery {
   string workspace = 11;
   bytes scope_authority = 12;
   uint64 issued_at_ms = 13;
+  // 零值保留普通清单语义，灰度观察须与目标本地工作区的时间窗一致。
+  uint32 rollout_window_seconds = 14;
 }
 
 message PluginInventoryOffer {

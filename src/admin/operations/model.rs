@@ -212,6 +212,13 @@ pub(super) enum Error {
     Conflict,
     #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
     Rollout(&'static str, Option<u16>),
+    #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+    Threshold {
+        target: u16,
+        reason: &'static str,
+        observed: u64,
+        limit: u64,
+    },
     Capacity,
     Missing,
     Denied,

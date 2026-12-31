@@ -19,6 +19,7 @@ fn message(query: &PluginInventoryQuery) -> Result<String, Status> {
         || query.sequence == 0
         || query.generation == 0
         || query.issued_at_ms == 0
+        || !matches!(query.rollout_window_seconds, 0 | 2..=60)
         || !security::identifier(&query.node_id)
         || !security::identifier(&query.boot_id)
         || naway_plugin::identifier(&query.workspace).is_err()

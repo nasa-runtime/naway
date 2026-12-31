@@ -40,6 +40,8 @@ pub(in crate::admin) struct Change {
     binding: Option<Binding>,
     authority: [u8; 32],
     pub originals: BTreeMap<String, Origin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout: Option<crate::control::ownership::config::PluginRollout>,
     intent: edit::Intent,
 }
 
@@ -57,6 +59,16 @@ fn authority(snapshot: &GatewaySnapshot, scope: &str) -> Result<[u8; 32]> {
 }
 
 impl Change {
+    /// 业务作用：将远端业务观察锁定到原审批中的唯一项目，禁止用操作请求另选工作区。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：冻结业务意图的工作区名称，平台提案也保留实际操作的项目。
+    #[cfg(feature = "admin-operations-workflow-pgsql")]
+    pub(in crate::admin) fn workspace(&self) -> &str {
+        &self.intent.workspace
+    }
+
     /// 业务作用：以管理端实测的原目标和认证上下文生成共享意图，调用方不能指定权威摘要或替换节点基线。
     ///
     /// 参数说明:
@@ -85,6 +97,8 @@ impl Change {
             scope: scope.to_owned(),
             binding: snapshot.ownership.binding(&selection.workspace),
             authority: authority(snapshot, scope)?,
+            rollout: (selection.batches.len() > 1)
+                .then(|| snapshot.ownership.plugin_rollout(&selection.workspace)),
             originals,
             intent: edit::Intent {
                 context_id: context,
@@ -162,6 +176,13 @@ impl Change {
         let workspace = &self.intent.workspace;
         naway_plugin::identifier(workspace)?;
         self.intent.check_writes()?;
+        // 已签发的动作仍须能按原意图收尾。缺少阈值的旧审批由父发布在创建新批次前拦截。
+        if let Some(policy) = self.rollout {
+            ensure!(
+                policy == snapshot.ownership.plugin_rollout(workspace),
+                "plugin rollout policy changed"
+            );
+        }
         ensure!(
             self.scope == scope
                 && (scope == PLATFORM || scope.strip_prefix("workspace.") == Some(workspace))

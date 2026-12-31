@@ -19,6 +19,7 @@ pub(super) async fn read(context: &Context<'_>, id: &str) -> Result<serde_json::
     let verified = authorized(context, id, false).await?;
     Ok(serde_json::json!({
         "plugin_review": verified.seal,
+        "rollout_policy": verified.change.rollout,
         "record": verified.record,
     }))
 }

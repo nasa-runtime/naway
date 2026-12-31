@@ -1,6 +1,8 @@
 //! 插件灰度沿用已批准的完整父提案。每个非空批次有独立的命令、原子占位和工作流。
 
 mod control;
+mod observe;
+mod quality;
 pub(super) mod view;
 
 use super::{
@@ -35,6 +37,7 @@ pub(super) struct Gate<'a> {
     pub principal: &'a str,
     pub authority: &'a Authority<'a>,
     pub directive: Option<Directive>,
+    report: Option<observe::Report>,
 }
 
 #[derive(Serialize)]
@@ -63,7 +66,7 @@ impl Selection {
     pub(super) fn check(&self, request: &Request<'_>) -> Result<(), Error> {
         if let Some((review, batch)) = &self.check {
             let gate = request.gate.as_ref().ok_or(Error::Conflict)?;
-            gate.authority.check_batches(review, *batch)?;
+            gate.check(review, *batch)?;
         }
         Ok(())
     }
@@ -183,7 +186,7 @@ pub(super) async fn select(store: &Store, request: &Request<'_>) -> Result<Selec
     let choice = control::choose(db, &review, gate, seal, started).await?;
     if choice.creating {
         admission.admit(epoch)?;
-        gate.authority.check_batches(&review, choice.batch)?;
+        gate.check(&review, choice.batch)?;
     }
     let progress = choice.record(db, &review, gate, seal).await?;
     Ok(Selection {

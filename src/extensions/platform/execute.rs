@@ -147,6 +147,8 @@ impl Call {
                     })?
             };
             step.metrics.calls.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "admin-grpc")]
+            let trial = step.metrics.recent.start();
             let outcome = tokio::select! {
                 biased;
                 _ = slot.revoked() => {
@@ -203,6 +205,8 @@ impl Call {
                 );
             }
             self.outputs[position] = outputs;
+            #[cfg(feature = "admin-grpc")]
+            trial.pass();
             step.metrics.continued.fetch_add(1, Ordering::Relaxed);
         }
         // 响应阶段没有新入口时也须重新核对请求阶段的许可，不能交付已撤权的派生结果。

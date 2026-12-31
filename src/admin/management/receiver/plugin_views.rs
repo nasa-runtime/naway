@@ -26,6 +26,7 @@ pub(in crate::admin) struct Reader {
     pub authority: Option<[u8; 32]>,
     pub filter: String,
     pub local_generation: u64,
+    pub rollout_window_seconds: u32,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -66,6 +67,7 @@ pub(in crate::admin) struct View {
 pub(super) struct Reads {
     pending: Option<Pending>,
     complete: Vec<Arc<View>>,
+    rollout: Option<(Pin, Instant, [u8; 16])>,
 }
 
 impl Entry {
@@ -121,7 +123,10 @@ impl Entry {
     ///
     /// 返回：保留仍属于原观察的查询。超期、断档或调用方离开时取消等待并归还视图许可。
     pub(super) fn prune_plugins(&mut self, now: Instant) {
-        if self.reads.complete.is_empty() && self.reads.pending.is_none() {
+        if self.reads.complete.is_empty()
+            && self.reads.pending.is_none()
+            && self.reads.rollout.is_none()
+        {
             return;
         }
         let Ok(active) = self.plugin_pin(now) else {
@@ -132,6 +137,12 @@ impl Entry {
         self.reads.complete.retain(|view| {
             view.ticket.pin == active && now.saturating_duration_since(view.acquired) < FRESHNESS
         });
+        // 灰度读取不保留整份目录。任一采样失去原身份或过期，先前签发的观察也永久失效。
+        if self.reads.rollout.as_ref().is_some_and(|(pin, at, _)| {
+            *pin != active || now.saturating_duration_since(*at) >= FRESHNESS
+        }) {
+            self.reads.rollout = None;
+        }
         if self.reads.pending.as_ref().is_some_and(|pending| {
             pending.ticket.pin != active || now >= pending.deadline || pending.result.is_closed()
         }) {
@@ -179,6 +190,7 @@ impl Entry {
                 .authority
                 .map_or_else(Vec::new, |authority| authority.to_vec()),
             issued_at_ms: now.try_into().ok()?,
+            rollout_window_seconds: ticket.reader.rollout_window_seconds,
         };
         let signature = signer.sign_inventory(&plan.node_id, &query).ok()?;
         // 新报告仅能证明这一次观察，后续相同摘要不得延长第一次交付的六秒窗口。
@@ -195,6 +207,17 @@ impl Entry {
 }
 
 impl View {
+    /// 业务作用：为灰度提交提取本次已签名观察的唯一身份，不保留跨节点的大型清单。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：包含当前节点运行证据且绑定观测窗时给出原查询编号，普通分页或未就绪返回空。
+    #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+    pub(in crate::admin) fn rollout_id(&self) -> Option<[u8; 16]> {
+        (self.ticket.reader.rollout_window_seconds != 0 && self.ticket.pin.ready)
+            .then_some(self.ticket.request_id)
+    }
+
     /// 业务作用：将分页位置绑定一份仅在原管理会话和原读取条件下可见的内存视图。
     ///
     /// 参数说明:
@@ -246,6 +269,31 @@ impl View {
 }
 
 impl Manager {
+    /// 业务作用：在灰度事务提交前复查本次业务观察仍属于同一启动、配置、会话和执行代。
+    ///
+    /// 参数说明:
+    /// - `snapshot`：签发读取时的管理权限快照。
+    /// - `node`：原提案固定的目标。
+    /// - `request`：已完整接收和评估的单次查询编号。
+    ///
+    /// 返回：签发条件仍有效且未被同节点的新观察替换时为真，期间失联或撤权一律为假。
+    #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
+    pub(in crate::admin) fn rollout_current(
+        &self,
+        snapshot: &Arc<GatewaySnapshot>,
+        node: &str,
+        request: &[u8; 16],
+    ) -> bool {
+        self.plugin_entry(snapshot, node, |entry| {
+            Ok(entry
+                .reads
+                .rollout
+                .as_ref()
+                .is_some_and(|(_, _, id)| id == request))
+        })
+        .unwrap_or(false)
+    }
+
     /// 业务作用：在完整监听、接收授权和快照有效时短暂借用单节点读取槽。
     ///
     /// 参数说明:

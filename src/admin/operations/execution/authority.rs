@@ -20,8 +20,8 @@ use std::{
 };
 
 pub(in crate::admin::operations) struct Authority<'a> {
-    state: &'a AdminState,
-    snapshot: Arc<GatewaySnapshot>,
+    pub(in crate::admin::operations) state: &'a AdminState,
+    pub(in crate::admin::operations) snapshot: Arc<GatewaySnapshot>,
     local: Option<(Instant, Arc<NodeBaseline>)>,
 }
 

@@ -14,6 +14,7 @@ use std::{sync::Arc, time::Instant};
 use tokio::sync::Semaphore;
 
 static CAPACITY: Semaphore = Semaphore::const_new(24);
+static OBSERVATIONS: Semaphore = Semaphore::const_new(8);
 
 impl Entry {
     /// 业务作用：把进入接收槽的分帧结果限制在原请求、原会话和仍处于等待的签发范围中。
@@ -86,24 +87,33 @@ impl Service {
             .manager
             .upgrade()
             .ok_or_else(|| Status::unavailable("receiver stopped"))?;
-        let memory = CAPACITY
-            .try_acquire()
-            .map_err(|_| Status::resource_exhausted("plugin view capacity"))?;
         let identity = request.extensions().get::<PeerIdentity>().cloned();
         let mut stream = request.into_inner();
         let mut first = stream.message().await?.ok_or_else(invalid)?;
-        let workspace =
+        let (workspace, seconds) =
             self.with_inventory_request(&manager, identity.as_ref(), &first, |entry| {
-                entry
+                let reader = &entry
                     .reads
                     .pending
                     .as_ref()
                     .expect("checked query")
                     .ticket
-                    .reader
-                    .workspace
-                    .clone()
+                    .reader;
+                (reader.workspace.clone(), reader.rollout_window_seconds)
             })?;
+        // 分批观察只在汇总期间占用内存，短暂排队避免大批次同时返回时耗尽普通清单的分页预算。
+        let memory = if seconds == 0 {
+            CAPACITY.try_acquire().ok()
+        } else {
+            tokio::time::timeout(
+                std::time::Duration::from_millis(400),
+                OBSERVATIONS.acquire(),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+        }
+        .ok_or_else(|| Status::resource_exhausted("plugin view capacity"))?;
         let outcome = Outcome::try_from(first.outcome).map_err(|_| invalid())?;
         let total = first.total_bytes as usize;
         if total > MAX_BYTES
@@ -161,11 +171,16 @@ impl Service {
                     directory,
                     _memory: memory,
                 });
-                // 每个成员只保留少量完整视图，淘汰后原游标只能重新取证。
-                if entry.reads.complete.len() >= 3 {
-                    entry.reads.complete.remove(0);
+                if seconds == 0 {
+                    // 每个成员只保留少量完整视图，淘汰后原游标只能重新取证。
+                    if entry.reads.complete.len() >= 3 {
+                        entry.reads.complete.remove(0);
+                    }
+                    entry.reads.complete.push(view.clone());
+                } else {
+                    entry.reads.rollout =
+                        Some((view.ticket.pin.clone(), acquired, view.ticket.request_id));
                 }
-                entry.reads.complete.push(view.clone());
                 view
             });
             let _ = pending.result.send(reply);

@@ -132,8 +132,21 @@ pub(super) fn route(graph: &mut Builder<'_>, route: &str, references: &Reference
 /// 参数说明:
 /// - `workspace`：已核实名单和成员角色的工作区。
 ///
-/// 返回：每条委派均指向当前成员且动作合法时成功，空授权、重复槽和角色越界拒绝整份声明。
+/// 返回：灰度门槛合法且每条委派均指向当前成员时成功，空授权、重复槽和角色越界拒绝整份声明。
 pub(super) fn validate_permissions(workspace: &WorkspaceCfg) -> Result<()> {
+    if let Some(policy) = workspace.plugin_rollout {
+        // 节点只保留最近一分钟的分桶统计，不能靠截短声明窗口或零样本放行。
+        ensure!(
+            (2..=60).contains(&policy.window_seconds)
+                && (1..=10_000_000).contains(&policy.min_samples)
+                && policy.max_error_ppm < 1_000_000
+                && policy.max_denial_increase_ppm <= 1_000_000
+                && (1..=10_000_000).contains(&policy.max_p99_us)
+                && policy.max_p99_increase_us <= 10_000_000
+                && (1..=100).contains(&policy.min_spare_percent),
+            "invalid plugin rollout policy"
+        );
+    }
     for (name, grants) in &workspace.plugin_permissions {
         let Some(role) = workspace.members.get(name) else {
             anyhow::bail!("plugin delegation requires workspace membership");
@@ -184,6 +197,20 @@ pub(super) fn validate_permissions(workspace: &WorkspaceCfg) -> Result<()> {
 }
 
 impl OwnershipCatalog {
+    /// 业务作用：按已认证的工作区选择整份灰度规则，平台命名空间也必须执行默认业务门槛。
+    ///
+    /// 参数说明:
+    /// - `workspace`：本次提案或运行观察绑定的工作区。
+    ///
+    /// 返回：本代配置中的完整阈值。调用方须另外核实读取和执行权。
+    #[cfg(feature = "admin-grpc")]
+    pub(crate) fn plugin_rollout(&self, workspace: &str) -> super::config::PluginRollout {
+        self.workspaces
+            .get(workspace)
+            .and_then(|domain| domain.plugin_rollout)
+            .unwrap_or_default()
+    }
+
     /// 业务作用：仅从已验证的本域声明重建调用方插件资格，不合并平台角色或其它工作区权限。
     ///
     /// 参数说明:
