@@ -2988,6 +2988,7 @@ fn build_stream_listeners(
                 || (listener.protocol == model::StreamProtocolCfg::Tcp
                     && !listener.preread.ssl_preread
                     && !listener.preread.mqtt_connect
+                    && !listener.kafka.enabled
                     && prefix <= listener.preread.max_bytes.min(1024)
                     && (1..=30000).contains(&listener.preread.timeout_ms)
                     && listener

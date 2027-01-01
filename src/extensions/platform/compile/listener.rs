@@ -9,8 +9,10 @@ use anyhow::{ensure, Context, Result};
 use serde_json::json;
 use std::{collections::BTreeSet, sync::Arc};
 
-const TCP: [&str; 5] = [
+const TCP: [&str; 7] = [
     "connection_open",
+    "tls_client_hello",
+    "tls_established",
     "stream_preread",
     "stream_route",
     "stream_close",
@@ -111,6 +113,13 @@ impl Registry<'_> {
                         .all(|name| phases.contains(&name.as_str())),
                 "invalid listener hooks"
             );
+            ensure!(
+                listener.tls.is_some()
+                    || !references
+                        .keys()
+                        .any(|p| matches!(p.as_str(), "tls_client_hello" | "tls_established")),
+                "stream handshake hooks require local TLS termination"
+            );
             let (steps, records, identities) =
                 self.listener_steps(workspace, "stream", id, references, phases, &[method])?;
             ensure!(
@@ -208,7 +217,7 @@ impl Registry<'_> {
                         && bound.methods.iter().all(|method| (scope == "ingress"
                             || methods.contains(&method.as_str()))
                             && match name {
-                                "tls_client_hello" => method == "HTTPS",
+                                "tls_client_hello" => method == "HTTPS" || method == "TCP",
                                 "tls_established" => method != "HTTP",
                                 _ => true,
                             }),

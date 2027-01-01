@@ -17,7 +17,7 @@ use tokio::io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::rustls::pki_types::ServerName;
-use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_rustls::TlsConnector;
 use tracing::{info, warn};
 
 use gateway::config::{GatewaySnapshot, StreamRouteRuntime, StreamRuntime};
@@ -1236,7 +1236,11 @@ pub(super) fn spawn_stream_connection(
                     Some(config) if !runtime.preread.ssl_preread => {
                         // 先剥可信 PROXY header，再开始 TLS；这与前置 L4 LB 的 wire 顺序一致。
                         // acceptor 只 clone 当前 ArcSwap 证书指针，热路径不读盘/解析 PEM。
-                        let accept = TlsAcceptor::from(config.load_full()).accept(stream);
+                        let accept = super::listener::accept_with_hooks(
+                            stream,
+                            config.load_full(),
+                            log_ctx.hooks.as_mut(),
+                        );
                         match tokio::time::timeout(
                             Duration::from_millis(runtime.tls_handshake_timeout_ms),
                             accept,
@@ -1277,6 +1281,28 @@ pub(super) fn spawn_stream_connection(
                                         state.metrics.clone(),
                                     );
                                     return;
+                                }
+                                // 必须等 SPIFFE 和 OCSP 检查结束后再开放协商事实。
+                                if let Some(hooks) = &mut log_ctx.hooks {
+                                    let session = stream.get_ref().1;
+                                    let alpn = session
+                                        .alpn_protocol()
+                                        .and_then(|wire| std::str::from_utf8(wire).ok());
+                                    let verified = session
+                                        .peer_certificates()
+                                        .is_some_and(|certs| !certs.is_empty());
+                                    if hooks
+                                        .established(session.server_name(), alpn, verified)
+                                        .await
+                                        .is_err()
+                                    {
+                                        log_stream_access(&state.access_log, &log_ctx, 403, 0, 0);
+                                        finish_stream_connection(
+                                            state.active_connections.clone(),
+                                            state.metrics.clone(),
+                                        );
+                                        return;
+                                    }
                                 }
                                 Box::new(stream)
                             }
@@ -1528,7 +1554,11 @@ pub(super) fn spawn_stream_connection(
                     // 明文上游；直接丢弃会让握手失败，先建上游则会让未认证连接触达业务端口。
                     let replay =
                         ReplayStreamIo::new(std::mem::take(&mut preread.bytes), downstream);
-                    let accept = TlsAcceptor::from(config.load_full()).accept(replay);
+                    let accept = super::listener::accept_with_hooks(
+                        replay,
+                        config.load_full(),
+                        log_ctx.hooks.as_mut(),
+                    );
                     downstream = match tokio::time::timeout(
                         Duration::from_millis(runtime.tls_handshake_timeout_ms),
                         accept,
@@ -1569,6 +1599,28 @@ pub(super) fn spawn_stream_connection(
                                     state.metrics.clone(),
                                 );
                                 return;
+                            }
+                            // 必须等 SPIFFE 和 OCSP 检查结束后再开放协商事实。
+                            if let Some(hooks) = &mut log_ctx.hooks {
+                                let session = stream.get_ref().1;
+                                let alpn = session
+                                    .alpn_protocol()
+                                    .and_then(|wire| std::str::from_utf8(wire).ok());
+                                let verified = session
+                                    .peer_certificates()
+                                    .is_some_and(|certs| !certs.is_empty());
+                                if hooks
+                                    .established(session.server_name(), alpn, verified)
+                                    .await
+                                    .is_err()
+                                {
+                                    log_stream_access(&state.access_log, &log_ctx, 403, 0, 0);
+                                    finish_stream_connection(
+                                        state.active_connections.clone(),
+                                        state.metrics.clone(),
+                                    );
+                                    return;
+                                }
                             }
                             Box::new(stream)
                         }

@@ -593,7 +593,7 @@ Lua 入口使用独立工作进程，准备时检查脚本工厂，调用时重�
 | 阶段 | 可见事实与动作 |
 |---|---|
 | `connection_open` | 处理可信 PROXY、工作区与 IP 准入后执行一次，只读协议和地址族 |
-| `stream_preread` | TLS 透传使用已解析的 SNI。普通 TCP 可同时配置 `preread.prefix_bytes` 和 `stream.prefix.read` 读取 `prefix_base64`。长度 1 至 1024，不能超过 `max_bytes`，超时 1 至 30000 毫秒。禁止与 SNI 或 MQTT 预读混用。宿主只回放一次 |
+| `stream_preread` | TLS 透传使用已解析的 SNI。普通 TCP 可同时配置 `preread.prefix_bytes` 和 `stream.prefix.read` 读取 `prefix_base64`。长度 1 至 1024，不能超过 `max_bytes`，超时 1 至 30000 毫秒。禁止与 SNI、MQTT 预读或 Kafka 治理混用。宿主只回放一次 |
 | `stream_route` | 按 SNI、MQTT 或默认规则命中后提供 `route`、预读产生的 `label` 及 `candidates`。单目标为 `u0`，加权目标按声明顺序从 `u0` 编号，至多 64 个。选择仅影响本次目标，仍由宿主检查健康并预留 |
 | `stream_close`、`connection_close` | 依次提供 `reason`、已结算的 `sent`、`received`。原因包括 normal、rejected、timeout、failed、cancelled。未取得完整拷贝统计时字节数为零。观察队列有界，过载或撤权可丢弃 |
 
@@ -604,8 +604,8 @@ Lua 入口使用独立工作进程，准备时检查脚本工厂，调用时重�
 在 `proxies[].connection_plugins` 逐阶段列出引用。授权 `scope.proxy: listener`，`routes` 填实际 proxy ID，`methods` 从已启用的 `HTTP`、`HTTPS`、`QUIC` 中明确选择。HTTP 和 HTTPS 的连接回调用 `protocols: [tcp]`，QUIC 独立用 `[quic]`。握手阶段用 `[tls]`。各阶段需要 `event.read`，除释放观察外可授 `event.reject`，失败策略与 TCP 相同。
 
 * `connection_open` 在连接预算及可信来源检查后执行。HTTP 长连接只准入一次。升级成功后释放租约随隧道转移，最终释放才通知 `connection_close`。握手失败也释放。HTTP 不在关闭事件统计双向正文。
-* `tls_client_hello` 仅可绑定 HTTPS。读取 SNI、可选的 `listener` 原配置以及双方都支持的 `http1`、`h2`。授权 `event.choose` 后可收窄 ALPN，不能更换证书、信任根或关闭客户端验证。启用 HTTPS 连接插件时握手限时 10 秒。
-* `tls_established` 在 HTTPS 完成证书检查或 QUIC 完成握手后、业务分派前投递已协商事实。QUIC 不暴露握手前的证书选择，配置连接策略时禁止 0-RTT。L4 TLS 透传只走 TCP 预读。
+* `tls_client_hello` 可绑定 HTTPS 或实际终止 TLS 的 TCP 监听器。读取 SNI、可选的 `listener` 原配置以及双方都支持的 `http1`、`h2`。授权 `event.choose` 后可收窄 ALPN，不能更换证书、信任根或关闭客户端验证。启用 HTTPS 连接插件时握手限时 10 秒。
+* `tls_established` 在 HTTPS 或 TCP 本机终止完成证书检查或 QUIC 完成握手后、业务分派前投递已协商事实。QUIC 不暴露握手前的证书选择，配置连接策略时禁止 0-RTT。L4 按 SNI 区分透传与终止时先预读、选路，只有本机终止分支回放原始 ClientHello 并触发两个握手阶段。透传不触发本机握手。
 
 ### 入口分组与分层路由
 

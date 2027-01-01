@@ -147,7 +147,19 @@ impl ConnectionHooks {
     async fn decide(&mut self, phase: &str, mut data: Value) -> Result<Option<String>> {
         data["protocol"] = json!(self.protocol);
         data["ipv6"] = json!(self.ipv6);
-        self.call.event(phase, data).await
+        let result = self.call.event(phase, data).await;
+        if let Err(error) = &result {
+            self.finish(
+                if error.is::<super::RequestRejected>() {
+                    403
+                } else {
+                    503
+                },
+                0,
+                0,
+            );
+        }
+        result
     }
 
     /// 在可信来源和宿主连接预算检查后执行一次。

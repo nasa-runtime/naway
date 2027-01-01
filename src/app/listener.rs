@@ -916,12 +916,15 @@ pub(super) fn spawn_plain_accept_loop(
     });
 }
 
-/// 对已授权的 HTTPS 连接分段握手；客户端提供且宿主启用的 ALPN 才能成为选择候选。
-async fn accept_with_hooks(
-    stream: tokio::net::TcpStream,
+/// 对已授权的本机 TLS 连接分段握手；客户端提供且宿主启用的 ALPN 才能成为选择候选。
+pub(super) async fn accept_with_hooks<I: AsyncRead + AsyncWrite + Unpin>(
+    stream: I,
     config: Arc<tokio_rustls::rustls::ServerConfig>,
-    hooks: &mut ConnectionHooks,
-) -> anyhow::Result<tokio_rustls::server::TlsStream<tokio::net::TcpStream>> {
+    hooks: Option<&mut ConnectionHooks>,
+) -> anyhow::Result<tokio_rustls::server::TlsStream<I>> {
+    let Some(hooks) = hooks else {
+        return Ok(TlsAcceptor::from(config).accept(stream).await?);
+    };
     use tokio_rustls::{rustls::server::Acceptor, LazyConfigAcceptor};
     let start = LazyConfigAcceptor::new(Acceptor::default(), stream).await?;
     let hello = start.client_hello();
@@ -1042,7 +1045,7 @@ pub(super) fn spawn_tls_accept_loop(
                                 }
                                 match tokio::time::timeout(
                                     Duration::from_secs(10),
-                                    accept_with_hooks(stream, tls_config, hooks),
+                                    accept_with_hooks(stream, tls_config, Some(hooks)),
                                 )
                                 .await
                                 {
