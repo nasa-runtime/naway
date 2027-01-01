@@ -45,6 +45,7 @@ pub(crate) struct SendGuard {
     expires: Instant,
     principal: Arc<str>,
     subject: Option<(HeaderName, HeaderValue)>,
+    exports: Option<Arc<HeaderMap>>,
     signer: Option<Arc<attempt::Signer>>,
     attempts: Arc<Attempts>,
 }
@@ -114,6 +115,31 @@ impl SendGuard {
         self.used = self.lease.send_permissions(used);
     }
 
+    /// 仅在整个请求头阶段成功后接管派生字段，保存到逐次回源许可，不经过普通头处理链。
+    pub(in crate::extensions::platform) fn take_exports(
+        &mut self,
+        policy: &Protection,
+        headers: &mut HeaderMap,
+    ) -> Result<(), StatusCode> {
+        if policy.exports.is_empty() {
+            return Ok(());
+        }
+        let _gate = self.lease.validate(&self.used).map_err(|_| FAILED)?;
+        if Instant::now() >= self.expires {
+            return Err(FAILED);
+        }
+        let mut exports = HeaderMap::new();
+        for name in &policy.exports {
+            let mut value = headers.remove(name).ok_or(FAILED)?;
+            value.set_sensitive(true);
+            exports
+                .try_insert(name.clone(), value)
+                .map_err(|_| FAILED)?;
+        }
+        self.exports = Some(Arc::new(exports));
+        Ok(())
+    }
+
     /// 业务作用：向共享账本借出已授权主体的稳定指纹，忽略所有来自头表的身份字段。
     ///
     /// 参数说明: 无。
@@ -140,6 +166,11 @@ impl SendGuard {
         );
         headers.remove(http::header::AUTHORIZATION);
         headers.remove(super::signing::SIGNATURE);
+        if let Some(exports) = &self.exports {
+            for (name, value) in exports.iter() {
+                headers.try_insert(name.clone(), value.clone())?;
+            }
+        }
         if let Some((name, value)) = &self.subject {
             headers.try_insert(name.clone(), value.clone())?;
         }
@@ -329,7 +360,7 @@ pub(in crate::extensions::platform) async fn authorize(
     request_id: &str,
     generation: u64,
     limiter: &dyn crate::runtime::state::RateLimiter,
-) -> Result<(), StatusCode> {
+) -> Result<Option<(Value, Instant)>, StatusCode> {
     let policy = plan.protection.as_ref().ok_or(FAILED)?;
     if generation == 0
         || request_id.is_empty()
@@ -342,6 +373,9 @@ pub(in crate::extensions::platform) async fn authorize(
             .is_some_and(|value| value.to_ascii_lowercase().starts_with("application/grpc"))
     {
         return Err(FAILED);
+    }
+    for name in &policy.exports {
+        parts.headers.remove(name);
     }
     if let Some(name) = &policy.header {
         // 下游自报身份不能作为后续头部投影的来源。仅在实际业务发送时才写入已验证的值。
@@ -587,11 +621,12 @@ pub(in crate::extensions::platform) async fn authorize(
         used: Arc::from(&*used),
         expires: principal.expires,
         principal: Arc::from(key),
+        exports: None,
         subject: policy.header.clone().map(|name| (name, principal.subject)),
         signer,
         attempts: policy.attempts.clone(),
     });
-    Ok(())
+    Ok((!policy.exports.is_empty()).then_some((principal.data, principal.expires)))
 }
 
 impl Request<'_> {

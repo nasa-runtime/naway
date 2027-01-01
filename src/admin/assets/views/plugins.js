@@ -1991,6 +1991,7 @@ export function mount(root, session, openReviews, focus = {}) {
               target_fields: item.target_fields,
               principal: item.principal,
               principal_read: item.principal_read,
+              principal_output: item.principal_output,
               admission: item.admission,
               signing_templates: item.signing_templates,
               inputs: item.inputs,
@@ -2340,6 +2341,15 @@ export function mount(root, session, openReviews, focus = {}) {
       const scopes = { catalog: "目录", listener: "监听器", ingress: "入口", route: "路由", operation: "按操作触发", session: "会话", background: "后台" };
       for (const stage of report.capabilities.stages) {
         stages.append(element("p", `${stage.id} · ${phases[stage.name] ?? stage.name} (${stage.name}) · ${scopes[stage.scope]} · ${availability[stage.availability]}`));
+        if (
+          stage.name === "authenticate" &&
+          report.capabilities.grpc_protocols?.["naway.extensions.v1.Processor"]?.authenticate_features?.includes("redis.lookup.v1")
+        ) {
+          stages.append(element("p", "可选 Redis 固定预读，须单独授权并与每个认证副本协商。", "subtle"));
+        }
+        if (stage.name === "request_headers" && report.capabilities.principal_export) {
+          stages.append(element("p", "受保护的具名服务可授权专用 Lua 入口将主体投影写入单个请求头。", "subtle"));
+        }
         if (stage.name === "sign_attempt") {
           stages.append(element("p", "普通回源在此复验许可并交给传输，随后记录本次结果。", "subtle"));
         }

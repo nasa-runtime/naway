@@ -118,6 +118,12 @@ pub struct Grant {
     pub principal: Option<Issuance>,
     #[serde(default)]
     pub principal_read: Option<Projection>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub principal_output: Option<PrincipalOutput>,
     #[serde(default)]
     pub admission: Option<AdmissionGrant>,
     #[serde(default)]
@@ -169,6 +175,15 @@ pub struct AdmissionGrant {
     pub policy: String,
     pub min_cost: u32,
     pub max_cost: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrincipalOutput {
+    pub issuer: String,
+    pub kind: String,
+    pub audience: String,
+    pub service: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

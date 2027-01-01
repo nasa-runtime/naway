@@ -575,7 +575,7 @@ impl<'a> Registry<'a> {
                 "read_trailers":grant.read_trailers,"write_trailers":grant.write_trailers,
                 "config_read":grant.config_read,"overridable_paths":grant.overridable_paths,
                 "services":grant.services,"prepare":grant.prepare,"target_fields":grant.target_fields,
-                "audiences":grant.audiences,"principal":grant.principal,"principal_read":grant.principal_read,
+                "audiences":grant.audiences,"principal":grant.principal,"principal_read":grant.principal_read,"principal_output":grant.principal_output,
                 "admission":grant.admission,"native":grant.native,
                 "signing_templates":grant.signing_templates,
                 "inputs":grant.inputs,"outputs":grant.outputs,"log_templates":grant.log_templates
@@ -1164,6 +1164,28 @@ fn check_grant(grant: &Grant, package: &Package, entry: &Hook) -> Result<()> {
                 .is_none_or(|n| (100..=10_000_000).contains(&n)),
         "unsupported plugin budget"
     );
+    let export = entry.phase == "request_headers" && entry.reads.principal.is_some();
+    ensure!(
+        export == grant.principal_output.is_some(),
+        "principal output grant mismatch"
+    );
+    if let Some(output) = &grant.principal_output {
+        ensure!(
+            cfg!(all(feature = "lua-scripts", feature = "plugin-processor"))
+                && !remote
+                && !native
+                && entry.reads.principal == grant.principal_read,
+            "principal export requires an exact local projection and authentication support"
+        );
+        for name in [
+            &output.service,
+            &output.issuer,
+            &output.kind,
+            &output.audience,
+        ] {
+            identifier(name)?;
+        }
+    }
     if (remote && !package.manifest.runtime.remote_headers()) || native {
         #[cfg(feature = "plugin-processor")]
         super::processor::check_grant(grant, package, entry)?;
@@ -1202,7 +1224,7 @@ fn check_grant(grant: &Grant, package: &Package, entry: &Hook) -> Result<()> {
                 && grant.principal.is_none()
                 && grant.admission.is_none()
                 && grant.signing_templates.is_empty()
-                && grant.principal_read.is_none(),
+                && grant.principal_read.is_some() == export,
             "unexpected processor grant on header entry"
         );
         Contract::compile(&package.manifest, entry, &grant.log_templates)?;

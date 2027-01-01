@@ -557,12 +557,42 @@ impl Run<'_> {
                     });
                 }
             }
+            #[cfg(feature = "plugin-processor")]
+            if entry.contract.principal.is_some() {
+                let sample = self.sample;
+                let valid = sample.principal.as_ref().is_some_and(|data| {
+                    trial.plan.steps.iter().any(|issuer| {
+                        let bound = &issuer.binding;
+                        bound.binding.phase == "authenticate"
+                            && bound
+                                .decision
+                                .as_ref()
+                                .is_some_and(|d| d.accepts_sample(data))
+                            && (self.selected.is_some()
+                                || processor::same_claims(
+                                    sample.fixtures.get(&bound.binding.id),
+                                    data,
+                                ))
+                    })
+                });
+                if !valid {
+                    self.record(
+                        index,
+                        step,
+                        "principal_fixture_missing_or_inconsistent",
+                        "host",
+                    );
+                    self.terminal = Some("uncovered");
+                    continue;
+                }
+            }
             let base = &initial;
             let Ok(view) = step.project(
                 self.status,
                 staged.as_ref().unwrap_or(base),
                 &self.outputs,
                 InputFacts {
+                    principal: self.sample.principal.as_ref(),
                     target: trial
                         .plan
                         .matched_target

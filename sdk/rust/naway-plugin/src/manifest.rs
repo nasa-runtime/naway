@@ -536,6 +536,11 @@ impl Hook {
             has("redis.lookup") == self.reads.lookup.is_some(),
             "lookup capability and input disagree"
         );
+        ensure!(
+            has("principal.export")
+                == (phase == "request_headers" && self.reads.principal.is_some()),
+            "principal export must be explicit"
+        );
         if let Some(alias) = &self.reads.lookup {
             identifier(alias)?;
             ensure!(
@@ -645,10 +650,19 @@ impl Hook {
                 } else {
                     "response"
                 };
-            ensure!(
-                self.reads.principal.is_none(),
-                "header entry cannot read principal"
-            );
+            if self.reads.principal.is_some() {
+                ensure!(
+                    phase == "request_headers"
+                        && matches!(package.runtime, Runtime::Lua { .. })
+                        && has("principal.export")
+                        && self.writes.headers.len() == 1
+                        && self.reads.headers.is_empty()
+                        && self.inputs.is_empty()
+                        && self.outputs.is_empty()
+                        && !has("log.emit"),
+                    "principal header export requires a dedicated Lua request entry"
+                );
+            }
             for (names, action) in [
                 (&self.reads.headers, "read"),
                 (&self.writes.headers, "write"),

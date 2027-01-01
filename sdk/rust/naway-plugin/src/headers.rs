@@ -1,4 +1,4 @@
-//! 普通 HTTP 入口的最小投影和原子返回值。服务地址、认证、主体与宿主内部对象不进入视图。
+//! 普通 HTTP 入口的最小投影和原子返回值。服务地址、原始凭据与宿主内部对象不进入视图。
 
 use crate::{empty_object, schema, Diagnostic, Hook, Manifest};
 use anyhow::{ensure, Context, Result};
@@ -122,6 +122,8 @@ pub struct Candidate {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct View {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -321,6 +323,8 @@ pub struct Reply {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Contract {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<crate::Projection>,
     pub read_status: bool,
     pub read_headers: BTreeSet<String>,
     pub write_headers: BTreeSet<String>,
@@ -516,12 +520,28 @@ impl Contract {
         );
         let has = |cap: &str| hook.requires.iter().any(|name| name == cap);
         let status = has("response.status.read");
+        ensure!(
+            has("principal.read") == hook.reads.principal.is_some()
+                && has("principal.export") == has("principal.read")
+                && (!has("principal.read")
+                    || (hook.phase == "request_headers"
+                        && matches!(manifest.runtime, crate::Runtime::Lua { .. })
+                        && hook.writes.headers.len() == 1
+                        && hook.reads.headers.is_empty()
+                        && hook.inputs.is_empty()
+                        && hook.outputs.is_empty()
+                        && enabled_logs.is_empty()
+                        && !has("log.emit"))),
+            "invalid principal export contract"
+        );
         for capability in &hook.requires {
             ensure!(
                 matches!(
                     capability.as_str(),
                     "response.status.read"
                         | "config.read"
+                        | "principal.read"
+                        | "principal.export"
                         | "log.emit"
                         | "request.header.read"
                         | "request.header.write"
@@ -926,6 +946,7 @@ impl Contract {
                 .collect()
         };
         Ok(Self {
+            principal: hook.reads.principal.clone(),
             read_status: status,
             read_headers: hook.reads.headers.iter().cloned().collect(),
             write_headers: hook.writes.headers.iter().cloned().collect(),
@@ -990,6 +1011,14 @@ impl Contract {
     ///
     /// 返回：仅当视图符合声明、未夹带额外字段并且各头值有界时成功。
     pub fn validate_input(&self, view: &View) -> Result<()> {
+        match (&self.principal, &view.principal) {
+            (None, None) => {}
+            (Some(projection), Some(data)) => ensure!(
+                projection.project(data)? == *data,
+                "unauthorized principal input"
+            ),
+            _ => anyhow::bail!("principal input mismatch"),
+        }
         ensure!(
             match (&self.event, &view.event) {
                 (None, None) => true,
@@ -1246,6 +1275,13 @@ impl Contract {
     ///
     /// 返回：全部动作及必需输出均通过校验时成功，任一越界则整组丢弃。
     pub fn validate_action(&self, action: &Action) -> Result<()> {
+        if self.principal.is_some() {
+            ensure!(
+                action.set_headers.len() == 1
+                    && action.set_headers.values().all(|v| !v.trim().is_empty()),
+                "missing principal export"
+            );
+        }
         ensure!(
             action.selected_upstream.is_some() == self.select_upstream
                 && action.selected_upstream.as_ref().is_none_or(|handle| {

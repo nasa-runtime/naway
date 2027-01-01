@@ -382,6 +382,18 @@ export function grantEditor(ui, version, hook) {
         data: hook.proposes?.data,
         max_age_ms: 30000,
       };
+      if (hook.reads.lookup) {
+        data.principal.lookup = {
+          alias: hook.reads.lookup,
+          resource: "",
+          revision: "",
+          max_bytes: 4096,
+          timeout_ms: 80,
+        };
+      }
+    }
+    if (hook.phase === "request_headers" && hook.reads.principal) {
+      data.principal_output = { issuer: "", kind: "", audience: "", service: "" };
     }
     if (hook.phase === "admit") {
       data.admission = { policy: "", min_cost: 1, max_cost: 1 };

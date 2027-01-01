@@ -96,6 +96,8 @@ pub(crate) struct Sample {
     pub(super) elapsed_ms: u64,
     #[serde(default)]
     pub(super) fixtures: BTreeMap<String, Fixture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) principal: Option<serde_json::Value>,
     #[serde(default)]
     pub(super) request_headers: Fields,
     #[serde(default)]
@@ -324,6 +326,23 @@ pub(super) fn headers(fields: &Fields) -> Result<HeaderMap> {
     Ok(headers)
 }
 
+// 与其他试跑参数使用同一份敏感字段和标量限制。只允许有界的模拟值。
+fn public_sample(path: &str, value: &serde_json::Value, depth: usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    match value {
+        serde_json::Value::Object(fields) => {
+            fields.len() <= 32
+                && fields.iter().all(|(key, child)| {
+                    identifier(key).is_ok()
+                        && public_sample(&format!("{path}/{key}"), child, depth + 1)
+                })
+        }
+        _ => displayable(path, value),
+    }
+}
+
 impl Suite {
     /// 业务作用：在占用执行额度前限制样本数量、模拟时钟、入口输入和预期断言的范围。
     ///
@@ -348,6 +367,14 @@ impl Suite {
                 "invalid sample clock"
             );
             previous = sample.elapsed_ms;
+            if let Some(value) = &sample.principal {
+                ensure!(
+                    value.is_object()
+                        && serde_json::to_vec(value)?.len() <= 8192
+                        && public_sample("", value, 0),
+                    "invalid synthetic principal"
+                );
+            }
             ensure!(sample.fixtures.len() <= 16, "too many fixtures");
             for (name, fixture) in &sample.fixtures {
                 identifier(name)?;

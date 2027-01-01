@@ -29,6 +29,7 @@ pub(in crate::extensions::platform) struct Protection {
     pub(super) destination: String,
     pub(in crate::extensions::platform) requirement: RouteRequirement,
     pub(super) header: Option<HeaderName>,
+    pub(super) exports: Vec<HeaderName>,
     pub(super) usage: super::quota::Usage,
     pub(in crate::extensions::platform) attempts: Arc<super::invoke::Attempts>,
 }
@@ -60,6 +61,7 @@ pub(in crate::extensions::platform) fn diagnostic_contract(
         diagnostics.insert(name.clone(), definition.clone());
     }
     Ok(Contract {
+        principal: None,
         read_status: false,
         read_headers: BTreeSet::new(),
         write_headers: BTreeSet::new(),
@@ -251,6 +253,14 @@ pub(in crate::extensions::platform) fn check_grant(
 }
 
 impl Decision {
+    /// 试跑只接受发行合同允许的合成主体，不能通过样本向读取者补入发行者未获准的字段。
+    pub(in crate::extensions::platform) fn accepts_sample(&self, data: &Value) -> bool {
+        self.hook.proposes.as_ref().is_some_and(|p| {
+            schema::validate(&p.schema, data, false).is_ok()
+                && p.data.project(data).is_ok_and(|view| view == *data)
+        })
+    }
+
     /// 业务作用：要求依赖服务部署锁的操作显式核对执行方式，原生入口不得取用远端签名材料。
     ///
     /// 参数说明: 无。
@@ -460,6 +470,10 @@ impl Protection {
         if decisions.clone().next().is_none()
             && requirement.is_none_or(|rule| rule.authentication.is_none())
         {
+            ensure!(
+                active.values().all(|b| b.grant.principal_output.is_none()),
+                "principal export requires authentication"
+            );
             return Ok(None);
         }
         let rule = requirement.context("processor requires an independent route policy")?;
@@ -656,7 +670,41 @@ impl Protection {
         } else {
             None
         };
+        // 读者、发行者、受众、业务目的地和唯一出口按同一条实际路由联合审批。
+        let mut exports = Vec::new();
+        for (id, bound) in active {
+            let Some(output) = &bound.grant.principal_output else {
+                continue;
+            };
+            let read = bound
+                .contract
+                .principal
+                .as_ref()
+                .context("missing principal projection")?;
+            schema::check_projection(&proposal.schema, read)?;
+            read.covered_by(Some(&proposal.data))?;
+            let name = bound
+                .contract
+                .write_headers
+                .first()
+                .context("missing principal output header")?;
+            ensure!(
+                output.issuer==auth.issuer && output.kind==auth.kind && output.audience==auth.audience
+                && uri.scheme_str()==Some("lb") && output.service==service
+                && rule.required_bindings.contains(id)
+                && naway_plugin::headers::trailer_field(name)
+                && header.as_ref().is_none_or(|h|h.as_str()!=name)
+                && active.iter().all(|(other,reader)| {
+                    !reader.contract.read_headers.contains(name)
+                    && (other==id||!reader.contract.write_headers.contains(name))
+                    && !reader.contract.read_trailers.contains(name)
+                    && !reader.contract.write_trailers.contains(name)
+                }),"principal export must be mandatory, isolated and approved for this identity and upstream"
+            );
+            exports.push(HeaderName::from_bytes(name.as_bytes())?);
+        }
         Ok(Some(Self {
+            exports,
             proxy: proxy.to_owned(),
             route: route.id.clone(),
             service,

@@ -685,6 +685,7 @@ impl Catalog {
                       "feature":"headers.text.v1","read_status":"optional","target_fields":["workspace","proxy","route","method"],
                       "actions":["proceed","replace","failure"],"max_values":32,"max_bytes":131072}
                 })} else {json!({})},
+                "principal_export":cfg!(all(feature="lua-scripts", feature="plugin-processor")),
                 "lua_protocols":if cfg!(feature="lua-scripts") {json!({"naway.lua/v1":{"max_entries":1},
                     "naway.lua/v2":{"max_entries":32,"phases":["request_headers","response_headers"]}})} else {json!({})},
                 "native":native,"native_compiled":cfg!(feature="native-plugins")},

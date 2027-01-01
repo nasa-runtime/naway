@@ -236,3 +236,43 @@ lookup:
 * 每次认证最多一次固定 `EVAL_RO`，只需允许该命令及 `PTTL`、`STRLEN`、`GET` 访问规定键空间。宿主先验寿命和大小，再取正文，按签名合同的 `proposes.data` 投影并验证 Schema。上限 65536 字节。排队、取连接、查询和校验共享预读预算，耗时也计入绑定预算。撤权、超时和不确定传输中断均不重试。
 * 处理器只看到 `AuthenticateInput.lookup` 的别名和 `miss` 或 `hit`。未命中可答 `Invalid`。命中可答 `Invalid` 或为同一 subject 和投影 JSON 提交主体，不能扩展权限。宿主用认证起点计算寿命，取记录 TTL、授权上限与提案期限的最小值。依赖不可用或数据非法不调用处理器，返回 503。重试业务请求前继续检查主体和许可。
 * Admin 的绑定详情下 `executor.remote.lookup` 回显同一资源池累计逻辑查询、驱动命令提交、TCP 建连和排队拒绝，以及当前使用中与空闲的连接槽。命令提交次数不代表 Redis 已确认次数。合成试跑可提供 `lookup_hit`（主体别名、claims 和 expires_at_ms）、`lookup_miss`、`lookup_unavailable`，分别模拟命中后提交、未命中后拒绝、查询故障。试跑只检查模拟裁决和计划，不访问生产数据或证明线上数据格式正确。
+
+## 把获准的主体字段写入请求头
+
+适用于同时启用 `plugin-processor` 和 `lua-scripts` 的受保护普通 HTTP 路由，目标是具名 `lb://` 服务。第 11 项用原始凭据或上述固定预读产生主体。第 13 项分别按自己的授权取得投影。第 15 项在整条认证和授权链成功后，允许专用 Lua 绑定从同一主体派生一个请求头。每个入口单独授予读取和输出权限。
+
+以 `lb://books` 为例，独立签名的 Lua 包在 `hooks` 增加以下入口。
+
+```yaml
+- phase: request_headers
+  entry: project
+  protocols: [http]
+  effects: [request_mutation]
+  requires: [principal.read, principal.export, request.header.write]
+  reads:
+    principal: { mode: paths, paths: [/tier] }
+  writes:
+    headers: [x-display]
+```
+
+```lua
+return function(ctx)
+  local view = ctx.principal()
+  return {set_headers = {["x-display"] = view.tier}}
+end
+```
+
+安装方按标准 Lua 流程登记签名制品，在该授权中指定一致的投影和一个输出目标。示例的字段名称由发布方定义，网关只校验合同。
+
+```yaml
+capabilities: [principal.read, principal.export, request.header.write]
+principal_read: { mode: paths, paths: [/tier] }
+principal_output: { issuer: accounts, kind: user, audience: catalog, service: books }
+write_headers: [x-display]
+```
+
+将绑定 ID 同时加入对应路由的 `plugins.request_headers` 和保护策略的 `required_bindings`，绑定使用 `failure_mode: closed` 并覆盖路由全部方法。其他绑定不能读写此字段或同名尾部。每个主体输出只允许一个专用的 `x-` 普通头，不接受缺值和纯空白。此入口没有请求头读取、属性连线或主动日志权限。普通入口不会取得 `ctx.principal`。
+
+* 每次 `ctx.principal()` 返回独立副本，读取范围必须同时受发行合同与本入口投影允许。整份主体、元数据和凭据不放入共享属性。更改副本不影响下一次读取。
+* 宿主先移除客户端同名值，整阶段通过后把结果收进发送许可，只在每次发往已批准服务时写入，继续复核授权和主体有效期。处理失败或缺少输出时不向业务服务发送。重试不用再次认证或查询。
+* 整链试跑用合成字段 `principal` 提供 JSON 对象，须符合签名主体 Schema，并与认证样本的 `claims` 一致。例如 `{"permissions":["read"],"tier":"standard"}`。缺少样本、越过发行范围或字段矛盾均标记未覆盖。单入口试跑也必须提供符合发行合同的模拟主体。只使用虚构的可公开值。

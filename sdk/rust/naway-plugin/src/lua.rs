@@ -226,6 +226,16 @@ impl Program {
             ctx.raw_set("body", lua.create_string(decode_body(body)?)?)?;
         }
         ctx.raw_set("config", json_value(&lua, &view.config, 0)?)?;
+        if let Some(data) = &view.principal {
+            // 每次读取均构造新的 Lua 表。即使本地修改，也不能改变下一次读取或其它绑定的视图。
+            let projected = data.clone();
+            ctx.raw_set(
+                "principal",
+                lua.create_function(move |lua, (): ()| {
+                    json_value(lua, &projected, 0).map_err(mlua::Error::external)
+                })?,
+            )?;
+        }
         if !view.target.is_empty() {
             ctx.raw_set(
                 "target",

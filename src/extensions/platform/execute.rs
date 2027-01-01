@@ -46,6 +46,7 @@ struct AttemptFacts {
 
 #[derive(Default)]
 pub(super) struct InputFacts<'a> {
+    pub(super) principal: Option<&'a serde_json::Value>,
     pub(super) target: Option<(&'a MatchedTarget, &'a str)>,
     pub(super) attempt: Option<u32>,
     pub(super) candidates: &'a [naway_plugin::headers::Candidate],
@@ -242,7 +243,7 @@ impl Call {
                 })?;
         }
         #[cfg(feature = "plugin-processor")]
-        if plan.protection.is_some() {
+        let principal = if plan.protection.is_some() {
             // 决策先于普通头投影，原始凭据与客户端自报的身份不能流入后续步骤。
             super::processor::authorize(
                 plan,
@@ -253,13 +254,31 @@ impl Call {
                 generation,
                 limiter,
             )
-            .await?;
-        }
+            .await?
+        } else {
+            None
+        };
         #[cfg(not(feature = "plugin-processor"))]
-        let _ = limiter;
-        call.phase("request_headers", None, &mut parts.headers)
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let principal = {
+            let _ = limiter;
+            None
+        };
+        call.phase_with_identity(
+            "request_headers",
+            None,
+            &mut parts.headers,
+            principal.as_ref(),
+        )
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        #[cfg(feature = "plugin-processor")]
+        if let Some(policy) = &plan.protection {
+            parts
+                .extensions
+                .get_mut::<super::SendGuard>()
+                .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+                .take_exports(policy, &mut parts.headers)?;
+        }
         #[cfg(feature = "plugin-processor")]
         {
             // 在请求头、正文和逐次发送共用的许可集合里锁定必需的选址授权，后续副本不得将其移除。
@@ -365,6 +384,17 @@ impl Call {
         status: Option<StatusCode>,
         headers: &mut HeaderMap,
     ) -> Result<()> {
+        self.phase_with_identity(phase, status, headers, None).await
+    }
+
+    // 只有 15 的调用者能借到主体。整阶段结束后销毁原始 JSON，不带到重试或响应。
+    async fn phase_with_identity(
+        &mut self,
+        phase: &str,
+        status: Option<StatusCode>,
+        headers: &mut HeaderMap,
+        principal: Option<&(serde_json::Value, std::time::Instant)>,
+    ) -> Result<()> {
         let mut staged: Option<HeaderMap> = None;
         let mut writes = HeaderWrites::default();
         let attempt = self.attempt.and_then(|facts| facts.trace);
@@ -411,8 +441,13 @@ impl Call {
             let slot = self.lease.slots[position]
                 .as_ref()
                 .context("plugin slot unavailable")?;
-            let deadline =
+            let mut deadline =
                 std::time::Instant::now() + Duration::from_millis(entry.binding.timeout_ms);
+            if entry.contract.principal.is_some() {
+                let (_, expires) = principal.context("missing authenticated identity")?;
+                deadline = deadline.min(*expires);
+                ensure!(std::time::Instant::now() < deadline, "expired identity");
+            }
             let input = {
                 // 同一同步边界保护授权读取和受限字段复制，异步调用不持有发布读锁。
                 let _gate = self.lease.validate(&self.used).inspect_err(|_| {
@@ -424,6 +459,7 @@ impl Call {
                     staged.as_ref().unwrap_or(headers),
                     &self.outputs,
                     InputFacts {
+                        principal: principal.map(|(data, _)| data),
                         target: self
                             .plan
                             .matched_target
@@ -458,6 +494,10 @@ impl Call {
                     step.metrics.denied.fetch_add(1, Ordering::Relaxed);
                 })?
             };
+            ensure!(
+                entry.contract.principal.is_none() || std::time::Instant::now() < deadline,
+                "expired identity"
+            );
             step.metrics.calls.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "admin-grpc")]
             let trial = step.metrics.recent.start();
@@ -764,6 +804,12 @@ impl Step {
         let max = entry.grant.limits.max_input_bytes;
         let mut remaining = max;
         let mut view = View {
+            principal: entry
+                .contract
+                .principal
+                .as_ref()
+                .map(|read| read.project(facts.principal.context("no principal input")?))
+                .transpose()?,
             status: status
                 .filter(|_| entry.contract.read_status)
                 .map(|code| code.as_u16()),

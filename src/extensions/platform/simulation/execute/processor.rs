@@ -5,6 +5,24 @@ use super::{Ledger, Run, Trial};
 use http::StatusCode;
 use serde_json::json;
 
+pub(super) fn same_claims(fixture: Option<&Fixture>, data: &serde_json::Value) -> bool {
+    match fixture {
+        Some(
+            Fixture::LookupHit {
+                claims,
+                ..
+            }
+            | Fixture::Authenticated {
+                claims,
+                ..
+            },
+        ) => claims
+            .iter()
+            .all(|(path, items)| data.pointer(path) == Some(&json!(items))),
+        _ => false,
+    }
+}
+
 impl Run<'_> {
     /// 业务作用：记录明确拒绝或不可用造成的终止，禁止进入后继发送阶段。
     ///
