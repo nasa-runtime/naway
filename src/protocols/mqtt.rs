@@ -14,6 +14,8 @@ use parking_lot::Mutex;
 use tokio::io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::config::model::StreamMqttCfg;
+#[cfg(feature = "plugin-processor")]
+use crate::extensions::platform::MqttOperationPermit;
 
 const MAX_CONFIG_ACL_ITEMS: usize = 4_096;
 const MAX_PACKET_BYTES_HARD: usize = 16 * 1024 * 1024;
@@ -317,7 +319,59 @@ where
     D: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
 {
-    if !matches!(protocol_level, 4 | 5) {
+    proxy_session(
+        downstream,
+        upstream,
+        MqttSession::new(protocol_level, policy),
+    )
+    .await
+}
+
+/// 业务作用: 按候选已批准的会话权限对实际 MQTT 订阅执行操作级准入。
+///
+/// 参数说明:
+/// - `downstream`：客户端的已建立流。
+/// - `upstream`：已收到 CONNECT 的 broker 流。
+/// - `protocol_level`：从真实 CONNECT 解出的 MQTT 协议级别。
+/// - `policy`：既有 MQTT 解析、ACL 与资源范围。
+/// - `operations`：连接阶段捕获的原会话操作权威。
+///
+/// 返回: 完整转发的统计或带归因的错误，失权时终止相关双向会话。
+#[cfg(feature = "plugin-processor")]
+pub async fn proxy_with_operations<D, U>(
+    downstream: D,
+    upstream: U,
+    protocol_level: u8,
+    policy: Arc<MqttPolicy>,
+    operations: Option<MqttOperationPermit>,
+) -> std::result::Result<MqttProxyReport, MqttProxyError>
+where
+    D: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut session = MqttSession::new(protocol_level, policy);
+    session.operations = operations.map(Arc::new);
+    proxy_session(downstream, upstream, session).await
+}
+
+/// 业务作用: 为两端启动共享状态的 MQTT 转发，首个方向结束时同时关闭其余活动。
+///
+/// 参数说明:
+/// - `downstream`：原客户端流。
+/// - `upstream`：真实 broker 流。
+/// - `session`：从已转发 CONNECT 建立的当前会话。
+///
+/// 返回: 合法结束时返回完整计数，协议或 IO 失败时返回成功转发的前缀计数。
+async fn proxy_session<D, U>(
+    downstream: D,
+    upstream: U,
+    session: MqttSession,
+) -> std::result::Result<MqttProxyReport, MqttProxyError>
+where
+    D: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    if !matches!(session.protocol_level, 4 | 5) {
         return Err(MqttProxyError {
             kind: MqttViolationKind::Protocol,
             peer: MqttPeer::Client,
@@ -325,7 +379,8 @@ where
             report: MqttProxyReport::default(),
         });
     }
-    let state = Arc::new(Mutex::new(MqttSession::new(protocol_level, policy.clone())));
+    let policy = session.policy.clone();
+    let state = Arc::new(Mutex::new(session));
     let counters = Arc::new(RelayCounters::default());
     let (downstream_read, downstream_write) = io::split(downstream);
     let (upstream_read, upstream_write) = io::split(upstream);
@@ -432,13 +487,25 @@ where
                 peer: direction.source_peer(),
                 violation,
             })?;
-        writer
-            .write_all(&packet.wire)
-            .await
-            .map_err(|error| RelayFailure {
-                peer: direction.destination_peer(),
-                violation: MqttViolation::protocol(format!("MQTT relay write failed: {error}")),
-            })?;
+        #[cfg(feature = "plugin-processor")]
+        let written = {
+            let operations = if matches!(packet.packet_type, 8 | 9) {
+                state.lock().operations.clone()
+            } else {
+                None
+            };
+            if let Some(permit) = operations {
+                write_subscription(&mut writer, &packet.wire, &permit).await
+            } else {
+                writer.write_all(&packet.wire).await
+            }
+        };
+        #[cfg(not(feature = "plugin-processor"))]
+        let written = writer.write_all(&packet.wire).await;
+        written.map_err(|error| RelayFailure {
+            peer: direction.destination_peer(),
+            violation: MqttViolation::protocol(format!("MQTT relay write failed: {error}")),
+        })?;
         match direction {
             Direction::ClientToBroker => {
                 counters
@@ -458,6 +525,43 @@ where
             return Ok(());
         }
     }
+}
+
+/// 业务作用: 在 MQTT 订阅帧真正移交到传输时复验原会话权限。
+///
+/// 参数说明:
+/// - `writer`：已建立连接的目标半流。
+/// - `wire`：已通过 ACL 和完整状态校验的 MQTT 帧。
+/// - `permit`：本次订阅所属的实际会话授权。
+///
+/// 返回: 完整写入时成功。短写后的撤权停止后续字节，并使双向会话退出。
+#[cfg(feature = "plugin-processor")]
+async fn write_subscription<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    mut wire: &[u8],
+    permit: &MqttOperationPermit,
+) -> std::io::Result<()> {
+    use std::{future::poll_fn, pin::Pin, task::Poll};
+
+    while !wire.is_empty() {
+        let count = poll_fn(|cx| {
+            // 传输可能因缓冲区满而多次等待。同步读门只覆盖本次非阻塞写入，撤权可在等待中推进。
+            permit
+                .commit(|| Pin::new(&mut *writer).poll_write(cx, wire))
+                .unwrap_or_else(|| {
+                    Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "MQTT subscription authorization unavailable",
+                    )))
+                })
+        })
+        .await?;
+        if count == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        wire = &wire[count..];
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -695,7 +799,6 @@ impl MqttViolation {
     }
 }
 
-#[derive(Debug)]
 struct MqttSession {
     protocol_level: u8,
     phase: SessionPhase,
@@ -705,6 +808,8 @@ struct MqttSession {
     broker_publish: HashMap<u16, PublishFlow>,
     pending_subscribe: HashMap<u16, Vec<String>>,
     pending_unsubscribe: HashMap<u16, Vec<String>>,
+    #[cfg(feature = "plugin-processor")]
+    operations: Option<Arc<MqttOperationPermit>>,
 }
 
 impl MqttSession {
@@ -725,6 +830,8 @@ impl MqttSession {
             broker_publish: HashMap::new(),
             pending_subscribe: HashMap::new(),
             pending_unsubscribe: HashMap::new(),
+            #[cfg(feature = "plugin-processor")]
+            operations: None,
         }
     }
 
@@ -747,7 +854,18 @@ impl MqttSession {
             3 => self.handle_publish(direction, packet),
             4..=7 => self.handle_publish_ack(direction, packet),
             8 => self.handle_subscribe(packet),
-            9 => self.handle_suback(packet),
+            9 => {
+                #[cfg(feature = "plugin-processor")]
+                if let Some(permit) = self.operations.clone() {
+                    // 收到确认时仍须持有原订阅权威，避免撤权后的 ACK 开放本地订阅状态。
+                    return permit
+                        .commit(|| self.handle_suback(packet))
+                        .ok_or_else(|| {
+                            MqttViolation::not_authorized("SUBACK authorization unavailable")
+                        })?;
+                }
+                self.handle_suback(packet)
+            }
             10 => self.handle_unsubscribe(packet),
             11 => self.handle_unsuback(packet),
             12 | 13 => {
@@ -1012,6 +1130,16 @@ impl MqttSession {
         }
         if let Some(existing) = self.pending_subscribe.get(&packet_id) {
             if existing == &filters {
+                #[cfg(feature = "plugin-processor")]
+                if self
+                    .operations
+                    .as_ref()
+                    .is_some_and(|permit| !permit.valid())
+                {
+                    return Err(MqttViolation::not_authorized(
+                        "SUBSCRIBE authorization unavailable",
+                    ));
+                }
                 return Ok(RelayAction::Continue);
             }
             return Err(MqttViolation::protocol(
@@ -1025,6 +1153,19 @@ impl MqttSession {
         }
         self.ensure_inflight_capacity(1)?;
         self.ensure_subscription_capacity(&filters)?;
+        #[cfg(feature = "plugin-processor")]
+        if let Some(permit) = &self.operations {
+            // 整批过滤器都通过原 ACL 后才申请额外批准。拒绝时不预留 packet-id，也不转发部分请求。
+            let pending = &mut self.pending_subscribe;
+            if !permit.subscribe(filters.len(), || {
+                pending.insert(packet_id, filters);
+            }) {
+                return Err(MqttViolation::not_authorized(
+                    "SUBSCRIBE batch not approved",
+                ));
+            }
+            return Ok(RelayAction::Continue);
+        }
         self.pending_subscribe.insert(packet_id, filters);
         Ok(RelayAction::Continue)
     }

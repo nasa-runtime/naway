@@ -760,7 +760,7 @@ flow:
 在插件中心的“路由执行链”展开“按依赖排序的插件链与本机支持范围”，或读取 `GET /api/plugins/capabilities` 的 `capabilities.stages`。编号由 [SDK 阶段表](../sdk/rust/naway-plugin/src/stages.rs) 固定。按生命周期和触发事件识别分支，同阶段先满足数据依赖，再按 `order` 和绑定名排序。只有显式启用、通过预检且实际到达的步骤会运行。
 
 * `compiled` 表示本机编译了相应模块，具体协议、制品、权限与路由组合仍需预检。`not_compiled` 表示本机缺少必要的构建特性。
-* `planned` 仅说明预留的执行位置，不能装配。当前 72、73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
+* `planned` 仅说明预留的执行位置，不能装配。当前 73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
 * 普通 HTTP 每次回源在 23 之后、24 之前同步移交。重试重入 21。连接、会话、每次依赖调用及后台事件按各自触发条件执行，不能按表循环调用。
 
 <details>
@@ -837,7 +837,7 @@ flow:
 | 67 | `dependency_admit` | 宿主操作 | `before_client_acquire` | 内置外部 OPA 依赖准入 |
 | 68 | `body_work_admit` | 宿主操作 | `before_body_work` | 内置请求解码准入 |
 | 69 | `tunnel_stream_admit` | 会话 | `before_tunnel` | 内置 WebTransport 会话及子流准入 |
-| 72 | `protocol_operation_admit` | 会话 | `operation_decoded` | 预留 |
+| 72 | `protocol_operation_admit` | 会话 | `operation_decoded` | 内置 MQTT 订阅批次准入 |
 | 65 | `session_revalidate` | 会话 | `renewal` | 内置 WebSocket 会话复验 |
 | 71 | `delivery_grant` | 会话 | `before_delivery` | 内置普通 HTTP 响应交付窗口 |
 | 73 | `pressure_policy` | 后台 | `window_closed` | 预留 |
@@ -961,6 +961,12 @@ fallback:
 普通 HTTP 固定 GET 通过 `plugins.delivery_grant` 启用响应分段授权。绑定使用 `builtin: {id: naway.delivery, api: 1}`、`entry: grant` 和 `failure_mode: closed`，需要 `plugin-processor`。 `extensions.route_requirements.delivery_policy` 指向独立批准的精确 GET 资源。 `extensions.delivery_policies` 以 `id`、`workspace`、`proxy`、`route`、`binding` 关联入口，并设置 `max_total_bytes`、`window_bytes` 和 `window_timeout_ms`。
 
 宿主对最终成功表示逐段计量，累计长于上限的已知长度返回 502。交付窗口限制单次移交的字节数和等待期限。已经发出响应头时，耗尽预算、等待到期或权限失效会终止原响应流。特殊协议、接管处理和由其它实体所有者变换的入口拒绝装配。
+
+#### MQTT 订阅操作准入
+
+在启用 `mqtt-governance` 的固定直连 TCP 监听器上，使用 `plugins.protocol_operation_admit` 启用订阅批次限制。绑定使用 `builtin: {id: naway.protocol, api: 1}`、`entry: admit` 和 `failure_mode: closed`，并启用网关构建特性 `plugin-processor`。 `extensions.protocol_operation_policies` 通过 `id`、`workspace`、`listener`、`binding` 固定操作归属。 `max_filters` 指定每个完整 SUBSCRIBE 允许的过滤器数，上限同时受监听器的 MQTT 订阅预算限制。
+
+MQTT 3.1.1 和 5.0 的订阅解析、ACL、报文标识符及在途预算先于本操作。超过追加限制的批次会终止连接，本次订阅零转发。会话内待确认的同一报文重传只复验原许可。实际写入和 broker 确认前再次校验会话权限。透传 TCP 和其它协议保持各自的治理路径。
 
 #### 普通 HTTP 插件的逐次回源复验
 

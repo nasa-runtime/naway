@@ -36,6 +36,49 @@ impl Contract<'_> {
         catalog: &Catalog,
         ownership: &OwnershipCatalog,
     ) -> Result<Bound> {
+        let actual_workspace = compile::owner(ownership, self.proxy, self.route)?;
+        self.issue_for_owner(binding, policy, catalog, ownership, actual_workspace)
+    }
+
+    /// 业务作用: 从 TCP 监听器归属签发协议操作许可，保持监听器与代理路由的命名空间隔离。
+    ///
+    /// 参数说明:
+    /// - `binding`：节点引用的内置操作。
+    /// - `policy`：批准的固定监听器策略。
+    /// - `catalog`：当前许可和撤权目录。
+    /// - `ownership`：候选版本的真实对象归属。
+    ///
+    /// 返回: 只有监听器实际归属与绑定归属一致时签发许可。
+    #[cfg(feature = "mqtt-governance")]
+    pub(super) fn issue_listener(
+        self,
+        binding: &model::Binding,
+        policy: &impl Serialize,
+        catalog: &Catalog,
+        ownership: &OwnershipCatalog,
+    ) -> Result<Bound> {
+        let actual_workspace = compile::listener_owner(ownership, self.route)?;
+        self.issue_for_owner(binding, policy, catalog, ownership, actual_workspace)
+    }
+
+    /// 业务作用: 用已从候选对象核实的工作区统一签发受限宿主权限。
+    ///
+    /// 参数说明:
+    /// - `binding`：节点启用的固定内置入口。
+    /// - `policy`：与入口关联且已经过校验的策略。
+    /// - `catalog`：候选拥有的许可与撤权目录。
+    /// - `ownership`：用于解析部署方主身份的所有权表。
+    /// - `actual_workspace`：从真实路由或监听器核验的归属。
+    ///
+    /// 返回: 调用范围、入口和归属都一致时建立签入目录的许可。
+    fn issue_for_owner(
+        self,
+        binding: &model::Binding,
+        policy: &impl Serialize,
+        catalog: &Catalog,
+        ownership: &OwnershipCatalog,
+        actual_workspace: &str,
+    ) -> Result<Bound> {
         let source = binding.builtin.as_ref().context("host builtin missing")?;
         ensure!(
             source.id == self.id
@@ -50,7 +93,7 @@ impl Contract<'_> {
                 && binding.failure_mode == model::FailureMode::Closed
                 && (1..=5000).contains(&binding.timeout_ms)
                 && (binding.methods.is_empty() || binding.methods == self.methods)
-                && compile::owner(ownership, self.proxy, self.route)? == binding.workspace,
+                && actual_workspace == binding.workspace,
             "invalid builtin host operation"
         );
         let artifact = digest(self.implementation);

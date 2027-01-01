@@ -20,6 +20,8 @@ use std::path::{Component, Path};
 use std::sync::Arc;
 
 mod listener;
+#[cfg(all(feature = "plugin-processor", feature = "mqtt-governance"))]
+pub(super) use listener::owner as listener_owner;
 mod writers;
 
 type Key = (String, String);
@@ -81,6 +83,8 @@ struct Registry<'a> {
     fanout: super::processor::fanouts::Rules,
     #[cfg(feature = "plugin-processor")]
     delivery: super::processor::delivery::Rules,
+    #[cfg(all(feature = "plugin-processor", feature = "mqtt-governance"))]
+    protocol_operations: super::processor::protocol_operations::Rules,
     packages: BTreeMap<String, Package>,
     grants: Index<Arc<Grant>>,
     revoked: BTreeSet<Key>,
@@ -316,6 +320,17 @@ pub(crate) fn compile(
     for policy in &spec.delivery_policies {
         check_owner(ownership, &policy.workspace)?;
     }
+    ensure!(
+        spec.protocol_operation_policies.is_empty()
+            || cfg!(all(
+                feature = "plugin-processor",
+                feature = "mqtt-governance"
+            )),
+        "protocol operation policies require plugin-processor and mqtt-governance"
+    );
+    for policy in &spec.protocol_operation_policies {
+        check_owner(ownership, &policy.workspace)?;
+    }
     let mut registry = Registry {
         #[cfg(feature = "plugin-processor")]
         rates: super::processor::rate::Rules::new(spec, sentinel)?,
@@ -341,6 +356,8 @@ pub(crate) fn compile(
         fanout: super::processor::fanouts::Rules::new(spec)?,
         #[cfg(feature = "plugin-processor")]
         delivery: super::processor::delivery::Rules::new(spec)?,
+        #[cfg(all(feature = "plugin-processor", feature = "mqtt-governance"))]
+        protocol_operations: super::processor::protocol_operations::Rules::new(spec)?,
         packages: BTreeMap::new(),
         grants: BTreeMap::new(),
         revoked: BTreeSet::new(),
@@ -425,6 +442,8 @@ pub(crate) fn compile(
     #[cfg(feature = "plugin-processor")]
     registry.delivery.finish()?;
     registry.listeners(&cfg.stream.listeners, ownership)?;
+    #[cfg(all(feature = "plugin-processor", feature = "mqtt-governance"))]
+    registry.protocol_operations.finish()?;
     registry.connections(&cfg.proxies, ownership)?;
     registry.ingress(&cfg.proxies, ownership)?;
     registry.catalogs(&cfg.proxies, ownership)?;
@@ -1069,6 +1088,14 @@ impl<'a> Registry<'a> {
                         }
                         #[cfg(not(feature = "grpc-edge"))]
                         anyhow::bail!("fanout admission requires grpc-edge");
+                    } else if binding.phase == "protocol_operation_admit" {
+                        #[cfg(feature = "mqtt-governance")]
+                        {
+                            self.protocol_operations
+                                .builtin(binding, &self.catalog, ownership)?
+                        }
+                        #[cfg(not(feature = "mqtt-governance"))]
+                        anyhow::bail!("protocol operation admission requires mqtt-governance");
                     } else if binding.phase == "delivery_grant" {
                         self.delivery.builtin(binding, &self.catalog, ownership)?
                     } else {

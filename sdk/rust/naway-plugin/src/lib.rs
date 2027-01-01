@@ -14,6 +14,7 @@ mod manifest;
 pub mod native;
 pub mod operation_claim;
 mod package;
+pub mod protocol_operation_admit;
 pub mod rate;
 pub mod response_seal;
 pub mod route_pre_auth;

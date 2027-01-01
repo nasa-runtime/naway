@@ -24,5 +24,8 @@ pub use fanout_admit::FANOUT;
 mod delivery_grant;
 pub use delivery_grant::DELIVERY;
 
+mod protocol_operation_admit;
+pub use protocol_operation_admit::PROTOCOL;
+
 mod session_revalidate;
 pub use session_revalidate::SESSION;

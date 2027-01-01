@@ -174,7 +174,7 @@ pub const STAGES: &[Stage] = &[
         72,
         "protocol_operation_admit",
         Session,
-        Planned,
+        Builtin,
         "operation_decoded",
     ),
     stage(65, "session_revalidate", Session, Builtin, "renewal"),

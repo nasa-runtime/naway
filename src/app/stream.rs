@@ -1780,6 +1780,18 @@ pub(super) fn spawn_stream_connection(
                         );
                         return;
                     }
+                    #[cfg(feature = "plugin-processor")]
+                    let governed = gateway::protocols::mqtt::proxy_with_operations(
+                        downstream,
+                        upstream,
+                        protocol_level,
+                        policy,
+                        log_ctx
+                            .hooks
+                            .as_ref()
+                            .and_then(ConnectionHooks::mqtt_operation),
+                    );
+                    #[cfg(not(feature = "plugin-processor"))]
                     let governed = gateway::protocols::mqtt::proxy(
                         downstream,
                         upstream,

@@ -19,6 +19,8 @@ mod lookup;
 pub(in crate::extensions::platform) mod native;
 mod policy;
 pub(in crate::extensions::platform) mod pre_auth;
+#[cfg(feature = "mqtt-governance")]
+pub(super) mod protocol_operations;
 mod quota;
 pub(in crate::extensions::platform) mod rate;
 mod remote;

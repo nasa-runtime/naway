@@ -84,6 +84,8 @@ pub(crate) use processor::fanouts::{prepare as prepare_fanout, Permit as FanoutP
 pub(crate) use processor::pre_auth::{
     check as check_route_pre_auth, Rejection as PreAuthRejection,
 };
+#[cfg(all(feature = "plugin-processor", feature = "mqtt-governance"))]
+pub use processor::protocol_operations::MqttOperationPermit;
 #[cfg(feature = "plugin-processor")]
 pub(crate) use processor::rate::Rejection as RateRejection;
 #[cfg(feature = "plugin-processor")]

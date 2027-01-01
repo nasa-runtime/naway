@@ -22,6 +22,9 @@ fn availability(stage: &Stage) -> &'static str {
         Support::Builtin if stage.name == "fanout_admit" => {
             processor && lua && cfg!(feature = "grpc-edge")
         }
+        Support::Builtin if stage.name == "protocol_operation_admit" => {
+            processor && cfg!(feature = "mqtt-governance")
+        }
         Support::Processor | Support::Builtin => processor,
         Support::LuaOrHeaderProcessor => lua || processor,
         Support::LuaWithProcessor => lua && processor,

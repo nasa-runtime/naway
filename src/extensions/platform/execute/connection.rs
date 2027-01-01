@@ -20,6 +20,20 @@ pub struct ConnectionHooks {
 }
 
 impl ConnectionHooks {
+    /// 业务作用: 将通过 TCP 准入的原租约交给该会话的 MQTT 订阅状态机。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 已挂载操作批准的监听器可获得原会话授权，普通会话继续沿用原协议治理。
+    #[cfg(all(feature = "plugin-processor", feature = "mqtt-governance"))]
+    pub fn mqtt_operation(&self) -> Option<super::super::MqttOperationPermit> {
+        super::super::MqttOperationPermit::capture(
+            &self.call.lease,
+            &self.call.used,
+            &self.call.trace,
+        )
+    }
+
     /// 按监听器在当前快照固定决策和结束租约。未启用插件时不创建运行对象。
     pub fn tcp(
         snapshot: &GatewaySnapshot,

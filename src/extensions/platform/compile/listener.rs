@@ -9,12 +9,14 @@ use anyhow::{ensure, Context, Result};
 use serde_json::json;
 use std::{collections::BTreeSet, sync::Arc};
 
-const TCP: [&str; 7] = [
+const TCP: &[&str] = &[
     "connection_open",
     "tls_client_hello",
     "tls_established",
     "stream_preread",
     "stream_route",
+    #[cfg(all(feature = "plugin-processor", feature = "mqtt-governance"))]
+    "protocol_operation_admit",
     "stream_close",
     "connection_close",
 ];
@@ -37,7 +39,10 @@ pub(super) fn phase(name: &str) -> bool {
 /// - `listener`：已配置的监听器名称。
 ///
 /// 返回: 未启用工作区时使用平台域，启用后缺少真实对象即拒绝。
-pub(super) fn owner<'a>(ownership: &'a OwnershipCatalog, listener: &str) -> Result<&'a str> {
+pub(in crate::extensions::platform) fn owner<'a>(
+    ownership: &'a OwnershipCatalog,
+    listener: &str,
+) -> Result<&'a str> {
     if !ownership.enabled() {
         return Ok(PLATFORM);
     }
@@ -104,7 +109,7 @@ impl Registry<'_> {
             );
             let (method, phases) = match listener.protocol {
                 StreamProtocolCfg::Udp => ("UDP", UDP.as_slice()),
-                StreamProtocolCfg::Tcp => ("TCP", TCP.as_slice()),
+                StreamProtocolCfg::Tcp => ("TCP", TCP),
             };
             ensure!(
                 !references.is_empty()
@@ -122,6 +127,12 @@ impl Registry<'_> {
             );
             let (steps, records, identities) =
                 self.listener_steps(workspace, "stream", id, references, phases, &[method])?;
+            #[cfg(all(feature = "plugin-processor", feature = "mqtt-governance"))]
+            let steps = {
+                let mut steps = steps;
+                self.protocol_operations.link(listener, &mut steps)?;
+                steps
+            };
             ensure!(
                 !references.contains_key("stream_route")
                     || listener
@@ -267,6 +278,11 @@ impl Registry<'_> {
     ) -> Result<Arc<Plan>> {
         let mut plan = Plan::empty(self.catalog.generation.clone(), digest);
         plan.references = records;
+        for step in &steps {
+            if step.explicit_requirement {
+                plan.required.insert(step.binding.binding.id.clone());
+            }
+        }
         plan.steps = steps;
         let plan = Arc::new(plan);
         self.catalog.inventory.record(
