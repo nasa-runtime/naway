@@ -49,6 +49,25 @@ impl UpstreamDirectory {
     ) -> anyhow::Result<Option<Arc<Group>>> {
         Ok(None)
     }
+
+    /// 业务作用：保持禁用窗口摘除时的统一选址入口，避免无特性构建伪造窗口许可。
+    ///
+    /// 参数说明：
+    /// - `_registry`：当前运行态，禁用时不建立或读取窗口。
+    /// - `_service`：尝试选择的逻辑服务。
+    /// - `_source`：尝试选择的具名来源。
+    /// - `_version`：请求冻结的活动版本。
+    ///
+    /// 返回：无窗口句柄。使用窗口配置的候选在构建期已拒绝。
+    pub(crate) fn outlier_group_for(
+        &self,
+        _registry: &Registry,
+        _service: &str,
+        _source: Option<&str>,
+        _version: u64,
+    ) -> anyhow::Result<Option<Arc<Group>>> {
+        Ok(None)
+    }
 }
 
 impl Group {

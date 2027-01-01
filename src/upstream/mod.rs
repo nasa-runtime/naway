@@ -740,19 +740,39 @@ impl UpstreamDirectory {
         self.services.get(service).map(|svc| svc.passive_health)
     }
 
-    /// 业务作用：从同一实例目录取得窗口摘除组，负载反馈与被动健康不另建发现事实源。
+    /// 业务作用：为使用宿主默认来源的请求取得同目录窗口摘除组。
     ///
     /// 参数说明：
     /// - `registry`：L7/L4 共用的进程运行态。
-    /// - `service`：当前路由已经选定的逻辑服务。
-    /// - `version`：该请求使用的已发布快照版本。
+    /// - `service`：当前路由已选定的逻辑服务。
+    /// - `version`：请求使用的已发布快照版本。
     ///
-    /// 返回：未启用时为 None；启用时返回有界共享状态，旧发布代或容量不足拒绝选择。
+    /// 返回：启用时返回当前来源的共享窗口，未启用时为空，失权或容量不足时拒绝。
     #[cfg(feature = "upstream-outlier")]
     pub fn outlier_group(
         &self,
         registry: &passive::Registry,
         service: &str,
+        version: u64,
+    ) -> Result<Option<Arc<passive::window::Group>>> {
+        self.outlier_group_for(registry, service, None, version)
+    }
+
+    /// 业务作用：以已选来源自己的成员和容量判断窗口摘除，防止借其它来源的节点数扩张摘除比例。
+    ///
+    /// 参数说明：
+    /// - `registry`：负责进程共享窗口状态的登记器。
+    /// - `service`：路由已锁定的逻辑服务。
+    /// - `source`：本次许可确定的具名来源。省略时沿用宿主默认。
+    /// - `version`：请求所用的已发布快照版本。
+    ///
+    /// 返回：同源状态仍有发布资格并满足容量时返回其窗口组，已启用但无法证明时拒绝回源。
+    #[cfg(feature = "upstream-outlier")]
+    pub(crate) fn outlier_group_for(
+        &self,
+        registry: &passive::Registry,
+        service: &str,
+        source: Option<&str>,
         version: u64,
     ) -> Result<Option<Arc<passive::window::Group>>> {
         let snapshot = self
@@ -762,14 +782,32 @@ impl UpstreamDirectory {
         let Some(policy) = snapshot.outlier else {
             return Ok(None);
         };
-        registry
-            .group(version, service, policy, || {
-                match self.instances_for(service, snapshot) {
-                    UpstreamInstances::Static(_) => snapshot.instances.clone(),
-                    UpstreamInstances::Dynamic(instances) => instances,
-                    UpstreamInstances::Empty => Arc::from([]),
-                }
-            })
+        let members = || {
+            self.selection_instances(service, snapshot, source)
+                .as_arc(snapshot)
+                .unwrap_or_else(|| Arc::from([]))
+        };
+        let group = if let Some(sources) = &snapshot.managed_sources {
+            // 来源目录、窗口比例和实际发送必须共用同一绑定。失效别名不能按默认来源计量。
+            let candidate = snapshot
+                .registry_source(source)
+                .context("outlier source is unavailable")?;
+            registry.registry_group(
+                version,
+                service,
+                candidate,
+                candidate.alias == sources.default().alias,
+                policy,
+                members,
+            )
+        } else {
+            anyhow::ensure!(
+                source.is_none(),
+                "outlier source does not belong to service"
+            );
+            registry.group(version, service, policy, members)
+        };
+        group
             .map(Some)
             .context("outlier state capacity or publication authority unavailable")
     }

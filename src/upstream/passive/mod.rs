@@ -71,7 +71,22 @@ struct LoadSlot {
 #[derive(Default)]
 struct Groups {
     version: u64,
-    values: HashMap<String, Arc<window::Group>>,
+    values: HashMap<String, WindowGroup>,
+}
+
+/// 具名来源的窗口状态跟随当前发现绑定，地址重用不会继承另一映射的摘除结论。
+#[cfg(feature = "upstream-outlier")]
+struct WindowGroup {
+    service: String,
+    source: Option<WindowSource>,
+    group: Arc<window::Group>,
+}
+
+#[cfg(feature = "upstream-outlier")]
+struct WindowSource {
+    alias: String,
+    binding: super::dynamic::BindingIdentity,
+    default: bool,
 }
 
 struct Failure {
@@ -80,63 +95,152 @@ struct Failure {
 }
 
 impl Registry {
-    /// 业务作用：向受权管理读面提供已存在窗口组的当前摘要，不因读取创建状态。
+    /// 业务作用：向受权管理读面提供主业务窗口及已启用具名来源的摘要，读取不创建状态。
     ///
     /// 参数说明: 无。
     ///
-    /// 返回：按逻辑服务名排序的固定容量摘要，不含实例地址、请求键或响应内容。
+    /// 返回：按服务和来源别名排序的状态。逻辑服务摘要对应当前默认来源。
     #[cfg(feature = "upstream-outlier")]
     pub(crate) fn status(&self) -> serde_json::Value {
         let groups = self.groups.lock();
-        let summaries: std::collections::BTreeMap<_, _> = groups
-            .values
-            .iter()
-            .map(|(name, group)| (name.as_str(), group.status()))
-            .collect();
-        serde_json::json!({
-            "snapshot_version": groups.version, "services": summaries
-        })
+        let mut summaries = std::collections::BTreeMap::new();
+        let mut sources = std::collections::BTreeMap::<_, std::collections::BTreeMap<_, _>>::new();
+        for entry in groups.values.values() {
+            let status = entry.group.status();
+            if entry.source.as_ref().is_none_or(|source| source.default) {
+                summaries.insert(entry.service.as_str(), status.clone());
+            }
+            if let Some(source) = &entry.source {
+                sources
+                    .entry(entry.service.as_str())
+                    .or_default()
+                    .insert(source.alias.as_str(), status);
+            }
+        }
+        let mut status = serde_json::json!({
+            "snapshot_version": groups.version, "services": summaries,
+        });
+        if !sources.is_empty() {
+            status["registry_sources"] = serde_json::json!(sources);
+        }
+        status
     }
-    /// 业务作用：在共享目录锁内取得窗口组，避免同一发现更新被旧成员视图覆盖。
+
+    /// 业务作用：按逻辑服务取得普通窗口状态，成员由当前权威目录提供。
     ///
     /// 参数说明：
     /// - `version`：已发布快照的单调版本。
     /// - `service`：目录中的逻辑服务名。
     /// - `policy`：当前快照已验证的策略。
-    /// - `source`：持锁后读取当前实例切片，不进行网络或阻塞 I/O。
+    /// - `members`：持锁后读取当前实例切片，不进行网络或阻塞 I/O。
     ///
-    /// 返回：成员与容量合法时返回共享组；旧版本或资源不足拒绝，不创建第二份健康状态。
+    /// 返回：成员与容量合法时返回共享组。旧版本或资源不足时拒绝。
     #[cfg(feature = "upstream-outlier")]
     pub(super) fn group(
         &self,
         version: u64,
         service: &str,
         policy: policy::Policy,
-        source: impl FnOnce() -> Arc<[Arc<super::UpstreamInstance>]>,
+        members: impl FnOnce() -> Arc<[Arc<super::UpstreamInstance>]>,
+    ) -> Option<Arc<window::Group>> {
+        self.select_group(version, service, service, None, policy, members)
+    }
+
+    /// 业务作用：按精确具名来源取得窗口状态，各来源独立计算失败比例及允许摘除的容量。
+    ///
+    /// 参数说明：
+    /// - `version`：已发布快照的单调版本。
+    /// - `service`：拥有该候选来源的逻辑服务。
+    /// - `candidate`：已批准的具名来源及其证据身份。
+    /// - `default`：该来源是否同时是宿主默认来源。
+    /// - `policy`：同一服务已验证的窗口策略。
+    /// - `members`：持锁后读取该来源的当前实例切片。
+    ///
+    /// 返回：共享该来源窗口的句柄。陌生成员、资源不足或版本过期均停止选址。
+    #[cfg(feature = "upstream-outlier")]
+    pub(super) fn registry_group(
+        &self,
+        version: u64,
+        service: &str,
+        candidate: &super::managed_discovery::Candidate,
+        default: bool,
+        policy: policy::Policy,
+        members: impl FnOnce() -> Arc<[Arc<super::UpstreamInstance>]>,
+    ) -> Option<Arc<window::Group>> {
+        self.select_group(
+            version,
+            service,
+            &candidate.slot,
+            Some((candidate, default)),
+            policy,
+            members,
+        )
+    }
+
+    /// 业务作用：统一维护普通及具名目录的窗口所有权，发布后旧来源无法恢复自己的写入权限。
+    ///
+    /// 参数说明：
+    /// - `version`：已发布快照的单调版本。
+    /// - `service`：逻辑业务服务。
+    /// - `slot`：持有该窗口的内部发布地址。
+    /// - `source`：具名来源和是否为宿主默认来源。
+    /// - `policy`：当前构建验证过的窗口策略。
+    /// - `members`：锁内读取的当前成员，不能等待外部 I/O。
+    ///
+    /// 返回：只有同一权威可刷新原窗口。映射变化或容量不足时不使用旧摘除事实。
+    #[cfg(feature = "upstream-outlier")]
+    fn select_group(
+        &self,
+        version: u64,
+        service: &str,
+        slot: &str,
+        source: Option<(&super::managed_discovery::Candidate, bool)>,
+        policy: policy::Policy,
+        members: impl FnOnce() -> Arc<[Arc<super::UpstreamInstance>]>,
     ) -> Option<Arc<window::Group>> {
         let mut groups = self.groups.lock();
         if version < groups.version {
             return None;
         }
         groups.version = version;
-        let source = source();
-        if let Some(group) = groups.values.get(service) {
-            return group
-                .refresh(version, policy, source)
-                .then(|| group.clone());
+        let members = members();
+        if let Some(entry) = groups.values.get_mut(slot) {
+            let binding = source.map(|(candidate, _)| candidate.binding);
+            if entry.source.as_ref().map(|named| named.binding) == binding {
+                if let (Some(active), Some((_, default))) = (&mut entry.source, source) {
+                    active.default = default;
+                }
+                return entry
+                    .group
+                    .refresh(version, policy, members)
+                    .then(|| entry.group.clone());
+            }
         }
-        let group = window::Group::new(version, policy, source, self.budget.clone())?;
-        groups.values.insert(service.to_owned(), group.clone());
+        // 失权窗口先从查找表撤下。它仍持有的恢复名额随真实 I/O 结束归还。
+        groups.values.remove(slot);
+        let group = window::Group::new(version, policy, members, self.budget.clone())?;
+        groups.values.insert(
+            slot.to_owned(),
+            WindowGroup {
+                service: service.to_owned(),
+                source: source.map(|(candidate, default)| WindowSource {
+                    alias: candidate.alias.clone(),
+                    binding: candidate.binding,
+                    default,
+                }),
+                group: group.clone(),
+            },
+        );
         Some(group)
     }
 
-    /// 业务作用：发布后撤下已删除或关闭窗口策略的服务，使旧请求不能重新创建过期健康组。
+    /// 业务作用：发布后撤下已删除或换绑定的窗口，避免旧冷却记录继续约束不相关来源。
     ///
     /// 参数说明：
     /// - `directory`：唯一活动快照的上游目录。
     /// - `version`：已经发布的版本。
     ///
-    /// 返回：撤销旧组的查找权威，仍有真实 I/O 的组继续持有容量直到最后释放。
+    /// 返回：撤销退休窗口的查找权威，在途观察持有的原实例预算随真实 I/O 自然释放。
     #[cfg(feature = "upstream-outlier")]
     pub fn reconcile_groups(&self, directory: &super::UpstreamDirectory, version: u64) {
         let mut groups = self.groups.lock();
@@ -144,20 +248,36 @@ impl Registry {
             return;
         }
         groups.version = version;
-        groups.values.retain(|service, group| {
-            let Some(snapshot) = directory.services.get(service) else {
+        groups.values.retain(|slot, entry| {
+            let Some(snapshot) = directory.services.get(&entry.service) else {
                 return false;
             };
             let Some(policy) = snapshot.outlier else {
                 return false;
             };
-            let source = match directory.instances_for(service, snapshot) {
-                super::UpstreamInstances::Static(_) => snapshot.instances.clone(),
-                super::UpstreamInstances::Dynamic(instances) => instances,
-                super::UpstreamInstances::Empty => Arc::from([]),
+            let alias = if let Some(named) = &mut entry.source {
+                let Some(target) = snapshot.registry_source(Some(&named.alias)) else {
+                    return false;
+                };
+                if target.slot != *slot || target.binding != named.binding {
+                    return false;
+                }
+                named.default = snapshot
+                    .managed_sources
+                    .as_ref()
+                    .is_some_and(|sources| sources.default().alias == named.alias);
+                Some(named.alias.as_str())
+            } else if snapshot.managed_sources.is_none() {
+                None
+            } else {
+                return false;
             };
-            // 容量不足不抹去旧保护事实；下一次请求会再次复验，并以无法对账拒绝发送。
-            group.refresh(version, policy, source);
+            let members = directory
+                .selection_instances(&entry.service, snapshot, alias)
+                .as_arc(snapshot)
+                .unwrap_or_else(|| Arc::from([]));
+            // 容量不足不抹去旧保护事实，下一次请求无法重新对账时继续拒绝发送。
+            entry.group.refresh(version, policy, members);
             true
         });
     }

@@ -7738,7 +7738,7 @@ impl super::GatewayProxy {
         let outlier_group = if config.outlier.is_some() {
             // 启用窗口策略后必须从当前发布代际取得状态，缺失时不能绕过摘除继续回源。
             snap.upstreams
-                .outlier_group(&self.upstream_health, service, snap.version)
+                .outlier_group_for(&self.upstream_health, service, source, snap.version)
                 .map_err(|_| ForwardError::Overloaded(UpstreamOverload::OutlierState))?
         } else {
             None
@@ -7838,7 +7838,7 @@ impl super::GatewayProxy {
             let outlier_group = if config.outlier.is_some() {
                 // 启用窗口策略后必须从当前发布代际取得状态，缺失时不能绕过摘除继续回源。
                 snap.upstreams
-                    .outlier_group(&self.upstream_health, service, snap.version)
+                    .outlier_group_for(&self.upstream_health, service, source, snap.version)
                     .map_err(|_| ForwardError::Overloaded(UpstreamOverload::OutlierState))?
             } else {
                 None
