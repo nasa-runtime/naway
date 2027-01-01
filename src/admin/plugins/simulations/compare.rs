@@ -53,6 +53,7 @@ fn first_difference(before: &Value, after: &Value) -> Option<Value> {
             "result",
             "outputs",
             "set_headers",
+            "set_trailers",
             "projection",
             "events",
             "dropped_events",
@@ -88,6 +89,8 @@ fn difference(before: &Value, after: &Value) -> Value {
         "terminal",
         "request_headers",
         "response_headers",
+        "request_trailers",
+        "response_trailers",
         "outputs",
         "attempts",
     ]

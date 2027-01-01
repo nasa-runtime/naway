@@ -123,6 +123,16 @@ return { reject = true }
 
 网关按入口预算切分实际数据帧，保留一个待交付帧，并在输入结束时传递一次空的结束片。流式写入使用宿主管理的分帧。尾部在结束片之后保留，原表示已失效的校验字段会被清除。下游取消或执行授权撤销时停止流式任务。已经交付的字节由协议保留，后续失败通过终止流处理。
 
+### 处理 HTTP 尾部字段
+
+普通 HTTP 的隔离 Lua 入口 `request_trailers`、`response_trailers` 只在收到非空尾部帧时执行一次。流式正文的结束片先于尾部。两种尾部入口均使用 `failure_mode: closed`。可独立绑定，单独启用时正文仍按帧交付。HTTP/1.1 响应按客户端原始 `TE: trailers` 协商，未协商时跳过响应尾部入口。网关在提交首部前用 `Trailer` 声明可能写入的字段。尾部最多 128 个字段值，名称与值合计不超过 8192 字节，同时受各入口的输入和输出上限约束。
+
+清单通过 `reads.trailers`、`writes.trailers` 列出规范小写的自定义 `x-` 字段。安装授权的 `read_trailers`、`write_trailers` 必须逐项一致。请求方向使用 `request.trailer.read`、`request.trailer.write`，响应方向使用 `response.trailer.read`、`response.trailer.write`。只读入口声明 `read_only`，写入按方向声明 `request_mutation` 或 `response_mutation`。普通头授权不提供尾部访问权，身份、转发、分帧、表示校验及协议控制字段保持宿主管理。
+
+`ctx.trailers` 只提供唯一值，`ctx.trailer_values` 保留同名字段的有序字节串。返回 `{ set_trailers = { ["x-result"] = "accepted" } }` 可替换授权字段的所有值。整阶段校验通过后才生效。模拟样本可提供单值的 `request_trailers`、`response_trailers`，并在 `expect` 中核对字段。
+
+需要由请求尾部决定放行时，给入口授予 `request.trailer.reject`，同一路由必须为每个适用方法启用完整 `request_body`。返回 `{ reject = true }` 时，网关在发送前返回 403。没有尾部时入口不会执行，不能用这个入口要求发送方必须提供尾部。流式方向的失败会终止传输，之前发送的内容无法撤回。
+
 ### 在每次业务尝试上设置普通头
 
 已启用插件身份保护的普通 HTTP 路由可绑定位于隔离 Lua 的 `before_attempt`。网关选定本次业务实例后，入口只修改该尝试的普通头副本。使用 `attempt.index.read` 可读取从 1 开始的 `ctx.attempt`。

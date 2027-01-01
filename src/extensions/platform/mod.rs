@@ -179,6 +179,8 @@ pub(crate) struct Plan {
     response_entity: bool,
     request_stream: bool,
     response_stream: bool,
+    request_trailers: bool,
+    response_trailers: bool,
     #[cfg(feature = "plugin-processor")]
     protection: Option<processor::Protection>,
 }
@@ -304,6 +306,20 @@ impl Plan {
     /// 返回: 开启流式响应正文入口时为真。
     pub(crate) fn response_stream(&self) -> bool {
         self.response_stream
+    }
+
+    /// 业务作用: 标记请求方向的尾部处理，供实体所有权与签名边界检查。
+    /// 参数说明: 无。
+    /// 返回: 至少一个请求尾部入口启用时为真。
+    pub(crate) fn request_trailers(&self) -> bool {
+        self.request_trailers
+    }
+
+    /// 业务作用: 标记响应方向的尾部处理，避免多个处理器重复消费最后一帧。
+    /// 参数说明: 无。
+    /// 返回: 至少一个响应尾部入口启用时为真。
+    pub(crate) fn response_trailers(&self) -> bool {
+        self.response_trailers
     }
 
     /// 业务作用: 只在有请求内入口时创建普通调用上下文。

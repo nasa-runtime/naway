@@ -4,7 +4,7 @@ use super::{
     collect_http_entity, normalize_content_length, replay_http_entity, EntityReadError,
     ENTITY_READ_TIMEOUT,
 };
-use crate::extensions::platform::{Call, EntityActionError};
+use crate::extensions::platform::{Call, EntityActionError, StreamEntity};
 use crate::io::resp::{BoxBody, BoxError};
 use bytes::Bytes;
 use http::{header, request::Parts, HeaderMap, Method, Response, StatusCode};
@@ -64,6 +64,21 @@ pub(super) enum Rejected {
     Unavailable,
 }
 
+impl From<EntityActionError> for Rejected {
+    /// 业务作用: 在实体尚未提交时区分业务拒绝与处理器不可用。
+    ///
+    /// 参数说明:
+    /// - `error`：正文或尾部动作未通过的原因。
+    ///
+    /// 返回: 供请求和响应提交边界选择宿主状态的拒绝类型。
+    fn from(error: EntityActionError) -> Self {
+        match error {
+            EntityActionError::Denied => Self::Denied,
+            EntityActionError::Invalid => Self::Unavailable,
+        }
+    }
+}
+
 impl Rejected {
     /// 业务作用: 在请求尚未发送时把实体错误映射到明确的下游状态。
     /// 参数说明: 无。
@@ -108,7 +123,7 @@ pub(super) async fn request(
 ) -> Result<(), Rejected> {
     let limit = call.entity_limit("request_body");
     let stream = call
-        .claim_entity_stream("request_body_stream")
+        .claim_entity_stream("request_body_stream", true)
         .map_err(|_| Rejected::Unavailable)?;
     if limit.is_none() && stream.is_none() {
         return Ok(());
@@ -122,10 +137,22 @@ pub(super) async fn request(
     };
     if let Some(limit) = limit {
         // 上游开始读取前必须完成完整实体判断，拒绝状态不会产生部分上传。
-        *body = Some(transform(call, "request_body", limit, &mut parts.headers, original).await?);
+        *body = Some(
+            transform(
+                call,
+                "request_body",
+                limit,
+                stream.as_ref(),
+                &mut parts.headers,
+                original,
+            )
+            .await?,
+        );
     } else if let Some(stream) = stream {
         // 流式入口在头部交付前取得授权，正文帧随真实上传需求处理。
-        validate_representation(&parts.headers)?;
+        if stream.chunk.is_some() {
+            validate_representation(&parts.headers)?;
+        }
         *body = Some(super::plugin_stream::attach(
             call.clone(),
             "request_body_stream",
@@ -138,22 +165,24 @@ pub(super) async fn request(
     Ok(())
 }
 
-/// 业务作用: 在正常无实体响应之外，为最终响应头提交前的完整表示执行隔离处理。
+/// 业务作用: 在最终响应提交前完成整包处理，或为流式正文和协商过的尾部安装有界处理器。
 ///
 /// 参数说明:
 /// - `call`：已参加本次请求阶段的插件上下文。
 /// - `method`：原始请求方法。
+/// - `allow_trailers`：入口按原始协议与 TE 字段确定的响应尾部接收能力。
 /// - `response`：已经选定且尚未提交给客户端的最终响应。
 ///
-/// 返回: 暂存结果完整才允许交付。读取失败时由宿主生成受限错误响应。
+/// 返回: 可交付的完整实体或流。提交前失败由宿主生成错误响应，流中失败终止传输。
 pub(super) async fn response(
     call: &mut Call,
     method: &Method,
+    allow_trailers: bool,
     response: Response<BoxBody>,
 ) -> Result<Response<BoxBody>, Rejected> {
     let limit = call.entity_limit("response_body");
     let stream = call
-        .claim_entity_stream("response_body_stream")
+        .claim_entity_stream("response_body_stream", allow_trailers)
         .map_err(|_| Rejected::Unavailable)?;
     if limit.is_none() && stream.is_none() {
         return Ok(response);
@@ -176,9 +205,19 @@ pub(super) async fn response(
     }
     let (mut parts, original) = response.into_parts();
     let body = if let Some(limit) = limit {
-        transform(call, "response_body", limit, &mut parts.headers, original).await?
+        transform(
+            call,
+            "response_body",
+            limit,
+            stream.as_ref(),
+            &mut parts.headers,
+            original,
+        )
+        .await?
     } else if let Some(stream) = stream {
-        validate_representation(&parts.headers)?;
+        if stream.chunk.is_some() {
+            validate_representation(&parts.headers)?;
+        }
         super::plugin_stream::attach(
             call.clone(),
             "response_body_stream",
@@ -198,6 +237,7 @@ pub(super) async fn response(
 /// - `call`：本请求固定授权和工作进程。
 /// - `phase`：实际正在执行的完整实体方向。
 /// - `limit`：本方法匹配的所有入口中最严格的输入字节上限。
+/// - `settings`：与完整正文共同生效的尾部许可。
 /// - `headers`：当前表示的头部。
 /// - `original`：唯一的原始实体流。
 ///
@@ -206,6 +246,7 @@ async fn transform(
     call: &mut Call,
     phase: &str,
     limit: usize,
+    settings: Option<&StreamEntity>,
     headers: &mut HeaderMap,
     original: BoxBody,
 ) -> Result<BoxBody, Rejected> {
@@ -229,18 +270,28 @@ async fn transform(
     let changed = call
         .execute_entity(phase, entity.bytes.clone())
         .await
-        .map_err(|error| match error {
-            EntityActionError::Denied => Rejected::Denied,
-            EntityActionError::Invalid => Rejected::Unavailable,
-        })?;
+        .map_err(Rejected::from)?;
     if changed != entity.bytes {
         // 旧校验和、长度与范围不再适用。宿主根据完整新表示重新决定 HTTP 分帧。
         super::scripts::clear_entity_metadata(headers);
         if let Some(fields) = &mut trailers {
             super::scripts::clear_entity_metadata(fields);
-        } else {
-            normalize_content_length(headers, changed.len());
         }
+    }
+    // 原传输的分块边界在收集时已消费。无实际尾部时不能让旧声明与新长度共同进入编码器。
+    headers.remove(header::TRANSFER_ENCODING);
+    if trailers.is_none() {
+        headers.remove(header::TRAILER);
+        normalize_content_length(headers, changed.len());
+    } else {
+        headers.remove(header::CONTENT_LENGTH);
+    }
+    if let (Some(settings), Some(fields)) = (settings, &mut trailers) {
+        // 尾部仍处于整包事务内，拒绝或越权时整个实体都不能交付。
+        call.execute_trailers(settings.trailers, fields)
+            .await
+            .map_err(Rejected::from)?;
+        super::plugin_stream::declare_trailers(headers, settings)?;
     }
     Ok(BufferedEntity {
         body: replay_http_entity(changed, trailers),

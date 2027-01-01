@@ -17,6 +17,7 @@ pub(super) fn startup_input(bound: &Bound) -> Result<Option<View>> {
     let view = View {
         config: bound.config.clone(),
         headers: Default::default(),
+        trailers_base64: Default::default(),
         inputs: Default::default(),
         target: Default::default(),
         status: None,

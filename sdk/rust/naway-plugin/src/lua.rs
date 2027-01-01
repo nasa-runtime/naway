@@ -234,6 +234,24 @@ impl Program {
         }
         ctx.raw_set("headers", single)?;
         ctx.raw_set("values", groups)?;
+        if !self.contract.read_trailers.is_empty() {
+            // 多值尾部不选择首项，避免把歧义声明当作唯一值。
+            let single = lua.create_table()?;
+            let groups = lua.create_table()?;
+            for (name, values) in &view.trailers_base64 {
+                let group = lua.create_table()?;
+                for (index, encoded) in values.iter().enumerate() {
+                    let bytes = lua.create_string(decode_body(encoded)?)?;
+                    if values.len() == 1 {
+                        single.raw_set(name.as_str(), bytes.clone())?;
+                    }
+                    group.raw_set(index + 1, bytes)?;
+                }
+                groups.raw_set(name.as_str(), group)?;
+            }
+            ctx.raw_set("trailers", single)?;
+            ctx.raw_set("trailer_values", groups)?;
+        }
         let events = Rc::new(RefCell::new(Vec::new()));
         let dropped = Rc::new(Cell::new(0_u32));
         {
@@ -282,6 +300,9 @@ impl Program {
                     match key.to_str()?.as_ref() {
                         "set_headers" => {
                             action.set_headers = string_map(value, 32)?;
+                        }
+                        "set_trailers" => {
+                            action.set_trailers = string_map(value, 32)?;
                         }
                         "outputs" => {
                             action.outputs = string_map(value, 16)?;

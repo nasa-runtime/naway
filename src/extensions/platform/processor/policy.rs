@@ -63,6 +63,8 @@ pub(in crate::extensions::platform) fn diagnostic_contract(
         read_status: false,
         read_headers: BTreeSet::new(),
         write_headers: BTreeSet::new(),
+        read_trailers: BTreeSet::new(),
+        write_trailers: BTreeSet::new(),
         inputs: BTreeMap::new(),
         outputs: BTreeMap::new(),
         diagnostics,
@@ -582,11 +584,14 @@ impl Protection {
                 "invalid identity header or target"
             );
             ensure!(
-                active
-                    .values()
-                    .all(|bound| bound.binding.phase != "request_headers"
-                        || (!bound.contract.write_headers.contains(name.as_str())
-                            && !bound.contract.read_headers.contains(name.as_str()))),
+                active.values().all(|bound| {
+                    // 业务端可能合并头与尾部，宿主主体字段在两个方向都必须保持专用。
+                    !bound.contract.read_trailers.contains(name.as_str())
+                        && !bound.contract.write_trailers.contains(name.as_str())
+                        && (bound.binding.phase != "request_headers"
+                            || (!bound.contract.write_headers.contains(name.as_str())
+                                && !bound.contract.read_headers.contains(name.as_str())))
+                }),
                 "reserved identity header cannot be a plugin field"
             );
             Some(name)

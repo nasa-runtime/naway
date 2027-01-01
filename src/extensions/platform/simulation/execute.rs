@@ -1,7 +1,7 @@
 //! 合成请求按生产计划的顺序和阶段边界执行，应答来自样本，不分配真实上游。
 
 use super::super::{
-    execute::{stage_headers, InputFacts},
+    execute::{stage_headers, stage_trailers, InputFacts},
     explanation::displayable,
     model::FailureMode,
     Step,
@@ -24,6 +24,8 @@ struct Run<'a> {
     selected: Option<&'a str>,
     request: HeaderMap,
     response: HeaderMap,
+    request_trailers: HeaderMap,
+    response_trailers: HeaderMap,
     outputs: Vec<Fields>,
     events: Vec<Value>,
     attempts: Vec<Value>,
@@ -92,6 +94,8 @@ impl Expected {
         for (name, fields) in [
             ("request_headers", &self.request_headers),
             ("response_headers", &self.response_headers),
+            ("request_trailers", &self.request_trailers),
+            ("response_trailers", &self.response_trailers),
         ] {
             for (key, value) in fields {
                 if outcome[name][key] != *value {
@@ -183,11 +187,26 @@ impl Run<'_> {
         self.events.last_mut().expect("event appended")
     }
 
-    /// 业务作用：执行一个 HTTP 头部阶段，按实际依赖读取先前输出，成功后一次提交头部。
+    /// 业务作用: 区分合成头部与尾部的提交目标，避免同名字段在两个位置互相覆盖。
+    ///
+    /// 参数说明:
+    /// - `phase`：当前正在模拟的 HTTP 阶段。
+    ///
+    /// 返回: 当前方向的可提交字段集，其它阶段仍由入口合同限制可见性。
+    fn fields(&mut self, phase: &str) -> &mut HeaderMap {
+        match phase {
+            "request_trailers" => &mut self.request_trailers,
+            "response_trailers" => &mut self.response_trailers,
+            "response_headers" => &mut self.response,
+            _ => &mut self.request,
+        }
+    }
+
+    /// 业务作用：执行一个 HTTP 阶段，按实际依赖读取先前输出，成功后一次提交字段。
     ///
     /// 参数说明:
     /// - `trial`：已锁定的计划和制品。
-    /// - `phase`：与实际网关一致的匹配或头部阶段。
+    /// - `phase`：与实际网关一致的匹配、实体或字段阶段。
     /// - `control`：执行中持续复核的许可和取消信号。
     ///
     /// 返回：可继续时成功。失权或取消立即停止，执行异常则记录样本终态并丢弃暂存写入。
@@ -197,7 +216,14 @@ impl Run<'_> {
         phase: &str,
         control: &Control,
     ) -> Result<(), &'static str> {
-        let response = phase == "response_headers";
+        let tail = matches!(phase, "request_trailers" | "response_trailers");
+        let original_status = self.status;
+        let late_response = phase == "response_trailers"
+            && !trial.plan.steps.iter().any(|step| {
+                step.binding.binding.phase == "response_body"
+                    && step.binding.methods.contains(&self.sample.method)
+            });
+        let initial = self.fields(phase).clone();
         let observer = matches!(phase, "complete" | "attempt_result" | "on_error");
         let mut staged = None;
         for (index, step) in trial.plan.steps.iter().enumerate() {
@@ -246,11 +272,7 @@ impl Run<'_> {
                     continue;
                 }
             }
-            let base = if response {
-                &self.response
-            } else {
-                &self.request
-            };
+            let base = &initial;
             let Ok(input) = step.encode(
                 self.status,
                 staged.as_ref().unwrap_or(base),
@@ -318,6 +340,10 @@ impl Run<'_> {
                 .filter(|(key, values)| displayable(key, &json!(values)))
                 .collect();
             event["projection"] = json!({"headers":headers,"inputs":visible(&view.inputs),"status":view.status,"config_position":index});
+            if tail {
+                event["projection"]["trailer_names"] =
+                    json!(view.trailers_base64.keys().collect::<Vec<_>>());
+            }
             if !view.target.is_empty() {
                 event["projection"]["target"] = json!(visible(&view.target));
             }
@@ -362,11 +388,16 @@ impl Run<'_> {
                 "continued"
             });
             let outputs = visible(&reply.action.outputs);
-            let written = visible(&reply.action.set_headers);
-            let hidden = outputs.len() != reply.action.outputs.len()
-                || written.len() != reply.action.set_headers.len();
+            let (key, changes) = if tail {
+                ("set_trailers", reply.action.set_trailers)
+            } else {
+                ("set_headers", reply.action.set_headers)
+            };
+            let written = visible(&changes);
+            let hidden =
+                outputs.len() != reply.action.outputs.len() || written.len() != changes.len();
             event["outputs"] = json!(outputs);
-            event["set_headers"] = json!(written);
+            event[key] = json!(written);
             event["events"] = json!(reply.events.len());
             event["dropped_events"] = json!(reply.dropped_events);
             if let Some(code) = reply.action.error_code {
@@ -379,12 +410,13 @@ impl Run<'_> {
             self.stop_retry |= stop_retry;
             // 未展示的返回值无法证明相同，跨计划比较必须报告证据不完整。
             self.partially_hidden |= hidden;
-            let base = if response {
-                &self.response
+            let base = &initial;
+            let result = if tail {
+                stage_trailers(base, &mut staged, changes)
             } else {
-                &self.request
+                stage_headers(base, &mut staged, changes)
             };
-            if stage_headers(base, &mut staged, reply.action.set_headers).is_err() {
+            if result.is_err() {
                 self.events.last_mut().expect("executed step")["result"] = json!("header_capacity");
                 self.terminal = Some("failed");
                 self.status = Some(StatusCode::SERVICE_UNAVAILABLE);
@@ -394,11 +426,11 @@ impl Run<'_> {
         }
         // 只有完整成功的阶段才使修改对后续尝试或最终响应可见。
         if let (None, Some(committed)) = (self.terminal, staged) {
-            if response {
-                self.response = committed;
-            } else {
-                self.request = committed;
-            }
+            *self.fields(phase) = committed;
+        }
+        if late_response {
+            // 流式回复在尾部动作之前就已提交，模拟失败也必须保留原状态。
+            self.status = original_status;
         }
         Ok(())
     }
@@ -429,6 +461,8 @@ impl Trial {
             selected,
             request: headers(&sample.request_headers).map_err(|_| "invalid_sample")?,
             response: headers(&sample.response_headers).map_err(|_| "invalid_sample")?,
+            request_trailers: headers(&sample.request_trailers).map_err(|_| "invalid_sample")?,
+            response_trailers: headers(&sample.response_trailers).map_err(|_| "invalid_sample")?,
             outputs: vec![Fields::new(); self.plan.steps.len()],
             events: Vec::new(),
             attempts: Vec::new(),
@@ -486,6 +520,9 @@ impl Trial {
                 control,
             )
             .await?;
+        if !run.request_trailers.is_empty() && run.terminal.is_none() {
+            run.phase(self, "request_trailers", control).await?;
+        }
         if selected.is_some_and(|id| {
             self.plan.steps.iter().any(|step| {
                 step.binding.binding.id == id && step.binding.binding.phase == "before_attempt"
@@ -508,7 +545,11 @@ impl Trial {
         let wants_response = selected.is_none()
             || self.plan.steps.iter().any(|step| {
                 let spec = &step.binding.binding;
-                selected == Some(&spec.id) && spec.phase == "response_headers"
+                selected == Some(&spec.id)
+                    && matches!(
+                        spec.phase.as_str(),
+                        "response_headers" | "response_trailers"
+                    )
             });
         if run.error.is_none() && run.terminal.is_none() && wants_response {
             if selected.is_none() {
@@ -573,6 +614,15 @@ impl Trial {
                 control,
             )
             .await?;
+        if !run.response_trailers.is_empty()
+            && run.terminal.is_none()
+            && sample.method != "HEAD"
+            && run.status.is_some_and(|status| {
+                !status.is_informational() && !matches!(status.as_u16(), 204 | 205 | 304)
+            })
+        {
+            run.phase(self, "response_trailers", control).await?;
+        }
         if self.plan.complete && run.terminal != Some("uncovered") {
             let status = run
                 .status
@@ -609,6 +659,7 @@ impl Trial {
         let mut result = json!({
             "terminal":terminal,"status":run.status.map(|code|code.as_u16()),"calls":run.calls,
             "request_headers":observed(&run.request),"response_headers":observed(&run.response),
+            "request_trailers":observed(&run.request_trailers),"response_trailers":observed(&run.response_trailers),
             "outputs":outputs,"events":run.events,"attempts":run.attempts,
             "partially_hidden":run.partially_hidden,
             "simulated_calls":run.simulated_calls,

@@ -355,6 +355,8 @@ export function grantEditor(ui, version, hook) {
       config_read: hook.reads.config,
       read_headers: hook.reads.headers,
       write_headers: hook.writes.headers,
+      read_trailers: hook.reads.trailers,
+      write_trailers: hook.writes.trailers,
       inputs: Object.keys(hook.inputs),
       outputs: Object.keys(hook.outputs),
       overridable_paths: [],

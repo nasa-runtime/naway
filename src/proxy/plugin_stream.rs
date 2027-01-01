@@ -4,7 +4,7 @@ use super::plugin_body::Rejected;
 use crate::extensions::platform::{Call, FrameView, StreamEntity};
 use crate::io::resp::{BoxBody, BoxError};
 use bytes::Bytes;
-use http::HeaderMap;
+use http::{header, HeaderMap, HeaderValue};
 use http_body_util::{channel, BodyExt};
 use hyper::body::{Body, Frame, SizeHint};
 use std::{
@@ -72,6 +72,60 @@ impl Body for StreamBody {
     }
 }
 
+/// 业务作用: 在交付首部前声明本方向允许写入的业务尾部，让 HTTP/1 编码器保留尾帧。
+///
+/// 参数说明:
+/// - `headers`：提交前的实体首部。
+/// - `settings`：按路由与方法冻结的尾部写入范围。
+///
+/// 返回: 保留原始声明并补齐有界候选名，超过尾部预算或无法编码时拒绝交付。
+pub(super) fn declare_trailers(
+    headers: &mut HeaderMap,
+    settings: &StreamEntity,
+) -> Result<(), Rejected> {
+    if settings.declared.is_empty() {
+        return Ok(());
+    }
+    let declared = headers
+        .get_all(header::TRAILER)
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|&byte| byte == b','))
+        .take(129)
+        .map(|name| name.trim_ascii())
+        .collect::<Vec<_>>();
+    let extra = settings
+        .declared
+        .iter()
+        .filter(|name| {
+            !declared
+                .iter()
+                .any(|prior| prior.eq_ignore_ascii_case(name.as_bytes()))
+        })
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    if declared.len() + extra.len() > 128
+        || headers
+            .get_all(header::TRAILER)
+            .iter()
+            .map(HeaderValue::len)
+            .sum::<usize>()
+            + extra.iter().map(|name| name.len() + 2).sum::<usize>()
+            > 8192
+    {
+        return Err(Rejected::Limit);
+    }
+    if !extra.is_empty() {
+        let value =
+            HeaderValue::from_str(&extra.join(", ")).map_err(|_| Rejected::Representation)?;
+        headers
+            .try_append(header::TRAILER, value)
+            .map_err(|_| Rejected::Limit)?;
+    }
+    // 固定长度只能描述 DATA，HTTP/1 会在读满长度后丢弃尾帧。
+    headers.remove(header::CONTENT_LENGTH);
+    Ok(())
+}
+
 /// 业务作用: 为明确选择流式处理的请求或响应交付一个有界生产任务。
 ///
 /// 参数说明:
@@ -92,6 +146,7 @@ pub(super) fn attach(
     if body.is_end_stream() {
         return Ok(body);
     }
+    declare_trailers(headers, &settings)?;
     let capacity = STREAMS.try_acquire().map_err(|_| Rejected::Unavailable)?;
     if settings.writes {
         // 头部提交后不能再更换固定长度或旧实体校验值，流式输出由宿主重新分帧。
@@ -105,7 +160,7 @@ pub(super) fn attach(
         let result = tokio::select! {
             biased;
             _ = producer.cancelled() => return,
-            _ = revoked.entity_revoked(phase) => Err(Interrupted),
+            _ = revoked.entity_revoked(phase, settings.trailers) => Err(Interrupted),
             result = produce(&mut call, phase, settings, body, &mut sender) => result,
         };
         if let Err(reason) = result {
@@ -146,9 +201,14 @@ async fn produce(
                 if trailers.is_some() {
                     return Err(Interrupted);
                 }
+                let Some(chunk) = settings.chunk else {
+                    // 仅启用尾部时不得合并数据帧、触发正文投影或消耗正文回调预算。
+                    sender.send_data(data).await.map_err(|_| Interrupted)?;
+                    continue;
+                };
                 while !data.is_empty() {
                     index = index.checked_add(1).ok_or(Interrupted)?;
-                    let input = data.split_to(data.len().min(settings.chunk));
+                    let input = data.split_to(data.len().min(chunk));
                     let result = call
                         .execute_frame(
                             phase,
@@ -184,22 +244,28 @@ async fn produce(
             }
         }
     }
-    index = index.checked_add(1).ok_or(Interrupted)?;
-    let end = call
-        .execute_frame(
-            phase,
-            Bytes::new(),
-            FrameView {
-                index,
-                end_of_stream: true,
-            },
-        )
-        .await
-        .map_err(|_| Interrupted)?;
-    if !end.is_empty() {
-        sender.send_data(end).await.map_err(|_| Interrupted)?;
+    if settings.chunk.is_some() {
+        index = index.checked_add(1).ok_or(Interrupted)?;
+        let end = call
+            .execute_frame(
+                phase,
+                Bytes::new(),
+                FrameView {
+                    index,
+                    end_of_stream: true,
+                },
+            )
+            .await
+            .map_err(|_| Interrupted)?;
+        if !end.is_empty() {
+            sender.send_data(end).await.map_err(|_| Interrupted)?;
+        }
     }
-    if let Some(trailers) = trailers {
+    if let Some(mut trailers) = trailers {
+        // 正文的结束输出先入队，尾部动作失败时只能中止该流，不能向已提交的对端改发状态。
+        call.execute_trailers(settings.trailers, &mut trailers)
+            .await
+            .map_err(|_| Interrupted)?;
         sender
             .send_trailers(trailers)
             .await

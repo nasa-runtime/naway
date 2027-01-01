@@ -17,6 +17,8 @@ const phases = {
   request_body: "完整请求正文",
   response_body: "完整响应正文",
   request_body_stream: "流式请求正文",
+  request_trailers: "请求尾部",
+  response_trailers: "响应尾部",
   response_body_stream: "流式响应正文",
   before_attempt: "每次回源前",
   attempt_result: "单次回源结果",
@@ -1829,6 +1831,8 @@ export function mount(root, session, openReviews, focus = {}) {
             {
               read_headers: item.read_headers,
               write_headers: item.write_headers,
+              read_trailers: item.read_trailers,
+              write_trailers: item.write_trailers,
               config_read: item.config_read,
               services: item.services,
               native: item.native,

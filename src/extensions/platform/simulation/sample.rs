@@ -35,6 +35,10 @@ pub(crate) struct Sample {
     pub(super) request_headers: Fields,
     #[serde(default)]
     pub(super) response_headers: Fields,
+    #[serde(default, skip_serializing_if = "Fields::is_empty")]
+    pub(super) request_trailers: Fields,
+    #[serde(default, skip_serializing_if = "Fields::is_empty")]
+    pub(super) response_trailers: Fields,
     #[serde(default)]
     pub(super) inputs: Fields,
     #[serde(default)]
@@ -60,6 +64,10 @@ pub(super) struct Expected {
     pub(super) request_headers: Fields,
     #[serde(default)]
     pub(super) response_headers: Fields,
+    #[serde(default, skip_serializing_if = "Fields::is_empty")]
+    pub(super) request_trailers: Fields,
+    #[serde(default, skip_serializing_if = "Fields::is_empty")]
+    pub(super) response_trailers: Fields,
     #[serde(default)]
     pub(super) outputs: BTreeMap<String, Fields>,
 }
@@ -198,6 +206,25 @@ impl Suite {
             ] {
                 headers(fields)?;
             }
+            for fields in [
+                &sample.request_trailers,
+                &sample.response_trailers,
+                &sample.expect.request_trailers,
+                &sample.expect.response_trailers,
+            ] {
+                ensure!(
+                    fields
+                        .keys()
+                        .all(|key| naway_plugin::headers::trailer_field(key))
+                        && fields
+                            .iter()
+                            .map(|(key, value)| key.len() + value.len())
+                            .sum::<usize>()
+                            <= 8192,
+                    "invalid trailer fixture"
+                );
+                headers(fields)?;
+            }
             ensure!(
                 sample.upstream.len() <= 8
                     && sample
@@ -233,6 +260,8 @@ impl Suite {
                         && sample.fixtures.is_empty()
                         && sample.request_body_base64.is_none()
                         && sample.response_body_base64.is_none()
+                        && sample.request_trailers.is_empty()
+                        && sample.response_trailers.is_empty()
                         && (400..=599).contains(&error.status),
                     "gateway error fixture cannot contain upstream or processor replies"
                 );

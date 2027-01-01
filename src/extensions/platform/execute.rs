@@ -198,11 +198,11 @@ impl Call {
     /// 业务作用：按顺序投影、调用和校验每一步，只允许已通过的暂存结果提供给同阶段后续入口。
     ///
     /// 参数说明:
-    /// - `phase`：宿主当前已到达的匹配或头部阶段。
+    /// - `phase`：宿主当前已到达的业务阶段，决定可见事实和可提交动作。
     /// - `status`：仅响应阶段存在的实际状态。
-    /// - `headers`：业务字段的阶段提交目标。
+    /// - `headers`：当前方向的独立头部或尾部，非字段阶段使用空映射。
     ///
-    /// 返回：整阶段成功才发布暂存头；任何拒绝都不会把部分修改交给上游或客户端。
+    /// 返回：整阶段成功才发布暂存字段，任何拒绝都不会把部分修改交给上游或客户端。
     async fn phase(
         &mut self,
         phase: &str,
@@ -319,6 +319,7 @@ impl Call {
             step.diagnostics(&reply, context);
             let Action {
                 set_headers,
+                set_trailers,
                 outputs,
                 reject,
                 stop_retry,
@@ -336,7 +337,11 @@ impl Call {
                 // 正文仍属于本请求的暂存副本，全部步骤成功之前不能向业务端或客户端发布。
                 self.body = Some(Bytes::from(decode_body(&body)?));
             }
-            stage_headers(headers, &mut staged, set_headers)?;
+            if matches!(phase, "request_trailers" | "response_trailers") {
+                stage_trailers(headers, &mut staged, set_trailers)?;
+            } else {
+                stage_headers(headers, &mut staged, set_headers)?;
+            }
             self.outputs[position] = outputs;
             self.stop_retry |= stop_retry;
             if let Some(code) = error_code {
@@ -358,6 +363,33 @@ impl Call {
         }
         Ok(())
     }
+}
+
+/// 业务作用: 在入口写入后重验尾部独立容量，禁止多步修改累积越过实体读取上限。
+///
+/// 参数说明:
+/// - `fields`：本方向已完整读取的尾部。
+/// - `staged`：尚未对外提交的字段副本。
+/// - `changes`：本入口已按写授权核验的字段。
+///
+/// 返回: 全部字段符合数量与字节上限时成功，否则调用方丢弃暂存结果。
+pub(super) fn stage_trailers(
+    fields: &HeaderMap,
+    staged: &mut Option<HeaderMap>,
+    changes: BTreeMap<String, String>,
+) -> Result<()> {
+    stage_headers(fields, staged, changes)?;
+    let target = staged.as_ref().unwrap_or(fields);
+    ensure!(
+        target.len() <= 128
+            && target
+                .iter()
+                .map(|(name, value)| name.as_str().len() + value.len())
+                .sum::<usize>()
+                <= 8192,
+        "plugin trailer capacity"
+    );
+    Ok(())
 }
 
 /// 业务作用：按同一头部预算暂存当前入口的修改，后继入口读取暂存值，整阶段成功后才提交。
@@ -421,6 +453,7 @@ impl Step {
             config: entry.config.clone(),
             inputs: BTreeMap::new(),
             headers: BTreeMap::new(),
+            trailers_base64: BTreeMap::new(),
             target: BTreeMap::new(),
             attempt: facts.attempt.filter(|_| entry.contract.read_attempt),
             terminal: facts.terminal.filter(|_| entry.contract.read_terminal),
@@ -457,6 +490,19 @@ impl Step {
             }
             if !group.is_empty() {
                 view.headers.insert(name.clone(), group);
+            }
+        }
+        for name in &entry.contract.read_trailers {
+            let mut group = Vec::new();
+            for value in headers.get_all(name) {
+                ensure!(group.len() < 32, "too many trailer values");
+                remaining = remaining
+                    .checked_sub(value.as_bytes().len())
+                    .context("trailer budget")?;
+                group.push(STANDARD.encode(value.as_bytes()));
+            }
+            if !group.is_empty() {
+                view.trailers_base64.insert(name.clone(), group);
             }
         }
         for (name, (index, slot)) in &self.inputs {

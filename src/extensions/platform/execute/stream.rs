@@ -1,14 +1,17 @@
 //! 流式实体使用单次请求的批准范围和逐片预算，不借用其它请求的运行状态。
 
-use super::{entity::EntityActionError, Call, InputFacts};
+use super::{entity::EntityActionError, Call, InputFacts, RequestRejected};
 use anyhow::{ensure, Result};
 use bytes::Bytes;
 use futures::{stream::FuturesUnordered, StreamExt};
 use http::HeaderMap;
 use naway_plugin::headers::FrameView;
+use std::collections::BTreeSet;
 
 pub(crate) struct StreamEntity {
-    pub(crate) chunk: usize,
+    pub(crate) chunk: Option<usize>,
+    pub(crate) trailers: Option<&'static str>,
+    pub(crate) declared: BTreeSet<String>,
     pub(crate) writes: bool,
 }
 
@@ -17,22 +20,47 @@ impl Call {
     ///
     /// 参数说明:
     /// - `phase`：本次实体的流式方向。
+    /// - `allow_trailers`：请求方向允许读取，响应方向取自入口的原始协议协商。
     ///
-    /// 返回: 匹配入口的最小安全分片容量和是否允许改变表示。未绑定时保留原始流。
-    pub(crate) fn claim_entity_stream(&mut self, phase: &str) -> Result<Option<StreamEntity>> {
-        let enabled = if phase == "request_body_stream" {
-            self.plan.request_stream()
+    /// 返回: 匹配入口的最小分片容量、正文变换权限与尾部写入范围。未绑定时保留原始流。
+    pub(crate) fn claim_entity_stream(
+        &mut self,
+        phase: &str,
+        allow_trailers: bool,
+    ) -> Result<Option<StreamEntity>> {
+        let (enabled, tail_enabled, tail_phase) = if phase == "request_body_stream" {
+            (
+                self.plan.request_stream(),
+                self.plan.request_trailers(),
+                "request_trailers",
+            )
         } else {
-            self.plan.response_stream()
+            (
+                self.plan.response_stream(),
+                self.plan.response_trailers(),
+                "response_trailers",
+            )
         };
-        if !enabled {
+        if !(enabled || tail_enabled && allow_trailers) {
             return Ok(None);
         }
         let mut limit = None::<usize>;
         let mut writes = false;
+        let mut trailers = None;
+        let mut declared = BTreeSet::new();
         for (position, step) in self.plan.steps.iter().enumerate() {
             let entry = &step.binding;
-            if entry.binding.phase != phase || !entry.methods.contains(self.method.as_str()) {
+            if !entry.methods.contains(self.method.as_str()) {
+                continue;
+            }
+            if allow_trailers && entry.binding.phase == tail_phase {
+                // 写入候选名必须在 HTTP 首部提交前确定，后续尾部回调不能扩大声明范围。
+                declared.extend(entry.contract.write_trailers.iter().cloned());
+                trailers = Some(tail_phase);
+                self.used[position] = true;
+                continue;
+            }
+            if entry.binding.phase != phase {
                 continue;
             }
             let frame = FrameView {
@@ -60,10 +88,14 @@ impl Call {
         }
         // 逐片内容可能在头提交后才出现。交付头部前须先确认所有流式入口仍有执行资格。
         let _gate = self.lease.validate(&self.used)?;
-        Ok(limit.map(|chunk| StreamEntity {
-            chunk,
-            writes,
-        }))
+        Ok(
+            (limit.is_some() || trailers.is_some()).then_some(StreamEntity {
+                chunk: limit,
+                writes,
+                trailers,
+                declared,
+            }),
+        )
     }
 
     /// 业务作用: 按宿主给出的序号处理一个片段或输入结束，执行结果只用于当前片段。
@@ -86,16 +118,42 @@ impl Call {
         result
     }
 
+    /// 业务作用: 在正文结束后按独立授权处理真实尾部，所有入口成功时才提交字段。
+    ///
+    /// 参数说明:
+    /// - `phase`：当前方法获准的尾部阶段，未协商或无绑定时为空。
+    /// - `fields`：本方向唯一的真实尾部帧。
+    ///
+    /// 返回: 原子提交有效结果，明确拒绝与执行失败分别交给当前传输边界处理。
+    pub(crate) async fn execute_trailers(
+        &mut self,
+        phase: Option<&str>,
+        fields: &mut HeaderMap,
+    ) -> Result<(), EntityActionError> {
+        let Some(phase) = phase.filter(|_| !fields.is_empty()) else {
+            return Ok(());
+        };
+        self.phase(phase, None, fields).await.map_err(|error| {
+            if error.is::<RequestRejected>() {
+                EntityActionError::Denied
+            } else {
+                EntityActionError::Invalid
+            }
+        })
+    }
+
     /// 业务作用: 即使输入方正等待下一片，也能因参与流的绑定失权而结束传输。
     ///
     /// 参数说明:
     /// - `phase`：需要持续持有控制权的流式阶段。
+    /// - `trailers`：同时参与该方向的尾部入口。
     ///
     /// 返回: 任一参与该流的执行权限被撤销时完成。
-    pub(crate) async fn entity_revoked(&self, phase: &str) {
+    pub(crate) async fn entity_revoked(&self, phase: &str, trailers: Option<&str>) {
         let mut waiting = FuturesUnordered::new();
         for (position, step) in self.plan.steps.iter().enumerate() {
-            if self.used[position] && step.binding.binding.phase == phase {
+            let current = step.binding.binding.phase.as_str();
+            if self.used[position] && (current == phase || Some(current) == trailers) {
                 if let Some(slot) = &self.lease.slots[position] {
                     waiting.push(slot.revoked());
                 }

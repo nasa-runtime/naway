@@ -1247,6 +1247,8 @@ impl GatewayProxy {
     ) -> Result<Response<BoxBody>, Infallible> {
         let observation::Ingress {
             conn,
+            #[cfg(feature = "lua-scripts")]
+            allow_trailers,
             downstream_proto,
             proxy_id,
             connection_client_ip_header,
@@ -2999,6 +3001,7 @@ impl GatewayProxy {
                         resp = match Box::pin(plugin_body::response(
                             &mut call,
                             &response_method,
+                            allow_trailers,
                             resp,
                         ))
                         .await

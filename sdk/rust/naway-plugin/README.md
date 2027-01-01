@@ -43,6 +43,8 @@ naway-plugin publish label.nwp --namespace team --public-key "$PUBLIC_KEY" --reg
 
 `request_body_stream` 和 `response_body_stream` 沿用各方向的正文能力。声明 `frame.read` 时，Lua 读取 `ctx.frame.index` 与 `ctx.frame.end_of_stream`。独立样本用 `input.frame` 提供同样的字段。输入结束片的正文为空，可返回最后一段输出。
 
+`request_trailers` 和 `response_trailers` 在正文结束后处理真实尾部。清单的 `reads.trailers`、`writes.trailers` 只接受允许的自定义 `x-` 字段，使用对应方向的 `request.trailer.read`、`request.trailer.write` 或 `response.trailer.read`、`response.trailer.write`。独立样本用 `input.trailers_base64` 将字段名映射到有序的 Base64 数组。Lua 用 `ctx.trailer_values` 读取解码后的字节串列表，单一值也可从 `ctx.trailers` 读取。返回 `set_trailers` 按字段替换为单一文本值。只有同方法配套完整请求正文的入口可获得 `request.trailer.reject` 以在发送前拒绝。
+
 `before_attempt` 的 Lua 样本仅在入口声明 `attempt.index.read` 时提供 `input.attempt`。运行时的 `ctx.attempt` 是从 1 开始的单次上游尝试编号。逐次入口只能写入已批准的普通请求头。
 
 对声明 `attempt.result.read` 的 `attempt_result` 样本，`input.result` 包含 `attempt`、`outcome`、`cancelled` 和收到响应头时的 `status`。Lua 通过 `ctx.result` 读取。入口持有 `retry.stop` 时可以返回 `{ stop_retry = true }`，让网关保留这次尝试的结果。

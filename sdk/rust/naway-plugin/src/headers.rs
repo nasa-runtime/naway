@@ -14,6 +14,8 @@ pub struct View {
     pub status: Option<u16>,
     #[serde(default)]
     pub headers: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trailers_base64: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub inputs: BTreeMap<String, String>,
     #[serde(default = "empty_object")]
@@ -138,6 +140,8 @@ pub struct Action {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub set_headers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub set_trailers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub outputs: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reject: bool,
@@ -173,6 +177,10 @@ pub struct Contract {
     pub read_status: bool,
     pub read_headers: BTreeSet<String>,
     pub write_headers: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub read_trailers: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub write_trailers: BTreeSet<String>,
     pub inputs: BTreeMap<String, Vec<String>>,
     pub outputs: BTreeMap<String, Vec<String>>,
     pub diagnostics: BTreeMap<String, Diagnostic>,
@@ -226,6 +234,9 @@ impl Contract {
             hook.phase.as_str(),
             "request_body_stream" | "response_body_stream"
         );
+        let request_trailers = hook.phase == "request_trailers";
+        let response_trailers = hook.phase == "response_trailers";
+        let trailers = request_trailers || response_trailers;
         let prepare = hook.phase == "prepare";
         let notice = matches!(hook.phase.as_str(), "activate" | "drain" | "dispose");
         ensure!(
@@ -236,6 +247,7 @@ impl Contract {
                 || on_error
                 || request_body
                 || response_body
+                || trailers
                 || prepare
                 || notice
                 || matches!(hook.phase.as_str(), "request_headers" | "response_headers"),
@@ -272,6 +284,11 @@ impl Contract {
                         | "response.body.read"
                         | "response.body.write"
                         | "frame.read"
+                        | "request.trailer.read"
+                        | "request.trailer.write"
+                        | "request.trailer.reject"
+                        | "response.trailer.read"
+                        | "response.trailer.write"
                 ),
                 "unsupported header capability"
             );
@@ -283,6 +300,8 @@ impl Contract {
                         capability.as_str(),
                         "response.status.read" | "response.header.read" | "response.header.write"
                     ) && hook.phase != "response_headers"
+                    || capability.starts_with("request.trailer.") && !request_trailers
+                    || capability.starts_with("response.trailer.") && !response_trailers
                     || capability.starts_with("request.body.") && !request_body
                     || capability.starts_with("response.body.") && !response_body),
                 "header capability belongs to a different phase"
@@ -357,7 +376,27 @@ impl Contract {
                 "invalid HTTP entity hook capabilities or effect"
             );
         }
+        if trailers {
+            let effect = if hook.writes.trailers.is_empty() {
+                "read_only"
+            } else if request_trailers {
+                "request_mutation"
+            } else {
+                "response_mutation"
+            };
+            // 尾部只授予本方向的自定义业务字段，不暴露原头部、身份和实体控制信息。
+            ensure!(
+                hook.effects == [effect]
+                    && hook.reads.target.is_empty()
+                    && hook.reads.principal.is_none()
+                    && (!hook.reads.trailers.is_empty()
+                        || !hook.writes.trailers.is_empty()
+                        || has("request.trailer.reject")),
+                "invalid trailer projection or effect"
+            );
+        }
         if matched
+            || trailers
             || complete
             || attempt_result
             || on_error
@@ -423,6 +462,8 @@ impl Contract {
             read_status: status,
             read_headers: hook.reads.headers.iter().cloned().collect(),
             write_headers: hook.writes.headers.iter().cloned().collect(),
+            read_trailers: hook.reads.trailers.iter().cloned().collect(),
+            write_trailers: hook.writes.trailers.iter().cloned().collect(),
             inputs: slots(&hook.inputs)?,
             outputs: slots(&hook.outputs)?,
             diagnostics,
@@ -441,11 +482,13 @@ impl Contract {
                 BTreeSet::new()
             },
             stop_retry: attempt_result && has("retry.stop"),
-            reject: matched && has("route.reject") || request_body && has("request.body.reject"),
+            reject: matched && has("route.reject")
+                || request_body && has("request.body.reject")
+                || request_trailers && has("request.trailer.reject"),
         })
     }
 
-    /// 业务作用：投递前检查头部可见性和全部必需的输入，缺失状态与未知枚举均不可猜测。
+    /// 业务作用：投递前检查头部和尾部的独立可见范围与必需输入，缺失状态与未知枚举均不可猜测。
     ///
     /// 参数说明:
     /// - `view`：宿主已按当前入口投影的调用视图。
@@ -550,10 +593,26 @@ impl Contract {
                 text(value)?;
             }
         }
+        for (name, values) in &view.trailers_base64 {
+            ensure!(
+                self.read_trailers.contains(name) && (1..=32).contains(&values.len()),
+                "trailer outside read grant"
+            );
+            for value in values {
+                let bytes = decode_body(value)?;
+                ensure!(
+                    bytes.len() <= 8192
+                        && bytes
+                            .iter()
+                            .all(|&byte| byte == b'\t' || (byte >= 32 && byte != 127)),
+                    "invalid trailer value"
+                );
+            }
+        }
         slots(&self.inputs, &view.inputs)
     }
 
-    /// 业务作用：整体检查普通头和具名输出，禁止合法字段掩盖同组中的其他非法变更。
+    /// 业务作用：整体检查普通头、尾部、实体与具名输出，禁止合法字段掩盖同组中的其他非法变更。
     ///
     /// 参数说明:
     /// - `action`：在提交到请求或响应之前的原子结果。
@@ -583,6 +642,13 @@ impl Contract {
             ensure!(
                 self.write_headers.contains(name),
                 "header outside write grant"
+            );
+            text(value)?;
+        }
+        for (name, value) in &action.set_trailers {
+            ensure!(
+                self.write_trailers.contains(name) && !action.reject,
+                "trailer outside write grant"
             );
             text(value)?;
         }
@@ -663,6 +729,29 @@ fn text(value: &str) -> Result<()> {
         "invalid header value"
     );
     Ok(())
+}
+
+/// 业务作用: 仅允许尾部入口使用普通自定义字段，避免在首部提交后补写身份或表示元数据。
+///
+/// 参数说明:
+/// - `name`：清单或样本中的规范小写字段名。
+///
+/// 返回: 名称在业务范围内且不属于宿主保留字段时为真。
+pub fn trailer_field(name: &str) -> bool {
+    name.starts_with("x-")
+        && (3..=128).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        && !protected(name)
+        && !matches!(
+            name,
+            "x-real-ip"
+                | "x-request-id"
+                | "x-client-ip"
+                | "x-original-uri"
+                | "x-http-method-override"
+        )
 }
 
 /// 业务作用：保留宿主控制的身份、分帧、传输、代理和协议策略字段。

@@ -126,6 +126,10 @@ pub struct Grant {
     pub read_headers: Vec<String>,
     #[serde(default)]
     pub write_headers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_trailers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub write_trailers: Vec<String>,
     #[serde(default)]
     pub config_read: Option<Projection>,
     #[serde(default)]

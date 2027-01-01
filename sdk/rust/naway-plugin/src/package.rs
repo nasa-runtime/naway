@@ -131,6 +131,8 @@ impl Package {
                     | "response_body"
                     | "request_body_stream"
                     | "response_body_stream"
+                    | "request_trailers"
+                    | "response_trailers"
                     | "before_attempt"
                     | "attempt_result"
                     | "response_headers"

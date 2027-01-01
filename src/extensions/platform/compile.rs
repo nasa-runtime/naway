@@ -485,6 +485,7 @@ impl<'a> Registry<'a> {
                 "capabilities":grant.capabilities,"revoked":self.revoked.contains(key),"expires_at_ms":grant.expires_at_ms,
                 "max_offline_seconds":grant.max_offline_seconds,
                 "read_headers":grant.read_headers,"write_headers":grant.write_headers,
+                "read_trailers":grant.read_trailers,"write_trailers":grant.write_trailers,
                 "config_read":grant.config_read,"overridable_paths":grant.overridable_paths,
                 "services":grant.services,"prepare":grant.prepare,"target_fields":grant.target_fields,
                 "audiences":grant.audiences,"principal":grant.principal,"principal_read":grant.principal_read,
@@ -957,6 +958,8 @@ fn check_grant(grant: &Grant, package: &Package, entry: &Hook) -> Result<()> {
         (&required, &grant.capabilities),
         (&entry.reads.headers, &grant.read_headers),
         (&entry.writes.headers, &grant.write_headers),
+        (&entry.reads.trailers, &grant.read_trailers),
+        (&entry.writes.trailers, &grant.write_trailers),
     ] {
         unique(approved, 32)?;
         ensure!(
@@ -1121,6 +1124,8 @@ fn bind(
                 | "response_body"
                 | "request_body_stream"
                 | "response_body_stream"
+                | "request_trailers"
+                | "response_trailers"
         ) || binding.failure_mode == FailureMode::Closed,
         "preparation, route match and entity hooks cannot fail open"
     );
@@ -1291,6 +1296,8 @@ fn plan(
                     | "response_headers"
                     | "response_body"
                     | "response_body_stream"
+                    | "request_trailers"
+                    | "response_trailers"
                     | "on_error"
                     | "complete"
             ) || cfg!(feature = "plugin-processor")
@@ -1385,6 +1392,8 @@ fn plan(
                     | "response_body"
                     | "request_body_stream"
                     | "response_body_stream"
+                    | "request_trailers"
+                    | "response_trailers"
             )
             && bound.when.is_none()
             && route
@@ -1405,7 +1414,12 @@ fn plan(
     let mut sources = BTreeMap::new();
     let mut writers = BTreeSet::new();
     for (id, entry) in &active {
-        for header in &entry.contract.write_headers {
+        for header in entry
+            .contract
+            .write_headers
+            .iter()
+            .chain(&entry.contract.write_trailers)
+        {
             for method in &entry.methods {
                 ensure!(
                     writers.insert((&entry.binding.phase, method, header)),
@@ -1461,6 +1475,7 @@ fn plan(
         "request_headers",
         "request_body",
         "request_body_stream",
+        "request_trailers",
         "before_attempt",
         "sign_attempt",
         "attempt_result",
@@ -1468,6 +1483,7 @@ fn plan(
         "response_headers",
         "response_body",
         "response_body_stream",
+        "response_trailers",
         "complete",
         "drain",
         "dispose",
@@ -1532,6 +1548,27 @@ fn plan(
     let response_entity = active
         .values()
         .any(|entry| entry.binding.phase == "response_body");
+    let request_trailers = active
+        .values()
+        .any(|entry| entry.binding.phase == "request_trailers");
+    let response_trailers = active
+        .values()
+        .any(|entry| entry.binding.phase == "response_trailers");
+    // 尾部决定放行时，每个获准方法都必须在首次业务发送前已经完整读取请求。
+    for entry in active
+        .values()
+        .filter(|entry| entry.binding.phase == "request_trailers" && entry.contract.reject)
+    {
+        ensure!(
+            entry
+                .methods
+                .iter()
+                .all(|method| active.values().any(|other| {
+                    other.binding.phase == "request_body" && other.methods.contains(method)
+                })),
+            "request trailer rejection requires buffered request body for every method"
+        );
+    }
     let request_stream = active
         .values()
         .any(|entry| entry.binding.phase == "request_body_stream");
@@ -1544,7 +1581,7 @@ fn plan(
     );
     #[cfg(feature = "plugin-processor")]
     ensure!(
-        !(request_entity || request_stream)
+        !(request_entity || request_stream || request_trailers)
             || protection
                 .as_ref()
                 .is_none_or(|policy| policy.requirement.signing.is_none()),
@@ -1573,6 +1610,8 @@ fn plan(
         response_entity,
         request_stream,
         response_stream,
+        request_trailers,
+        response_trailers,
         #[cfg(feature = "plugin-processor")]
         protection,
     })

@@ -101,6 +101,8 @@ pub struct Hook {
 pub struct Reads {
     #[serde(default)]
     pub headers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trailers: Vec<String>,
     #[serde(default)]
     pub target: Vec<String>,
     #[serde(default)]
@@ -114,6 +116,8 @@ pub struct Reads {
 pub struct Writes {
     #[serde(default)]
     pub headers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trailers: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -298,6 +302,7 @@ impl Hook {
         let phase = self.phase.as_str();
         let headers = matches!(phase, "request_headers" | "response_headers");
         let before_attempt = phase == "before_attempt";
+        let trailers = matches!(phase, "request_trailers" | "response_trailers");
         let body = matches!(
             phase,
             "request_body" | "response_body" | "request_body_stream" | "response_body_stream"
@@ -312,6 +317,7 @@ impl Hook {
             } => {
                 headers
                     || before_attempt
+                    || trailers
                     || body
                     || matches!(
                         phase,
@@ -420,6 +426,35 @@ impl Hook {
                 || !matches!(&package.runtime, Runtime::Native{abi,..} if abi.ends_with("/v1")),
             "native diagnostic operation requires a compatible ABI"
         );
+        if trailers {
+            let direction = if phase == "request_trailers" {
+                "request"
+            } else {
+                "response"
+            };
+            for (names, action) in [
+                (&self.reads.trailers, "read"),
+                (&self.writes.trailers, "write"),
+            ] {
+                unique(names, 32)?;
+                ensure!(
+                    has(&format!("{direction}.trailer.{action}")) != names.is_empty(),
+                    "trailer capability and fields disagree"
+                );
+                for name in names {
+                    ensure!(
+                        crate::headers::trailer_field(name),
+                        "unsupported trailer name"
+                    );
+                }
+            }
+        } else {
+            // 普通头的授权不能带到尾部提交点。
+            ensure!(
+                self.reads.trailers.is_empty() && self.writes.trailers.is_empty(),
+                "trailer fields require a trailer phase"
+            );
+        }
         if headers || before_attempt {
             let prefix = if phase == "request_headers" || before_attempt {
                 "request"
