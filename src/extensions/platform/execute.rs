@@ -367,6 +367,7 @@ impl Call {
         headers: &mut HeaderMap,
     ) -> Result<()> {
         let mut staged: Option<HeaderMap> = None;
+        let mut writes = HeaderWrites::default();
         let attempt = self.attempt.and_then(|facts| facts.trace);
         for (position, step) in self.plan.steps.iter().enumerate() {
             let entry = &step.binding;
@@ -559,6 +560,7 @@ impl Call {
             if matches!(phase, "request_trailers" | "response_trailers") {
                 stage_trailers(headers, &mut staged, set_trailers)?;
             } else {
+                writes.claim(step, &set_headers)?;
                 stage_headers(headers, &mut staged, set_headers)?;
             }
             self.outputs[position] = outputs;
@@ -609,6 +611,32 @@ pub(super) fn stage_trailers(
         "plugin trailer capacity"
     );
     Ok(())
+}
+
+/// 按实际动作复核每个写槽。保存合同里的规范名，不复制头值或客户端字段。
+#[derive(Default)]
+pub(super) struct HeaderWrites<'a>(std::collections::BTreeSet<&'a str>);
+
+impl<'a> HeaderWrites<'a> {
+    pub(super) fn claim(
+        &mut self,
+        step: &'a Step,
+        changes: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        for name in changes.keys() {
+            let approved = step
+                .binding
+                .contract
+                .write_headers
+                .get(name)
+                .context("unapproved header writer")?;
+            ensure!(
+                self.0.insert(approved.as_str()),
+                "duplicate header mutation"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// 业务作用：按同一头部预算暂存当前入口的修改，后继入口读取暂存值，整阶段成功后才提交。

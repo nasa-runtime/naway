@@ -176,6 +176,7 @@ impl Catalog {
             "installation":binding.installation,"plugin":entry.plugin,"artifact":entry.artifact,
             "namespace":self.layers.defaults.get(&entry.artifact).map(|(namespace,_)|namespace),
             "result":result,"methods":entry.methods,"when":binding.when,
+            "grant":entry.grant.id,"write_headers":entry.contract.write_headers,
             "order":binding.order,"inputs":inputs,"required":plan.required.contains(&binding.id),
             "timeout_ms":binding.timeout_ms,"failure_mode":binding.failure_mode,
             "parameters":self.layers.describe(entry,values)

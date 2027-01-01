@@ -273,6 +273,9 @@ function explainStep(step) {
       "subtle",
     ),
   );
+  if (step.grant) {
+    row.append(element("p", `授权 ${step.grant} · ${step.timeout_ms} ms · ${step.when ? JSON.stringify(step.when) : "无条件"} · 写入头 ${step.write_headers?.join("、") || "无"}`, "subtle"));
+  }
   for (const edge of step.inputs) {
     row.append(
       element(
@@ -1507,6 +1510,9 @@ export function mount(root, session, openReviews, focus = {}) {
           "subtle",
         ),
       );
+      if (step.write_headers) {
+        row.append(element("p", `授权 ${step.grant} · 顺序值 ${step.order} · ${step.timeout_ms} ms · ${step.when ? JSON.stringify(step.when) : "无条件"} · 写入头 ${step.write_headers.join("、") || "无"}`, "subtle"));
+      }
       if (step.diagnostics) {
         const log = step.diagnostics;
         const scope = {

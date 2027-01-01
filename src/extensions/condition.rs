@@ -26,6 +26,19 @@ impl ResponseCondition {
         Self::compile_node(expression, 1, &mut remaining)
     }
 
+    /// 按升序找出两个条件共同接受的最小状态，供候选冲突定位。
+    pub(crate) fn first_overlap(&self, other: &Self) -> Option<u16> {
+        self.0
+            .iter()
+            .zip(other.0)
+            .enumerate()
+            .find_map(|(index, (left, right))| {
+                let common = left & right;
+                (common != 0)
+                    .then(|| MIN_STATUS + (index * 64 + common.trailing_zeros() as usize) as u16)
+            })
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.0.iter().all(|word| *word == 0)
     }

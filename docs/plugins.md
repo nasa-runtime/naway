@@ -303,8 +303,23 @@ end
 * `config_defaults`、安装配置和获准的绑定覆盖依次合成。对象按键合并，数组整体替换。绑定只能写入包与 Grant 都明确列出的 `overridable_paths`。入口只读到 `reads.config` 在 `config_read` 内的投影。
 * `request_headers` 在生成上游发送副本前执行，`response_headers` 在业务重试完成后执行。可选的 `request_headers` 接受 `when: {eq: [request.path, /docs/index/]}` 或 `when: {segment_prefix: [request.path, /docs]}`。只限普通 HTTP 直连或固定服务和显式方法。前缀匹配自身或其子段，根 `/` 匹配全部绝对路径。匹配公开路由时已合并重复斜杠，保留大小写、合法编码与尾斜杠，忽略查询串。非根前缀末尾不能带斜杠。字面量每段仅支持 ASCII 字母、数字和 `-._~`，禁止点段和空段。路径选择不会给插件附加读取路径的权限。响应阶段接受 `response.status` 的 `eq`、`in`、闭区间 `range` 与 `all`、`any`、`not` 组合。不命中时不编码、不调用，后续入口仍可执行。
 * 生产者在清单声明 `outputs: { selected: content/language@1 }`，消费者声明 `inputs: { locale: content/language@1 }`。两份清单的 `contracts` 必须登记相同的枚举。Grant 分别授予 `property.write` 和 `property.read` 并列出 `outputs: [selected]` 和 `inputs: [locale]`。消费者绑定通过 `inputs: { locale: { installation: languages, entry: choose, output: selected } }` 连接生产者。有多个候选时再指定 `binding`。
-* 入口依赖优先于 `order`，同序按绑定 ID 排列。缺少必需生产者、歧义、循环、逆向依赖、条件生产者、重复绑定与相同方法范围内的同名写入均会阻止发布。请求内输出只在本次请求中可用，不需要通过上游可见的 HTTP 头传递。
+* 入口依赖优先于 `order`，同序按绑定 ID 排列。缺少必需生产者、歧义、循环、逆向依赖、条件生产者、重复绑定与可能同时命中的同名写入均会阻止发布。请求内输出只在本次请求中可用，不需要通过上游可见的 HTTP 头传递。
 * `extensions.route_requirements` 可声明包含 `id`、`workspace`、`target: {proxy: public, route: guide}` 和 `required_bindings: [guide-label]` 的独立保护要求。必需绑定必须移除 `when`、设置 `failure_mode: closed` 并覆盖该路由全部显式方法。删除或停用必需绑定时，候选无法发布。
+
+### 同一阶段使用多个写入者
+
+每条路由最多显式引用 16 个绑定，关闭的引用也占一个位置。在普通 HTTP 代理的 `request_headers` 或 `response_headers` 阶段，多个绑定可以写同一普通头。预检按方法、阶段和规范化字段名检查所有配对。不同方法互不冲突。相同方法要求路径或最终状态集合两两不相交，不能以顺序值解决冲突。受保护字段、尾部和唯一裁决仍按原合同检查。
+
+例如以下四个已获准的绑定分别在两个阶段共享普通头。这里只列每个绑定的条件。
+
+| 阶段 | 绑定 | 写入字段 | `when` |
+|---|---|---|---|
+| 请求头 | export-mark | x-transfer-mode | `{segment_prefix: [request.path, /orders/export]}` |
+| 请求头 | preview-mark | x-transfer-mode | `{eq: [request.path, /orders/preview]}` |
+| 响应头 | class-ok | x-result-class | `{range: [response.status, 200, 299]}` |
+| 响应头 | class-fail | x-result-class | `{range: [response.status, 500, 599]}` |
+
+`/orders/exported` 不匹配上述两个请求条件。先返回 503 再重试得到 204 时，响应阶段只执行 `class-ok`。如果没有写入者，原字段按普通头规则处理。动作先暂存并复核写入权，每个字段在同一阶段最多写一次。阶段中途失败关闭时不交付已暂存的变更。解释和实际运行可分别检查授权、顺序、条件、写入范围及调用计数。
 
 ### 为一条路由复制绑定
 

@@ -1,7 +1,7 @@
 //! 合成请求按生产计划的顺序和阶段边界执行，应答来自样本，不分配真实上游。
 
 use super::super::{
-    execute::{stage_headers, stage_trailers, InputFacts},
+    execute::{stage_headers, stage_trailers, HeaderWrites, InputFacts},
     explanation::displayable,
     model::FailureMode,
     Step,
@@ -471,6 +471,7 @@ impl Run<'_> {
                 | "udp_session_close"
         );
         let mut staged = None;
+        let mut writes = HeaderWrites::default();
         for (index, step) in trial.plan.steps.iter().enumerate() {
             let entry = &step.binding;
             let spec = &entry.binding;
@@ -774,7 +775,9 @@ impl Run<'_> {
             let result = if tail {
                 stage_trailers(base, &mut staged, changes)
             } else {
-                stage_headers(base, &mut staged, changes)
+                writes
+                    .claim(step, &changes)
+                    .and_then(|()| stage_headers(base, &mut staged, changes))
             };
             if result.is_err() {
                 self.events.last_mut().expect("executed step")["result"] = json!("header_capacity");
@@ -787,6 +790,14 @@ impl Run<'_> {
         // 只有完整成功的阶段才使修改对后续尝试或最终响应可见。
         if let (None, Some(committed)) = (self.terminal, staged) {
             *self.fields(phase) = committed;
+        } else if self.terminal.is_some() && matches!(phase, "request_headers" | "response_headers")
+        {
+            // 已调用仍留在轨迹中，未提交的属性不能当作可交付结果。
+            for (index, step) in trial.plan.steps.iter().enumerate() {
+                if step.binding.binding.phase == phase {
+                    self.outputs[index].clear();
+                }
+            }
         }
         if late_response {
             // 流式回复在尾部动作之前就已提交，模拟失败也必须保留原状态。

@@ -20,6 +20,7 @@ use std::path::{Component, Path};
 use std::sync::Arc;
 
 mod listener;
+mod writers;
 
 type Key = (String, String);
 type Index<T> = BTreeMap<Key, T>;
@@ -1580,21 +1581,9 @@ fn plan(
         );
     }
     let mut sources = BTreeMap::new();
-    let mut writers = BTreeSet::new();
+    let mut writers = writers::Writers::default();
     for (id, entry) in &active {
-        for header in entry
-            .contract
-            .write_headers
-            .iter()
-            .chain(&entry.contract.write_trailers)
-        {
-            for method in &entry.methods {
-                ensure!(
-                    writers.insert((&entry.binding.phase, method, header)),
-                    "conflicting header writers"
-                );
-            }
-        }
+        writers.insert(proxy, &route.id, entry)?;
         let mut links = BTreeMap::new();
         for (name, input) in &entry.binding.inputs {
             let mut matching = active.values().filter(|candidate| {
@@ -1895,9 +1884,10 @@ fn plan(
             "prepare" | "activate" | "complete" | "on_error" | "drain" | "dispose"
         )
     });
-    let conditional_http = active
-        .values()
-        .any(|b| matches!(b.when, Some(Condition::Path { .. })));
+    let conditional_http = writers.conditional
+        || active
+            .values()
+            .any(|b| matches!(b.when, Some(Condition::Path { .. })));
     if conditional_http {
         let mut declared = route
             .predicates
@@ -1919,7 +1909,7 @@ fn plan(
                         .methods
                         .iter()
                         .any(|name| allowed.contains(name.as_str()))),
-            "request path condition requires a reachable HTTP method"
+            "conditional header plan requires a reachable HTTP method"
         );
         ensure!(
             route.layer.is_none()
@@ -1933,7 +1923,7 @@ fn plan(
                     .iter()
                     .any(|prefix| route.uri.starts_with(prefix))
                 && !route.uri.contains(['{', '}', '$']),
-            "request path condition requires ordinary HTTP forwarding"
+            "conditional header plan requires ordinary HTTP forwarding"
         );
     }
     Ok(Plan {
