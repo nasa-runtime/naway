@@ -2090,6 +2090,13 @@ impl GatewayProxy {
                                 kind,
                             );
                         }
+                        #[cfg(feature = "lua-scripts")]
+                        if plan.grpc() {
+                            // 只有实际进入 RPC 的请求才有协议终态。开始前的短路留给普通 HTTP 收尾。
+                            if let Some(scope) = plugin_complete.as_mut() {
+                                scope.start_rpc();
+                            }
+                        }
                         #[cfg(not(feature = "lua-scripts"))]
                         let call = Box::new(call);
                         plugin_call = Some(call);

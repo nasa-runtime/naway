@@ -302,6 +302,10 @@ impl Hook {
     /// 返回：入口可由对应协议表达时成功；字段、阶段或权限缺失则拒绝登记。
     fn validate(&self, package: &Manifest) -> Result<()> {
         let phase = self.phase.as_str();
+        let grpc = matches!(
+            phase,
+            "grpc_start" | "grpc_message_in" | "grpc_message_out" | "grpc_end"
+        );
         let headers = matches!(phase, "request_headers" | "response_headers");
         let before_attempt = phase == "before_attempt";
         let lookup = phase == "cache_lookup";
@@ -319,6 +323,7 @@ impl Hook {
                 ..
             } => {
                 headers
+                    || grpc
                     || before_attempt
                     || trailers
                     || lookup
@@ -353,7 +358,13 @@ impl Hook {
             } => phase == "authorize",
         };
         ensure!(
-            compatible && self.protocols == ["http"],
+            compatible
+                && self.protocols
+                    == [if grpc {
+                        "grpc"
+                    } else {
+                        "http"
+                    }],
             "phase and runtime disagree"
         );
         unique(&self.requires, 32)?;

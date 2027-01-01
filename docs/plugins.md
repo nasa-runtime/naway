@@ -133,6 +133,21 @@ return { reject = true }
 
 需要由请求尾部决定放行时，给入口授予 `request.trailer.reject`，同一路由必须为每个适用方法启用完整 `request_body`。返回 `{ reject = true }` 时，网关在发送前返回 403。没有尾部时入口不会执行，不能用这个入口要求发送方必须提供尾部。流式方向的失败会终止传输，之前发送的内容无法撤回。
 
+### 在原生 gRPC 流中处理完整消息
+
+隔离 Lua 入口使用 `protocols: [grpc]`。路由配置 `Method=POST`、一个精确的 `PathExact=/包名.服务名/方法名` 和固定 `lb://` 服务，上游协议指定为 `h2`、`http2` 或 `h2c`。这些入口负责未压缩的原生 HTTP/2 RPC，不能同时启用普通 HTTP 实体或尾部入口、路由过滤器、其它终端和缓存。入口、上下行消息使用 `failure_mode: closed`，结束观察使用 `failure_mode: open`。
+
+| 入口 | 授权与行为 |
+|---|---|
+| `grpc_start` | 使用 `grpc.method.read` 和 `read_only`，从 `ctx.rpc.method` 获取精确方法。另行授予 `grpc.reject` 后可返回 `{reject = true}`，在业务发送前以 HTTP 403 拒绝 |
+| `grpc_message_in` | 使用 `grpc.message.read` 读取发往上游的单条 `ctx.body` 字节串。只读时声明 `read_only`，写入需 `grpc.message.write` 和 `request_mutation` |
+| `grpc_message_out` | 按同样的消息授权处理最终响应中的单条消息，写入时声明 `response_mutation` |
+| `grpc_end` | 使用 `grpc.end.read` 和 `read_only`。已开始的调用按实际响应结束、正文错误或取消产生一次终态，先于同一请求的 `complete` 观察 |
+
+每个方向独立授予 `frame.read` 后可读取从 1 开始的 `ctx.frame.index`。宿主先核验五字节前缀和输入预算，合并跨帧片段，拆开同帧的多条消息。空消息也占一条序号。写入时返回 `{body = bytes}`，宿主重新编码长度。消息入口可使用 `grpc.reject` 停止当前流，已经发出的消息无法撤回。压缩标志、截断、长度超限或动作无效均不得交付出错的消息。
+
+结束时 `ctx.rpc.outcome` 为 `completed`、`body_error` 或 `cancelled`。仅头部终态或真实尾部提供有效的 `grpc-status` 时，`ctx.rpc.status` 才包含 0 至 16 的整数。HTTP 200 不能证明 RPC 成功。观察失败不会改变交付结果。模拟样本用 `grpc.input_base64` 和 `grpc.output_base64` 提供两个方向的完整消息数组，合计最多 16 条，可用 `grpc.status` 声明模拟终态。整链缺少 RPC 样本时标为未覆盖。
+
 ### 限制公共响应缓存的复用和写入
 
 启用 `proxy_cache public=true` 的普通 HTTP 转发或本地处理器路由可以绑定隔离 Lua `cache_lookup` 和 `cache_store`，每阶段最多一个入口。配置插件时至少启用一个缓存阶段。绑定使用 `failure_mode: closed` 和 `effects: [read_only]`，方法限于 GET 和 HEAD。未覆盖的方法不使用共享结果。可以同时绑定最终响应头、生命周期、终态观察和错误映射入口。请求变换、身份裁决和正文处理不能与此公共缓存组合。原生缓存对授权头、Cookie、条件请求和私有响应的限制始终有效。

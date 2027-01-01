@@ -2029,10 +2029,16 @@ impl Router {
                     "script and Wasm cannot both own the same body direction"
                 );
                 let plugin_request_entity = c.plugin_plan.as_ref().is_some_and(|plan| {
-                    plan.request_entity() || plan.request_stream() || plan.request_trailers()
+                    plan.grpc()
+                        || plan.request_entity()
+                        || plan.request_stream()
+                        || plan.request_trailers()
                 });
                 let plugin_response_entity = c.plugin_plan.as_ref().is_some_and(|plan| {
-                    plan.response_entity() || plan.response_stream() || plan.response_trailers()
+                    plan.grpc()
+                        || plan.response_entity()
+                        || plan.response_stream()
+                        || plan.response_trailers()
                 });
                 // 完整实体只交给一个所有者。未接入复验的正文保护不能接受后置变更产生的新表示。
                 anyhow::ensure!(

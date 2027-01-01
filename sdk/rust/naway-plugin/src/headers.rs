@@ -7,6 +7,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// RPC 方法只来自命中的精确路由。未观察到有效 grpc-status 时保留缺失状态。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RpcView {
+    Start {
+        method: String,
+    },
+    End {
+        outcome: TerminalOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<u8>,
+    },
+}
+
 /// 单次业务尝试的候选。句柄只在本次调用的宿主表内有效，不携带网络地址。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,6 +33,8 @@ pub struct Candidate {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct View {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpc: Option<RpcView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub candidates: Vec<Candidate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -245,11 +261,37 @@ pub struct Contract {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_zone: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub grpc_start: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub grpc_end: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stop_retry: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skip_cache: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reject: bool,
+}
+
+/// 业务作用: 限定 gRPC 入口只使用规范的服务和方法名，不让查询参数或任意请求路径进入调用。
+///
+/// 参数说明:
+/// - `path`：路由固定的完整方法路径。
+///
+/// 返回: 包含服务名和方法名两个合法标识段时为真。
+pub fn rpc_method(path: &str) -> bool {
+    let Some((service, method)) = path.strip_prefix('/').and_then(|rest| rest.split_once('/'))
+    else {
+        return false;
+    };
+    let valid = |name: &str| {
+        name.as_bytes()
+            .first()
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    };
+    path.len() <= 512 && valid(method) && service.split('.').all(valid)
 }
 
 impl Contract {
@@ -268,6 +310,11 @@ impl Contract {
         let lookup = hook.phase == "cache_lookup";
         let store = hook.phase == "cache_store";
         let before_attempt = hook.phase == "before_attempt";
+        let grpc_start = hook.phase == "grpc_start";
+        let grpc_end = hook.phase == "grpc_end";
+        let grpc_in = hook.phase == "grpc_message_in";
+        let grpc_message = grpc_in || hook.phase == "grpc_message_out";
+        let grpc = grpc_start || grpc_message || grpc_end;
         let complete = hook.phase == "complete";
         let attempt_result = hook.phase == "attempt_result";
         let on_error = hook.phase == "on_error";
@@ -287,6 +334,7 @@ impl Contract {
         let notice = matches!(hook.phase.as_str(), "activate" | "drain" | "dispose");
         ensure!(
             matched
+                || grpc
                 || handle
                 || select_upstream
                 || lookup
@@ -333,6 +381,11 @@ impl Contract {
                         | "request.body.reject"
                         | "response.body.read"
                         | "response.body.write"
+                        | "grpc.method.read"
+                        | "grpc.end.read"
+                        | "grpc.reject"
+                        | "grpc.message.read"
+                        | "grpc.message.write"
                         | "frame.read"
                         | "response.local"
                         | "upstream.select"
@@ -461,11 +514,36 @@ impl Contract {
             );
         }
         ensure!(
-            !has("frame.read") || streaming,
+            !has("frame.read") || streaming || grpc_message,
             "frame facts require streaming body"
         );
-        let read_body = has("request.body.read") || has("response.body.read");
-        let write_body = has("request.body.write") || has("response.body.write");
+        ensure!(
+            has("grpc.method.read") == grpc_start
+                && has("grpc.end.read") == grpc_end
+                && has("grpc.message.read") == grpc_message
+                && (!has("grpc.message.write") || grpc_message)
+                && (!has("grpc.reject") || grpc_start || grpc_message),
+            "invalid RPC capability or stage"
+        );
+        let read_body = has("request.body.read") || has("response.body.read") || grpc_message;
+        let write_body =
+            has("request.body.write") || has("response.body.write") || has("grpc.message.write");
+        if grpc {
+            // 消息权限不能转为普通 HTTP 头、主体或属性的可见性。两个方向的写权相互独立。
+            let effect = if !write_body {
+                "read_only"
+            } else if grpc_in {
+                "request_mutation"
+            } else {
+                "response_mutation"
+            };
+            ensure!(
+                hook.effects == [effect]
+                    && hook.reads.target.is_empty()
+                    && hook.reads.principal.is_none(),
+                "invalid gRPC projection or effect"
+            );
+        }
         if request_body || response_body {
             let effect = if !write_body {
                 "read_only"
@@ -502,6 +580,7 @@ impl Contract {
             );
         }
         if matched
+            || grpc
             || handle
             || select_upstream
             || trailers
@@ -583,7 +662,9 @@ impl Contract {
             read_lifecycle: notice && has("generation.read"),
             read_body,
             write_body,
-            read_frame: streaming && has("frame.read"),
+            read_frame: has("frame.read"),
+            grpc_start,
+            grpc_end,
             error_codes: if on_error {
                 hook.reason_codes.iter().cloned().collect()
             } else {
@@ -596,7 +677,8 @@ impl Contract {
             select_upstream,
             read_zone: has("upstream.zone.read"),
             cache_partitions: hook.cache_partitions.iter().cloned().collect(),
-            reject: matched && has("route.reject")
+            reject: has("grpc.reject")
+                || matched && has("route.reject")
                 || request_body && has("request.body.reject")
                 || request_trailers && has("request.trailer.reject"),
         })
@@ -609,6 +691,25 @@ impl Contract {
     ///
     /// 返回：仅当视图符合声明、未夹带额外字段并且各头值有界时成功。
     pub fn validate_input(&self, view: &View) -> Result<()> {
+        match &view.rpc {
+            Some(RpcView::Start {
+                method,
+            }) => {
+                ensure!(self.grpc_start && rpc_method(method), "invalid RPC method");
+            }
+            Some(RpcView::End {
+                outcome,
+                status,
+            }) => {
+                ensure!(
+                    self.grpc_end
+                        && status.is_none_or(|code| code <= 16)
+                        && !matches!(outcome, TerminalOutcome::Handoff),
+                    "invalid RPC terminal"
+                );
+            }
+            None => ensure!(!self.grpc_start && !self.grpc_end, "missing RPC facts"),
+        }
         // 候选必须完整且可区分。缺少地域许可时连可选字段也不得出现。
         let mut handles = BTreeSet::new();
         ensure!(

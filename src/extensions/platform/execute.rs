@@ -44,6 +44,7 @@ pub(super) struct InputFacts<'a> {
     pub(super) attempt: Option<u32>,
     pub(super) candidates: &'a [naway_plugin::headers::Candidate],
     pub(super) terminal: Option<TerminalView>,
+    pub(super) rpc: Option<naway_plugin::headers::RpcView>,
     pub(super) result: Option<AttemptResultView>,
     pub(super) error: Option<ErrorView>,
     pub(super) lifecycle: Option<LifecycleView>,
@@ -306,6 +307,15 @@ impl Call {
                             .map(|target| (target, self.method.as_str())),
                         attempt: self.attempt.map(|facts| facts.ordinal),
                         candidates: &self.candidates,
+                        rpc: if entry.contract.grpc_start {
+                            self.plan.grpc_method.as_ref().map(|method| {
+                                naway_plugin::headers::RpcView::Start {
+                                    method: method.clone(),
+                                }
+                            })
+                        } else {
+                            None
+                        },
                         result: self.result,
                         error: self.error,
                         body: self.body.as_deref(),
@@ -526,6 +536,9 @@ impl Step {
             } else {
                 Vec::new()
             },
+            rpc: facts
+                .rpc
+                .filter(|_| entry.contract.grpc_start || entry.contract.grpc_end),
             terminal: facts.terminal.filter(|_| entry.contract.read_terminal),
             result: facts.result.filter(|_| entry.contract.read_result),
             error: facts.error.filter(|_| entry.contract.read_error),

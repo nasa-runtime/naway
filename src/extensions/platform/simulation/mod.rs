@@ -107,6 +107,8 @@ impl Catalog {
                         steps: Vec::new(),
                         required: Default::default(),
                         matched_target: None,
+                        grpc_method: None,
+                        grpc_service: None,
                         before_attempt: false,
                         attempt_result: false,
                         on_error: false,
@@ -125,6 +127,10 @@ impl Catalog {
             })
             .context("route missing")?;
         ensure!(plan.digest == digest, "plan changed");
+        ensure!(
+            plan.grpc() || suite.samples.iter().all(|sample| sample.grpc.is_none()),
+            "RPC sample requires an RPC plan"
+        );
         if let Some(id) = &suite.binding {
             let step = plan
                 .steps

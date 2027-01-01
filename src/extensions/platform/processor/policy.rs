@@ -84,6 +84,8 @@ pub(in crate::extensions::platform) fn diagnostic_contract(
         handle: false,
         select_upstream: false,
         read_zone: false,
+        grpc_start: false,
+        grpc_end: false,
         cache_partitions: BTreeSet::new(),
         reject: false,
     })

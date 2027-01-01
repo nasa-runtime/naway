@@ -16,6 +16,28 @@ pub(crate) struct StreamEntity {
 }
 
 impl Call {
+    /// 业务作用: 将原生 RPC 分派限定在命中计划的固定方法，普通请求没有此方法。
+    /// 参数说明: 无。
+    /// 返回: 原生 RPC 方法或普通路由的空值。
+    pub(crate) fn grpc_method(&self) -> Option<&str> {
+        self.plan.grpc_method.as_deref()
+    }
+
+    /// 业务作用: 在取得方法和目标许可后执行业务拒绝门，拒绝或失权不允许发起 RPC。
+    /// 参数说明: 无。
+    /// 返回: 全部入口放行时才可挂接上传解码器，错误由请求提交边界裁决。
+    pub(crate) async fn start_rpc(&mut self) -> Result<(), EntityActionError> {
+        self.phase("grpc_start", None, &mut HeaderMap::new())
+            .await
+            .map_err(|error| {
+                if error.is::<RequestRejected>() {
+                    EntityActionError::Denied
+                } else {
+                    EntityActionError::Invalid
+                }
+            })
+    }
+
     /// 业务作用: 在交付请求或响应头前固定所有匹配的流式处理许可和逐片输入边界。
     ///
     /// 参数说明:
@@ -28,19 +50,22 @@ impl Call {
         phase: &str,
         allow_trailers: bool,
     ) -> Result<Option<StreamEntity>> {
-        let (enabled, tail_enabled, tail_phase) = if phase == "request_body_stream" {
-            (
-                self.plan.request_stream(),
-                self.plan.request_trailers(),
-                "request_trailers",
-            )
-        } else {
-            (
-                self.plan.response_stream(),
-                self.plan.response_trailers(),
-                "response_trailers",
-            )
-        };
+        let (enabled, tail_enabled, tail_phase) =
+            if matches!(phase, "grpc_message_in" | "grpc_message_out") {
+                (self.plan.grpc(), false, "")
+            } else if phase == "request_body_stream" {
+                (
+                    self.plan.request_stream(),
+                    self.plan.request_trailers(),
+                    "request_trailers",
+                )
+            } else {
+                (
+                    self.plan.response_stream(),
+                    self.plan.response_trailers(),
+                    "response_trailers",
+                )
+            };
         if !(enabled || tail_enabled && allow_trailers) {
             return Ok(None);
         }

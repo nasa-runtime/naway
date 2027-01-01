@@ -23,6 +23,7 @@ pub(super) fn startup_input(bound: &Bound) -> Result<Option<View>> {
         status: None,
         attempt: None,
         candidates: Vec::new(),
+        rpc: None,
         terminal: None,
         result: None,
         error: None,

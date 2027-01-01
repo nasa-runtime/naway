@@ -170,6 +170,8 @@ pub(crate) struct Plan {
     references: Vec<Value>,
     steps: Vec<Step>,
     request_steps: bool,
+    grpc_method: Option<String>,
+    grpc_service: Option<String>,
     required: BTreeSet<String>,
     matched_target: Option<MatchedTarget>,
     before_attempt: bool,
@@ -307,6 +309,13 @@ impl Plan {
     /// 返回: 开启流式响应正文入口时为真。
     pub(crate) fn response_stream(&self) -> bool {
         self.response_stream
+    }
+
+    /// 业务作用: 识别由独立 RPC 消息层负责实体边界的路由。
+    /// 参数说明: 无。
+    /// 返回: 已通过方法和传输检查的 RPC 路由为真，普通 HTTP 实体处理不能占用同一方向。
+    pub(crate) fn grpc(&self) -> bool {
+        self.grpc_method.is_some()
     }
 
     /// 业务作用: 区分需逐次选址的受保护业务请求和沿用宿主负载均衡的请求。

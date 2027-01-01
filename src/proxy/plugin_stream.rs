@@ -192,6 +192,17 @@ async fn produce(
     mut source: BoxBody,
     sender: &mut channel::Sender<Bytes, BoxError>,
 ) -> Result<(), Interrupted> {
+    if matches!(phase, "grpc_message_in" | "grpc_message_out") {
+        // 消息分界由 gRPC 长度前缀决定，HTTP 数据帧和普通流式结束片都不能成为 RPC 消息。
+        return rpc_messages(
+            call,
+            phase,
+            settings.chunk.ok_or(Interrupted)?,
+            source,
+            sender,
+        )
+        .await;
+    }
     let mut index = 0u32;
     let mut trailers = None;
     while let Some(frame) = source.frame().await {
@@ -268,6 +279,100 @@ async fn produce(
             .map_err(|_| Interrupted)?;
         sender
             .send_trailers(trailers)
+            .await
+            .map_err(|_| Interrupted)?;
+    }
+    Ok(())
+}
+
+/// 业务作用: 依照 gRPC 五字节前缀重组完整消息，在交付前逐条执行获准的方向策略。
+///
+/// 参数说明:
+/// - `call`：本次 RPC 的执行上下文和许可。
+/// - `phase`：消息的真实网络方向。
+/// - `limit`：所有参与者扣除投影开销后能够共同接收的最大消息长度。
+/// - `source`：上游或下游原始 HTTP/2 帧流。
+/// - `sender`：只允许单帧积压的交付通道。
+///
+/// 返回: 完整消息重新分帧后按序交付。压缩、截断、超限及策略失败只中断当前流。
+async fn rpc_messages(
+    call: &mut Call,
+    phase: &str,
+    limit: usize,
+    mut source: BoxBody,
+    sender: &mut channel::Sender<Bytes, BoxError>,
+) -> Result<(), Interrupted> {
+    use bytes::{Buf, BufMut, BytesMut};
+    let mut index = 0u32;
+    let mut pending = BytesMut::new();
+    let mut length = None;
+    let mut trailers = None;
+    while let Some(frame) = source.frame().await {
+        if trailers.is_some() {
+            return Err(Interrupted);
+        }
+        let mut data = match frame.map_err(|_| Interrupted)?.into_data() {
+            Ok(data) => data,
+            Err(frame) => {
+                // 尾部不能使未结束的消息提前成功，也不能再被普通尾部入口改写协议状态。
+                if !pending.is_empty() || length.is_some() {
+                    return Err(Interrupted);
+                }
+                trailers = Some(frame.into_trailers().map_err(|_| Interrupted)?);
+                continue;
+            }
+        };
+        while !data.is_empty() {
+            if length.is_none() {
+                let prefix = data.split_to(data.len().min(5 - pending.len()));
+                pending.extend_from_slice(&prefix);
+                if pending.len() < 5 {
+                    continue;
+                }
+                let compressed = pending.get_u8();
+                let size = pending.get_u32() as usize;
+                // 长度来自对端。先核对方向预算再接纳正文，未知压缩格式不能伪装成明文。
+                if compressed != 0 || size > limit {
+                    return Err(Interrupted);
+                }
+                length = Some(size);
+            }
+            let size = length.ok_or(Interrupted)?;
+            let payload = data.split_to(data.len().min(size - pending.len()));
+            pending.extend_from_slice(&payload);
+            if pending.len() != size {
+                continue;
+            }
+            length = None;
+            index = index.checked_add(1).ok_or(Interrupted)?;
+            let output = call
+                .execute_frame(
+                    phase,
+                    pending.split().freeze(),
+                    FrameView {
+                        index,
+                        end_of_stream: false,
+                    },
+                )
+                .await
+                .map_err(|_| Interrupted)?;
+            let size = u32::try_from(output.len()).map_err(|_| Interrupted)?;
+            let mut frame = BytesMut::with_capacity(output.len() + 5);
+            frame.put_u8(0);
+            frame.put_u32(size);
+            frame.extend_from_slice(&output);
+            sender
+                .send_data(frame.freeze())
+                .await
+                .map_err(|_| Interrupted)?;
+        }
+    }
+    if !pending.is_empty() || length.is_some() {
+        return Err(Interrupted);
+    }
+    if let Some(fields) = trailers {
+        sender
+            .send_trailers(fields)
             .await
             .map_err(|_| Interrupted)?;
     }

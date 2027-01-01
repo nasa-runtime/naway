@@ -23,6 +23,14 @@ pub(crate) struct Suite {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub(super) struct RpcFixture {
+    pub(super) input_base64: Vec<String>,
+    pub(super) output_base64: Vec<String>,
+    pub(super) status: Option<u8>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Sample {
     pub(crate) id: String,
     pub(crate) route: Option<String>,
@@ -45,6 +53,8 @@ pub(crate) struct Sample {
     pub(super) upstream: Vec<u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) candidate_zones: Vec<Vec<Option<String>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) grpc: Option<RpcFixture>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) gateway_error: Option<ErrorView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -274,6 +284,25 @@ impl Suite {
                     ),
                     "unknown expected terminal"
                 );
+            }
+            if let Some(grpc) = &sample.grpc {
+                // 合成 RPC 只接收完整消息与独立的协议状态，不与普通实体或多次发送事实混用。
+                ensure!(
+                    sample.method == "POST"
+                        && sample.gateway_error.is_none()
+                        && sample.cache.is_none()
+                        && sample.upstream.len() <= 1
+                        && sample.request_body_base64.is_none()
+                        && sample.response_body_base64.is_none()
+                        && sample.request_trailers.is_empty()
+                        && sample.response_trailers.is_empty()
+                        && grpc.status.is_none_or(|status| status <= 16)
+                        && grpc.input_base64.len() + grpc.output_base64.len() <= 16,
+                    "invalid RPC fixture"
+                );
+                for message in grpc.input_base64.iter().chain(&grpc.output_base64) {
+                    decode_body(message)?;
+                }
             }
             for encoded in sample
                 .request_body_base64

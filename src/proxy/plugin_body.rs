@@ -121,6 +121,33 @@ pub(super) async fn request(
     body: &mut Option<BoxBody>,
     special_protocol: bool,
 ) -> Result<(), Rejected> {
+    if let Some(method) = call.grpc_method() {
+        // 特殊协议不得用普通实体路径降级。调用前复核真实方法和精确路由，阻止同一路径的非 RPC 请求。
+        if !super::is_native_grpc(parts)
+            || parts.method != Method::POST
+            || method != parts.uri.path()
+        {
+            return Err(Rejected::Representation);
+        }
+        validate_rpc(&parts.headers)?;
+        call.start_rpc().await?;
+        if let Some(settings) = call
+            .claim_entity_stream("grpc_message_in", false)
+            .map_err(|_| Rejected::Unavailable)?
+        {
+            if let Some(original) = body.take() {
+                *body = Some(super::plugin_stream::attach(
+                    call.clone(),
+                    "grpc_message_in",
+                    settings,
+                    &mut parts.headers,
+                    original,
+                )?);
+            }
+        }
+        call.include_entity_permissions(parts);
+        return Ok(());
+    }
     let limit = call.entity_limit("request_body");
     let stream = call
         .claim_entity_stream("request_body_stream", true)
@@ -180,6 +207,31 @@ pub(super) async fn response(
     allow_trailers: bool,
     response: Response<BoxBody>,
 ) -> Result<Response<BoxBody>, Rejected> {
+    if call.grpc_method().is_some() {
+        if !super::is_native_grpc_response(&response) {
+            // 宿主的失败响应仍由 HTTP 交付，成功上游不能通过变更媒体类型逃过消息检查。
+            if response.status().is_success() {
+                return Err(Rejected::Representation);
+            }
+            return Ok(response);
+        }
+        validate_rpc(response.headers())?;
+        let Some(settings) = call
+            .claim_entity_stream("grpc_message_out", false)
+            .map_err(|_| Rejected::Unavailable)?
+        else {
+            return Ok(response);
+        };
+        let (mut head, original) = response.into_parts();
+        let stream = super::plugin_stream::attach(
+            call.clone(),
+            "grpc_message_out",
+            settings,
+            &mut head.headers,
+            original,
+        )?;
+        return Ok(Response::from_parts(head, stream));
+    }
     let limit = call.entity_limit("response_body");
     let stream = call
         .claim_entity_stream("response_body_stream", allow_trailers)
@@ -313,6 +365,25 @@ fn validate_representation(headers: &HeaderMap) -> Result<(), Rejected> {
             .get_all(header::CONTENT_ENCODING)
             .iter()
             .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
+    {
+        return Err(Rejected::Representation);
+    }
+    Ok(())
+}
+
+/// 业务作用: 将 RPC 消息解码限制在无外层编码且使用原始消息的单一表示。
+///
+/// 参数说明:
+/// - `headers`：当前方向尚未提交的实体首部。
+///
+/// 返回: 支持的表示可以交给消息解码器，重复类型或压缩表示在提交前拒绝。
+fn validate_rpc(headers: &HeaderMap) -> Result<(), Rejected> {
+    validate_representation(headers)?;
+    if headers.get_all(header::CONTENT_TYPE).iter().count() != 1
+        || headers
+            .get_all("grpc-encoding")
+            .iter()
+            .any(|value| value.as_bytes() != b"identity")
     {
         return Err(Rejected::Representation);
     }

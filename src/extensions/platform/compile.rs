@@ -224,6 +224,26 @@ pub(crate) fn compile(
         registry.requirements.is_empty(),
         "protected plugin route missing from candidate"
     );
+    for route in &registry.catalog.routes {
+        if route.plan.grpc_method.is_some() {
+            // HTTP/1 降级无法维持消息与尾部状态，发布前要求明确的 HTTP/2 传输。
+            let target = route
+                .plan
+                .grpc_service
+                .as_deref()
+                .and_then(|service| cfg.upstreams.services.get(service));
+            ensure!(
+                target.is_some_and(|service| matches!(
+                    service.protocol.as_deref(),
+                    Some("h2" | "h2c" | "http2")
+                ) && service
+                    .tls
+                    .as_ref()
+                    .is_none_or(|tls| !tls.insecure_skip_verify)),
+                "gRPC plugin routes require a managed HTTP/2 service"
+            );
+        }
+    }
     registry.catalog.unified = true;
     registry.catalog.inventory.collect(spec)?;
     if let Some(Authority::Active(active, _)) = authority {
@@ -1129,6 +1149,9 @@ fn bind(
                 | "response_body_stream"
                 | "handle"
                 | "select_upstream"
+                | "grpc_start"
+                | "grpc_message_in"
+                | "grpc_message_out"
                 | "cache_lookup"
                 | "cache_store"
                 | "request_trailers"
@@ -1139,7 +1162,13 @@ fn bind(
     ensure!(
         !matches!(
             binding.phase.as_str(),
-            "activate" | "drain" | "dispose" | "complete" | "attempt_result" | "on_error"
+            "activate"
+                | "drain"
+                | "dispose"
+                | "complete"
+                | "attempt_result"
+                | "on_error"
+                | "grpc_end"
         ) || binding.failure_mode == FailureMode::Open,
         "observer and error hooks must not gate delivery"
     );
@@ -1304,6 +1333,10 @@ fn plan(
                     | "response_body"
                     | "response_body_stream"
                     | "handle"
+                    | "grpc_start"
+                    | "grpc_message_in"
+                    | "grpc_message_out"
+                    | "grpc_end"
                     | "cache_lookup"
                     | "cache_store"
                     | "request_trailers"
@@ -1486,6 +1519,8 @@ fn plan(
         "authorize",
         "admit",
         "request_headers",
+        "grpc_start",
+        "grpc_message_in",
         "request_body",
         "request_body_stream",
         "request_trailers",
@@ -1501,6 +1536,8 @@ fn plan(
         "response_body",
         "response_body_stream",
         "response_trailers",
+        "grpc_message_out",
+        "grpc_end",
         "complete",
         "drain",
         "dispose",
@@ -1538,7 +1575,39 @@ fn plan(
             });
         }
     }
-    let digest = digest(&serde_json::to_vec(&(
+    let grpc_method = if active
+        .values()
+        .any(|entry| entry.binding.phase.starts_with("grpc_"))
+    {
+        // 消息授权只覆盖一个固定 RPC。不能通过改写、宽泛路径或普通实体阶段消费协议帧。
+        let methods = route
+            .predicates
+            .iter()
+            .filter_map(|value| value.strip_prefix("PathExact="))
+            .collect::<Vec<_>>();
+        ensure!(
+            methods.len() == 1
+                && naway_plugin::headers::rpc_method(methods[0])
+                && route.predicates.iter().any(|value| value == "Method=POST")
+                && route.uri.starts_with("lb://")
+                && route.filters.is_empty()
+                && active.values().all(|entry| {
+                    match entry.binding.phase.as_str() {
+                        "grpc_start" | "grpc_message_in" | "grpc_message_out" | "grpc_end" => {
+                            entry.methods.contains("POST")
+                        }
+                        "prepare" | "activate" | "drain" | "dispose" | "route_matched"
+                        | "request_headers" | "response_headers" | "complete" => true,
+                        _ => false,
+                    }
+                }),
+            "gRPC hooks require one exact POST method and exclusive message ownership"
+        );
+        Some(methods[0].to_owned())
+    } else {
+        None
+    };
+    let plan_digest = digest(&serde_json::to_vec(&(
         workspace,
         proxy,
         &route.id,
@@ -1546,6 +1615,12 @@ fn plan(
         identities,
         requirement,
     ))?);
+    // 固定方法是调用许可的一部分，改换 RPC 必须使旧的审批和试跑摘要失效。
+    let digest = if let Some(method) = &grpc_method {
+        digest(&serde_json::to_vec(&(&plan_digest, method))?)
+    } else {
+        plan_digest
+    };
     let matched_target = steps
         .iter()
         .any(|step| {
@@ -1655,6 +1730,10 @@ fn plan(
         )
     });
     Ok(Plan {
+        grpc_service: grpc_method
+            .as_ref()
+            .and_then(|_| route.uri.strip_prefix("lb://").map(str::to_owned)),
+        grpc_method,
         trace_layout: Default::default(),
         generation,
         digest,

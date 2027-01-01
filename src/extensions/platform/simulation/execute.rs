@@ -43,6 +43,8 @@ struct Run<'a> {
     body: Option<Vec<u8>>,
     cache_skipped: bool,
     local_body: Option<Vec<u8>>,
+    rpc: Option<naway_plugin::headers::RpcView>,
+    frame: Option<naway_plugin::headers::FrameView>,
 }
 
 /// 业务作用：只显示可公开的投影字段，省略不可交付的返回值。
@@ -117,6 +119,45 @@ impl Expected {
 }
 
 impl Run<'_> {
+    /// 业务作用: 用逐条合成的完整消息驱动独立执行器，不读取真实连接或回显变换后的内容。
+    ///
+    /// 参数说明:
+    /// - `trial`：获准的隔离计划。
+    /// - `phase`：当前消息方向。
+    /// - `messages`：样本中按协议顺序排列的消息正文。
+    /// - `control`：任务期限、取消与授权状态。
+    ///
+    /// 返回: 每条消息只处理一次。拒绝后不继续构造成功的后续消息。
+    async fn messages(
+        &mut self,
+        trial: &Trial,
+        phase: &str,
+        messages: &[String],
+        control: &Control,
+    ) -> Result<(), &'static str> {
+        if !trial.plan.steps.iter().any(|step| {
+            step.binding.binding.phase == phase
+                && self.selected.is_none_or(|id| step.binding.binding.id == id)
+        }) {
+            return Ok(());
+        }
+        for (position, encoded) in messages.iter().enumerate() {
+            if self.terminal.is_some() {
+                break;
+            }
+            self.frame = Some(naway_plugin::headers::FrameView {
+                index: u32::try_from(position + 1).map_err(|_| "invalid_sample")?,
+                end_of_stream: false,
+            });
+            self.body = Some(decode_body(encoded).map_err(|_| "invalid_sample")?);
+            self.phase(trial, phase, control).await?;
+            self.partially_hidden = true;
+            self.body = None;
+            self.frame = None;
+        }
+        Ok(())
+    }
+
     /// 业务作用: 使用显式的合成实体复验完整正文策略，复用线上合同和隔离执行器。
     ///
     /// 参数说明:
@@ -227,7 +268,10 @@ impl Run<'_> {
                     && step.binding.methods.contains(&self.sample.method)
             });
         let initial = self.fields(phase).clone();
-        let observer = matches!(phase, "complete" | "attempt_result" | "on_error");
+        let observer = matches!(
+            phase,
+            "complete" | "attempt_result" | "on_error" | "grpc_end"
+        );
         let mut staged = None;
         for (index, step) in trial.plan.steps.iter().enumerate() {
             let entry = &step.binding;
@@ -315,6 +359,8 @@ impl Run<'_> {
                     attempt: self.attempt,
                     candidates: &candidates,
                     terminal: self.observed_terminal,
+                    rpc: self.rpc.clone(),
+                    frame: self.frame,
                     result: self.observed_result,
                     error: self.error,
                     body: self.body.as_deref(),
@@ -386,6 +432,12 @@ impl Run<'_> {
             }
             if let Some(terminal) = view.terminal {
                 event["projection"]["terminal"] = json!(terminal);
+            }
+            if let Some(rpc) = &view.rpc {
+                event["projection"]["rpc"] = json!(rpc);
+            }
+            if let Some(frame) = view.frame {
+                event["projection"]["frame"] = json!(frame);
             }
             if let Some(result) = view.result {
                 event["projection"]["result"] = json!(result);
@@ -558,6 +610,8 @@ impl Trial {
             body: None,
             cache_skipped: false,
             local_body: None,
+            rpc: None,
+            frame: None,
         };
         for reference in &self.plan.references {
             if selected.is_none() && reference["enabled"] == false {
@@ -591,6 +645,35 @@ impl Trial {
                 run.decisions(self, ledger, suite.now_ms + sample.elapsed_ms);
             }
             run.phase(self, "request_headers", control).await?;
+        }
+        let rpc = self.plan.grpc_method.as_deref().filter(|_| {
+            run.error.is_none()
+                && run.terminal.is_none()
+                && selected.is_none_or(|id| {
+                    self.plan.steps.iter().any(|step| {
+                        step.binding.binding.id == id
+                            && step.binding.binding.phase.starts_with("grpc_")
+                    })
+                })
+        });
+        if let Some(method) = rpc {
+            run.rpc = Some(naway_plugin::headers::RpcView::Start {
+                method: method.to_owned(),
+            });
+            run.phase(self, "grpc_start", control).await?;
+            run.rpc = None;
+            if run.terminal.is_none() {
+                if let Some(fixture) = &sample.grpc {
+                    run.messages(self, "grpc_message_in", &fixture.input_base64, control)
+                        .await?;
+                } else if !selected.is_some_and(|id| {
+                    self.plan.steps.iter().any(|step| {
+                        step.binding.binding.id == id && step.binding.contract.grpc_start
+                    })
+                }) {
+                    run.terminal = Some("uncovered");
+                }
+            }
         }
         let request_body = run
             .entity(
@@ -786,6 +869,20 @@ impl Trial {
             })
         {
             run.phase(self, "response_trailers", control).await?;
+        }
+        if rpc.is_some() && run.terminal.is_none() {
+            if let Some(fixture) = &sample.grpc {
+                run.messages(self, "grpc_message_out", &fixture.output_base64, control)
+                    .await?;
+                if run.terminal.is_none() {
+                    run.rpc = Some(naway_plugin::headers::RpcView::End {
+                        outcome: TerminalOutcome::Completed,
+                        status: fixture.status,
+                    });
+                    run.phase(self, "grpc_end", control).await?;
+                    run.rpc = None;
+                }
+            }
         }
         if self.plan.complete && run.terminal != Some("uncovered") {
             let status = run

@@ -180,6 +180,9 @@ impl Program {
         if let Some(attempt) = view.attempt {
             ctx.raw_set("attempt", attempt)?;
         }
+        if let Some(rpc) = &view.rpc {
+            ctx.raw_set("rpc", json_value(&lua, &serde_json::to_value(rpc)?, 0)?)?;
+        }
         if let Some(terminal) = &view.terminal {
             ctx.raw_set(
                 "terminal",

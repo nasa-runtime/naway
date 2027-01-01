@@ -45,6 +45,8 @@ naway-plugin publish label.nwp --namespace team --public-key "$PUBLIC_KEY" --reg
 
 `request_trailers` 和 `response_trailers` 在正文结束后处理真实尾部。清单的 `reads.trailers`、`writes.trailers` 只接受允许的自定义 `x-` 字段，使用对应方向的 `request.trailer.read`、`request.trailer.write` 或 `response.trailer.read`、`response.trailer.write`。独立样本用 `input.trailers_base64` 将字段名映射到有序的 Base64 数组。Lua 用 `ctx.trailer_values` 读取解码后的字节串列表，单一值也可从 `ctx.trailers` 读取。返回 `set_trailers` 按字段替换为单一文本值。只有同方法配套完整请求正文的入口可获得 `request.trailer.reject` 以在发送前拒绝。
 
+原生 HTTP/2 的 Lua 入口声明 `protocols: [grpc]`。使用 `grpc.method.read` 的 `grpc_start` 样本填写 `input.rpc`，例如 `{"kind":"start","method":"/store.Catalog/Read"}`。两个消息方向 `grpc_message_in`、`grpc_message_out` 使用 `grpc.message.read` 和 `input.body_base64` 表达单条完整消息，省略传输前缀。授予 `frame.read` 时提供 `input.frame` 的正整数 `index` 和 `end_of_stream: false`。写入需要 `grpc.message.write` 和相应方向的变换权限。使用 `grpc.end.read` 的 `grpc_end` 示例输入为 `{"rpc":{"kind":"end","outcome":"completed","status":7}}`，缺失协议状态时省略 `status`。
+
 本地 HTTP 终端 `handle` 使用 `effects: [local_response]` 和 `response.local`。Lua 返回 `{ local_response = { status = 200, content_type = "text/plain", body = "ok" } }`，SDK 样本可在 `expected.local_response` 核对三个字段。仅接受 200、201、202、400、404、409、422，正文须为至多 64 KiB 的 UTF-8 文本或有效的 `application/json` 字符串。普通文本使用 `text/plain`，分帧和响应长度由宿主管理。
 
 `cache_lookup` 的 Lua 样本通过 `input.headers` 提供获准的协商头。声明 `cache.partition` 后，从清单的 `cache_partitions` 中选择一个 `cache_partition`。`cache_store` 可通过 `response.status.read` 读取 `input.status` 对应的状态，并在具有 `cache.ttl.limit` 时返回新鲜期上限 `cache_ttl_ms`。两个阶段均可授予 `cache.skip`，返回 `skip_cache = true` 时不再返回分区或时长。

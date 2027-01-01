@@ -18,6 +18,8 @@ static PENDING: Semaphore = Semaphore::const_new(64);
 
 pub(crate) struct CompleteScope {
     pending: Option<Box<Pending>>,
+    rpc: bool,
+    grpc_status: Option<u8>,
 }
 
 struct Pending {
@@ -43,7 +45,7 @@ impl CompleteScope {
         request: &str,
         generation: u64,
     ) -> Option<Self> {
-        if !plan.complete {
+        if !plan.complete && !plan.steps.iter().any(|step| step.binding.contract.grpc_end) {
             return None;
         }
         let lease = plan.generation.acquire_complete(plan, method).ok()?;
@@ -51,6 +53,8 @@ impl CompleteScope {
             return None;
         }
         Some(Self {
+            rpc: false,
+            grpc_status: None,
             pending: Some(Box::new(Pending {
                 lease,
                 request: request.to_owned(),
@@ -60,6 +64,29 @@ impl CompleteScope {
         })
     }
 
+    /// 业务作用: 确认本次已通过 RPC 入口检查，后续失败或取消均属于该次 RPC。
+    /// 参数说明: 无。
+    /// 返回: 普通 HTTP 短路和 RPC 启动前的拒绝不会获得消息终态。
+    #[cfg(feature = "lua-scripts")]
+    pub(crate) fn start_rpc(&mut self) {
+        self.rpc = true;
+    }
+
+    /// 业务作用: 从协议终态提取唯一且合法的 grpc-status，缺失或歧义时保留未知状态。
+    ///
+    /// 参数说明:
+    /// - `fields`：仅头部终态的首部或实际收到的最终尾部。
+    ///
+    /// 返回: 记录合法枚举，不从 HTTP 状态或错误描述推断 RPC 成功。
+    fn observe_status(&mut self, fields: &HeaderMap) {
+        let mut values = fields.get_all("grpc-status").iter();
+        self.grpc_status = values.next().and_then(|value| {
+            let text = value.to_str().ok()?;
+            let code = text.parse::<u8>().ok()?;
+            (code <= 16 && text == code.to_string() && values.next().is_none()).then_some(code)
+        });
+    }
+
     /// 业务作用: 在最终响应上留存观察者，长正文结束前不提前登记终态。
     ///
     /// 参数说明:
@@ -67,6 +94,9 @@ impl CompleteScope {
     ///
     /// 返回: 含原始正文和背压的响应，空响应与升级交接在当前边界注册终态。
     pub(crate) fn response(mut self, response: Response<BoxBody>) -> Response<BoxBody> {
+        if self.rpc && response.body().is_end_stream() {
+            self.observe_status(response.headers());
+        }
         let status = response.status().as_u16();
         let method = self.pending.as_ref().map(|pending| &pending.method);
         if response.status() == StatusCode::SWITCHING_PROTOCOLS
@@ -115,13 +145,21 @@ impl CompleteScope {
             pending.skipped();
             return;
         };
+        // 协议终态与 HTTP 终态共用一次排队，按编译顺序先通知 RPC 再通知 complete。
+        let rpc = self.rpc.then_some(naway_plugin::headers::RpcView::End {
+            outcome,
+            status: self.grpc_status,
+        });
         handle.spawn(async move {
             let _permit = permit;
             pending
-                .notify(TerminalView {
-                    outcome,
-                    status,
-                })
+                .notify(
+                    TerminalView {
+                        outcome,
+                        status,
+                    },
+                    rpc,
+                )
                 .await;
         });
     }
@@ -152,15 +190,19 @@ impl Pending {
     ///
     /// 参数说明:
     /// - `terminal`：同一请求只分配一次的终态。
+    /// - `rpc`：已开始的原生 RPC 所观察到的终止原因和协议状态。
     ///
     /// 返回: 有界执行可用观察入口。缺少权限、超时或故障时只记录该入口的结果。
-    async fn notify(&self, terminal: TerminalView) {
+    async fn notify(&self, terminal: TerminalView, rpc: Option<naway_plugin::headers::RpcView>) {
         let plan = &self.lease.plan;
         let mut used = vec![false; plan.steps.len()];
         for (position, (step, slot)) in plan.steps.iter().zip(&self.lease.slots).enumerate() {
             let Some(slot) = slot else {
                 continue;
             };
+            if step.binding.contract.grpc_end && rpc.is_none() {
+                continue;
+            }
             used[position] = true;
             let input = {
                 // 投影时必须持有当前观察入口的读门。此门不会跨越子进程的异步等待。
@@ -180,6 +222,7 @@ impl Pending {
                             .as_ref()
                             .map(|target| (target, self.method.as_str())),
                         terminal: Some(terminal),
+                        rpc: rpc.clone(),
                         ..InputFacts::default()
                     },
                 )
@@ -263,10 +306,19 @@ impl Body for CompleteBody {
             return Poll::Ready(None);
         };
         let result = Pin::new(&mut *body).poll_frame(cx);
+        let ended = body.is_end_stream();
+        if let Poll::Ready(Some(Ok(frame))) = &result {
+            if let Some(trailers) = frame.trailers_ref() {
+                if self.scope.rpc {
+                    self.scope.observe_status(trailers);
+                }
+            }
+        }
         match &result {
             Poll::Ready(Some(Err(_))) => self.finish(TerminalOutcome::BodyError),
             Poll::Ready(None) => self.finish(TerminalOutcome::Completed),
-            Poll::Ready(Some(Ok(_))) if body.is_end_stream() => {
+            // HTTP/2 交付最终尾部后不会保证再轮询正文。调用方在此处放弃包装器仍是正常结束。
+            Poll::Ready(Some(Ok(frame))) if ended || self.scope.rpc && frame.is_trailers() => {
                 self.finish(TerminalOutcome::Completed)
             }
             _ => {}
