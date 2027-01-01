@@ -1,0 +1,109 @@
+// 第 54 项，宿主管理状态。服务只能计算，无提交权或外部写入权限。
+syntax = "proto3";
+package naway.sentinel.v1;
+option java_multiple_files = true;
+option java_package = "naway.sentinel.v1";
+
+service RatePolicy {
+  rpc Describe(DescribeRequest) returns (Description);
+  rpc CheckConfig(ConfigRequest) returns (ConfigReply);
+  rpc Decide(DecisionRequest) returns (DecisionReply);
+}
+
+message DescribeRequest {
+  string plugin = 1;
+  string artifact = 2;
+  string entry = 3;
+  repeated string required_features = 4;
+}
+
+message Description {
+  string plugin = 1;
+  string artifact = 2;
+  string entry = 3;
+  string release = 4;
+  repeated string features = 5;
+  string state_format = 6;
+  uint32 max_input_bytes = 7;
+  uint32 max_output_bytes = 8;
+  uint32 max_state_bytes = 9;
+}
+
+message ConfigRequest {
+  string call_id = 1;
+  string entry = 2;
+  string state_format = 3;
+  bytes config_json = 4;
+  string config_digest = 5;
+  uint32 max_state_bytes = 6;
+  uint64 idle_ttl_ms = 7;
+  uint32 max_retry_ms = 8;
+  uint32 remaining_ms = 9;
+}
+
+message Checked {
+  string state_format = 1;
+  uint32 required_bytes = 2;
+  uint32 max_retry_ms = 3;
+  oneof eviction {
+    uint64 after_idle_ms = 4;
+    Empty retain = 5;
+  }
+}
+
+message Empty {}
+message Failure {
+  enum Code {
+    UNSPECIFIED = 0;
+    INVALID_CONFIG = 1;
+    INVALID_STATE = 2;
+    UNAVAILABLE = 3;
+  }
+  Code code = 1;
+}
+
+message ConfigReply {
+  string call_id = 1;
+  string config_digest = 2;
+  oneof result {
+    Checked checked = 3;
+    Failure failure = 4;
+  }
+}
+
+message DecisionRequest {
+  string call_id = 1;
+  uint64 generation = 2;
+  string entry = 3;
+  string check_ref = 4;
+  bytes config_json = 5;
+  uint64 now_ms = 6; // 宿主单调时钟
+  oneof snapshot {
+    Empty absent = 7;
+    bytes state = 8; // 格式由已核准的入口定义
+  }
+  uint32 remaining_ms = 9;
+}
+
+message Limited {
+  optional uint32 retry_ms = 1;
+}
+
+message Proposal {
+  bytes next_state = 1;
+  optional uint64 valid_before_ms = 2;
+  oneof verdict {
+    Empty allow = 3;
+    Limited limited = 4;
+  }
+}
+
+message DecisionReply {
+  string call_id = 1;
+  uint64 generation = 2;
+  string check_ref = 3;
+  oneof result {
+    Proposal proposal = 4;
+    Failure failure = 5;
+  }
+}

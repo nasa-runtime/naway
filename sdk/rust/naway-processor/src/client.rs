@@ -176,6 +176,58 @@ impl Processor {
         .map(tonic::Response::into_inner)
     }
 
+    /// 描述与实流分开，Describe 不读配置或生产状态。
+    pub async fn describe_rate(
+        &self,
+        input: super::rate::DescribeRequest,
+        timeout: Duration,
+    ) -> Result<super::rate::Description, Status> {
+        self.unary(
+            "/naway.sentinel.v1.RatePolicy/Describe",
+            input,
+            timeout,
+            65536,
+            65536,
+        )
+        .await
+    }
+
+    /// 使用独立的配置校验许可。服务只收到有效投影和计划资源上限。
+    pub async fn check_rate(
+        &self,
+        input: super::rate::ConfigRequest,
+        max_input: usize,
+        max_output: usize,
+    ) -> Result<super::rate::ConfigReply, Status> {
+        let timeout = Duration::from_millis(input.remaining_ms.into());
+        self.unary(
+            "/naway.sentinel.v1.RatePolicy/CheckConfig",
+            input,
+            timeout,
+            max_input,
+            max_output,
+        )
+        .await
+    }
+
+    /// 取得唯一状态提案。提交和回执均由调用方负责。
+    pub async fn decide_rate(
+        &self,
+        input: super::rate::DecisionRequest,
+        max_input: usize,
+        max_output: usize,
+    ) -> Result<super::rate::DecisionReply, Status> {
+        let timeout = Duration::from_millis(input.remaining_ms.into());
+        self.unary(
+            "/naway.sentinel.v1.RatePolicy/Decide",
+            input,
+            timeout,
+            max_input,
+            max_output,
+        )
+        .await
+    }
+
     async fn unary<T: Message + Send + 'static, U: Message + Name + Default + Send + 'static>(
         &self,
         path: &'static str,

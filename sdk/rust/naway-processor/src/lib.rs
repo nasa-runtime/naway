@@ -7,6 +7,11 @@ mod wire;
 pub use client::Processor;
 pub use wire::{decode, InvalidMessage};
 
+/// 独立的受管速率策略合同。
+pub mod rate {
+    tonic::include_proto!("naway.sentinel.v1");
+}
+
 pub mod v1 {
     tonic::include_proto!("naway.extensions.v1");
 }
