@@ -2,6 +2,8 @@
 mod circuit;
 use anyhow::{ensure, Context, Result};
 pub use circuit::CIRCUIT;
+mod fallback;
+pub use fallback::FALLBACK;
 use naway_plugin::rate::{
     ConcurrencyDescriptor, Descriptor, Proposal, QueueDescriptor, QueueSchedule, RatePolicy,
     Verdict,

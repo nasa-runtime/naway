@@ -301,7 +301,10 @@ impl Operation {
                     })?
                     .map_err(|_| Fault::InvalidReply)?
                 }
-                Binding::Queue(_) | Binding::Concurrency(_) | Binding::Circuit(_) => {
+                Binding::Queue(_)
+                | Binding::Concurrency(_)
+                | Binding::Circuit(_)
+                | Binding::Fallback(_) => {
                     return Err(Fault::Unavailable);
                 }
                 Binding::Remote(provider) => {

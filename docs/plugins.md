@@ -760,7 +760,7 @@ flow:
 在插件中心的“路由执行链”展开“按依赖排序的插件链与本机支持范围”，或读取 `GET /api/plugins/capabilities` 的 `capabilities.stages`。编号由 [SDK 阶段表](../sdk/rust/naway-plugin/src/stages.rs) 固定。按生命周期和触发事件识别分支，同阶段先满足数据依赖，再按 `order` 和绑定名排序。只有显式启用、通过预检且实际到达的步骤会运行。
 
 * `compiled` 表示本机编译了相应模块，具体协议、制品、权限与路由组合仍需预检。`not_compiled` 表示本机缺少必要的构建特性。
-* `planned` 仅说明预留的执行位置，不能装配。当前 59–60、62–73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
+* `planned` 仅说明预留的执行位置，不能装配。当前 60、62–73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
 * 普通 HTTP 每次回源在 23 之后、24 之前同步移交。重试重入 21。连接、会话、每次依赖调用及后台事件按各自触发条件执行，不能按表循环调用。
 
 <details>
@@ -811,7 +811,7 @@ flow:
 | 24 | `attempt_result` | 路由 | `attempt_end` | Lua 与裁决处理器 |
 | 61 | `retry_decide` | 路由 | `retry_eligible` | Lua 与裁决处理器 |
 | 58 | `circuit_record` | 路由 | `final_attempt_end` | 内置熔断结算 |
-| 59 | `fallback_select` | 路由 | `open_or_failure` | 预留 |
+| 59 | `fallback_select` | 路由 | `open_or_failure` | 内置降级选择 |
 | 25 | `cache_store` | 路由 | `cache_fill` | Lua |
 | 30 | `on_error` | 路由 | `mappable_failure` | Lua |
 | 26 | `response_headers` | 路由 | `final_response` | Lua 或头部处理器 |
@@ -872,6 +872,23 @@ flow:
 `strategy` 支持 `error_count`、`error_ratio` 与 `slow_ratio`。公共参数为 `window_ms`、`min_requests` 和 `break_ms`。计数策略使用 `failure_threshold`，比例策略使用 `ratio_bps`，慢请求比例另外需要 `slow_ms`。域和规则所批准的内存必须容纳统计窗口与待结算许可。宿主从规则的 `max_state_bytes` 扣除 256 字节后按每项 64 字节换算窗口与许可的合计上限。来量超出可保留窗口或结算权限失效时停止回源并返回 503。
 
 普通 HTTP 固定回源在确定需要发出请求时取得许可，兼容关闭后台刷新的本机公共缓存。路由须声明适用的缓存入口，缓存命中时跳过熔断两方。冷却后仅允许一个实际探测。原始上游响应头在任何响应改写之前结算，客户端或网关提前终止且未提交发送时仅归还许可。已提交而结果未知、或者结算许可失效时保留证据并封闭本机规则。`GET /api/plugins` 的路由 `circuit` 字段显示保护状态、在途数和未决证据。兼容热更承接当前保护态，仍有状态时禁止变更合同。开路返回不可缓存的 503，并标记 `circuit_open`。未决证据依赖本机进程保留，操作人员应先核对上游结果，再决定是否恢复该策略。
+
+#### 受管降级表示
+
+在已配对的熔断规则中增加 `providers.fallback: {kind: builtin, binding: origin-fallback}`，在主配置中用 `naway.sentinel` 的 `api: 1`、`phase: fallback_select`、`entry: fallback` 和 `failure_mode: closed` 声明该绑定，再在路由的 `plugins.fallback_select` 启用。以规则的 `fallback.templates` 声明审批过的响应名、5xx 状态和最长 4096 字节的纯文本正文。用 `fallback.open` 指定明确开路时的响应，用 `fallback.failures` 将可验证的最终上游 5xx 状态映射到响应名。可单独选择任一触发条件。最终上游失败的替换只用于 GET 和 HEAD，明确开路时仍可为获准写请求交付本机错误表示。
+
+```yaml
+fallback:
+  open: unavailable
+  failures:
+    "503": unavailable
+  templates:
+    unavailable:
+      status: 503
+      body: "Service temporarily unavailable"
+```
+
+模板使用 `Cache-Control: no-store`，跳过缓存与静态错误页。认证、授权、限流、失权、未知交付状态和本地错误保留原有结果。降级选择权限失效时使用原响应或原开路状态。降级表示不改变此前的上游样本、计量和业务写入事实。
 
 #### 普通 HTTP 插件的逐次回源复验
 

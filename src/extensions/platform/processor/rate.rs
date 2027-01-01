@@ -23,6 +23,7 @@ pub(in crate::extensions::platform) enum Binding {
     Queue(crate::runtime::sentinel::queue::Policy),
     Concurrency(u64),
     Circuit(Box<dyn naway_plugin::circuit::Policy>),
+    Fallback(Box<dyn naway_plugin::fallback::Policy>),
     Remote(Box<remote::Provider>),
 }
 
@@ -389,20 +390,12 @@ impl Rules {
         let mut circuits = BTreeMap::new();
         let mut circuit_builtins = BTreeMap::new();
         for rule in &doc.managed_circuits {
-            for id in [
-                &rule.id,
-                &rule.proxy,
-                &rule.route,
-                &rule.providers.acquire.binding,
-                &rule.providers.record.binding,
-                &rule.state.domain,
-            ] {
+            for id in [&rule.id, &rule.proxy, &rule.route, &rule.state.domain] {
                 identifier(id)?;
             }
             // 在准备之前证明整对来自同一获准目标，不能取得无处结算的许可。
             ensure!(
-                rule.providers.acquire.kind == "builtin"
-                    && rule.providers.record.kind == "builtin"
+                rule.providers.fallback.is_some() == rule.fallback.is_some()
                     && rule.providers.acquire.binding != rule.providers.record.binding
                     && rule.state.scope == "local"
                     && rule.state.max_active_keys == 1
@@ -414,11 +407,21 @@ impl Rules {
             for (phase, provider) in [
                 ("circuit_acquire", &rule.providers.acquire),
                 ("circuit_record", &rule.providers.record),
-            ] {
+            ]
+            .into_iter()
+            .chain(
+                rule.providers
+                    .fallback
+                    .as_ref()
+                    .map(|provider| ("fallback_select", provider)),
+            ) {
+                identifier(&provider.binding)?;
                 ensure!(
-                    spec.bindings
-                        .iter()
-                        .any(|b| b.id == provider.binding && b.phase == phase)
+                    provider.kind == "builtin"
+                        && spec
+                            .bindings
+                            .iter()
+                            .any(|b| b.id == provider.binding && b.phase == phase)
                         && circuit_builtins
                             .insert(provider.binding.clone(), rule.clone())
                             .is_none(),
@@ -476,6 +479,7 @@ impl Rules {
                         | "concurrency_acquire"
                         | "circuit_acquire"
                         | "circuit_record"
+                        | "fallback_select"
                 )
                 && b.inputs.is_empty()
                 && b.order == 0
@@ -484,41 +488,43 @@ impl Rules {
                 && (1..=5000).contains(&b.timeout_ms),
             "invalid builtin rate binding"
         );
-        let (rule, proxy, route_id, state, parameters) =
-            if matches!(b.phase.as_str(), "circuit_acquire" | "circuit_record") {
-                let rule = self
-                    .circuit_builtins
-                    .get(&b.id)
-                    .context("missing managed circuit rule")?;
-                (
-                    BuiltinRule::Circuit(rule),
-                    &rule.proxy,
-                    &rule.route,
-                    &rule.state,
-                    &rule.parameters,
-                )
-            } else {
-                let mut matching = self.builtins.values().filter(|r| {
-                    r.provider.binding == b.id
-                        && phase(r) == b.phase
-                        && super::super::compile::owner(ownership, &r.proxy, &r.route).ok()
-                            == Some(&b.workspace)
-                });
-                let flow = matching
-                    .next()
-                    .context("builtin binding requires a corresponding rule")?;
-                ensure!(
-                    matching.next().is_none(),
-                    "give each builtin policy a distinct binding"
-                );
-                (
-                    BuiltinRule::Flow(flow),
-                    &flow.proxy,
-                    &flow.route,
-                    &flow.state,
-                    &flow.parameters,
-                )
-            };
+        let (rule, proxy, route_id, state, parameters) = if matches!(
+            b.phase.as_str(),
+            "circuit_acquire" | "circuit_record" | "fallback_select"
+        ) {
+            let rule = self
+                .circuit_builtins
+                .get(&b.id)
+                .context("missing managed circuit rule")?;
+            (
+                BuiltinRule::Circuit(rule),
+                &rule.proxy,
+                &rule.route,
+                &rule.state,
+                &rule.parameters,
+            )
+        } else {
+            let mut matching = self.builtins.values().filter(|r| {
+                r.provider.binding == b.id
+                    && phase(r) == b.phase
+                    && super::super::compile::owner(ownership, &r.proxy, &r.route).ok()
+                        == Some(&b.workspace)
+            });
+            let flow = matching
+                .next()
+                .context("builtin binding requires a corresponding rule")?;
+            ensure!(
+                matching.next().is_none(),
+                "give each builtin policy a distinct binding"
+            );
+            (
+                BuiltinRule::Flow(flow),
+                &flow.proxy,
+                &flow.route,
+                &flow.state,
+                &flow.parameters,
+            )
+        };
         ensure!(
             super::super::compile::owner(ownership, proxy, route_id)? == b.workspace,
             "builtin target workspace mismatch"
@@ -541,7 +547,17 @@ impl Rules {
             b.methods.is_empty() || b.methods == methods,
             "builtin method mismatch"
         );
-        let config = serde_json::to_value(parameters)?;
+        let fallback = match rule {
+            BuiltinRule::Circuit(rule) if b.phase == "fallback_select" => {
+                Some(rule.fallback.as_ref().context("missing fallback policy")?)
+            }
+            _ => None,
+        };
+        let config = if let Some(fallback) = fallback {
+            super::fallback::project(fallback)?
+        } else {
+            serde_json::to_value(parameters)?
+        };
         let domain = self
             .domains
             .get(&(b.workspace.clone(), state.domain.clone()))
@@ -551,7 +567,11 @@ impl Rules {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match rule {
                 BuiltinRule::Flow(flow) => prepare_builtin(b, source, &config, flow, domain),
                 BuiltinRule::Circuit(circuit) => {
-                    super::circuit::prepare(b, source, &config, circuit, domain)
+                    if let Some(fallback) = fallback {
+                        super::fallback::prepare(b, source, &config, fallback)
+                    } else {
+                        super::circuit::prepare(b, source, &config, circuit, domain)
+                    }
                 }
             }))
             .map_err(|_| anyhow::anyhow!("builtin rate preparation failed"))??;
@@ -645,7 +665,7 @@ impl Rules {
                 step.binding
                     .rate
                     .as_ref()
-                    .is_some_and(|b| !matches!(b, Binding::Circuit(_)))
+                    .is_some_and(|b| !matches!(b, Binding::Circuit(_) | Binding::Fallback(_)))
             })
             .map(|(i, _)| i)
             .collect::<BTreeSet<_>>();
@@ -688,6 +708,7 @@ impl Rules {
                         | "concurrency_acquire"
                         | "circuit_acquire"
                         | "circuit_record"
+                        | "fallback_select"
                         | "authenticate"
                         | "authorize"
                         | "admit"
@@ -758,7 +779,9 @@ impl Rules {
                     );
                     "concurrency.lease.v1"
                 }
-                Binding::Circuit(_) => anyhow::bail!("circuit binding in flow policy"),
+                Binding::Circuit(_) | Binding::Fallback(_) => {
+                    anyhow::bail!("degrade binding in flow policy")
+                }
                 Binding::Remote(provider) => {
                     let grant = bound.grant.rate.as_ref().context("missing rate grant")?;
                     ensure!(
@@ -867,11 +890,12 @@ impl Rules {
         plan: &mut Plan,
     ) -> Result<()> {
         let required = requirement.map_or(&[][..], |r| &r.required_circuits[..]);
-        let mut entries = plan
-            .steps
-            .iter()
-            .enumerate()
-            .filter(|(_, step)| matches!(step.binding.rate, Some(Binding::Circuit(_))));
+        let mut entries = plan.steps.iter().enumerate().filter(|(_, step)| {
+            matches!(
+                step.binding.rate,
+                Some(Binding::Circuit(_) | Binding::Fallback(_))
+            )
+        });
         let Some(rule) = self.circuits.remove(&(proxy.to_owned(), route.id.clone())) else {
             ensure!(
                 required.is_empty() && entries.next().is_none(),
@@ -900,6 +924,7 @@ impl Rules {
                         | "concurrency_acquire"
                         | "circuit_acquire"
                         | "circuit_record"
+                        | "fallback_select"
                         | "authenticate"
                         | "authorize"
                         | "admit"
@@ -919,6 +944,18 @@ impl Rules {
             .context("circuit domain not in this workspace")?;
         let (acquire, a) = entries.next().context("missing circuit_acquire")?;
         let (record, r) = entries.next().context("missing circuit_record")?;
+        // 上游以 5xx 结束不能证明写操作没有生效。仅安全读取可改写已发送的失败表示。
+        ensure!(
+            rule.fallback
+                .as_ref()
+                .is_none_or(|fallback| fallback.failures.is_empty())
+                || a.binding
+                    .methods
+                    .iter()
+                    .all(|method| matches!(method.as_str(), "GET" | "HEAD")),
+            "final upstream fallback requires GET or HEAD"
+        );
+        let fallback = super::fallback::link(&rule, entries.next())?;
         ensure!(
             entries.next().is_none()
                 && a.binding.binding.id == rule.providers.acquire.binding
@@ -951,6 +988,7 @@ impl Rules {
         plan.circuit = Some(super::circuit::Operation {
             acquire,
             record,
+            fallback,
             policy: rule.id,
             domain: domain.id.clone(),
             key,

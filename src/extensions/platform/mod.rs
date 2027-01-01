@@ -67,6 +67,8 @@ pub(crate) use observation::Samples;
 #[cfg(feature = "plugin-processor")]
 pub(crate) use processor::circuit::{Receipt as CircuitReceipt, Rejected as CircuitRejected};
 #[cfg(feature = "plugin-processor")]
+pub(crate) use processor::fallback::Delivery as FallbackDelivery;
+#[cfg(feature = "plugin-processor")]
 pub(crate) use processor::rate::Rejection as RateRejection;
 #[cfg(feature = "plugin-processor")]
 pub(crate) use processor::{signing_dependencies, Attempt, SendGuard};
@@ -86,6 +88,8 @@ const BUILTIN_CONCURRENCY: &[naway_plugin::rate::ConcurrencyDescriptor] =
     &[naway_builtin_sentinel::CONCURRENCY];
 #[cfg(feature = "plugin-processor")]
 const BUILTIN_CIRCUIT: naway_plugin::circuit::Descriptor = naway_builtin_sentinel::CIRCUIT;
+#[cfg(feature = "plugin-processor")]
+const BUILTIN_FALLBACK: naway_plugin::fallback::Descriptor = naway_builtin_sentinel::FALLBACK;
 const MAX_REFERENCES: usize = 16;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 
@@ -801,6 +805,20 @@ impl Catalog {
         };
         #[cfg(not(feature = "plugin-processor"))]
         let builtin_circuits = Vec::<Value>::new();
+        #[cfg(feature = "plugin-processor")]
+        let builtin_fallbacks = {
+            let entry = &BUILTIN_FALLBACK;
+            vec![json!({
+                "id": entry.id,
+                "api": entry.api,
+                "phase": "fallback_select",
+                "entry": entry.entry,
+                "schema": (entry.schema)(),
+                "artifact": naway_plugin::digest(entry.implementation),
+            })]
+        };
+        #[cfg(not(feature = "plugin-processor"))]
+        let builtin_fallbacks = Vec::<Value>::new();
         json!({
             "generation":generation,
             "scope":"local",
@@ -816,6 +834,7 @@ impl Catalog {
                 "builtin_queues":builtin_queues,
                 "builtin_concurrency":builtin_concurrency,
                 "builtin_circuits":builtin_circuits,
+                "builtin_fallbacks":builtin_fallbacks,
                 "grpc_protocols":if cfg!(feature="plugin-processor") {json!({
                     "naway.sentinel.v1.RatePolicy":{"phases":["rate_limit"],"features":naway_plugin::RATE_FEATURES,
                     "mode":"managed","scope":"local","key":"route"},

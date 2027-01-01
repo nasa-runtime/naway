@@ -81,6 +81,7 @@ pub(super) fn samples(bytes: usize) -> usize {
 pub(in crate::extensions::platform) struct Operation {
     pub(in crate::extensions::platform) acquire: usize,
     pub(in crate::extensions::platform) record: usize,
+    pub(super) fallback: Option<super::fallback::Operation>,
     pub(super) policy: String,
     pub(super) domain: String,
     pub(super) key: String,
@@ -312,22 +313,33 @@ pub(crate) struct Permit {
     id: u64,
     receipt: Receipt,
     trace: Trace,
+    settled: bool,
 }
 
-impl Drop for Permit {
-    /// 业务作用: 在正常响应、超时及请求取消中归还原许可，并在可以证明结果时结算。
+impl Permit {
+    /// 业务作用: 结算普通回源的最终事实，并将已提交结果交给后续受限响应阶段。
+    ///
     /// 参数说明: 无。
-    /// 返回: 每个宿主持有的许可处理一次；失权或交付后未知时保留证据并阻断新准入。
-    fn drop(&mut self) {
-        let Some(op) = &self.lease.plan.circuit else {
-            return;
-        };
+    ///
+    /// 返回: 当前保护周期成功写入的实际事实。取消、未知或失权时没有可供降级的样本。
+    pub(crate) fn finish(mut self) -> Option<Outcome> {
+        self.settle_once()
+    }
+
+    /// 业务作用: 让正常结算和取消归还共用一次宿主操作。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 本周期已成功结算的真实结果。失权或提交后未知时保留证据并阻断新准入。
+    fn settle_once(&mut self) -> Option<Outcome> {
+        if std::mem::replace(&mut self.settled, true) {
+            return None;
+        }
+        let op = self.lease.plan.circuit.as_ref()?;
         let step = &self.lease.plan.steps[op.record];
         let authorized = self.lease.validate_circuit_record(op.record);
         let mut states = self.lease.book.circuits.0.lock();
-        let Some(state) = states.get_mut(&op.key) else {
-            return;
-        };
+        let state = states.get_mut(&op.key)?;
         state.pending -= 1;
         let current = Arc::ptr_eq(&self.epoch, &state.epoch);
         let span = self.trace.span("binding", Some(op.record), None);
@@ -340,7 +352,7 @@ impl Drop for Permit {
                 state.mode = Mode::Open(now);
             }
             span.finish("cancelled");
-            return;
+            return None;
         }
         let outcome = self.receipt.0.outcome.get().copied();
         if authorized
@@ -370,10 +382,22 @@ impl Drop for Permit {
             step.metrics.errors.fetch_add(1, Ordering::Relaxed);
             step.metrics.faults.record(Fault::Unavailable);
             span.finish("unavailable");
-            return;
+            return None;
         }
         step.metrics.continued.fetch_add(1, Ordering::Relaxed);
         span.finish("continued");
+        outcome.filter(|_| current)
+    }
+}
+
+impl Drop for Permit {
+    /// 业务作用: 通常交付提前退出时仍核对并归还原许可，防止遗留独占探测。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 未处理的许可进入统一结算，已处理的许可不会重复占用或释放状态。
+    fn drop(&mut self) {
+        self.settle_once();
     }
 }
 
@@ -476,5 +500,6 @@ pub(in crate::extensions::platform) fn acquire(
         id,
         receipt,
         trace,
+        settled: false,
     }))
 }

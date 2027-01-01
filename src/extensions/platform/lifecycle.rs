@@ -815,8 +815,11 @@ impl Generation {
                 },
             );
             // 观察权单独撤销。受保护业务的必要权限不受只读槽位状态影响。
-            // 重试裁决只约束再次移交。已撤权时保留首发资格，后续裁决无法取得执行槽。
-            if !selected || (observer.is_some() || phase == "retry_decide") && bound.blocked() {
+            // 重试和降级只约束后续可选动作，撤权时仍保留获准的原请求和原表示。
+            if !selected
+                || (observer.is_some() || matches!(phase, "retry_decide" | "fallback_select"))
+                    && bound.blocked()
+            {
                 slots.push(None);
                 continue;
             }

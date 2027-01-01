@@ -377,6 +377,20 @@ impl Call {
         Ok(permit)
     }
 
+    /// 业务作用: 按原请求的明确开路或已结算失败选择预审批的本机降级响应。
+    ///
+    /// 参数说明:
+    /// - `reason`：受管请求提供的原始保护结果。
+    ///
+    /// 返回: 能由当前授权交付时返回选择的表示，否则保留原响应。
+    #[cfg(feature = "plugin-processor")]
+    pub(crate) fn select_fallback(
+        &mut self,
+        reason: naway_plugin::fallback::Reason,
+    ) -> Option<http::Response<crate::io::resp::BoxBody>> {
+        super::processor::fallback::select(&self.lease, &mut self.used, &self.trace, reason)
+    }
+
     /// 业务作用: 固定在发送前使用过的请求阶段权限，签名及协议交付前再次核对。
     ///
     /// 参数说明:

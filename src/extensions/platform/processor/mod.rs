@@ -3,6 +3,7 @@
 pub(in crate::extensions::platform) mod headers;
 pub(super) use headers::Headers;
 pub(in crate::extensions::platform) mod circuit;
+pub(in crate::extensions::platform) mod fallback;
 mod http_headers;
 mod invoke;
 #[cfg(feature = "redis-runtime")]

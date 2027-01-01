@@ -1768,6 +1768,7 @@ fn plan(
                     | "cache_store"
                     | "request_trailers"
                     | "response_trailers"
+                    | "fallback_select"
             )
             && bound.when.is_none()
             && route

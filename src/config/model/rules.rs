@@ -50,6 +50,8 @@ pub struct ManagedCircuit {
     pub route: String,
     pub providers: CircuitProviders,
     pub state: FlowState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<CircuitFallback>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(flatten)]
@@ -61,6 +63,25 @@ pub struct ManagedCircuit {
 pub struct CircuitProviders {
     pub acquire: FlowProvider,
     pub record: FlowProvider,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<FlowProvider>,
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CircuitFallback {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub failures: std::collections::BTreeMap<String, String>,
+    pub templates: std::collections::BTreeMap<String, FallbackResponse>,
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FallbackResponse {
+    pub status: u16,
+    pub body: String,
 }
 
 #[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
@@ -98,7 +119,7 @@ impl<'de> Deserialize<'de> for SentinelFile {
         #[serde(untagged)]
         enum Degrade {
             Legacy(SentinelDegradeRuleCfg),
-            Managed(ManagedCircuit),
+            Managed(Box<ManagedCircuit>),
         }
         #[derive(Deserialize)]
         struct Document {
@@ -128,7 +149,7 @@ impl<'de> Deserialize<'de> for SentinelFile {
         for rule in doc.degrade {
             match rule {
                 Degrade::Legacy(rule) => rules.degrade.push(rule),
-                Degrade::Managed(rule) => rules.managed_circuits.push(rule),
+                Degrade::Managed(rule) => rules.managed_circuits.push(*rule),
             }
         }
         Ok(rules)

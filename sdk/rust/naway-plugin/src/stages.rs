@@ -125,7 +125,7 @@ pub const STAGES: &[Stage] = &[
         "retry_eligible",
     ),
     stage(58, "circuit_record", Route, Builtin, "final_attempt_end"),
-    stage(59, "fallback_select", Route, Planned, "open_or_failure"),
+    stage(59, "fallback_select", Route, Builtin, "open_or_failure"),
     stage(25, "cache_store", Route, Lua, "cache_fill"),
     stage(30, "on_error", Route, Lua, "mappable_failure"),
     stage(

@@ -2915,7 +2915,7 @@ impl GatewayProxy {
                     Vec::new()
                 };
                 #[cfg(feature = "plugin-processor")]
-                let _managed_circuit = if let Some(call) = plugin_call.as_mut() {
+                let managed_circuit = if let Some(call) = plugin_call.as_mut() {
                     let deadline = started
                         + Duration::from_millis(
                             route
@@ -2928,8 +2928,11 @@ impl GatewayProxy {
                         Ok(permit) => permit,
                         Err(crate::extensions::platform::CircuitRejected::Open) => {
                             no_upstream();
+                            let response = call
+                                .select_fallback(naway_plugin::fallback::Reason::CircuitOpen)
+                                .unwrap_or_else(|| text_status(503, "upstream circuit is open"));
                             break 'dispatch ErrorScope::classified(
-                                text_status(503, "upstream circuit is open"),
+                                response,
                                 ErrorKind::CircuitOpen,
                             );
                         }
@@ -2987,6 +2990,28 @@ impl GatewayProxy {
                         upstream_circuit_outcome =
                             CircuitOutcome::capture(resp.status(), circuit_started);
                         upstream_write_status = Some(resp.status());
+                        #[cfg(feature = "plugin-processor")]
+                        if let Some(outcome) = managed_circuit.and_then(|permit| permit.finish()) {
+                            // 已结算的原始上游失败才可选择模板；状态未知或本地错误继续走原路径。
+                            if resp.status().is_server_error()
+                                && outcome.status == resp.status().as_u16()
+                            {
+                                if let Some(mut template) = plugin_call.as_mut().and_then(|call| {
+                                    call.select_fallback(
+                                        naway_plugin::fallback::Reason::UpstreamStatus(
+                                            outcome.status,
+                                        ),
+                                    )
+                                }) {
+                                    if let Some(trace) =
+                                        resp.extensions().get::<forward::UpstreamTrace>().cloned()
+                                    {
+                                        template.extensions_mut().insert(trace);
+                                    }
+                                    break 'dispatch template;
+                                }
+                            }
+                        }
                         resp
                     }
                     Err(e) => {
@@ -3067,7 +3092,14 @@ impl GatewayProxy {
                 )
             });
         #[cfg(feature = "plugin-processor")]
-        if managed_denial.is_some() {
+        let fallback_delivery = resp
+            .extensions()
+            .get::<crate::extensions::platform::FallbackDelivery>()
+            .is_some();
+        #[cfg(not(feature = "plugin-processor"))]
+        let fallback_delivery = false;
+        #[cfg(feature = "plugin-processor")]
+        if managed_denial.is_some() || fallback_delivery {
             // 即使缓存显式接受相同 HTTP 状态，保护拒绝也不能进入回填或共享给后续请求。
             response_cache_key = None;
         }
@@ -3110,6 +3142,9 @@ impl GatewayProxy {
             // 受管拒绝只允许替换表示。插件或静态错误页都不能把拒绝重新路由为业务成功。
             #[cfg(feature = "plugin-processor")]
             if managed_denial.is_some() {
+                break;
+            }
+            if fallback_delivery {
                 break;
             }
             if plugin_error.is_some() && ErrorScope::protects(&resp) {
@@ -3168,7 +3203,7 @@ impl GatewayProxy {
                     .await;
             }
         }
-        if plugin_error.is_some() {
+        if plugin_error.is_some() && !fallback_delivery {
             Box::pin(ErrorScope::apply(&mut plugin_error, &mut resp)).await;
         }
         let response_route = redirected_route.as_ref().or(matched_route.as_ref());
@@ -3617,6 +3652,12 @@ impl GatewayProxy {
             if let Some(seconds) = denied.and_then(|r| r.retry_seconds()) {
                 headers.insert(http::header::RETRY_AFTER, http::HeaderValue::from(seconds));
             }
+        }
+        if fallback_delivery {
+            resp.headers_mut().insert(
+                http::header::CACHE_CONTROL,
+                http::HeaderValue::from_static("no-store"),
+            );
         }
         let status = resp.status();
         if let Some(scope) = &mut plugin_trace {
