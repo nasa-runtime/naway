@@ -1,8 +1,8 @@
 //! 单次 RPC 必须只有一个完整答复且尾部成功。收到首个消息时仍没有提交资格。
 
 use super::v1::{
-    DescribeReply, DescribeRequest, DiagnosticInvocation, DiagnosticReply, InvokeReply,
-    InvokeRequest,
+    DescribeReply, DescribeRequest, DiagnosticInvocation, DiagnosticReply, HeaderDescription,
+    HeaderInvocation, HeaderReply, InvokeReply, InvokeRequest,
 };
 use super::wire::CheckedCodec;
 use prost::{Message, Name};
@@ -113,6 +113,40 @@ impl Processor {
     /// - `max_output`：解码之前的回包上限。
     ///
     /// 返回：收到唯一消息和成功终态才交付类型化结果，不能截取第一帧作为裁决。
+    /// 在宿主已认证的部署通道上独立协商普通头与属性合同。
+    pub async fn describe_headers(
+        &self,
+        request: DescribeRequest,
+        timeout: Duration,
+    ) -> Result<HeaderDescription, Status> {
+        self.unary(
+            "/naway.extensions.v1.HeaderProcessor/Describe",
+            request,
+            timeout,
+            16384,
+            65536,
+        )
+        .await
+    }
+
+    /// 只提交一次选中的阶段。消息限额包含关联字段与完整属性组。
+    pub async fn invoke_headers(
+        &self,
+        request: HeaderInvocation,
+        max_input: usize,
+        max_output: usize,
+    ) -> Result<HeaderReply, Status> {
+        let timeout = Duration::from_millis(request.remaining_ms.into());
+        self.unary(
+            "/naway.extensions.v1.HeaderProcessor/InvokeHeaders",
+            request,
+            timeout,
+            max_input,
+            max_output,
+        )
+        .await
+    }
+
     async fn unary<T: Message + Send + 'static, U: Message + Name + Default + Send + 'static>(
         &self,
         path: &'static str,

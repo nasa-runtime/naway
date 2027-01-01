@@ -1,0 +1,96 @@
+// 普通 HTTP 头部与受管文本属性的独立协议。只支持一次读取和整组替换。
+syntax = "proto3";
+
+package naway.extensions.v1;
+
+import "processor-v1.proto";
+
+option java_multiple_files = true;
+option java_package = "naway.extensions.v1";
+
+service HeaderProcessor {
+  rpc Describe(DescribeRequest) returns (HeaderDescription);
+  rpc InvokeHeaders(HeaderInvocation) returns (HeaderReply);
+}
+
+message HeaderDescription {
+  string plugin = 1;
+  string release = 2;
+  repeated HeaderEntry entries = 3;
+  repeated string features = 4;
+}
+
+message HeaderEntry {
+  enum Phase {
+    UNSPECIFIED = 0;
+    REQUEST_HEADERS = 1;
+    RESPONSE_HEADERS = 2;
+  }
+  string name = 1;
+  Phase phase = 2;
+  uint32 max_input_bytes = 3;
+  uint32 max_output_bytes = 4;
+  repeated PropertySlot inputs = 5;
+  repeated PropertySlot outputs = 6;
+  repeated string read_headers = 7;
+  repeated string replace_headers = 8;
+  bool read_status = 9; // 仅适用于 RESPONSE_HEADERS。命中状态条件不授予读取权。
+  repeated string target_fields = 10; // workspace/proxy/route/method 的独立读取权。
+}
+
+message PropertySlot {
+  string name = 1; // 当前入口的局部名，来源和用途由宿主锁定。
+  string contract = 2; // 含版本的文本枚举契约。
+}
+
+message TextProperty {
+  PropertySlot slot = 1;
+  optional string text = 2; // 必须存在。允许空串与否由对应契约决定。
+}
+
+message HeaderValues {
+  string name = 1; // 规范化小写名，每个名称至多一组。
+  repeated bytes values = 2; // 按原次序保留各项，至少一项。空字节串也占一项。
+}
+
+message RequestHead {
+  repeated HeaderValues fields = 1;
+}
+
+message ResponseHead {
+  optional uint32 status = 1; // 未获批准时缺席，存在时范围 100..599。
+  repeated HeaderValues fields = 2;
+}
+
+message HeaderInvocation {
+  string call_id = 1;
+  string request_id = 2;
+  uint64 generation = 3;
+  string binding = 4;
+  string plugin = 5;
+  string entry = 6;
+  uint32 remaining_ms = 7;
+  Target target = 8;
+  bytes config_json = 9;
+  oneof view {
+    RequestHead request = 10;
+    ResponseHead response = 11;
+  }
+  repeated TextProperty inputs = 12;
+}
+
+message HeaderPatch {
+  repeated HeaderValues replace = 1; // 只可覆盖当前方向获准的普通字段。
+}
+
+message HeaderReply {
+  string call_id = 1;
+  uint64 generation = 2;
+  HeaderEntry.Phase phase = 3; // 必须与本次请求的 view 分支一致。
+  oneof result {
+    Empty proceed = 10;
+    HeaderPatch patch = 11;
+    Failure failure = 12;
+  }
+  repeated TextProperty outputs = 13; // 与主动作共同验证，失败时必须为空。
+}

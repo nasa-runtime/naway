@@ -6,6 +6,7 @@
 fn main() {
     let sources = [
         "proto/processor-v1.proto",
+        "proto/processor-headers-v1.proto",
         "proto/processor-diagnostics-v1.proto",
     ];
     for path in sources {

@@ -98,6 +98,7 @@ fn inspect(
     let mut fields = BTreeSet::new();
     let mut groups = BTreeSet::new();
     let mut names = BTreeSet::new();
+    let mut counts = 0usize;
     while !source.is_empty() {
         *remaining = remaining.checked_sub(1).ok_or_else(malformed)?;
         let (tag, wire) = decode_key(&mut source)?;
@@ -114,6 +115,12 @@ fn inspect(
         match (wire, field.kind()) {
             (WireType::Varint, kind) => {
                 let value = decode_varint(&mut source)?;
+                if descriptor.full_name() == "naway.extensions.v1.ResponseHead"
+                    && tag == 1
+                    && !(100..=599).contains(&value)
+                {
+                    return Err(malformed());
+                }
                 let valid = match kind {
                     Kind::Uint64 | Kind::Sint64 => true,
                     Kind::Uint32 => u32::try_from(value).is_ok(),
@@ -135,13 +142,45 @@ fn inspect(
                 let (part, rest) = source.split_at(len);
                 source = rest;
                 match kind {
+                    Kind::Bytes if descriptor.full_name() == "naway.extensions.v1.HeaderValues" => {
+                        counts += 1;
+                        if counts > 32
+                            || std::str::from_utf8(part).is_err()
+                            || part.iter().any(|b| (*b < 32 && *b != b'\t') || *b == 127)
+                        {
+                            return Err(malformed());
+                        }
+                    }
                     Kind::Bytes | Kind::String => {}
                     Kind::Message(child) => {
                         inspect(&child, part, depth + 1, remaining)?;
-                        // 同名资源或签名事实不能由接收端自行挑选第一项或最后一项。
-                        if field.is_list() && child.full_name() == "naway.extensions.v1.Attribute" {
-                            let name = crate::v1::Attribute::decode(part)?.name;
-                            if name.is_empty() || name.len() > 128 || !names.insert(name) {
+                        // 同名事实、头组和局部槽都不能由接收端自行挑选第一项或最后一项。
+                        if field.is_list() {
+                            let name = match child.full_name() {
+                                "naway.extensions.v1.Attribute" => {
+                                    crate::v1::Attribute::decode(part)?.name
+                                }
+                                "naway.extensions.v1.HeaderValues" => {
+                                    let group = crate::v1::HeaderValues::decode(part)?;
+                                    if group.name.bytes().any(|b| b.is_ascii_uppercase()) {
+                                        return Err(malformed());
+                                    }
+                                    group.name
+                                }
+                                "naway.extensions.v1.TextProperty" => {
+                                    let item = crate::v1::TextProperty::decode(part)?;
+                                    let slot = item.slot.ok_or_else(malformed)?;
+                                    if slot.contract.is_empty() || item.text.is_none() {
+                                        return Err(malformed());
+                                    }
+                                    slot.name
+                                }
+                                "naway.extensions.v1.PropertySlot" => {
+                                    crate::v1::PropertySlot::decode(part)?.name
+                                }
+                                _ => continue,
+                            };
+                            if name.is_empty() || name.len() > 128 || !names.insert((tag, name)) {
                                 return Err(malformed());
                             }
                         }
@@ -151,6 +190,9 @@ fn inspect(
             }
             _ => return Err(malformed()),
         }
+    }
+    if descriptor.full_name() == "naway.extensions.v1.HeaderValues" && counts == 0 {
+        return Err(malformed());
     }
     // proto3 optional 的合成分组可以缺省，业务 oneof 必须选中唯一分支。
     if descriptor
