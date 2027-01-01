@@ -611,7 +611,7 @@ async fn apply_reload_input(
             // 文件、远端和受管变更都不能倒退活动目录或用同一修订覆盖不同声明。
             snapshot
                 .plugins
-                .check_catalog_revision(&snap.load().plugins)?;
+                .check_catalog_revision(&snap.load().plugins, |id| snapshot.proxy(id).is_some())?;
             // 首次启用同步必须经过进程启动恢复，不把仍处于等待状态的候选发布到活动监听。
             anyhow::ensure!(
                 if awaiting_startup {

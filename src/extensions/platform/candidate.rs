@@ -40,8 +40,15 @@ impl Release {
 }
 
 impl Catalog {
-    /// 同一活动进程只接受递增的修订或同一修订的幂等重建。旧成员先显式撤回，避免遗漏变为放行。
-    pub(crate) fn check_catalog_revision(&self, old: &Self) -> Result<()> {
+    /// 同一活动进程只接受递增修订或同版幂等重建。仍在接流的代理不能丢弃撤回记录。
+    ///
+    /// old 是生效目录，proxy_retained 按候选的实际代理表检查入口是否保留。
+    /// 返回错误时继续使用原快照，不让已撤回的声明变成普通路由。
+    pub(crate) fn check_catalog_revision(
+        &self,
+        old: &Self,
+        proxy_retained: impl Fn(&str) -> bool,
+    ) -> Result<()> {
         for (id, prior) in &old.catalogs {
             if let Some(next) = self.catalogs.get(id) {
                 // 不能从方案并集中漏掉一个成员就让它退回无条件转发。
@@ -57,6 +64,13 @@ impl Catalog {
                             && next.discovered == prior.discovered
                             && next.selected == prior.selected),
                     "stale or conflicting catalog revision"
+                );
+            } else if !prior.members.is_empty() && proxy_retained(id) {
+                // 删除整个来源也不能让未发布、被撤回或失权的路由恢复转发。
+                ensure!(
+                    prior.members == prior.active
+                        && !prior.plan.steps.iter().any(|step| step.binding.blocked()),
+                    "cannot detach catalog with withdrawn or unavailable members"
                 );
             }
         }
