@@ -977,7 +977,7 @@ MQTT 3.1.1 和 5.0 的订阅解析、ACL、报文标识符及在途预算先于�
 
 #### 公共缓存回填准入
 
-普通固定 GET 路由使用本机 `proxy_cache` 时，可以启用 `plugins.cache_miss_admit`。绑定使用 `builtin: {id: naway.cache, api: 1}`、`entry: admit_miss` 和 `failure_mode: closed`，需要 `plugin-processor`。 `extensions.route_requirements.cache_miss_policy` 指向独立批准的精确 GET 资源。 `extensions.cache_miss_policies` 通过 `id`、`workspace`、`proxy`、`route` 和 `binding` 确定范围，并声明 `approved` 与最多 128 的 `max_in_flight`。
+普通路由以精确路径使用本机 `proxy_cache` 时，可以启用 `plugins.cache_miss_admit`。绑定使用 `builtin: {id: naway.cache, api: 1}`、`entry: admit_miss` 和 `failure_mode: closed`，需要 `plugin-processor`。 `extensions.route_requirements.cache_miss_policy` 指向独立批准的资源。 `extensions.cache_miss_policies` 通过 `id`、`workspace`、`proxy`、`route` 和 `binding` 确定范围，并声明 `approved` 与最多 128 的 `max_in_flight`。默认只批准 GET。要覆盖 HEAD，在批准记录和资源范围中声明 `methods: [GET, HEAD]`，路由使用 `Method=GET,HEAD`。HEAD 命中可使用 GET 已发布的表示，HEAD 未命中须取得回源许可，只有 GET 能写入缓存表示。
 
 前台请求在本机查找及同键有限等待结束后，只为确实需要回源的未命中申请一次批准和并发名额。新鲜命中及等待后命中直接使用已发布的表示。回填被拒绝时返回禁止缓存的 503，并释放同键等待者。获准后沿用普通回源保护，在实际发送及开放新表示前复验原代授权。原生缓存判定不适用的请求沿用普通回源保护。共享缓存无法绑定此入口。
 

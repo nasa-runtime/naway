@@ -22,6 +22,21 @@ pub(in crate::extensions::platform) struct Operation {
     capacity: Arc<Semaphore>,
 }
 
+/// 业务作用: 解析独立批准的缓存方法，保持 GET 为公共实体的唯一填充来源。
+///
+/// 参数说明:
+/// - `rule`：独立登记的回填策略。
+///
+/// 返回: 返回明确获准的 GET 或 GET 和 HEAD；未配置时沿用 GET。
+fn methods(rule: &model::CacheMissPolicy) -> Result<Vec<String>> {
+    let methods = rule.methods.clone().unwrap_or_else(|| vec!["GET".into()]);
+    ensure!(
+        methods == ["GET"] || methods == ["GET", "HEAD"] || methods == ["HEAD", "GET"],
+        "cache miss admission supports only GET or GET and HEAD"
+    );
+    Ok(methods)
+}
+
 impl Rules {
     /// 业务作用: 收集各工作区对固定公共表示前台回填的授权。
     ///
@@ -36,6 +51,7 @@ impl Rules {
         );
         let mut rules = BTreeMap::new();
         for rule in &spec.cache_miss_policies {
+            methods(rule)?;
             for id in [&rule.id, &rule.proxy, &rule.route, &rule.binding] {
                 identifier(id)?;
             }
@@ -68,6 +84,7 @@ impl Rules {
             .0
             .get(&(binding.workspace.clone(), binding.id.clone()))
             .context("cache miss policy missing")?;
+        let methods = methods(rule)?;
         host_builtin::Contract {
             id: CACHE_MISS.id,
             api: CACHE_MISS.api,
@@ -75,13 +92,13 @@ impl Rules {
             implementation: CACHE_MISS.implementation,
             proxy: &rule.proxy,
             route: &rule.route,
-            methods: &["GET".to_owned()],
+            methods: &methods,
             max_in_flight: 128,
         }
         .issue(binding, rule, catalog, ownership)
     }
 
-    /// 业务作用: 将回填限制在已批准的前台 GET 与本机公共缓存，旧表示须有独立声明。
+    /// 业务作用: 将缓存回源限制在独立批准的方法和本机公共表示，旧表示须有独立声明。
     ///
     /// 参数说明:
     /// - `route`：提供该公共表示的普通入口。
@@ -118,6 +135,22 @@ impl Rules {
             .iter()
             .find_map(|item| item.strip_prefix("PathExact="))
             .context("cache miss admission requires an exact path")?;
+        let mut route_methods = route
+            .predicates
+            .iter()
+            .find_map(|item| item.strip_prefix("Method="))
+            .context("cache miss admission requires explicit route methods")?
+            .split(',')
+            .map(str::trim)
+            .collect::<Vec<_>>();
+        route_methods.sort_unstable();
+        let mut requirement_methods = resource
+            .methods
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        requirement_methods.sort_unstable();
+        let approved = &step.binding.methods;
         let origin: http::Uri = route.uri.parse()?;
         super::policy::check_direct_target(route)?;
         let [filter] = route.filters.as_slice() else {
@@ -135,9 +168,13 @@ impl Rules {
                 && steps.next().is_none()
                 && resource.proxy == rule.proxy
                 && resource.path_prefix == path
-                && resource.methods == ["GET"]
+                && requirement_methods
+                    .into_iter()
+                    .eq(approved.iter().map(String::as_str))
                 && route.predicates.len() == 2
-                && route.predicates.iter().any(|item| item == "Method=GET")
+                && route_methods
+                    .into_iter()
+                    .eq(approved.iter().map(String::as_str))
                 && super::policy::literal(path)
                 && matches!(origin.scheme_str(), Some("http" | "https"))
                 && origin
@@ -159,7 +196,7 @@ impl Rules {
                         | "circuit_record"
                         | "fallback_select"
                 )),
-            "cache miss admission requires a fixed GET with one approved public local cache"
+            "cache miss admission requires exact approved methods and one public local cache"
         );
         plan.digest = digest(&serde_json::to_vec(&(&plan.digest, &rule, &route.uri))?);
         plan.cache_miss = Some(Operation {

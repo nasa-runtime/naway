@@ -538,6 +538,8 @@ pub struct CacheMissPolicy {
     pub approved: bool,
     pub max_in_flight: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub methods: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stale: Option<StaleCacheFill>,
 }
 
