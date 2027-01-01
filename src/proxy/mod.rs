@@ -10230,7 +10230,18 @@ async fn lookup_route_cache(
     metrics: &Metrics,
 ) -> Option<Response<BoxBody>> {
     let policy = route.http_cache.as_ref()?;
-    let digest = policy.request_key(parts, proxy_id, route.id.as_str(), downstream_proto)?;
+    let Some(digest) = policy.request_key(parts, proxy_id, route.id.as_str(), downstream_proto)
+    else {
+        #[cfg(feature = "plugin-processor")]
+        if let Some(call) = plugin_call.as_deref_mut() {
+            let public = crate::cache::http::HttpCachePolicy::public_revalidation(parts);
+            if call.admit_cache_bypass(parts, public) == Some(false) {
+                // 不符合公开重新验证合同的请求不能因缺少缓存键而改走无保护回源。
+                return Some(protected_policy_unavailable("cache bypass unavailable"));
+            }
+        }
+        return None;
+    };
     let digest = if let Some(call) = plugin_call.as_deref_mut() {
         // 缓存资格与分区必须先于本地查找、共享读取和并发合并确定。
         match Box::pin(call.cache_key(&digest, &parts.headers)).await {

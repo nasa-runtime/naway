@@ -1326,6 +1326,47 @@ impl HttpCachePolicy {
         self.vary_headers.iter().any(|item| item == name)
     }
 
+    /// 业务作用: 确定当前请求能否映射到公共缓存表示。
+    ///
+    /// 参数说明:
+    /// - `parts`：已经完成入口规范化的请求头部。
+    ///
+    /// 返回: 安全的 GET 或 HEAD 提供确定的请求主机，凭据、非完整表示和写入条件使请求排除在外。
+    fn public_request_host(parts: &Parts) -> Option<&str> {
+        if !matches!(parts.method, Method::GET | Method::HEAD)
+            || parts.headers.contains_key(AUTHORIZATION)
+            || parts.headers.contains_key(COOKIE)
+            || parts.headers.contains_key(RANGE)
+            || parts.headers.contains_key(IF_MATCH)
+            || parts.headers.contains_key(IF_UNMODIFIED_SINCE)
+            || parts.headers.contains_key(IF_RANGE)
+        {
+            return None;
+        }
+        parts
+            .uri
+            .authority()
+            .map(|authority| authority.as_str())
+            .or_else(|| {
+                parts
+                    .headers
+                    .get(HOST)
+                    .and_then(|value| value.to_str().ok())
+            })
+    }
+
+    /// 业务作用: 区分公开表示的主动重新验证与认证、分段及其它不具备缓存资格的请求。
+    ///
+    /// 参数说明:
+    /// - `parts`：请求缓存读权之前的规范化头部。
+    ///
+    /// 返回: 可以证明只因客户端重新验证指令而不使用公共缓存时为真。
+    #[cfg(feature = "plugin-processor")]
+    pub(crate) fn public_revalidation(parts: &Parts) -> bool {
+        Self::public_request_host(parts).is_some()
+            && revalidation_directive(&parts.headers) == Some(true)
+    }
+
     /// 业务作用：为一个安全可缓存请求构造稳定 key。
     ///
     /// GET/HEAD 共享同一个未压缩表示 key；HEAD miss 不回填空 body，但可复用已有 GET entry。
@@ -1348,27 +1389,10 @@ impl HttpCachePolicy {
         route_id: &str,
         downstream_proto: &str,
     ) -> Option<String> {
-        if !matches!(parts.method, Method::GET | Method::HEAD)
-            || parts.headers.contains_key(AUTHORIZATION)
-            || parts.headers.contains_key(COOKIE)
-            || parts.headers.contains_key(RANGE)
-            || parts.headers.contains_key(IF_MATCH)
-            || parts.headers.contains_key(IF_UNMODIFIED_SINCE)
-            || parts.headers.contains_key(IF_RANGE)
-            || request_forces_revalidation(&parts.headers)
-        {
+        let host = Self::public_request_host(parts)?;
+        if request_forces_revalidation(&parts.headers) {
             return None;
         }
-        let host = parts
-            .uri
-            .authority()
-            .map(|authority| authority.as_str())
-            .or_else(|| {
-                parts
-                    .headers
-                    .get(HOST)
-                    .and_then(|value| value.to_str().ok())
-            })?;
         let mut hasher = Sha256::new();
         // owner 转移后不得读取前一租户的响应；该上下文只由命中路由的配置权威注入。
         if let Some(owner) = parts.extensions.get::<crate::control::ownership::Owner>() {
@@ -2444,33 +2468,51 @@ fn llm_index_redis_key(prefix: &str, scope: &str) -> String {
     format!("{prefix}:llm:{{{scope}}}:semantic")
 }
 
-/// 业务作用：请求端显式要求 revalidate/no-store 时绕过共享缓存，保证条件语义交给真实上游/静态服务。
+/// 业务作用: 请求端要求重新验证或指令无法解释时停止使用已有共享缓存。
+///
+/// 参数说明:
+/// - `headers`：候选请求的缓存指令。
+///
+/// 返回: 必须重新验证或无法确定指令时为真。
 fn request_forces_revalidation(headers: &HeaderMap) -> bool {
+    revalidation_directive(headers).unwrap_or(true)
+}
+
+/// 业务作用: 区分有效重新验证指令和无法作为独立旁路依据的缓存指令。
+///
+/// 参数说明:
+/// - `headers`：候选请求的缓存指令。
+///
+/// 返回: 可解释的指令返回是否要求重新验证，包含不可解释的缓存指令时返回空。
+fn revalidation_directive(headers: &HeaderMap) -> Option<bool> {
+    let mut forced = false;
     for value in headers.get_all(CACHE_CONTROL) {
-        let Ok(raw) = value.to_str() else {
-            return true;
-        };
+        let raw = value.to_str().ok()?;
         for directive in raw.split(',').map(str::trim) {
             if directive.eq_ignore_ascii_case("no-cache")
                 || directive.eq_ignore_ascii_case("no-store")
-                || directive.split_once('=').is_some_and(|(name, value)| {
-                    name.trim().eq_ignore_ascii_case("max-age")
-                        && value.trim().trim_matches('"') == "0"
-                })
             {
-                return true;
+                forced = true;
+            }
+            if let Some((name, value)) = directive.split_once('=') {
+                let value = value.trim();
+                if name.trim().eq_ignore_ascii_case("max-age") && value.trim_matches('"') == "0" {
+                    if !matches!(value, "0" | "\"0\"") {
+                        return None;
+                    }
+                    forced = true;
+                }
             }
         }
     }
-    headers.get_all(PRAGMA).iter().any(|value| {
-        value
+    for value in headers.get_all(PRAGMA) {
+        forced |= value
             .to_str()
-            .map(|raw| {
-                raw.split(',')
-                    .any(|directive| directive.trim().eq_ignore_ascii_case("no-cache"))
-            })
-            .unwrap_or(true)
-    })
+            .ok()?
+            .split(',')
+            .any(|directive| directive.trim().eq_ignore_ascii_case("no-cache"));
+    }
+    Some(forced)
 }
 
 /// 业务作用：计算收到响应时的初始共享缓存年龄。

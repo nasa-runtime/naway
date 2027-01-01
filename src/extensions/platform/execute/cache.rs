@@ -139,6 +139,30 @@ impl Call {
         self.plan.cache_miss.is_some()
     }
 
+    /// 业务作用: 对已声明旁路协议的路由，只允许明确的公共重新验证进入实际发送门禁。
+    ///
+    /// 参数说明:
+    /// - `parts`：需要单独获得发送权的当前 HTTP 请求。
+    /// - `public_revalidation`：缓存确认本次只因公开表示的重新验证指令而不使用缓存。
+    ///
+    /// 返回: 已配置旁路协议时返回本次裁决，缺少明确原因或许可时拒绝；未配置时沿用原有路由动作。
+    #[cfg(feature = "plugin-processor")]
+    pub(crate) fn admit_cache_bypass(
+        &mut self,
+        parts: &mut http::request::Parts,
+        public_revalidation: bool,
+    ) -> Option<bool> {
+        use super::super::model::CacheMissBypassMode;
+
+        let mode = self.plan.cache_miss.as_ref()?.bypass?;
+        // 只在可证明的公开重新验证中申请回源，拒绝和未知原因直接关闭发送路径。
+        Some(
+            mode == CacheMissBypassMode::Revalidate
+                && public_revalidation
+                && self.admit_cache_miss(parts, false),
+        )
+    }
+
     /// 业务作用: 在完成真实查找和并发等待后决定是否允许本次回填回源。
     ///
     /// 参数说明:

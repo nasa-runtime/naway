@@ -540,7 +540,17 @@ pub struct CacheMissPolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub methods: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bypass: Option<CacheMissBypassMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stale: Option<StaleCacheFill>,
+}
+
+/// 公共请求不使用已有缓存时允许的受控回源路径。
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheMissBypassMode {
+    Deny,
+    Revalidate,
 }
 
 /// 旧表示的交付和独立刷新分别使用当前缓存与回填权威。

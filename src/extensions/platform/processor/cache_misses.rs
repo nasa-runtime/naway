@@ -17,6 +17,7 @@ pub(in crate::extensions::platform) struct Rules(
 
 pub(in crate::extensions::platform) struct Operation {
     pub(in crate::extensions::platform) position: usize,
+    pub(in crate::extensions::platform) bypass: Option<model::CacheMissBypassMode>,
     approved: bool,
     refresh_approved: bool,
     capacity: Arc<Semaphore>,
@@ -201,6 +202,7 @@ impl Rules {
         plan.digest = digest(&serde_json::to_vec(&(&plan.digest, &rule, &route.uri))?);
         plan.cache_miss = Some(Operation {
             position,
+            bypass: rule.bypass,
             approved: rule.approved,
             refresh_approved: rule.stale.is_some_and(|stale| stale.refresh_approved),
             capacity: Arc::new(Semaphore::new(rule.max_in_flight)),
