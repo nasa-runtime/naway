@@ -1,5 +1,6 @@
 //! 路由插件的签名安装、逐入口授权与不可变执行计划。
 
+mod candidate;
 mod compile;
 mod diagnostics;
 pub(crate) mod distribution;
@@ -158,6 +159,7 @@ pub(crate) struct Catalog {
     routes: Vec<RouteRecord>,
     listeners: BTreeMap<String, Arc<Plan>>,
     connections: BTreeMap<String, Arc<Plan>>,
+    catalogs: BTreeMap<String, candidate::Release>,
     ingress: BTreeMap<String, (Arc<Plan>, Vec<String>)>,
     pub(crate) templates: Vec<Value>,
     pub(crate) template_links: Vec<Value>,
@@ -608,7 +610,7 @@ impl Catalog {
                     .map(|policy| policy.attempts.describe());
                 #[cfg(not(feature = "plugin-processor"))]
                 let attempts = Option::<Value>::None;
-                json!({
+                let mut row = json!({
                     "workspace":route.workspace,
                     "proxy":route.proxy,
                     "route":route.route,
@@ -618,7 +620,13 @@ impl Catalog {
                     "attempts":attempts,
                     "references":route.plan.references,
                     "steps":steps
-                })
+                });
+                if route.proxy == "catalog" {
+                    if let Some(catalog) = self.catalogs.get(&route.route) {
+                        row["catalog"] = catalog.describe();
+                    }
+                }
+                row
             })
             .collect::<Vec<_>>();
         #[cfg(feature = "native-plugins")]

@@ -254,6 +254,15 @@ pub struct Reference {
     pub enabled: bool,
 }
 
+/// 完整目录修订与预批准声明集合。空方案可作为显式撤回。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginCatalog {
+    pub revision: u64,
+    pub variants: BTreeMap<String, Vec<String>>,
+    pub plugins: References,
+}
+
 pub type References = BTreeMap<String, Vec<Reference>>;
 
 /// 路由保护由独立记录持有，删除路由上的引用不能静默释放保护要求。

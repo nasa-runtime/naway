@@ -262,13 +262,14 @@ impl Registry<'_> {
             &plan.digest,
         )?;
         // 运行入口只查监听器索引，管理记录复用同一计划以共享撤权、排空和观察计数。
-        let index = if scope == "stream" {
-            &mut self.catalog.listeners
-        } else {
-            &mut self.catalog.connections
-        };
-        if scope != "ingress" {
-            index.insert(id.to_owned(), plan.clone());
+        match scope {
+            "stream" => {
+                self.catalog.listeners.insert(id.to_owned(), plan.clone());
+            }
+            "listener" => {
+                self.catalog.connections.insert(id.to_owned(), plan.clone());
+            }
+            _ => {}
         }
         self.catalog.routes.push(RouteRecord {
             proxy: scope.to_owned(),
@@ -431,6 +432,107 @@ impl Registry<'_> {
             self.catalog
                 .ingress
                 .insert(id.clone(), (plan, groups.into_iter().collect()));
+        }
+        Ok(())
+    }
+}
+
+impl Registry<'_> {
+    /// 一个代理拥有一个局部目录。仅批准有限的公开路由声明，禁止从请求绑定借用控制面能力。
+    pub(super) fn catalogs(
+        &mut self,
+        proxies: &[crate::config::model::ProxyCfg],
+        ownership: &OwnershipCatalog,
+    ) -> Result<()> {
+        let phases = ["discover", "validate_config"];
+        for proxy in proxies {
+            let Some(source) = &proxy.plugin_catalog else {
+                continue;
+            };
+            let id = &proxy.id;
+            let workspace = proxy_owner(ownership, id)?;
+            ensure!(
+                source.revision <= i64::MAX as u64
+                    && source.variants.len() <= 32
+                    && !source.plugins.is_empty()
+                    && source.plugins.keys().all(|p| phases.contains(&p.as_str()))
+                    && self.catalog.catalogs.len() < 16
+                    && self.catalog.routes.len() < 4096
+                    && !self
+                        .catalog
+                        .routes
+                        .iter()
+                        .any(|r| r.proxy == "catalog" && r.route == *id)
+                    && !self
+                        .catalog
+                        .unbound
+                        .keys()
+                        .any(|(_, scope, route)| scope == "catalog" && route == id),
+                "invalid catalog source"
+            );
+            let (steps, records, identities) = self.listener_steps(
+                workspace,
+                "catalog",
+                id,
+                &source.plugins,
+                &phases,
+                &["CONTROL"],
+            )?;
+            ensure!(
+                steps.len() == source.plugins.len()
+                    && records.len() == steps.len()
+                    && steps.iter().all(|s| s.binding.grant.scope.routes.len() == 1
+                        && s.binding.grant.limits.max_in_flight == 1)
+                    && (!source.plugins.contains_key("discover") || !source.variants.is_empty())
+                    && (source.variants.is_empty()
+                        || steps.iter().any(|s| s.binding.contract.event_choice)),
+                "catalog requires one dedicated enabled binding per phase"
+            );
+            let mut members = BTreeSet::new();
+            for (variant, targets) in &source.variants {
+                identifier(variant)?;
+                naway_plugin::unique(targets, 64)?;
+                members.extend(targets.iter().cloned());
+            }
+            ensure!(members.len() <= 64, "excessive catalog declarations");
+            let mut targets = Vec::new();
+            for member in &members {
+                identifier(member)?;
+                let route = proxy
+                    .routes
+                    .iter()
+                    .find(|r| r.id == *member)
+                    .context("unknown catalog route")?;
+                ensure!(
+                    route.layer.is_none()
+                        && !route
+                            .filters
+                            .iter()
+                            .any(|filter| filter.trim() == "internal")
+                        && !route
+                            .predicates
+                            .iter()
+                            .any(|p| p.trim_start().starts_with("Weight"))
+                        && super::owner(ownership, id, member)? == workspace,
+                    "invalid catalog owner or layer"
+                );
+                targets.push((
+                    &route.id,
+                    &route.uri,
+                    &route.predicates,
+                    &route.filters,
+                    &route.entry_group,
+                ));
+            }
+            let fingerprint = digest(&serde_json::to_vec(&(
+                workspace, "catalog", id, source, identities, targets,
+            ))?);
+            let plan =
+                self.publish_listener(workspace, "catalog", id, fingerprint, steps, records)?;
+            self.catalog.catalogs.insert(
+                id.clone(),
+                super::super::candidate::Release::new(plan, source, members),
+            );
         }
         Ok(())
     }

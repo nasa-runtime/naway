@@ -26,6 +26,8 @@ const phases = {
   response_body_stream: "流式响应正文",
   tls_client_hello: "TLS 握手选择",
   tls_established: "TLS 握手确认",
+  discover: "目录声明",
+  validate_config: "候选校验",
   ingress: "请求入口",
   before_route: "公开路由分组",
   select_route: "子路由选择",

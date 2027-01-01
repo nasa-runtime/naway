@@ -441,7 +441,9 @@ impl Contract {
         let before_attempt = hook.phase == "before_attempt";
         let event = matches!(
             hook.phase.as_str(),
-            "ingress"
+            "discover"
+                | "validate_config"
+                | "ingress"
                 | "before_route"
                 | "select_route"
                 | "tls_client_hello"
@@ -542,6 +544,8 @@ impl Contract {
                         | "request.body.reject"
                         | "response.body.read"
                         | "response.body.write"
+                        | "catalog.publish"
+                        | "config.validate"
                         | "event.read"
                         | "event.reject"
                         | "event.choose"
@@ -716,11 +720,18 @@ impl Contract {
             "invalid WebSocket capability or stage"
         );
         ensure!(
-            has("event.read") == event
+            has("catalog.publish") == (hook.phase == "discover")
+                && has("config.validate") == (hook.phase == "validate_config")
+                && (hook.phase != "discover" || has("event.choose"))
+                && (!matches!(hook.phase.as_str(), "discover" | "validate_config")
+                    || !has("log.emit"))
+                && has("event.read") == event
                 && (!has("event.reject")
                     || matches!(
                         hook.phase.as_str(),
-                        "ingress"
+                        "discover"
+                            | "validate_config"
+                            | "ingress"
                             | "before_route"
                             | "select_route"
                             | "tls_client_hello"
@@ -732,7 +743,9 @@ impl Contract {
                 && (!has("event.choose")
                     || matches!(
                         hook.phase.as_str(),
-                        "ingress"
+                        "discover"
+                            | "validate_config"
+                            | "ingress"
                             | "before_route"
                             | "select_route"
                             | "tls_client_hello"

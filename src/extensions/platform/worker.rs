@@ -364,3 +364,42 @@ impl Drop for Worker {
         }
     }
 }
+
+impl Pool {
+    /// 在独占的候选首进程上执行一次控制面入口。只有投影、授权和完整回复均有效时才保留进程。
+    pub(super) fn evaluate(
+        &mut self,
+        input: &[u8],
+        max_output: usize,
+    ) -> Result<naway_plugin::headers::Action> {
+        use std::io::Write;
+        let channel = self
+            .idle
+            .get_mut()
+            .first_mut()
+            .and_then(|w| w.channel.as_mut())
+            .context("missing candidate worker")?;
+        let timeout = Duration::from_millis(self.program.timeout_ms);
+        let started = Instant::now();
+        channel.set_nonblocking(false)?;
+        channel.set_read_timeout(Some(timeout))?;
+        channel.set_write_timeout(Some(timeout))?;
+        ensure!(input.len() <= FRAME_LIMIT, "candidate request too large");
+        channel.write_all(&u32::try_from(input.len())?.to_be_bytes())?;
+        channel.write_all(input)?;
+        let outcome: Outcome = read_frame(channel, FRAME_LIMIT.min(max_output + 9216))?;
+        channel.set_nonblocking(true)?;
+        ensure!(
+            started.elapsed() <= timeout && outcome.failure.is_none(),
+            "candidate check failed"
+        );
+        let reply = outcome.reply.context("missing candidate response")?;
+        ensure!(
+            reply.events.is_empty() && serde_json::to_vec(&reply.action)?.len() <= max_output,
+            "invalid candidate response"
+        );
+        self.program.contract.validate_action(&reply.action)?;
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Ok(reply.action)
+    }
+}

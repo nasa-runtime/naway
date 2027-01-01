@@ -608,6 +608,10 @@ async fn apply_reload_input(
         let candidate = loaded.and_then(|snapshot| {
             // 永久节点目录的绑定先于任何资源准备；普通文件热更也不能跨越该启动权威。
             history.validate_candidate(&snapshot)?;
+            // 文件、远端和受管变更都不能倒退活动目录或用同一修订覆盖不同声明。
+            snapshot
+                .plugins
+                .check_catalog_revision(&snap.load().plugins)?;
             // 首次启用同步必须经过进程启动恢复，不把仍处于等待状态的候选发布到活动监听。
             anyhow::ensure!(
                 if awaiting_startup {

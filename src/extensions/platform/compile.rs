@@ -113,7 +113,8 @@ pub(crate) fn compile(
                     .proxies
                     .iter()
                     .all(|proxy| proxy.connection_plugins.is_none()
-                        && proxy.ingress_plugins.is_none())
+                        && proxy.ingress_plugins.is_none()
+                        && proxy.plugin_catalog.is_none())
                 && cfg
                     .stream
                     .listeners
@@ -239,6 +240,7 @@ pub(crate) fn compile(
     registry.listeners(&cfg.stream.listeners, ownership)?;
     registry.connections(&cfg.proxies, ownership)?;
     registry.ingress(&cfg.proxies, ownership)?;
+    registry.catalogs(&cfg.proxies, ownership)?;
     ensure!(
         registry.requirements.is_empty(),
         "protected plugin route missing from candidate"
@@ -365,6 +367,10 @@ pub(crate) fn compile(
         any(feature = "lua-scripts", feature = "plugin-processor")
     ))]
     if deferred {
+        ensure!(
+            registry.catalog.catalogs.is_empty(),
+            "catalog execution requires synchronized grants"
+        );
         // 冷启动可先开放管理通道追赶水位，在线变更不得把未预热的计划作为批准成功交付。
         ensure!(
             !matches!(
@@ -490,8 +496,10 @@ impl<'a> Registry<'a> {
             check_grant(grant, package, entry)
                 .with_context(|| format!("invalid grant {}", grant.id))?;
             for route in &grant.scope.routes {
-                let workspace = if matches!(grant.phase.as_str(), "ingress" | "before_route")
-                    && grant.scope.proxy == "ingress"
+                let workspace = if matches!(grant.phase.as_str(), "discover" | "validate_config")
+                    && grant.scope.proxy == "catalog"
+                    || matches!(grant.phase.as_str(), "ingress" | "before_route")
+                        && grant.scope.proxy == "ingress"
                     || listener::CONNECTION.contains(&grant.phase.as_str())
                         && grant.scope.proxy == "listener"
                 {
@@ -881,10 +889,26 @@ impl<'a> Registry<'a> {
     /// 返回：容量或材料不满足时拒绝，正式准备还要求全部工作进程就绪。
     #[cfg(feature = "lua-scripts")]
     fn prepare_workers(&mut self, start: bool) -> Result<()> {
-        let mut capacity = 0;
+        // 目录入口也占用独立的首进程，须纳入同一代的 128 个进程上限。
+        let mut capacity: usize = self
+            .catalog
+            .catalogs
+            .values()
+            .map(super::candidate::Release::capacity)
+            .sum();
         let mut seen = BTreeSet::new();
+        // 先在完整授权的候选上运行控制面，再准备业务执行器。纯预览不会创建进程。
+        if start {
+            self.catalog.evaluate_catalogs(&self.packages)?;
+        }
         for route in &self.catalog.routes {
             for step in &route.plan.steps {
+                if matches!(
+                    step.binding.binding.phase.as_str(),
+                    "discover" | "validate_config"
+                ) {
+                    continue;
+                }
                 let bound = &step.binding;
                 // 声明了准备检查的候选必须完成正式检查，撤权时不能将它视为已经就绪。
                 ensure!(
@@ -1191,6 +1215,8 @@ fn bind(
                 | "response_body_stream"
                 | "handle"
                 | "select_upstream"
+                | "discover"
+                | "validate_config"
                 | "ingress"
                 | "before_route"
                 | "select_route"

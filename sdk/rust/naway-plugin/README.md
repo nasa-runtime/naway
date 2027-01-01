@@ -123,3 +123,7 @@ TCP 的 `connection_open`、`stream_preread`、`stream_route`、`stream_close`�
 HTTP 入口的连接事件按 `ctx.event.protocol` 区分 HTTP、HTTPS 和 QUIC，QUIC 连接事件需独立声明 `protocols: [quic]`。两个握手阶段使用 `protocols: [tls]`。HTTPS 的 `tls_client_hello` 提供 `sni` 和 `candidates`，只能通过 `event.choose` 在本次候选中选择。HTTPS 与 QUIC 的 `tls_established` 提供 `sni`、`alpn` 和 `client_verified`，不提供证书原文。
 
 入口插件以 `ctx.event.method` 获取方法。`ingress` 另授 `request.header.read` 并列出 `reads.headers` 后可从 `ctx.headers` 读取 `accept`、`accept-language`、`content-type` 或显式声明的 `x-public-*` 头。返回的 `choice` 成为 `before_route` 的 `ctx.event.label`。后者的 `choice` 必须属于 `ctx.event.candidates`。分层 `select_route` 使用独立的 `authenticated` 布尔值和直接子节点 `candidates`，不获取原始认证头、凭据或完整主体。三者都不能改写请求。
+
+### 目录与校验入口
+
+`discover`、`validate_config` 使用 `protocols: [control]`、`effects: [read_only]` 和各自独立的 `catalog.publish`、`config.validate`。都要声明 `event.read`。只读 `ctx.event.revision`、当前允许的路由 ID 列表 `declarations` 和可选方案列表 `candidates`。配置仅从批准的 `ctx.config` 投影读取。目录入口必须有 `event.choose` 并返回如 `{choice="single"}`。校验入口可返回空表沿用已选方案，或在明确授权后拒绝、缩小方案。结果不会成为任意配置补丁。控制面入口禁止日志模板和外部 I/O。纯预检不会调用 Lua。

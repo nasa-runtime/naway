@@ -306,7 +306,9 @@ impl Hook {
         let phase = self.phase.as_str();
         let event = matches!(
             phase,
-            "ingress"
+            "discover"
+                | "validate_config"
+                | "ingress"
                 | "before_route"
                 | "select_route"
                 | "tls_client_hello"
@@ -392,6 +394,8 @@ impl Hook {
                 && self.protocols
                     == [if grpc {
                         "grpc"
+                    } else if matches!(phase, "discover" | "validate_config") {
+                        "control"
                     } else if matches!(phase, "ingress" | "before_route" | "select_route") {
                         "http"
                     } else if matches!(phase, "tls_client_hello" | "tls_established") {

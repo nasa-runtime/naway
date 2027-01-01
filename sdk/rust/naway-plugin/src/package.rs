@@ -131,6 +131,8 @@ impl Package {
                     | "response_body"
                     | "request_body_stream"
                     | "response_body_stream"
+                    | "discover"
+                    | "validate_config"
                     | "ingress"
                     | "before_route"
                     | "select_route"
