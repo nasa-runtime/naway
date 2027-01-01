@@ -673,6 +673,11 @@ impl Catalog {
             "draining":self.generation.draining(),
             "unified":self.unified,
             "capabilities":{"stages":stages::describe(),"lua":cfg!(feature="lua-scripts"),"grpc":cfg!(feature="plugin-processor"),
+                "http_protocols":if cfg!(feature="plugin-processor") {json!({
+                    "naway.headers/v1":{"phases":["request_headers","response_headers"],
+                      "transport":"https","feature":"headers.text.v1","read_status":"optional","target_fields":["workspace","proxy","route","method"],
+                      "actions":["proceed","replace","failure"],"max_values":32,"max_bytes":131072}
+                })}else{json!({})},
                 "grpc_protocols":if cfg!(feature="plugin-processor") {json!({
                     "naway.extensions.v1.Processor":{"phases":["authenticate","authorize","admit","sign_attempt"]},
                     "naway.extensions.v1.HeaderProcessor":{"phases":["request_headers","response_headers"],

@@ -145,6 +145,65 @@ runtime:
 }
 ```
 
+## HTTPS JSON 头部处理器
+
+使用 `plugin-processor`。清单使用以下 runtime，入口、授权、服务引用、受管部署文件和路由选择规则与 [gRPC 头部处理器](#混合使用-lua-和远端头部入口) 相同。部署记录的 `server_name` 为证书对应的 DNS 名称，实际建连目标取同一记录的固定 IP 和端口。每个副本使用独立的 HTTPS 连接池，信任根仅取该记录的 `ca_pem`。不使用环境代理、透明重试、重定向或响应压缩。
+
+```yaml
+runtime:
+  kind: http
+  protocol: naway.headers/v1
+  release: headers-r1
+```
+
+### 准备期间的协商
+
+为便于核对，以下例子只保留双入口清单中的 `forward`。网关逐副本发送 `POST /naway.headers/v1/describe`。请求和响应均使用 UTF-8 JSON，服务须返回 HTTP 200 和 `Content-Type: application/json`。协商应答最多 65536 字节。
+
+```json
+{"plugin":"paired-headers@1.0.0","required_features":["headers.text.v1"]}
+```
+
+服务返回全部已签名入口。每个列表都需要明确给出，空集合写成 `[]`。字段顺序不影响比较。同名字段、重复槽、缺项和额外入口会阻止发布。
+
+```json
+{
+  "plugin":"paired-headers@1.0.0",
+  "release":"headers-r1",
+  "features":["headers.text.v1"],
+  "entries":[{
+    "name":"forward","phase":"request_headers","max_input_bytes":8192,"max_output_bytes":4096,
+    "inputs":[],"outputs":[],"read_headers":[],"replace_headers":["x-request-label"],
+    "read_status":false,"target_fields":[]
+  }]
+}
+```
+
+### 调用与结果
+
+仅当宿主选中入口时发送一次 `POST /naway.headers/v1/invoke`。上下行均按完整 JSON 字节数校验上限，取授权和全体副本各自上限的最小值。调用关联号由宿主生成，`generation` 使用规范十进制字符串以免跨语言丢失精度。服务按 `remaining_ms` 限制处理时间。
+
+```json
+{
+  "call_id":"19-456-0","request_id":"456","generation":"19","binding":"send",
+  "plugin":"paired-headers@1.0.0","entry":"forward","remaining_ms":90,
+  "request":{"fields":[]},"config":{},"inputs":[]
+}
+```
+
+```json
+{
+  "call_id":"19-456-0","generation":"19","phase":"request_headers",
+  "result":{"patch":{"replace":[{"name":"x-request-label","values":["demo"]}]}},
+  "outputs":[]
+}
+```
+
+- `request` 和 `response` 只出现一个。头组均使用上面 `replace` 中的格式。响应入口有读取权时才有 `response.status`。未授权字段直接缺席，禁止用 `null`、0 或空字符串占位。未获目标字段读权时省略 `target`。
+- `inputs`、`outputs` 的槽声明形如 `{"name":"label","contract":"text/label@1"}`。调用时对应 `{"slot":{"name":"label","contract":"text/label@1"},"text":"demo"}`。文本值需属于已签名的枚举集合。
+- `result` 只允许一个分支。整组替换使用 `patch`，继续使用 `{"proceed":{}}`，执行失败使用 `{"failure":{"code":"unavailable"}}`。其他失败码为 `capacity` 和 `invalid_reply`。失败时输出槽必须为空。
+- 试跑使用与 gRPC 相同的合成样本，按规范紧凑 JSON 估算消息大小。真实调用逐字节限制服务实际返回的内容，包括额外空白。
+
 ## 参数、阶段和共享数据
 
 ### 在认证前收窄已匹配路由

@@ -2,16 +2,14 @@
 use super::super::{
     diagnostics::Context as CallContext, lifecycle::Granted, supervision::Fault, trace::Span,
 };
+use super::remote::Member;
 use super::{Bound, Client, Deployment, Grant};
 use anyhow::{ensure, Context, Result};
 use naway_plugin::{
     headers::{Action, Reply, View},
     identifier, unique, Hook, Manifest,
 };
-use naway_processor::{
-    v1::{self, header_entry::Phase},
-    Processor,
-};
+use naway_processor::v1::{self, header_entry::Phase};
 use prost::Message;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -25,6 +23,7 @@ pub(in crate::extensions::platform) struct Headers {
     entries: BTreeMap<String, v1::HeaderEntry>,
     minimum_input: usize,
     phase: Phase,
+    pub(super) http: bool,
 }
 
 fn descriptor(hook: &Hook) -> v1::HeaderEntry {
@@ -68,6 +67,28 @@ fn normalize(entry: &mut v1::HeaderEntry) {
 }
 
 impl Headers {
+    pub(in crate::extensions::platform) fn sample_fits(
+        &self,
+        request: &v1::HeaderInvocation,
+        budget: usize,
+    ) -> bool {
+        if self.http {
+            super::http_headers::encode(request).is_ok_and(|bytes| bytes.len() <= budget)
+        } else {
+            request.encoded_len() <= budget
+        }
+    }
+    pub(in crate::extensions::platform) fn reply_fits(
+        &self,
+        reply: &v1::HeaderReply,
+        budget: usize,
+    ) -> bool {
+        if self.http {
+            super::http_headers::simulated_reply_len(reply).is_ok_and(|n| n <= budget)
+        } else {
+            reply.encoded_len() <= budget
+        }
+    }
     pub(in crate::extensions::platform) fn new(
         deployment: Arc<Deployment>,
         manifest: &Manifest,
@@ -92,6 +113,7 @@ impl Headers {
             entries,
             minimum_input,
             phase,
+            http: matches!(&manifest.runtime, naway_plugin::Runtime::Http { .. }),
         })
     }
 
@@ -99,19 +121,20 @@ impl Headers {
     pub(super) async fn negotiate(
         &self,
         bound: &Bound,
-        client: &Processor,
+        client: &Member,
         release: &str,
     ) -> Result<(usize, usize)> {
-        let reply = client
-            .describe_headers(
-                v1::DescribeRequest {
-                    plugin: bound.plugin.clone(),
-                    required_features: vec![FEATURE.into()],
-                },
-                Duration::from_secs(2),
-            )
-            .await
-            .map_err(|_| anyhow::anyhow!("header negotiation failed"))?;
+        let request = v1::DescribeRequest {
+            plugin: bound.plugin.clone(),
+            required_features: vec![FEATURE.into()],
+        };
+        let reply = match client {
+            Member::Grpc(client) => client
+                .describe_headers(request, Duration::from_secs(2))
+                .await
+                .map_err(|_| anyhow::anyhow!("header negotiation failed"))?,
+            Member::Http(client) => client.describe(request).await?,
+        };
         unique(&reply.features, 32)?;
         for feature in &reply.features {
             identifier(feature)?;
@@ -220,7 +243,7 @@ impl Headers {
             inputs,
         };
         ensure!(
-            request.encoded_len() <= bound.grant.limits.max_input_bytes,
+            self.http || request.encoded_len() <= bound.grant.limits.max_input_bytes,
             "header invocation exceeds grant"
         );
         Ok(request)
@@ -256,20 +279,28 @@ impl Headers {
         if request.remaining_ms == 0 {
             return Err(Fault::Timeout);
         }
-        if request.encoded_len() > remote.input {
+        if !self.http && request.encoded_len() > remote.input {
             return Err(Fault::Capacity);
         }
-        let member = remote.member();
-        event.dispatched();
-        let reply = member
-            .invoke_headers(request, remote.input, remote.output)
-            .await
-            .map_err(|status| match status.code() {
-                tonic::Code::DataLoss | tonic::Code::OutOfRange => Fault::InvalidReply,
-                tonic::Code::DeadlineExceeded => Fault::Timeout,
-                tonic::Code::ResourceExhausted => Fault::Capacity,
-                _ => Fault::Transport,
-            })?;
+        let reply = match remote.member() {
+            Member::Http(client) => {
+                client
+                    .invoke(&request, remote.input, remote.output, event)
+                    .await?
+            }
+            Member::Grpc(member) => {
+                event.dispatched();
+                member
+                    .invoke_headers(request, remote.input, remote.output)
+                    .await
+                    .map_err(|status| match status.code() {
+                        tonic::Code::DataLoss | tonic::Code::OutOfRange => Fault::InvalidReply,
+                        tonic::Code::DeadlineExceeded => Fault::Timeout,
+                        tonic::Code::ResourceExhausted => Fault::Capacity,
+                        _ => Fault::Transport,
+                    })?
+            }
+        };
         if Instant::now() >= deadline {
             return Err(Fault::Timeout);
         }

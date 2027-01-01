@@ -39,8 +39,8 @@ pub(in crate::extensions::platform) struct Deployment {
     address: Option<SocketAddr>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     replicas: BTreeMap<String, SocketAddr>,
-    server_name: String,
-    ca_pem: String,
+    pub(super) server_name: String,
+    pub(super) ca_pem: String,
     #[serde(default)]
     pub(super) signing_templates: Vec<super::signing::Template>,
 }
@@ -167,9 +167,14 @@ impl Deployments {
             .context("processor not registered for workspace")?;
         ensure!(
             record.artifact == item.artifact
-                && matches!(&package.manifest.runtime,Runtime::Grpc{release,..} if *release==record.release),
+                && matches!(&package.manifest.runtime,Runtime::Grpc{release,..}|Runtime::Http{release,..} if *release==record.release),
             "processor deployment disagrees with artifact"
         );
+        if matches!(&package.manifest.runtime, Runtime::Http { .. }) {
+            for address in record.members() {
+                super::http_headers::Http::base(record, address)?;
+            }
+        }
         Ok(Some(record.clone()))
     }
 }
@@ -229,8 +234,13 @@ impl Deployment {
     }
 }
 
+pub(super) enum Member {
+    Grpc(Processor),
+    Http(super::http_headers::Http),
+}
+
 pub(in crate::extensions::platform) struct Remote {
-    clients: Vec<Processor>,
+    clients: Vec<Member>,
     next: AtomicUsize,
     pub(super) input: usize,
     pub(super) output: usize,
@@ -255,6 +265,10 @@ impl Remote {
             "service_ref": self.service, "release": self.release, "max_input_bytes": self.input,
             "max_output_bytes": self.output, "diagnostics": self.diagnostics,
         });
+        report["transport"] = serde_json::json!(match self.clients.first() {
+            Some(Member::Http(_)) => "https",
+            _ => "grpc",
+        });
         if !self.replicas.is_empty() {
             report["replicas"] = serde_json::json!(self.replicas);
         }
@@ -264,7 +278,7 @@ impl Remote {
     /// 业务作用: 在同一逻辑处理器已验证的成员间轮转，一次调用只获得一个成员。
     /// 参数说明: 无。
     /// 返回: 供当前单次裁决使用的协议客户端。
-    pub(super) fn member(&self) -> &Processor {
+    pub(super) fn member(&self) -> &Member {
         if self.clients.len() == 1 {
             return &self.clients[0];
         }
@@ -325,7 +339,12 @@ impl Remote {
         record: &Deployment,
         address: SocketAddr,
         diagnostics: bool,
-    ) -> Result<(Processor, usize, usize)> {
+    ) -> Result<(Member, usize, usize)> {
+        if let Some(headers) = bound.remote_headers.as_ref().filter(|h| h.http) {
+            let member = Member::Http(super::http_headers::Http::new(record, address)?);
+            let (input, output) = headers.negotiate(bound, &member, &record.release).await?;
+            return Ok((member, input, output));
+        }
         let features = if diagnostics {
             vec![DIAGNOSTICS.to_owned()]
         } else {
@@ -339,8 +358,9 @@ impl Remote {
                 .context("processor TLS connection failed")?,
         );
         if let Some(headers) = &bound.remote_headers {
-            let (input, output) = headers.negotiate(bound, &client, &record.release).await?;
-            return Ok((client, input, output));
+            let member = Member::Grpc(client);
+            let (input, output) = headers.negotiate(bound, &member, &record.release).await?;
+            return Ok((member, input, output));
         }
         let decision = bound
             .decision
@@ -407,7 +427,7 @@ impl Remote {
             input >= decision.minimum_input && output >= 64,
             "insufficient negotiated processor budget"
         );
-        Ok((client, input, output))
+        Ok((Member::Grpc(client), input, output))
     }
 }
 

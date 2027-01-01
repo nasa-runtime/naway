@@ -36,6 +36,7 @@ pub(crate) struct Installed {
 enum Runtime {
     Lua,
     Grpc,
+    Http,
     Native,
 }
 
@@ -277,7 +278,16 @@ impl Catalog {
             let runtime = if !row["native"].is_null() {
                 Runtime::Native
             } else if !row["service_ref"].is_null() {
-                Runtime::Grpc
+                let artifact = self
+                    .artifacts
+                    .iter()
+                    .find(|item| item["artifact"] == row["artifact"])
+                    .context("missing remote artifact")?;
+                match artifact["runtime"]["kind"].as_str() {
+                    Some("http") => Runtime::Http,
+                    Some("grpc") => Runtime::Grpc,
+                    _ => anyhow::bail!("invalid remote runtime"),
+                }
             } else {
                 Runtime::Lua
             };

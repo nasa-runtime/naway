@@ -303,7 +303,7 @@ export function library(ui) {
 export function grantEditor(ui, version, hook) {
   ui.edit("申请授权 · " + version.plugin + " / " + hook.entry, (box) => {
     const native = version.runtime.kind === "native";
-    const remote = version.runtime.kind === "grpc";
+    const remote = ["grpc", "http"].includes(version.runtime.kind);
     const capabilities = [
       ...(native ? ["native.execute"] : []),
       ...hook.requires,

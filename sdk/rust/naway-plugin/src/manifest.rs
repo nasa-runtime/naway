@@ -190,8 +190,9 @@ pub fn unique(values: &[String], max: usize) -> Result<()> {
 }
 
 impl Runtime {
-    pub fn grpc_headers(&self) -> bool {
-        matches!(self, Self::Grpc {protocol,..} if protocol=="naway.extensions.v1.HeaderProcessor")
+    pub fn remote_headers(&self) -> bool {
+        matches!(self,Self::Http{protocol,..} if protocol=="naway.headers/v1")
+            || matches!(self, Self::Grpc {protocol,..} if protocol=="naway.extensions.v1.HeaderProcessor")
     }
 }
 
@@ -497,7 +498,7 @@ impl Hook {
                     }],
             "phase and runtime disagree"
         );
-        if package.runtime.grpc_headers() {
+        if package.runtime.remote_headers() {
             ensure!(
                 !self.requires.iter().any(|name| name == "log.emit"),
                 "headers.text.v1 does not carry diagnostics"

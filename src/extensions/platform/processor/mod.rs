@@ -2,6 +2,7 @@
 
 pub(in crate::extensions::platform) mod headers;
 pub(super) use headers::Headers;
+mod http_headers;
 mod invoke;
 #[cfg(feature = "native-plugins")]
 pub(in crate::extensions::platform) mod native;

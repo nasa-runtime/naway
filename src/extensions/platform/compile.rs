@@ -668,6 +668,9 @@ impl<'a> Registry<'a> {
                 #[cfg(feature = "plugin-processor")]
                 Runtime::Grpc {
                     ..
+                }
+                | Runtime::Http {
+                    ..
                 } => {
                     ensure!(item.service_ref.is_some(), "missing processor service");
                 }
@@ -680,6 +683,7 @@ impl<'a> Registry<'a> {
                         "native plugin cannot use a remote service"
                     );
                 }
+                #[cfg(not(feature = "native-plugins"))]
                 _ => anyhow::bail!("installation requires an available plugin runtime"),
             }
             #[cfg(feature = "native-plugins")]
@@ -1137,7 +1141,10 @@ fn check_grant(grant: &Grant, package: &Package, entry: &Hook) -> Result<()> {
             .all(|p| package.manifest.overridable_paths.contains(p)),
         "unsupported binding override"
     );
-    let remote = matches!(package.manifest.runtime, Runtime::Grpc { .. });
+    let remote = matches!(
+        package.manifest.runtime,
+        Runtime::Grpc { .. } | Runtime::Http { .. }
+    );
     let limits = &grant.limits;
     ensure!(
         (1..=5000).contains(&limits.timeout_ms)
@@ -1157,7 +1164,7 @@ fn check_grant(grant: &Grant, package: &Package, entry: &Hook) -> Result<()> {
                 .is_none_or(|n| (100..=10_000_000).contains(&n)),
         "unsupported plugin budget"
     );
-    if (remote && !package.manifest.runtime.grpc_headers()) || native {
+    if (remote && !package.manifest.runtime.remote_headers()) || native {
         #[cfg(feature = "plugin-processor")]
         super::processor::check_grant(grant, package, entry)?;
         #[cfg(not(feature = "plugin-processor"))]
@@ -1348,7 +1355,7 @@ fn bind(
         "configuration exceeds input budget"
     );
     #[cfg(feature = "plugin-processor")]
-    let remote_headers = if manifest.runtime.grpc_headers() {
+    let remote_headers = if manifest.runtime.remote_headers() {
         Some(super::processor::Headers::new(
             installed
                 .deployment

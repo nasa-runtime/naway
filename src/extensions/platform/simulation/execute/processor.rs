@@ -219,7 +219,6 @@ pub(super) fn headers(
         diagnostics::Context, processor::headers::validate, supervision::Fault,
     };
     use naway_processor::v1::{self, header_reply::Result as Verdict};
-    use prost::Message;
     let entry = &trial.plan.steps[index].binding;
     let fixture = fixture?;
     let context = Context {
@@ -235,7 +234,7 @@ pub(super) fn headers(
         entry.grant.limits.max_input_bytes,
         entry.grant.limits.max_output_bytes,
     ));
-    if request.encoded_len() > input {
+    if !remote.sample_fits(&request, input) {
         return Some(Err(Fault::Capacity));
     }
     let (replace, outputs) = match fixture {
@@ -279,7 +278,7 @@ pub(super) fn headers(
             })
             .collect(),
     };
-    if reply.encoded_len() > output {
+    if !remote.reply_fits(&reply, output) {
         return Some(Err(Fault::InvalidReply));
     }
     Some(validate(entry, reply))

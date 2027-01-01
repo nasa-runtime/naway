@@ -732,7 +732,9 @@ impl Remote {
             _ => Fault::Transport,
         };
         // 逻辑授权对应本次唯一 RPC。成员失败后不得把已提交的裁决交给其它副本重做。
-        let client = self.member();
+        let super::remote::Member::Grpc(client) = self.member() else {
+            return Err(Fault::Unavailable);
+        };
         if !self.diagnostics {
             let verdict = client
                 .invoke(request, self.input, self.output)

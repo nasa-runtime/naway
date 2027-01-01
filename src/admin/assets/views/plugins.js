@@ -913,7 +913,7 @@ export function mount(root, session, openReviews, focus = {}) {
    * 返回：选中的服务控件，本地运行方式不产生远端字段。
    */
   function serviceChoice(container, version) {
-    if (version.runtime.kind !== "grpc") {
+    if (!["grpc", "http"].includes(version.runtime.kind)) {
       return undefined;
     }
     const services = new Set(
@@ -1118,7 +1118,7 @@ export function mount(root, session, openReviews, focus = {}) {
         choose([
           ["closed", "拒绝请求"],
           ...(artifact.runtime.kind === "lua" ||
-          artifact.runtime.protocol === "naway.extensions.v1.HeaderProcessor"
+          ["naway.extensions.v1.HeaderProcessor", "naway.headers/v1"].includes(artifact.runtime.protocol)
             ? [["open", "跳过可选步骤"]]
             : []),
         ]),
