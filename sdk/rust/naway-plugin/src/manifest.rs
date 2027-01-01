@@ -304,6 +304,7 @@ impl Hook {
     /// 返回：入口可由对应协议表达时成功；字段、阶段或权限缺失则拒绝登记。
     fn validate(&self, package: &Manifest) -> Result<()> {
         let phase = self.phase.as_str();
+        let edge = matches!(phase, "edge_subscribe" | "edge_publish" | "edge_push");
         let sse = matches!(phase, "sse_event" | "stream_end");
         let websocket = matches!(
             phase,
@@ -331,6 +332,7 @@ impl Hook {
             } => {
                 headers
                     || grpc
+                    || edge
                     || sse
                     || websocket
                     || before_attempt
@@ -371,6 +373,8 @@ impl Hook {
                 && self.protocols
                     == [if grpc {
                         "grpc"
+                    } else if edge {
+                        "grpc_edge"
                     } else if sse {
                         "sse"
                     } else if websocket {

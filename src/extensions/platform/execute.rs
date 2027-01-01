@@ -24,6 +24,8 @@ mod attempt;
 pub(super) use attempt::AttemptHooks;
 pub(super) mod cache;
 pub(super) mod complete;
+#[cfg(feature = "grpc-edge")]
+pub(super) mod edge;
 #[cfg(feature = "lua-scripts")]
 pub(super) mod entity;
 pub(super) mod error;
@@ -46,6 +48,7 @@ pub(super) struct InputFacts<'a> {
     pub(super) candidates: &'a [naway_plugin::headers::Candidate],
     pub(super) terminal: Option<TerminalView>,
     pub(super) rpc: Option<naway_plugin::headers::RpcView>,
+    pub(super) edge: Option<naway_plugin::headers::EdgeView>,
     pub(super) sse: Option<naway_plugin::headers::SseView>,
     pub(super) ws: Option<naway_plugin::headers::WebSocketView>,
     pub(super) result: Option<AttemptResultView>,
@@ -69,6 +72,7 @@ pub(crate) struct Call {
     attempt: Option<AttemptFacts>,
     candidates: Vec<naway_plugin::headers::Candidate>,
     selected: Option<usize>,
+    edge: Option<naway_plugin::headers::EdgeView>,
     sse: Option<naway_plugin::headers::SseView>,
     ws: Option<naway_plugin::headers::WebSocketView>,
     result: Option<AttemptResultView>,
@@ -135,6 +139,7 @@ impl Call {
             attempt: None,
             candidates: Vec::new(),
             selected: None,
+            edge: None,
             sse: None,
             ws: None,
             result: None,
@@ -317,6 +322,7 @@ impl Call {
                             .map(|target| (target, self.method.as_str())),
                         attempt: self.attempt.map(|facts| facts.ordinal),
                         candidates: &self.candidates,
+                        edge: self.edge.clone(),
                         sse: self.sse.clone(),
                         ws: self.ws.clone(),
                         rpc: if entry.contract.grpc_start {
@@ -548,6 +554,16 @@ impl Step {
             } else {
                 Vec::new()
             },
+            edge: facts.edge.filter(|_| entry.contract.edge).map(|mut edge| {
+                // 只允许在当前动作内查看有效目标，租户名和净载荷长度均须独立读取授权。
+                if !entry.contract.edge_tenant {
+                    edge.tenant = None;
+                }
+                if !entry.contract.edge_size {
+                    edge.bytes = None;
+                }
+                edge
+            }),
             sse: facts
                 .sse
                 .filter(|_| entry.contract.sse_event || entry.contract.stream_end),

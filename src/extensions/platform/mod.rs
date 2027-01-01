@@ -34,6 +34,8 @@ use anyhow::{ensure, Result};
 pub(crate) use compile::{compile, Authority, Preparation};
 pub(crate) use execute::cache::CacheApproval;
 pub(crate) use execute::complete::{CompleteScope, SseProgress};
+#[cfg(feature = "grpc-edge")]
+pub(crate) use execute::edge::EdgePermit;
 #[cfg(feature = "lua-scripts")]
 pub(crate) use execute::entity::EntityActionError;
 pub(crate) use execute::error::ErrorScope;
@@ -310,6 +312,13 @@ impl Plan {
     /// 返回: 开启流式响应正文入口时为真。
     pub(crate) fn response_stream(&self) -> bool {
         self.response_stream
+    }
+
+    /// 业务作用: 识别仅在宿主 Edge 动作通过原生权限检查后启用的附加投递裁决。
+    /// 参数说明: 无。
+    /// 返回: 当前路由含有已通过动作和方法检查的 Edge 入口时为真。
+    pub(crate) fn edge(&self) -> bool {
+        self.steps.iter().any(|step| step.binding.contract.edge)
     }
 
     /// 业务作用: 确认此路由是否要求按完整 SSE 事件执行准入。

@@ -44,6 +44,7 @@ struct Run<'a> {
     body: Option<Vec<u8>>,
     cache_skipped: bool,
     local_body: Option<Vec<u8>>,
+    edge: Option<naway_plugin::headers::EdgeView>,
     sse: Option<naway_plugin::headers::SseView>,
     filtered: bool,
     ws: Option<WebSocketView>,
@@ -488,6 +489,7 @@ impl Run<'_> {
                     attempt: self.attempt,
                     candidates: &candidates,
                     terminal: self.observed_terminal,
+                    edge: self.edge.clone(),
                     sse: self.sse.clone(),
                     ws: self.ws.clone(),
                     rpc: self.rpc.clone(),
@@ -758,6 +760,7 @@ impl Trial {
             body: None,
             cache_skipped: false,
             local_body: None,
+            edge: None,
             sse: None,
             filtered: false,
             ws: None,
@@ -796,6 +799,37 @@ impl Trial {
                 run.decisions(self, ledger, suite.now_ms + sample.elapsed_ms);
             }
             run.phase(self, "request_headers", control).await?;
+        }
+        let mut edge_checked = 0;
+        let edge = self.plan.steps.iter().any(|step| {
+            step.binding.contract.edge && selected.is_none_or(|id| id == step.binding.binding.id)
+        });
+        if edge && run.terminal.is_none() && run.error.is_none() {
+            // 仅按样本重放独立动作，不连接 Hub。已允许数不能标记为成功入队或客户端已读。
+            if let Some(fixture) = &sample.edge {
+                run.partially_hidden = true;
+                for index in 0..fixture.sizes.len().max(1) {
+                    run.edge = Some(naway_plugin::headers::EdgeView {
+                        tenant: Some(fixture.tenant.clone()),
+                        scope: fixture.scope.clone(),
+                        bytes: fixture.sizes.get(index).copied().map(u64::from),
+                    });
+                    run.phase(self, &fixture.phase, control).await?;
+                    run.edge = None;
+                    if run.terminal.is_some() {
+                        break;
+                    }
+                    edge_checked += 1;
+                }
+                // 原生动作的业务拒绝以 gRPC 状态表达，桥接仍在 HTTP 升级前拒绝。
+                if sample.method == "POST" {
+                    run.status = Some(StatusCode::OK);
+                } else if run.terminal.is_none() {
+                    run.status = Some(StatusCode::SWITCHING_PROTOCOLS);
+                }
+            } else {
+                run.terminal = Some("uncovered");
+            }
         }
         let websocket = self.plan.websocket()
             && run.error.is_none()
@@ -1140,6 +1174,9 @@ impl Trial {
             "simulated_calls":run.simulated_calls,
             "now_ms":suite.now_ms+sample.elapsed_ms,
         });
+        if edge {
+            result["edge_allowed"] = json!(edge_checked);
+        }
         if !cache_steps.is_empty() {
             result["cache_hit"] = json!(hit);
             result["cache_skipped"] = json!(run.cache_skipped);

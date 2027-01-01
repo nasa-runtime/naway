@@ -53,6 +53,7 @@ impl ErrorScope {
                     attempt: None,
                     candidates: Vec::new(),
                     selected: None,
+                    edge: None,
                     sse: None,
                     ws: None,
                     result: None,

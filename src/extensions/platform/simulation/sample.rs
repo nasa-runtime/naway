@@ -23,6 +23,15 @@ pub(crate) struct Suite {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub(super) struct EdgeFixture {
+    pub(super) phase: String,
+    pub(super) tenant: String,
+    pub(super) scope: String,
+    pub(super) sizes: Vec<u32>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct SseFixture {
     pub(super) events: Vec<EventFixture>,
     pub(super) reason: naway_plugin::headers::StreamReason,
@@ -89,6 +98,8 @@ pub(crate) struct Sample {
     pub(super) websocket: Option<WebSocketFixture>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) sse: Option<SseFixture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) edge: Option<EdgeFixture>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) gateway_error: Option<ErrorView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -317,6 +328,35 @@ impl Suite {
                         "completed" | "denied" | "failed" | "skipped"
                     ),
                     "unknown expected terminal"
+                );
+            }
+            if let Some(edge) = &sample.edge {
+                // 合成动作只表达原生授权已经通过后的只读事实，不提供身份凭据、消息或真实入队结果。
+                ensure!(
+                    sample.grpc.is_none()
+                        && sample.websocket.is_none()
+                        && sample.sse.is_none()
+                        && sample.gateway_error.is_none()
+                        && sample.cache.is_none()
+                        && sample.upstream.is_empty()
+                        && sample.request_body_base64.is_none()
+                        && sample.response_body_base64.is_none()
+                        && sample.request_trailers.is_empty()
+                        && sample.response_trailers.is_empty()
+                        && !edge.tenant.is_empty()
+                        && edge.tenant.len() <= 1024
+                        && !edge.scope.is_empty()
+                        && edge.scope.len() <= 1024
+                        && match edge.phase.as_str() {
+                            "edge_subscribe" =>
+                                matches!(sample.method.as_str(), "POST" | "GET")
+                                    && edge.sizes.is_empty(),
+                            "edge_push" => sample.method == "POST" && edge.sizes.len() == 1,
+                            "edge_publish" =>
+                                sample.method == "POST" && (1..=16).contains(&edge.sizes.len()),
+                            _ => false,
+                        },
+                    "invalid Edge sample"
                 );
             }
             if let Some(sse) = &sample.sse {

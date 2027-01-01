@@ -1149,6 +1149,9 @@ fn bind(
                 | "response_body_stream"
                 | "handle"
                 | "select_upstream"
+                | "edge_subscribe"
+                | "edge_publish"
+                | "edge_push"
                 | "sse_event"
                 | "ws_upgrade"
                 | "ws_message_in"
@@ -1339,6 +1342,9 @@ fn plan(
                     | "response_body"
                     | "response_body_stream"
                     | "handle"
+                    | "edge_subscribe"
+                    | "edge_publish"
+                    | "edge_push"
                     | "sse_event"
                     | "stream_end"
                     | "ws_upgrade"
@@ -1537,6 +1543,9 @@ fn plan(
         "request_body",
         "request_body_stream",
         "request_trailers",
+        "edge_subscribe",
+        "edge_publish",
+        "edge_push",
         "cache_lookup",
         "handle",
         "select_upstream",
@@ -1592,6 +1601,35 @@ fn plan(
                 metrics: Stats::default(),
             });
         }
+    }
+    if active.values().any(|entry| entry.contract.edge) {
+        use crate::config::model::GrpcEdgeActionCfg as Action;
+        // 必须在已有宿主身份与精确方法边界内收紧范围。桥接订阅和原生订阅不能有未授权的方向。
+        let edge = route
+            .grpc_edge
+            .as_ref()
+            .filter(|edge| edge.enabled)
+            .context("Edge hooks require an enabled Edge route")?;
+        ensure!(
+            cfg!(feature = "grpc-edge")
+                && route.ws_frame.is_none()
+                && active.values().all(|entry| {
+                    let action = match entry.binding.phase.as_str() {
+                        "edge_subscribe" => Action::Subscribe,
+                        "edge_publish" => Action::Publish,
+                        "edge_push" => Action::Push,
+                        "prepare" | "activate" | "drain" | "dispose" | "route_matched"
+                        | "complete" => return true,
+                        _ => return false,
+                    };
+                    edge.allowed_actions.contains(&action)
+                        && entry.methods.contains("POST")
+                        && (action != Action::Subscribe
+                            || edge.ws_bridge_path.is_none()
+                            || entry.methods.contains("GET"))
+                }),
+            "Edge hooks require a matching action and grants covering native and bridge methods"
+        );
     }
     if active
         .values()

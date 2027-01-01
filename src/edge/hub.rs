@@ -1755,6 +1755,7 @@ impl Drop for EdgeSubscription {
 /// (subscription → hub 摘除;guard → registry 注销)完成清理;RST/客户端断开
 /// 走 hyper Drop 本体,同样幂等。
 pub struct EdgeSubscribeBody {
+    revoked: Option<Pin<Box<dyn std::future::Future<Output = ()> + Send + Sync>>>,
     /// ring 与订阅登记;trailer 发出后取走(先摘索引再结束流)。
     subscription: Option<EdgeSubscription>,
     ///  注册表守卫:close_by_route/ip/consumer 与 drain_stale 的关闭源。
@@ -1771,6 +1772,22 @@ pub struct EdgeSubscribeBody {
 }
 
 impl EdgeSubscribeBody {
+    /// 业务作用: 将附加订阅裁决的租约与正文绑定，空闲时也能响应撤权。
+    ///
+    /// 参数说明:
+    /// - `permit`：宿主授权之后取得的订阅许可，未绑定动作时为空。
+    ///
+    /// 返回: 保持原会话治理和预算的订阅正文，撤权时按策略关闭。
+    pub(crate) fn with_policy(
+        mut self,
+        permit: Option<crate::extensions::platform::EdgePermit>,
+    ) -> Self {
+        if let Some(permit) = permit {
+            self.revoked = Some(Box::pin(permit.revoked()));
+        }
+        self
+    }
+
     /// 业务作用：组装订阅 body。
     ///
     /// 参数说明：
@@ -1786,6 +1803,7 @@ impl EdgeSubscribeBody {
     ) -> Self {
         let close_wait = guard.closed();
         Self {
+            revoked: None,
             subscription: Some(subscription),
             guard: Some(guard),
             close_wait,
@@ -1809,6 +1827,7 @@ impl EdgeSubscribeBody {
         self.subscription.take();
         self.guard.take();
         // 终止订阅时同时释放附加租约，避免关闭后继续登记位置。
+        self.revoked.take();
         self.directory_lease.take();
         self.lifetime.take();
         self.idle_sleep.take();
@@ -1842,6 +1861,14 @@ impl Body for EdgeSubscribeBody {
             return Poll::Ready(None);
         }
         // 1) 管理面关闭:同步码快查;Pending 分支才登记 waker(复用注册表竞态封装)。
+        // 授权撤销优先于同一轮就绪的队列消息，释放订阅后才向对端报告策略关闭。
+        if self
+            .revoked
+            .as_mut()
+            .is_some_and(|revoked| revoked.as_mut().poll(cx).is_ready())
+        {
+            return Poll::Ready(Some(Ok(self.finish(EdgeCloseReason::Policy))));
+        }
         if self
             .guard
             .as_ref()

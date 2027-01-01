@@ -148,6 +148,22 @@ return { reject = true }
 
 结束时 `ctx.rpc.outcome` 为 `completed`、`body_error` 或 `cancelled`。仅头部终态或真实尾部提供有效的 `grpc-status` 时，`ctx.rpc.status` 才包含 0 至 16 的整数。HTTP 200 不能证明 RPC 成功。观察失败不会改变交付结果。模拟样本用 `grpc.input_base64` 和 `grpc.output_base64` 提供两个方向的完整消息数组，合计最多 16 条，可用 `grpc.status` 声明模拟终态。整链缺少 RPC 样本时标为未覆盖。
 
+### 收紧 Edge 订阅和投递范围
+
+在启用 `grpc-edge` 和隔离 Lua 的网关上，为已有的 `grpc_edge` 路由绑定 `protocols: [grpc_edge]`、`effects: [read_only]` 和 `failure_mode: closed` 的动作入口。订阅与发布使用独立路由、凭证和授权范围，先由宿主核对方法、身份、租户和 `authz`。插件不能替代这些检查，也不能改写目标、消息或回执。普通未匹配 Edge 方法的请求仍遵循原代理路由。
+
+| 入口 | 授权范围与调用时机 |
+|---|---|
+| `edge_subscribe` | 必须覆盖 POST，声明 `ws_bridge_path` 时还须覆盖 GET。在领取单会话令牌和登记订阅前检查群组。等待令牌后复验授权，撤销必要权限会释放已建立的订阅 |
+| `edge_publish` | 覆盖 POST，检查单次群发和流式群发的每一条完整消息。先完成解帧和宿主节流，再进行附加检查及群组投递 |
+| `edge_push` | 覆盖 POST，在本地及跨节点单推之前确认同一个目标用户 |
+
+三个入口均须授予 `edge.scope.read`。从 `ctx.edge.scope` 读取已批准的群组或单推目标。独立授予 `edge.tenant.read` 才能读取 `ctx.edge.tenant`。群发和单推另可授予 `edge.size.read`，从 `ctx.edge.bytes` 读取不含五字节 gRPC 前缀的消息长度。授予 `edge.reject` 后返回 `{reject = true}` 拒绝当前动作。拒绝与执行不可用分别返回 gRPC 状态 7、14，桥接在升级之前返回 HTTP 403、503。
+
+流式群发被附加策略中断时，之前完成的投递仍然有效。若已完成至少一条，响应使用 `grpc-retry-pushback-ms: -1` 阻止自动重试，并通过 `x-naway-edge-messages`、`x-naway-edge-accepted` 表达已处理的消息条数和已确认的本地入队份数。入队不能证明终端已读，未知的远端结果不计入本地数量。
+
+模拟样本在 `edge` 中声明 `phase`、`tenant`、`scope` 和长度序列 `sizes`，不提供上游应答。订阅使用空数组，单推提供一个长度，群发提供一至十六个长度。模拟从宿主已授权的目标开始，`edge_allowed` 只表示策略允许的前缀长度，不创建订阅或真实投递。
+
 ### 按完整 SSE 事件过滤响应
 
 将 `sse_event` 绑定到明确的 `Method=GET` 代理路由。入口采用隔离 Lua、`protocols: [sse]`、`effects: [read_only]`、`failure_mode: closed`。可配合 `response_headers`、`route_matched`、生命周期和终态观察，不能同时配置路由过滤器、WebSocket 帧处理或普通正文变换。宿主对 HTTP 200 的 `text/event-stream` 逐条解析。普通 HTTP 错误照常交付，成功响应类型不符、压缩或分段时在提交前拒绝。非事件流的 204 仍可指示停止重连。

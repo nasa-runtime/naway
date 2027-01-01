@@ -7,6 +7,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Edge 投递目标以宿主通过身份和租户检查后的范围为准，插件不能指定替代目标。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeView {
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+}
+
 /// SSE 只投影完整事件的类型与正文，重连续传游标由宿主管理。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -79,6 +90,8 @@ pub struct Candidate {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct View {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge: Option<EdgeView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sse: Option<SseView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -315,6 +328,12 @@ pub struct Contract {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub ws_protocols: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edge: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edge_tenant: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edge_size: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sse_event: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stream_end: bool,
@@ -370,6 +389,8 @@ impl Contract {
         let lookup = hook.phase == "cache_lookup";
         let store = hook.phase == "cache_store";
         let before_attempt = hook.phase == "before_attempt";
+        let edge_message = matches!(hook.phase.as_str(), "edge_publish" | "edge_push");
+        let edge = edge_message || hook.phase == "edge_subscribe";
         let sse_event = hook.phase == "sse_event";
         let stream_end = hook.phase == "stream_end";
         let sse = sse_event || stream_end;
@@ -403,6 +424,7 @@ impl Contract {
         ensure!(
             matched
                 || grpc
+                || edge
                 || sse
                 || ws
                 || handle
@@ -451,6 +473,10 @@ impl Contract {
                         | "request.body.reject"
                         | "response.body.read"
                         | "response.body.write"
+                        | "edge.scope.read"
+                        | "edge.tenant.read"
+                        | "edge.size.read"
+                        | "edge.reject"
                         | "sse.event.read"
                         | "sse.filter"
                         | "stream.end.read"
@@ -612,6 +638,13 @@ impl Contract {
             "invalid WebSocket capability or stage"
         );
         ensure!(
+            has("edge.scope.read") == edge
+                && (!has("edge.tenant.read") || edge)
+                && (!has("edge.size.read") || edge_message)
+                && (!has("edge.reject") || edge),
+            "invalid Edge capability or stage"
+        );
+        ensure!(
             has("sse.event.read") == sse_event
                 && has("stream.end.read") == stream_end
                 && (!has("sse.filter") || sse_event),
@@ -626,7 +659,7 @@ impl Contract {
             || has("response.body.write")
             || has("grpc.message.write")
             || has("ws.message.write");
-        if grpc || ws || sse {
+        if grpc || ws || sse || edge {
             // 消息权限不能转为普通 HTTP 头、主体或属性的可见性。两个方向的写权相互独立。
             let effect = if !write_body {
                 "read_only"
@@ -679,6 +712,7 @@ impl Contract {
         }
         if matched
             || grpc
+            || edge
             || sse
             || ws
             || handle
@@ -766,6 +800,9 @@ impl Contract {
             grpc_start,
             grpc_end,
             ws_protocols: hook.ws_protocols.iter().cloned().collect(),
+            edge,
+            edge_tenant: has("edge.tenant.read"),
+            edge_size: has("edge.size.read"),
             sse_event,
             stream_end,
             ws_message,
@@ -782,7 +819,8 @@ impl Contract {
             select_upstream,
             read_zone: has("upstream.zone.read"),
             cache_partitions: hook.cache_partitions.iter().cloned().collect(),
-            reject: has("sse.filter")
+            reject: has("edge.reject")
+                || has("sse.filter")
                 || has("ws.reject")
                 || has("grpc.reject")
                 || matched && has("route.reject")
@@ -798,6 +836,23 @@ impl Contract {
     ///
     /// 返回：仅当视图符合声明、未夹带额外字段并且各头值有界时成功。
     pub fn validate_input(&self, view: &View) -> Result<()> {
+        ensure!(
+            view.edge.is_some() == self.edge,
+            "missing or unexpected Edge facts"
+        );
+        if let Some(edge) = &view.edge {
+            ensure!(
+                !edge.scope.is_empty()
+                    && edge.scope.len() <= 4096
+                    && edge.tenant.is_some() == self.edge_tenant
+                    && edge.bytes.is_some() == self.edge_size
+                    && edge
+                        .tenant
+                        .as_ref()
+                        .is_none_or(|value| { !value.is_empty() && value.len() <= 4096 }),
+                "Edge facts outside granted scope"
+            );
+        }
         let sse_valid = match &view.sse {
             Some(SseView::Event {
                 event,

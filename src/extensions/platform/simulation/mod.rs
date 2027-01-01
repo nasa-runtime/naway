@@ -127,6 +127,22 @@ impl Catalog {
             })
             .context("route missing")?;
         ensure!(plan.digest == digest, "plan changed");
+        for sample in &suite.samples {
+            if let Some(edge) = &sample.edge {
+                // 不允许用其它动作、方法或未绑定的消费者替代本次要观察的裁决。
+                ensure!(
+                    plan.steps.iter().any(|step| {
+                        step.binding.binding.phase == edge.phase
+                            && step.binding.methods.contains(&sample.method)
+                            && suite
+                                .binding
+                                .as_ref()
+                                .is_none_or(|id| *id == step.binding.binding.id)
+                    }),
+                    "Edge sample requires matching route action and method"
+                );
+            }
+        }
         ensure!(
             plan.sse() || suite.samples.iter().all(|sample| sample.sse.is_none()),
             "event sample requires an SSE plan"

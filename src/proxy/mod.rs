@@ -2513,6 +2513,7 @@ impl GatewayProxy {
                 // 未配 ws_bridge_path 的 route 完全不进这里。
                 self.handle_edge_ws_bridge(
                     &route,
+                    plugin_call.as_deref(),
                     &parts,
                     &mut downstream_upgrade,
                     client_ip,
@@ -2530,6 +2531,7 @@ impl GatewayProxy {
                 // 其余 RPC(含未命中方法的 gRPC)继续走下面的普通转发,一字节不受影响。
                 self.handle_grpc_edge(
                     &route,
+                    plugin_call.as_deref(),
                     edge_action,
                     &parts,
                     &mut forward_body,
@@ -7111,6 +7113,7 @@ impl GatewayProxy {
     /// 参数说明：
     /// - `route`：提供已匹配配置与请求 head
     /// - `parts`：提供已匹配配置与请求 head
+    /// - `plugins`：与该握手同代的订阅范围检查。
     /// - `downstream_upgrade`：转移升级权
     /// - `client_ip`：是可信身份上下文
     /// - `consumer`：是可信身份上下文
@@ -7120,13 +7123,12 @@ impl GatewayProxy {
     /// 返回：成功返回 101 并启动有界桥接；任一握手、授权、claim 或预算门失败返回对应 4xx/5xx，
     /// 且不会留下订阅或连接注册残影。
     ///
-    /// 相位序与 native subscribe 完全一致:鉴权已由上游 auth chain 执行,
-    /// 这里只做 ①WS 升级头合法性 ②group 来自 query ③身份仅取已验证 principal
-    /// ④EdgeHub 准入登记 ⑤101 + 后台桥接循环。任何失败都发生在登记之前。
+    /// 授权依据为宿主已验证的主体、租户与频道。附加检查先于领取单会话令牌及登记订阅。
     #[allow(clippy::too_many_arguments)]
     async fn handle_edge_ws_bridge(
         &self,
         route: &Arc<Route>,
+        plugins: Option<&crate::extensions::platform::Call>,
         parts: &Parts,
         downstream_upgrade: &mut DownstreamUpgrade,
         client_ip: IpAddr,
@@ -7138,6 +7140,7 @@ impl GatewayProxy {
         {
             let _ = (
                 route,
+                plugins,
                 parts,
                 downstream_upgrade,
                 client_ip,
@@ -7199,6 +7202,19 @@ impl GatewayProxy {
                     return text_status(403, "edge ws bridge scope is not allowed for principal");
                 }
             }
+            // 先由宿主确认租户和范围，再收紧该频道的订阅权。拒绝不能占用单会话名额。
+            let permit = match crate::extensions::platform::EdgePermit::check(
+                plugins,
+                "edge_subscribe",
+                &tenant,
+                group,
+                None,
+            )
+            .await
+            {
+                Ok(permit) => permit,
+                Err(status) => return text_status(status.as_u16(), "edge subscription denied"),
+            };
             let single_token = match self
                 .claim_edge_single_session(tenant.clone(), principal.clone())
                 .await
@@ -7206,6 +7222,10 @@ impl GatewayProxy {
                 Ok(token) => token,
                 Err(reason) => return text_status(503, reason),
             };
+            // 等待令牌期间可能发生撤权，旧的裁决不得用于订阅登记。
+            if permit.as_ref().is_some_and(|permit| !permit.valid()) {
+                return text_status(503, "edge subscription unavailable");
+            }
             let subscription_result = match single_token {
                 Some(token) => self.edge_hub.subscribe_single(
                     plan,
@@ -7259,7 +7279,18 @@ impl GatewayProxy {
                 let _workspace_permit = workspace_permit;
                 match upgrade.await {
                     Ok(upgraded) => {
-                        bridge::run_bridge(upgraded, subscription, guard, idle, lifetime).await;
+                        let bridge =
+                            bridge::run_bridge(upgraded, subscription, guard, idle, lifetime);
+                        if let Some(permit) = permit {
+                            // 撤权立即释放桥接两端，不能等待下一条消息才注销订阅。
+                            tokio::select! {
+                                biased;
+                                _ = permit.revoked() => {},
+                                _ = bridge => {},
+                            }
+                        } else {
+                            bridge.await;
+                        }
                     }
                     Err(error) => {
                         // 升级失败(客户端提前断开):立即摘索引,不留幽灵订阅。
@@ -7277,6 +7308,7 @@ impl GatewayProxy {
     ///
     /// 参数说明：
     /// - `route`：当前精确匹配的 edge 路由。
+    /// - `plugins`：原请求取得的附加投递裁决上下文。
     /// - `action`：按精确方法路径判定的 edge 动作。
     /// - `parts`：经过入口验证的请求头。
     /// - `forward_body`：有界请求体传输。
@@ -7292,6 +7324,7 @@ impl GatewayProxy {
     async fn handle_grpc_edge(
         &self,
         route: &Arc<Route>,
+        plugins: Option<&crate::extensions::platform::Call>,
         action: crate::edge::config::GrpcEdgeAction,
         parts: &Parts,
         forward_body: &mut Option<forward::ForwardBody>,
@@ -7306,6 +7339,7 @@ impl GatewayProxy {
             // 构建期 fail-fast 保证无 feature 二进制不可能持有 edge 计划;此臂仅为类型完备。
             let _ = (
                 route,
+                plugins,
                 action,
                 parts,
                 forward_body,
@@ -7469,7 +7503,7 @@ impl GatewayProxy {
                     LongProto::GrpcStream,
                 );
                 return self
-                    .run_publish_stream(plan, tenant, group, body, guard)
+                    .run_publish_stream(plan, tenant, group, body, guard, plugins)
                     .await;
             }
             // 相位 6 前置:有界读取恰好一个 message + EOS(SubReq 与 unary FramePush
@@ -7519,6 +7553,21 @@ impl GatewayProxy {
                 }
             };
             // 相位 6 按 action 执行订阅自响应或本地散出；跨节点投递再交给 relay。
+            // 仅在单消息解帧和原生准入通过后才能投影已批准的目标。投递使用宿主原始消息与目标。
+            let (phase, size) = match action {
+                GrpcEdgeAction::Subscribe => ("edge_subscribe", None),
+                GrpcEdgeAction::Publish => ("edge_publish", Some(frame.len() - 5)),
+                GrpcEdgeAction::Push => ("edge_push", Some(frame.len() - 5)),
+                GrpcEdgeAction::PublishStream => unreachable!(),
+            };
+            let permit = match crate::extensions::platform::EdgePermit::check(
+                plugins, phase, &tenant, scope, size,
+            )
+            .await
+            {
+                Ok(permit) => permit,
+                Err(status) => return edge_policy_failure(status, 0, 0),
+            };
             match action {
                 GrpcEdgeAction::Subscribe => {
                     // SubReq payload 对网关 opaque;v1 订阅语义全在 metadata,
@@ -7532,6 +7581,10 @@ impl GatewayProxy {
                         Ok(token) => token,
                         Err(reason) => return grpc_edge_status("14", reason),
                     };
+                    // 等待单会话令牌后重新核对原裁决，授权失效时不得登记或接收消息。
+                    if permit.as_ref().is_some_and(|permit| !permit.valid()) {
+                        return grpc_edge_status("14", "edge-subscription-unavailable");
+                    }
                     let subscription_result = match single_token {
                         Some(token) => hub.subscribe_single(
                             plan,
@@ -7565,7 +7618,8 @@ impl GatewayProxy {
                         guard,
                         idle_ms,
                         route.long_stream_max_lifetime_ms,
-                    );
+                    )
+                    .with_policy(permit);
                     // 成功响应:200 + application/grpc,初始 HEADERS 不带 grpc-status
                     // ;后续帧与收尾 trailer 全部由 channel-backed body 产出。
                     Response::builder()
@@ -7747,7 +7801,17 @@ impl GatewayProxy {
 
     /// 业务作用：执行 PublishStream 增量散出主循环，并在单流四门内汇总可续传进度。
     ///
-    /// 逐消息:解帧 → 节流令牌 → `publish_group` 本地散出,聚合 accepted/dropped/
+    /// 参数说明:
+    /// - `plan`：已编译的发送额度和时间限制。
+    /// - `tenant`：已验证的租户。
+    /// - `group`：宿主批准的目标频道。
+    /// - `body`：尚未解帧的请求流。
+    /// - `guard`：负责登记发布流并接收管理关流信号。
+    /// - `plugins`：用于每条消息独立复核的请求上下文。
+    ///
+    /// 返回: 成功返回投递汇总。策略中断时返回固定状态和已完成的消息数、本地入队数。
+    ///
+    /// 逐消息解帧、取得节流令牌、复核权限后散出，聚合 accepted/dropped/
     /// closed_slow/messages。rate=背压节流(无令牌即暂停读体,H2 流控传导到发布方);
     /// lifetime/累计消息/累计字节到界=**优雅轮转**(停读、返聚合 summary+OK,发布方
     /// 凭 `messages` 字段判断进度重建流);节点预算耗尽=8;framing 错=3;传输错=14。
@@ -7760,6 +7824,7 @@ impl GatewayProxy {
         group: Arc<str>,
         body: B,
         guard: crate::runtime::connections::ConnGuard,
+        plugins: Option<&crate::extensions::platform::Call>,
     ) -> Response<BoxBody>
     where
         B: hyper::body::Body<Data = bytes::Bytes> + Unpin,
@@ -7851,6 +7916,26 @@ impl GatewayProxy {
                 if rate_result.is_err() {
                     break 'stream;
                 }
+                // 每条消息的投递权独立取得。等待策略仍消耗原期限，排空或拒绝时不启动本条广播。
+                let check = crate::extensions::platform::EdgePermit::check(
+                    plugins,
+                    "edge_publish",
+                    &tenant,
+                    &group,
+                    Some(frame.len() - 5),
+                );
+                let _permit = tokio::select! {
+                    biased;
+                    () = close_wait.as_mut() => {
+                        draining = true;
+                        break 'stream;
+                    }
+                    result = tokio::time::timeout_at(deadline, check) => match result {
+                        Err(_) => break 'stream,
+                        Ok(Err(status)) => return edge_policy_failure(status, messages, accepted),
+                        Ok(Ok(permit)) => permit,
+                    },
+                };
                 let reassembled_total = decoder.reassembled_bytes();
                 let delta = reassembled_total - reported_reassembly;
                 reported_reassembly = reassembled_total;
@@ -9721,6 +9806,34 @@ fn grpc_edge_status(status: &'static str, message: &'static str) -> Response<Box
         .header("grpc-message", HeaderValue::from_static(message))
         .body(crate::full_body(bytes::Bytes::new()))
         .expect("build grpc trailers-only response")
+}
+
+/// 业务作用: 阻断尚未批准的投递，保存已完成前缀，防止重放已产生效果的流。
+///
+/// 参数说明:
+/// - `status`：附加策略返回的拒绝或执行不可用。
+/// - `messages`：已经完成投递尝试的消息条数。
+/// - `accepted`：已确认的本地入队份数。
+///
+/// 返回: 固定协议状态与已确认进度，不推断未知的远端投递结果。
+#[cfg(feature = "grpc-edge")]
+fn edge_policy_failure(status: StatusCode, messages: u64, accepted: u64) -> Response<BoxBody> {
+    let mut response = if status == StatusCode::FORBIDDEN {
+        grpc_edge_status("7", "edge-policy-denied")
+    } else {
+        grpc_edge_status("14", "edge-policy-unavailable")
+    };
+    if messages > 0 {
+        // 已发送的消息无法回滚，显式阻止整流重试并只报告已知进度。
+        grpc_edge_stop_retry(&mut response);
+        response
+            .headers_mut()
+            .insert("x-naway-edge-messages", messages.into());
+        response
+            .headers_mut()
+            .insert("x-naway-edge-accepted", accepted.into());
+    }
+    response
 }
 
 /// 业务作用：阻止支持 gRPC 重试推回的客户端自动重放可能已有发布效果的 RPC。

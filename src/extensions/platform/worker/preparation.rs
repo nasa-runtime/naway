@@ -24,6 +24,7 @@ pub(super) fn startup_input(bound: &Bound) -> Result<Option<View>> {
         attempt: None,
         candidates: Vec::new(),
         rpc: None,
+        edge: None,
         sse: None,
         ws: None,
         terminal: None,
