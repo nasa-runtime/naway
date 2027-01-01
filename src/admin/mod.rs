@@ -2691,7 +2691,7 @@ async fn cluster_nodes(state: &AdminState) -> Response<BoxBody> {
     let summary = summarize_cluster_versions(&instances);
     let metrics = if auth.allow_cluster_metrics_scrape {
         if let Some(auth_header) = cluster_scrape_auth_header(&auth) {
-            let rows = stream::iter(instances.iter().cloned().map(|instance| {
+            let rows = stream::iter(instances.into_iter().map(|instance| {
                 let auth_header = auth_header.clone();
                 async move {
                     let node_id = instance
