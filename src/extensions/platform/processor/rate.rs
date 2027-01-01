@@ -616,6 +616,7 @@ impl Rules {
             decision: None,
             remote_headers: None,
             rate: Some(policy),
+            claim: false,
             input_contracts: Default::default(),
             output_contracts: Default::default(),
             warn_on_err: b.warn_on_err.unwrap_or(warn),
@@ -717,6 +718,7 @@ impl Rules {
                         | "route_matched"
                         | "on_error"
                         | "complete"
+                        | "operation_claim"
                 )),
             "rate_limit requires an exact ordinary HTTP route without redirects or early data"
         );

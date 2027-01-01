@@ -67,6 +67,8 @@ pub(crate) use observation::Samples;
 #[cfg(feature = "plugin-processor")]
 pub(crate) use processor::circuit::{Receipt as CircuitReceipt, Rejected as CircuitRejected};
 #[cfg(feature = "plugin-processor")]
+pub(crate) use processor::claims::{Receipt as OperationReceipt, Rejected as OperationRejected};
+#[cfg(feature = "plugin-processor")]
 pub(crate) use processor::fallback::Delivery as FallbackDelivery;
 #[cfg(feature = "plugin-processor")]
 pub(crate) use processor::rate::Rejection as RateRejection;
@@ -90,6 +92,9 @@ const BUILTIN_CONCURRENCY: &[naway_plugin::rate::ConcurrencyDescriptor] =
 const BUILTIN_CIRCUIT: naway_plugin::circuit::Descriptor = naway_builtin_sentinel::CIRCUIT;
 #[cfg(feature = "plugin-processor")]
 const BUILTIN_FALLBACK: naway_plugin::fallback::Descriptor = naway_builtin_sentinel::FALLBACK;
+#[cfg(feature = "plugin-processor")]
+const BUILTIN_CLAIM: naway_plugin::operation_claim::Descriptor =
+    naway_builtin_operation_claim::CLAIM;
 const MAX_REFERENCES: usize = 16;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 
@@ -219,6 +224,8 @@ pub(crate) struct Plan {
     rates: Vec<processor::rate::Operation>,
     #[cfg(feature = "plugin-processor")]
     circuit: Option<processor::circuit::Operation>,
+    #[cfg(feature = "plugin-processor")]
+    claim: Option<processor::claims::Operation>,
     on_error: bool,
     complete: bool,
     request_entity: bool,
@@ -278,6 +285,8 @@ struct Bound {
     remote_headers: Option<processor::Headers>,
     #[cfg(feature = "plugin-processor")]
     rate: Option<processor::rate::Binding>,
+    #[cfg(feature = "plugin-processor")]
+    claim: bool,
     input_contracts: BTreeMap<String, String>,
     output_contracts: BTreeMap<String, String>,
     warn_on_err: bool,
@@ -341,6 +350,8 @@ impl Plan {
             rates: Vec::new(),
             #[cfg(feature = "plugin-processor")]
             circuit: None,
+            #[cfg(feature = "plugin-processor")]
+            claim: None,
             on_error: false,
             complete: false,
             request_entity: false,
@@ -374,6 +385,16 @@ impl Plan {
     #[cfg(feature = "plugin-processor")]
     pub(crate) fn uses_circuit(&self) -> bool {
         self.circuit.is_some()
+    }
+
+    /// 业务作用: 识别第一次发送前必须先登记唯一写入资格的路由。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 包含已冻结持久防重策略时为真。
+    #[cfg(feature = "plugin-processor")]
+    pub(crate) fn claims_writes(&self) -> bool {
+        self.claim.is_some()
     }
 
     /// 业务作用: 仅为实际包含排队的路由准备实体预算与原始等待期限。
@@ -723,6 +744,14 @@ impl Catalog {
                     .map(|op| self.generation.describe_circuit(op));
                 #[cfg(not(feature = "plugin-processor"))]
                 let circuit = Option::<Value>::None;
+                #[cfg(feature = "plugin-processor")]
+                let claim = route
+                    .plan
+                    .claim
+                    .as_ref()
+                    .map(|op| json!({"domain":op.id,"authority":"durable_local"}));
+                #[cfg(not(feature = "plugin-processor"))]
+                let claim = Option::<Value>::None;
                 let mut row = json!({
                     "workspace":route.workspace,
                     "proxy":route.proxy,
@@ -732,6 +761,7 @@ impl Catalog {
                     "quota":quota,
                     "rates":rates,
                     "circuit":circuit,
+                    "operation_claim":claim,
                     "attempts":attempts,
                     "references":route.plan.references,
                     "steps":steps
@@ -819,6 +849,13 @@ impl Catalog {
         };
         #[cfg(not(feature = "plugin-processor"))]
         let builtin_fallbacks = Vec::<Value>::new();
+        #[cfg(feature = "plugin-processor")]
+        let builtin_claims = vec![json!({
+            "id":BUILTIN_CLAIM.id,"api":BUILTIN_CLAIM.api,"entry":BUILTIN_CLAIM.entry,
+            "phase":"operation_claim","artifact":naway_plugin::digest(BUILTIN_CLAIM.implementation)
+        })];
+        #[cfg(not(feature = "plugin-processor"))]
+        let builtin_claims = Vec::<Value>::new();
         json!({
             "generation":generation,
             "scope":"local",
@@ -835,6 +872,7 @@ impl Catalog {
                 "builtin_concurrency":builtin_concurrency,
                 "builtin_circuits":builtin_circuits,
                 "builtin_fallbacks":builtin_fallbacks,
+                "builtin_claims":builtin_claims,
                 "grpc_protocols":if cfg!(feature="plugin-processor") {json!({
                     "naway.sentinel.v1.RatePolicy":{"phases":["rate_limit"],"features":naway_plugin::RATE_FEATURES,
                     "mode":"managed","scope":"local","key":"route"},

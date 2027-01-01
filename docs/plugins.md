@@ -760,7 +760,7 @@ flow:
 在插件中心的“路由执行链”展开“按依赖排序的插件链与本机支持范围”，或读取 `GET /api/plugins/capabilities` 的 `capabilities.stages`。编号由 [SDK 阶段表](../sdk/rust/naway-plugin/src/stages.rs) 固定。按生命周期和触发事件识别分支，同阶段先满足数据依赖，再按 `order` 和绑定名排序。只有显式启用、通过预检且实际到达的步骤会运行。
 
 * `compiled` 表示本机编译了相应模块，具体协议、制品、权限与路由组合仍需预检。`not_compiled` 表示本机缺少必要的构建特性。
-* `planned` 仅说明预留的执行位置，不能装配。当前 60、62–73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
+* `planned` 仅说明预留的执行位置，不能装配。当前 62–73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
 * 普通 HTTP 每次回源在 23 之后、24 之前同步移交。重试重入 21。连接、会话、每次依赖调用及后台事件按各自触发条件执行，不能按表循环调用。
 
 <details>
@@ -793,7 +793,7 @@ flow:
 | 16 | `request_body` | 路由 | `buffered_request` | Lua |
 | 17 | `request_body_stream` | 路由 | `request_frame` | Lua |
 | 18 | `request_trailers` | 路由 | `request_trailers` | Lua |
-| 60 | `operation_claim` | 路由 | `request_frozen` | 预留 |
+| 60 | `operation_claim` | 路由 | `request_frozen` | 内置持久防重 |
 | 56 | `concurrency_acquire` | 路由 | `logical_request` | 内置并发策略 |
 | 42 | `edge_subscribe` | 路由 | `subscribe` | Lua 与 Edge |
 | 43 | `edge_publish` | 路由 | `publish` | Lua 与 Edge |
@@ -889,6 +889,14 @@ fallback:
 ```
 
 模板使用 `Cache-Control: no-store`，跳过缓存与静态错误页。认证、授权、限流、失权、未知交付状态和本地错误保留原有结果。降级选择权限失效时使用原响应或原开路状态。降级表示不改变此前的上游样本、计量和业务写入事实。
+
+#### 受管写入防重
+
+在节点配置目录中预先配置权限为 `0700` 的 `naway-operation-claims`，并在其中的 `authority` 普通文件写入部署方指定的固定身份。每条 `extensions.operation_domains` 声明 `id`、`workspace`、`proxy`、`route`、`binding`、`authority`、`max_body_bytes`、`max_in_flight` 和 `max_records`。同一节点各域使用同一权威身份，记录按工作区及路由归属隔离。目录缺失、身份不一致或容量耗尽时暂停新的写入受理。
+
+绑定使用 `builtin: {id: naway.operation, api: 1}`、`phase: operation_claim`、`entry: claim` 和 `failure_mode: closed`，并在路由 `plugins.operation_claim` 中启用。在独立路由保护要求中用 `operation_claim` 锁定域 ID，同时要求经过认证和授权的主体。首批支持固定 HTTP(S) 回源、显式 POST、PUT、PATCH 或 DELETE 与精确路径，要求固定上游主体映射且不转发客户端 Bearer 凭据。支持有界完整实体，拒绝实体压缩和请求尾部。
+
+认证、授权及请求检查通过后才读取单一的 `Idempotency-Key`。宿主冻结实际请求、写入请求指纹并同步本机记录后，传输层才可以移交一次。相同主体、方法、路由和键的已登记请求返回 409，同一键的表示冲突返回 422。只在能核实从未移交时释放该记录。已移交的操作保留可核对的本机记录，收到 HTTP 状态不会自动判定业务已完成。记录跨重启保留，无论原客户是否收到响应。执行方使用业务权威独立核对上游结果。后端不明确或者本机账本无法读取时返回 503，响应禁止缓存。
 
 #### 普通 HTTP 插件的逐次回源复验
 

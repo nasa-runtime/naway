@@ -4374,6 +4374,7 @@ dependencies = [
  "nasa",
  "nasaga-backend",
  "nasaga-runtime-core",
+ "naway-builtin-operation-claim",
  "naway-builtin-sentinel",
  "naway-plugin",
  "naway-processor",
@@ -4426,6 +4427,13 @@ dependencies = [
  "xattr",
  "xmltree",
  "zeroize",
+]
+
+[[package]]
+name = "naway-builtin-operation-claim"
+version = "0.1.0"
+dependencies = [
+ "naway-plugin",
 ]
 
 [[package]]

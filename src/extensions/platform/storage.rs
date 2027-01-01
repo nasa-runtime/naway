@@ -217,6 +217,87 @@ impl Files {
         Ok(Some(files))
     }
 
+    /// 业务作用: 打开部署方预先初始化的业务防重权威。
+    ///
+    /// 参数说明:
+    /// - `root`：实际配置代使用的固定节点目录。
+    /// - `write`：本次需要原子登记或取消时取得独占权。
+    ///
+    /// 返回: 已核验的目录句柄。缺失时不创建空账本，避免丢失状态后重新放行业务。
+    #[cfg(feature = "plugin-processor")]
+    pub(super) fn operation_claims(root: &Path, write: bool) -> Result<Self> {
+        let mut files = Self::area(root, "naway-operation-claims", false)?
+            .context("operation claim authority missing")?;
+        if write {
+            let handle = files.directory.try_clone()?.into_std_file();
+            handle.try_lock()?;
+            files.writer = Some(handle);
+        }
+        Ok(files)
+    }
+
+    /// 业务作用: 核对防重持久目录在候选与请求之间仍指向原始对象。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 本机目录设备与节点号，无法证明时拒绝受理。
+    #[cfg(feature = "plugin-processor")]
+    pub(super) fn claim_directory_identity(&self) -> Result<(u64, u64)> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = self.directory.try_clone()?.into_std_file().metadata()?;
+            Ok((metadata.dev(), metadata.ino()))
+        }
+        #[cfg(not(unix))]
+        anyhow::bail!("operation claim authority requires durable directory identity")
+    }
+
+    /// 业务作用: 检查指定防重域是否还能新增不可覆盖的业务键。
+    ///
+    /// 参数说明:
+    /// - `prefix`：宿主从受信作用域构造的固定文件名前缀。
+    /// - `limit`：该域可保留的最大记录数。
+    ///
+    /// 返回: 容量尚足时通过，达到上限或无法读取时阻止新的业务移交。
+    #[cfg(feature = "plugin-processor")]
+    pub(super) fn check_operation_capacity(&self, prefix: &str, limit: usize) -> Result<()> {
+        let mut count = 0;
+        for entry in self.directory.entries()? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(prefix))
+            {
+                count += 1;
+                ensure!(count < limit, "operation claim capacity reached");
+            }
+        }
+        Ok(())
+    }
+
+    /// 业务作用: 删除已证明没有移交的原防重凭据。
+    ///
+    /// 参数说明:
+    /// - `name`：写锁内已经核对原租约的确切记录名。
+    ///
+    /// 返回: 同步删除后才允许同一业务键重新取得执行资格。
+    #[cfg(feature = "plugin-processor")]
+    pub(super) fn cancel_operation_claim(&self, name: &str) -> Result<()> {
+        ensure!(
+            self.writer.is_some()
+                && name.starts_with("claim-")
+                && name.ends_with(".json")
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.')),
+            "invalid operation claim deletion"
+        );
+        self.directory.remove_file(name)?;
+        self.sync()
+    }
+
     /// 业务作用：把存储区域与打开的目录对象绑定，防止另一个服务身份替换持久记录。
     ///
     /// 参数说明:

@@ -32,8 +32,10 @@ impl Catalog {
                 continue;
             }
             #[cfg(feature = "lua-scripts")]
-            {
-                let package = &_packages[&bound.artifact];
+            if bound.binding.builtin.is_none() {
+                let package = _packages
+                    .get(&bound.artifact)
+                    .ok_or_else(|| anyhow::anyhow!("plugin warmup artifact unavailable"))?;
                 if matches!(package.manifest.runtime, naway_plugin::Runtime::Lua { .. }) {
                     let source = package.lua_source(&bound.binding.entry)?;
                     scripts

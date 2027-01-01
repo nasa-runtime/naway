@@ -253,6 +253,8 @@ pub enum ErrorKind {
     QueueLimited,
     ConcurrencyLimited,
     CircuitOpen,
+    OperationAlreadyClaimed,
+    OperationConflict,
     PolicyUnavailable,
     UpstreamFailure,
     UpstreamTimeout,

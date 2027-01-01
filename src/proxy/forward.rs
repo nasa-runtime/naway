@@ -2282,6 +2282,24 @@ impl super::GatewayProxy {
         _forward_deadline: Option<TokioInstant>,
     ) -> Result<Response<BoxBody>, ForwardError> {
         #[cfg(feature = "plugin-processor")]
+        if let Some(plan) = ctx.route.plugin_plan.as_ref().filter(|p| p.claims_writes()) {
+            // 写入必须使用原身份、原目标及同一份持久资格，禁止通过动态改派或提前发送绕过。
+            use crate::extensions::platform::{OperationReceipt, SendGuard};
+            if !ctx
+                .parts
+                .extensions
+                .get::<SendGuard>()
+                .is_some_and(|guard| guard.covers_claim(plan))
+                || ctx.parts.extensions.get::<OperationReceipt>().is_none()
+                || ctx.upstream_override.is_some()
+                || ctx.path_override.is_some()
+                || ctx.downstream_upgrade.is_some()
+                || ctx.route.upstream_template.static_literal().is_none()
+            {
+                return Err(ForwardError::PluginDecision);
+            }
+        }
+        #[cfg(feature = "plugin-processor")]
         if let Some(plan) = ctx.route.plugin_plan.as_ref().filter(|p| p.rate_limited()) {
             // 路由改派或缺少本请求的完整许可时停止，防止从未计量的入口发起受保护回源。
             use crate::extensions::platform::{HeaderPermit, SendGuard};

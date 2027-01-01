@@ -17,6 +17,8 @@ pub struct Extensions {
     pub grants: Vec<Grant>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rate_domains: Vec<RateDomain>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub operation_domains: Vec<OperationDomain>,
     pub bindings: Vec<Binding>,
     pub route_requirements: Vec<RouteRequirement>,
     pub revocations: Vec<Revocation>,
@@ -365,6 +367,8 @@ pub struct RouteRequirement {
     pub required_concurrency: Vec<String>,
     #[serde(default)]
     pub required_circuits: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_claim: Option<String>,
     #[serde(default)]
     pub resource: Option<Resource>,
     #[serde(default)]
@@ -485,6 +489,20 @@ pub struct RateDomain {
     pub receipt_ttl_ms: u64,
     pub max_snapshot_age_ms: u64,
     pub max_retry_ms: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperationDomain {
+    pub id: String,
+    pub workspace: String,
+    pub proxy: String,
+    pub route: String,
+    pub binding: String,
+    pub authority: String,
+    pub max_body_bytes: usize,
+    pub max_in_flight: usize,
+    pub max_records: usize,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

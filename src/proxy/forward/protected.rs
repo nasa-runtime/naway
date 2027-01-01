@@ -128,6 +128,14 @@ pub(super) async fn dispatch(
     let receipt = request
         .extensions_mut()
         .remove::<crate::extensions::platform::CircuitReceipt>();
+    #[cfg(feature = "plugin-processor")]
+    let operation = request
+        .extensions_mut()
+        .remove::<crate::extensions::platform::OperationReceipt>();
+    #[cfg(feature = "plugin-processor")]
+    if receipt.is_some() && operation.is_some() {
+        return Err(Box::new(Closed));
+    }
     let sender = tokio::select! {
         biased;
         _ = attempt.closed() => return Err(Box::new(Closed)),
@@ -142,7 +150,9 @@ pub(super) async fn dispatch(
     let mark = || {
         // 发送门的身份期限和传输条件全部通过后才冻结提交事实，防止把授权过期算成已发送。
         #[cfg(feature = "plugin-processor")]
-        if receipt.as_ref().is_some_and(|r| !r.submit()) {
+        if receipt.as_ref().is_some_and(|r| !r.submit())
+            || operation.as_ref().is_some_and(|permit| !permit.submit())
+        {
             return Err(Closed);
         }
         Ok::<(), Closed>(())

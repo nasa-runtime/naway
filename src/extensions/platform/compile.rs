@@ -59,6 +59,8 @@ struct Installed<'a> {
 struct Registry<'a> {
     #[cfg(feature = "plugin-processor")]
     rates: super::processor::rate::Rules,
+    #[cfg(feature = "plugin-processor")]
+    claims: super::processor::claims::Rules,
     packages: BTreeMap<String, Package>,
     grants: Index<Arc<Grant>>,
     revoked: BTreeSet<Key>,
@@ -86,7 +88,7 @@ pub(crate) fn compile(
     audit_key: &str,
 ) -> Result<Arc<Catalog>> {
     ensure!(
-        sentinel.managed.is_empty()
+        (sentinel.managed.is_empty() && sentinel.managed_circuits.is_empty())
             || (cfg.schema_version == Some(5) && cfg!(feature = "plugin-processor")),
         "managed flow requires gateway schema v5 with plugin-processor"
     );
@@ -210,9 +212,18 @@ pub(crate) fn compile(
     for domain in &spec.rate_domains {
         check_owner(ownership, &domain.workspace)?;
     }
+    ensure!(
+        spec.operation_domains.is_empty() || cfg!(feature = "plugin-processor"),
+        "operation domains require plugin-processor"
+    );
+    for domain in &spec.operation_domains {
+        check_owner(ownership, &domain.workspace)?;
+    }
     let mut registry = Registry {
         #[cfg(feature = "plugin-processor")]
         rates: super::processor::rate::Rules::new(spec, sentinel)?,
+        #[cfg(feature = "plugin-processor")]
+        claims: super::processor::claims::Rules::new(spec, directory)?,
         packages: BTreeMap::new(),
         grants: BTreeMap::new(),
         revoked: BTreeSet::new(),
@@ -274,6 +285,8 @@ pub(crate) fn compile(
     }
     #[cfg(feature = "plugin-processor")]
     registry.rates.finish()?;
+    #[cfg(feature = "plugin-processor")]
+    registry.claims.finish()?;
     registry.listeners(&cfg.stream.listeners, ownership)?;
     registry.connections(&cfg.proxies, ownership)?;
     registry.ingress(&cfg.proxies, ownership)?;
@@ -325,6 +338,8 @@ pub(crate) fn compile(
         registry.catalog.validate_preparation(active)?;
         #[cfg(feature = "plugin-processor")]
         active.generation.validate_rates(&registry.catalog)?;
+        #[cfg(feature = "plugin-processor")]
+        super::processor::claims::validate_handoff(active, &registry.catalog)?;
     }
     #[cfg(feature = "plugin-processor")]
     super::processor::validate_quotas(&registry.catalog, &cfg.runtime_state.rate_limiter)?;
@@ -618,10 +633,18 @@ impl<'a> Registry<'a> {
             unique(&rule.required_queues, MAX_REFERENCES)?;
             unique(&rule.required_concurrency, MAX_REFERENCES)?;
             unique(&rule.required_circuits, 1)?;
+            if let Some(operation) = &rule.operation_claim {
+                identifier(operation)?;
+                ensure!(
+                    rule.authentication.is_some() && rule.authorization.is_some(),
+                    "operation claim requires authentication and authorization"
+                );
+            }
             let managed = !rule.required_rates.is_empty()
                 || !rule.required_queues.is_empty()
                 || !rule.required_concurrency.is_empty()
-                || !rule.required_circuits.is_empty();
+                || !rule.required_circuits.is_empty()
+                || rule.operation_claim.is_some();
             ensure!(
                 !managed || (cfg!(feature = "plugin-processor") && rule.resource.is_some()),
                 "managed policy needs an independent resource requirement"
@@ -820,13 +843,18 @@ impl<'a> Registry<'a> {
                 #[cfg(feature = "plugin-processor")]
                 {
                     check_owner(ownership, &binding.workspace)?;
-                    let bound = self.rates.builtin(
-                        binding,
-                        _cfg,
-                        &self.catalog,
-                        ownership,
-                        spec.diagnostics.warn_on_err,
-                    )?;
+                    let bound = if binding.phase == "operation_claim" {
+                        self.claims
+                            .builtin(binding, _cfg, &self.catalog, ownership)?
+                    } else {
+                        self.rates.builtin(
+                            binding,
+                            _cfg,
+                            &self.catalog,
+                            ownership,
+                            spec.diagnostics.warn_on_err,
+                        )?
+                    };
                     self.catalog.accesses.insert(
                         (binding.workspace.clone(), bound.grant.id.clone()),
                         bound.access.clone(),
@@ -964,6 +992,8 @@ impl<'a> Registry<'a> {
             #[cfg(feature = "plugin-processor")]
             self.rates
                 .link(workspace, proxy, route, required, &mut plan)?;
+            #[cfg(feature = "plugin-processor")]
+            self.claims.link(route, required, &mut plan)?;
             if plan.decides_retry() {
                 let service = route
                     .uri
@@ -1109,12 +1139,16 @@ impl<'a> Registry<'a> {
                 if bound.decision.is_some()
                     || bound.remote_headers.is_some()
                     || bound.rate.is_some()
+                    || bound.binding.builtin.is_some()
                 {
                     continue;
                 }
                 capacity += bound.grant.limits.max_in_flight;
                 ensure!(capacity <= 128, "Lua process capacity exceeded");
-                let package = &self.packages[&bound.artifact];
+                let package = self
+                    .packages
+                    .get(&bound.artifact)
+                    .context("Lua artifact unavailable")?;
                 let script = package.lua_source(&bound.binding.entry)?;
                 // 正式池与隔离试跑都锁定签名制品和入口，不能借用同包另一个入口的字节。
                 self.catalog
@@ -1640,6 +1674,8 @@ fn bind(
         remote_headers,
         #[cfg(feature = "plugin-processor")]
         rate,
+        #[cfg(feature = "plugin-processor")]
+        claim: false,
         input_contracts: entry.inputs.clone(),
         output_contracts: entry.outputs.clone(),
         warn_on_err,
@@ -2189,6 +2225,8 @@ fn plan(
         rates: Vec::new(),
         #[cfg(feature = "plugin-processor")]
         circuit: None,
+        #[cfg(feature = "plugin-processor")]
+        claim: None,
         on_error,
         complete,
         request_entity,

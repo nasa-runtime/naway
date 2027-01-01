@@ -963,6 +963,22 @@ impl Lease {
     }
 
     #[cfg(feature = "plugin-processor")]
+    /// 业务作用: 复核当前发送携带本路由的原写入资格。
+    ///
+    /// 参数说明:
+    /// - `plan`：实际代理目标所属计划。
+    /// - `used`：原身份及本次防重步骤经过的授权集合。
+    ///
+    /// 返回: 计划指针与操作授权一致时为真。
+    pub(super) fn covers_claim(&self, plan: &Arc<Plan>, used: &[bool]) -> bool {
+        Arc::ptr_eq(&self.plan, plan)
+            && plan
+                .claim
+                .as_ref()
+                .is_some_and(|operation| used.get(operation.position) == Some(&true))
+    }
+
+    #[cfg(feature = "plugin-processor")]
     /// 业务作用: 允许仍获授权的原持有者在代际排空时结算既有上游请求。
     /// 参数说明:
     /// - `position`：原许可所指定的结算入口位置。
@@ -1003,7 +1019,7 @@ impl Lease {
             .collect()
     }
 
-    /// 业务作用: 在取得熔断许可或提交协议请求时确认原计划仍能写入数据面。
+    /// 业务作用: 在取得受管资源或提交协议请求时确认原计划仍能写入数据面。
     /// 参数说明:
     /// - `used`：从请求入口到当前发送点经过的授权。
     ///
@@ -1016,8 +1032,9 @@ impl Lease {
         let guard = self.validate(used)?;
         #[cfg(feature = "plugin-processor")]
         ensure!(
-            self.plan.circuit.is_none() || !self.plan.generation.retired.load(Ordering::Acquire),
-            "retired circuit writer"
+            (self.plan.circuit.is_none() && self.plan.claim.is_none())
+                || !self.plan.generation.retired.load(Ordering::Acquire),
+            "retired operation writer"
         );
         Ok(guard)
     }

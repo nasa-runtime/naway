@@ -8,6 +8,7 @@ pub mod lua;
 mod manifest;
 #[cfg(feature = "native")]
 pub mod native;
+pub mod operation_claim;
 mod package;
 pub mod rate;
 pub mod schema;

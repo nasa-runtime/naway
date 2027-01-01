@@ -549,25 +549,30 @@ pub(in crate::extensions::platform) fn prepare(catalog: &Catalog, start: bool) -
         .flat_map(|route| &route.plan.steps)
         .map(|step| step.binding.clone())
         .filter(|bound| {
-            (bound.decision.is_some() || bound.remote_headers.is_some() || bound.rate.is_some())
+            (bound.decision.is_some()
+                || bound.remote_headers.is_some()
+                || bound.rate.is_some()
+                || bound.claim)
                 && !bound.blocked()
                 && seen.insert((bound.binding.workspace.clone(), bound.binding.id.clone()))
         })
         .collect();
     let mut external = Vec::new();
     for bound in pending {
-        if matches!(
-            &bound.rate,
-            Some(
-                super::rate::Binding::Builtin(_)
-                    | super::rate::Binding::Queue(_)
-                    | super::rate::Binding::Concurrency(_)
-                    | super::rate::Binding::Circuit(_)
-                    | super::rate::Binding::Fallback(_)
+        if bound.claim
+            || matches!(
+                &bound.rate,
+                Some(
+                    super::rate::Binding::Builtin(_)
+                        | super::rate::Binding::Queue(_)
+                        | super::rate::Binding::Concurrency(_)
+                        | super::rate::Binding::Circuit(_)
+                        | super::rate::Binding::Fallback(_)
+                )
             )
-        ) {
+        {
             if start {
-                // 内置策略只登记本机执行槽，避免把匀速计划误交给远程握手。
+                // 随发行版注册的策略只登记本机执行槽，无需对外建立处理器会话。
                 catalog.generation.register(&bound, Executor::Builtin)?;
             }
         } else {

@@ -95,7 +95,7 @@ pub const STAGES: &[Stage] = &[
     stage(16, "request_body", Route, Lua, "buffered_request"),
     stage(17, "request_body_stream", Route, Lua, "request_frame"),
     stage(18, "request_trailers", Route, Lua, "request_trailers"),
-    stage(60, "operation_claim", Route, Planned, "request_frozen"),
+    stage(60, "operation_claim", Route, Builtin, "request_frozen"),
     stage(56, "concurrency_acquire", Route, Builtin, "logical_request"),
     stage(42, "edge_subscribe", Route, LuaWithEdge, "subscribe"),
     stage(43, "edge_publish", Route, LuaWithEdge, "publish"),

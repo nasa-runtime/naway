@@ -332,6 +332,38 @@ impl Call {
         Ok(call)
     }
 
+    /// 业务作用: 在全部请求检查结束后冻结写入实体并取得持久的唯一执行资格。
+    ///
+    /// 参数说明:
+    /// - `parts`：经过认证、授权和请求插件处理后的头部和真实身份。
+    /// - `body`：待冻结的最终请求实体，取得资格后仍沿用同一表示。
+    /// - `deadline`：从请求入口计算的最迟受理时刻。
+    ///
+    /// 返回: 无声明时为空，取得时返回当前请求独占的守卫；拒绝会停止并发准入与实际发送。
+    #[cfg(feature = "plugin-processor")]
+    pub(crate) fn claim_operation<'a>(
+        &'a mut self,
+        parts: &'a mut http::request::Parts,
+        body: &'a mut Option<crate::io::resp::BoxBody>,
+        deadline: std::time::Instant,
+    ) -> futures::future::BoxFuture<'a, super::processor::claims::ClaimResult> {
+        Box::pin(async move {
+            let permit = super::processor::claims::claim(
+                &self.lease,
+                &mut self.used,
+                parts,
+                body,
+                &self.trace,
+                deadline,
+            )
+            .await?;
+            if permit.is_some() {
+                self.include_send_permissions(parts);
+            }
+            Ok(permit)
+        })
+    }
+
     /// 业务作用: 将宿主已取得的并发租约加入本次请求，并更新实际发送需要的授权集合。
     ///
     /// 参数说明:

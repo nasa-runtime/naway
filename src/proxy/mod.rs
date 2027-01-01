@@ -2090,7 +2090,7 @@ impl GatewayProxy {
                 .filter(|plan| plan.enabled_for_request())
             {
                 #[cfg(feature = "plugin-processor")]
-                if plan.rate_limited() {
+                if plan.rate_limited() || plan.claims_writes() {
                     // 重放和专用协议尚无对应的提交与移交合同，必须在账本受理前阻断。
                     if early_data_request {
                         break 'dispatch text_status(425, "too early");
@@ -2101,7 +2101,12 @@ impl GatewayProxy {
                         || sse_request
                         || webtransport_request
                     {
-                        break 'dispatch text_status(400, "rate limit requires ordinary HTTP");
+                        let message = if plan.claims_writes() {
+                            "operation claim requires ordinary HTTP"
+                        } else {
+                            "rate limit requires ordinary HTTP"
+                        };
+                        break 'dispatch text_status(400, message);
                     }
                     if plan.queues_requests() {
                         // 只冻结可能保留的实体上界。账本和队列不读正文，也不会延长原请求期限。
@@ -2431,6 +2436,72 @@ impl GatewayProxy {
                     break 'dispatch resp;
                 }
             }
+            #[cfg(feature = "plugin-processor")]
+            let _operation_claim = if route
+                .plugin_plan
+                .as_ref()
+                .is_some_and(|plan| plan.claims_writes())
+            {
+                use crate::extensions::platform::OperationRejected;
+                let Some(call) = plugin_call.as_mut() else {
+                    break 'dispatch text_status(503, "operation claim unavailable");
+                };
+                let deadline = started
+                    + Duration::from_millis(
+                        route
+                            .request_timeout_ms
+                            .filter(|ms| *ms > 0)
+                            .unwrap_or(60_000),
+                    );
+                // 先冻结并持久登记第一次写入。拒绝的重复请求不取得并发许可，也不接触目标服务。
+                match call
+                    .claim_operation(&mut parts, &mut forward_body, deadline)
+                    .await
+                {
+                    Ok(permit) => permit,
+                    Err(rejected) => {
+                        let (status, message, kind) = match rejected {
+                            OperationRejected::BadKey => (
+                                400,
+                                "valid Idempotency-Key required",
+                                ErrorKind::InvalidBody,
+                            ),
+                            OperationRejected::BadBody => (
+                                400,
+                                "operation body cannot be frozen",
+                                ErrorKind::InvalidBody,
+                            ),
+                            OperationRejected::TooLarge => {
+                                (413, "operation body too large", ErrorKind::InvalidBody)
+                            }
+                            OperationRejected::InProgress => (
+                                409,
+                                "operation already claimed",
+                                ErrorKind::OperationAlreadyClaimed,
+                            ),
+                            OperationRejected::Conflict => (
+                                422,
+                                "operation fingerprint conflict",
+                                ErrorKind::OperationConflict,
+                            ),
+                            OperationRejected::Unavailable => (
+                                503,
+                                "operation claim unavailable",
+                                ErrorKind::PolicyUnavailable,
+                            ),
+                        };
+                        let mut response =
+                            ErrorScope::classified(text_status(status, message), kind);
+                        response.headers_mut().insert(
+                            http::header::CACHE_CONTROL,
+                            http::HeaderValue::from_static("no-store"),
+                        );
+                        break 'dispatch response;
+                    }
+                }
+            } else {
+                None
+            };
             #[cfg(feature = "plugin-processor")]
             if let Some(call) = plugin_call.as_mut() {
                 let deadline = started
@@ -3072,13 +3143,15 @@ impl GatewayProxy {
         let managed_denial = matched_route
             .as_ref()
             .and_then(|r| r.plugin_plan.as_ref())
-            .filter(|p| p.rate_limited())
+            .filter(|p| p.rate_limited() || p.claims_writes())
             .and_then(|_| match resp.extensions().get::<ErrorKind>().copied() {
                 Some(
                     kind @ (ErrorKind::RateLimited
                     | ErrorKind::QueueLimited
                     | ErrorKind::ConcurrencyLimited
                     | ErrorKind::CircuitOpen
+                    | ErrorKind::OperationAlreadyClaimed
+                    | ErrorKind::OperationConflict
                     | ErrorKind::PolicyUnavailable),
                 ) => Some(kind),
                 _ => None,
@@ -3639,6 +3712,8 @@ impl GatewayProxy {
                     ErrorKind::QueueLimited => "request queue unavailable",
                     ErrorKind::ConcurrencyLimited => "concurrency limit exceeded",
                     ErrorKind::CircuitOpen => "upstream circuit is open",
+                    ErrorKind::OperationAlreadyClaimed => "operation already claimed",
+                    ErrorKind::OperationConflict => "operation fingerprint conflict",
                     _ => "plugin execution unavailable",
                 };
                 resp = text_status(status.as_u16(), text);

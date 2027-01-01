@@ -53,6 +53,25 @@ pub(crate) struct SendGuard {
 }
 
 impl SendGuard {
+    /// 业务作用: 为写入防重提供已认证主体的稳定归属。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 来自发行者、工作区和真实主体的不可逆摘要。
+    pub(super) fn operation_subject(&self) -> &str {
+        &self.principal
+    }
+
+    /// 业务作用: 确认真实发送仍由取得同一持久操作凭据的请求发起。
+    ///
+    /// 参数说明:
+    /// - `plan`：实际目标当前使用的不可变计划。
+    ///
+    /// 返回: 身份许可与本次防重步骤都属于当前计划时为真。
+    pub(crate) fn covers_claim(&self, plan: &Arc<Plan>) -> bool {
+        self.lease.covers_claim(plan, &self.used)
+    }
+
     /// 业务作用: 确认身份受保护的发送许可也覆盖独立速率计量。
     ///
     /// 参数说明:

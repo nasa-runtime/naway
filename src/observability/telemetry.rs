@@ -46,6 +46,27 @@ const X_B3_FLAGS: HeaderName = HeaderName::from_static("x-b3-flags");
 const X_B3_PARENT_SPAN_ID: HeaderName = HeaderName::from_static("x-b3-parentspanid");
 const LOWER_HEX: &[u8; 16] = b"0123456789abcdef";
 
+/// 业务作用: 将宿主会重新生成的追踪传播字段与稳定业务请求表示区分开。
+///
+/// 参数说明:
+/// - `name`：需要判定是否属于传播协议的 HTTP 字段。
+///
+/// 返回: W3C 或 B3 追踪传播字段时为真。
+#[cfg(feature = "plugin-processor")]
+pub(crate) fn is_propagation_field(name: &HeaderName) -> bool {
+    [
+        &TRACEPARENT,
+        &TRACESTATE,
+        &B3,
+        &X_B3_TRACE_ID,
+        &X_B3_SPAN_ID,
+        &X_B3_SAMPLED,
+        &X_B3_FLAGS,
+        &X_B3_PARENT_SPAN_ID,
+    ]
+    .contains(&name)
+}
+
 static FAST_ID_THREAD_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
