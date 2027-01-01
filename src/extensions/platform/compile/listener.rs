@@ -205,15 +205,13 @@ impl Registry<'_> {
                         && bound.grant.scope.proxy == scope
                         && bound.grant.scope.routes.iter().any(|target| target == id)
                         && !bound.methods.is_empty()
-                        && bound
-                            .methods
-                            .iter()
-                            .all(|method| methods.contains(&method.as_str())
-                                && match name {
-                                    "tls_client_hello" => method == "HTTPS",
-                                    "tls_established" => method != "HTTP",
-                                    _ => true,
-                                }),
+                        && bound.methods.iter().all(|method| (scope == "ingress"
+                            || methods.contains(&method.as_str()))
+                            && match name {
+                                "tls_client_hello" => method == "HTTPS",
+                                "tls_established" => method != "HTTP",
+                                _ => true,
+                            }),
                     "binding outside approved listener, protocol or phase"
                 );
                 records.push(json!({"binding": selection.binding, "enabled": selection.enabled, "phase": name}));
@@ -251,7 +249,7 @@ impl Registry<'_> {
         digest: String,
         steps: Vec<Step>,
         records: Vec<serde_json::Value>,
-    ) -> Result<()> {
+    ) -> Result<Arc<Plan>> {
         let mut plan = Plan::empty(self.catalog.generation.clone(), digest);
         plan.references = records;
         plan.steps = steps;
@@ -269,16 +267,18 @@ impl Registry<'_> {
         } else {
             &mut self.catalog.connections
         };
-        index.insert(id.to_owned(), plan.clone());
+        if scope != "ingress" {
+            index.insert(id.to_owned(), plan.clone());
+        }
         self.catalog.routes.push(RouteRecord {
             proxy: scope.to_owned(),
             route: id.to_owned(),
             workspace: workspace.to_owned(),
             principal_traffic: false,
-            plan,
+            plan: plan.clone(),
         });
 
-        Ok(())
+        Ok(plan)
     }
 
     /// 仅为已启用的监听协议编译准入、握手及释放回调。
@@ -340,6 +340,97 @@ impl Registry<'_> {
                 identities,
             ))?);
             self.publish_listener(workspace, "listener", id, digest, steps, records)?;
+        }
+        Ok(())
+    }
+}
+
+impl Registry<'_> {
+    /// 按真实入口所有者核对分组和分层选择。分组只影响公开根路由，不能授予访问其它工作区的权利。
+    pub(super) fn ingress(
+        &mut self,
+        proxies: &[crate::config::model::ProxyCfg],
+        ownership: &OwnershipCatalog,
+    ) -> Result<()> {
+        for proxy in proxies {
+            let id = &proxy.id;
+            let mut groups = BTreeSet::new();
+            let mut members = Vec::new();
+            let selectors: BTreeSet<_> = proxy
+                .routes
+                .iter()
+                .filter(|r| {
+                    r.plugins
+                        .as_ref()
+                        .is_some_and(|refs| refs.contains_key("select_route"))
+                })
+                .map(|r| r.id.as_str())
+                .collect();
+            for route in &proxy.routes {
+                let parent = route
+                    .layer
+                    .as_ref()
+                    .and_then(|layer| layer.parent_ref.as_deref());
+                if let Some(parent) = parent.filter(|id| selectors.contains(id)) {
+                    identifier(&route.id)?;
+                    ensure!(
+                        super::owner(ownership, id, parent)?
+                            == super::owner(ownership, id, &route.id)?,
+                        "cross-workspace child selection"
+                    );
+                }
+                if let Some(group) = &route.entry_group {
+                    identifier(group)?;
+                    ensure!(
+                        parent.is_none()
+                            && proxy.ingress_plugins.is_some()
+                            && super::owner(ownership, id, &route.id)?
+                                == proxy_owner(ownership, id)?,
+                        "invalid entry group scope"
+                    );
+                    groups.insert(group.clone());
+                    members.push((&route.id, group, &route.predicates));
+                }
+            }
+            let Some(refs) = &proxy.ingress_plugins else {
+                continue;
+            };
+            let workspace = proxy_owner(ownership, id)?;
+            let phases = ["ingress", "before_route"];
+            ensure!(
+                groups.len() <= 64
+                    && !refs.is_empty()
+                    && refs.keys().all(|phase| phases.contains(&phase.as_str()))
+                    && self.catalog.routes.len() < 4096
+                    && !self
+                        .catalog
+                        .routes
+                        .iter()
+                        .any(|r| r.proxy == "ingress" && r.route == *id)
+                    && !self
+                        .catalog
+                        .unbound
+                        .keys()
+                        .any(|(_, scope, route)| scope == "ingress" && route == id),
+                "invalid ingress plugin scope"
+            );
+            let (steps, records, identities) =
+                self.listener_steps(workspace, "ingress", id, refs, &phases, &[])?;
+            ensure!(
+                groups.is_empty()
+                    || steps
+                        .iter()
+                        .any(|s| s.binding.binding.phase == "before_route"
+                            && s.binding.contract.event_choice),
+                "entry group requires a selector"
+            );
+            let digest = digest(&serde_json::to_vec(&(
+                workspace, "ingress", id, identities, members,
+            ))?);
+            let plan = self.publish_listener(workspace, "ingress", id, digest, steps, records)?;
+            self.catalog
+                .ingress
+                .insert(id.clone(), (plan, groups.into_iter().collect()));
         }
         Ok(())
     }

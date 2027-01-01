@@ -112,7 +112,8 @@ pub(crate) fn compile(
                 && cfg
                     .proxies
                     .iter()
-                    .all(|proxy| proxy.connection_plugins.is_none())
+                    .all(|proxy| proxy.connection_plugins.is_none()
+                        && proxy.ingress_plugins.is_none())
                 && cfg
                     .stream
                     .listeners
@@ -122,7 +123,7 @@ pub(crate) fn compile(
                     .routes
                     .iter()
                     .chain(cfg.proxies.iter().flat_map(|p| &p.routes))
-                    .all(|r| r.plugins.is_none()),
+                    .all(|r| r.plugins.is_none() && r.entry_group.is_none()),
             "plugins require schema_version: 5"
         );
         return Ok(Arc::default());
@@ -225,6 +226,10 @@ pub(crate) fn compile(
         .revocations(&registry.revoked, &registry.catalog.control);
     registry.prepare(spec, ownership, directory)?;
     if cfg.proxies.is_empty() {
+        ensure!(
+            cfg.routes.iter().all(|r| r.entry_group.is_none()),
+            "entry group needs an explicit proxy"
+        );
         registry.routes("default", &mut cfg.routes, ownership)?;
     } else {
         for proxy in &mut cfg.proxies {
@@ -233,6 +238,7 @@ pub(crate) fn compile(
     }
     registry.listeners(&cfg.stream.listeners, ownership)?;
     registry.connections(&cfg.proxies, ownership)?;
+    registry.ingress(&cfg.proxies, ownership)?;
     ensure!(
         registry.requirements.is_empty(),
         "protected plugin route missing from candidate"
@@ -484,8 +490,10 @@ impl<'a> Registry<'a> {
             check_grant(grant, package, entry)
                 .with_context(|| format!("invalid grant {}", grant.id))?;
             for route in &grant.scope.routes {
-                let workspace = if listener::CONNECTION.contains(&grant.phase.as_str())
-                    && grant.scope.proxy == "listener"
+                let workspace = if matches!(grant.phase.as_str(), "ingress" | "before_route")
+                    && grant.scope.proxy == "ingress"
+                    || listener::CONNECTION.contains(&grant.phase.as_str())
+                        && grant.scope.proxy == "listener"
                 {
                     listener::proxy_owner(ownership, route)?
                 } else if listener::phase(&grant.phase) {
@@ -1183,6 +1191,9 @@ fn bind(
                 | "response_body_stream"
                 | "handle"
                 | "select_upstream"
+                | "ingress"
+                | "before_route"
+                | "select_route"
                 | "tls_client_hello"
                 | "tls_established"
                 | "connection_open"
@@ -1374,7 +1385,8 @@ fn plan(
         ensure!(
             matches!(
                 phase.as_str(),
-                "prepare"
+                "select_route"
+                    | "prepare"
                     | "activate"
                     | "drain"
                     | "dispose"
@@ -1441,6 +1453,15 @@ fn plan(
                 active.insert(selection.binding.clone(), bound.clone());
             }
         }
+    }
+    if references.contains_key("select_route") {
+        ensure!(
+            route.layer.as_ref().is_some_and(|l| l.branch)
+                && references.len() == 1
+                && requirement.is_none()
+                && active.values().filter(|e| e.contract.event_choice).count() <= 1,
+            "child selector requires an exclusive branch binding"
+        );
     }
     let required: BTreeSet<_> = requirement
         .into_iter()
@@ -1578,6 +1599,7 @@ fn plan(
         "activate",
         "route_matched",
         "authenticate",
+        "select_route",
         "authorize",
         "admit",
         "request_headers",

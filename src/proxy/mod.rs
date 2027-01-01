@@ -1581,11 +1581,28 @@ impl GatewayProxy {
                 break 'dispatch text_status(404, "no matching host");
             }
 
-            // 2. 路由匹配。
-            let mut route = match proxy_runtime
-                .router
-                .match_route_with_key(&parts, request_id.as_bytes())
+            // 接入门与公开匹配共用固定请求快照，任何拒绝和非法分组都不允许回退。
+            let group = match snap
+                .plugins
+                .enter(
+                    &proxy_runtime.id,
+                    &mut parts,
+                    &request_id,
+                    snap.version,
+                    early_data_request,
+                )
+                .await
             {
+                Ok(group) => group,
+                Err(status) => {
+                    break 'dispatch text_status(status.as_u16(), "ingress policy denied")
+                }
+            };
+            let mut route = match proxy_runtime.router.match_entry(
+                &parts,
+                request_id.as_bytes(),
+                group.as_deref(),
+            ) {
                 Some(r) => r,
                 None => {
                     self.metrics.inc_no_route();

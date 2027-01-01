@@ -112,7 +112,11 @@ impl Plan {
                     })
                 })
                 .collect::<Vec<_>>());
-            let Some(child) = self.select(&route.id, &parts, &context) else {
+            // 预览没有真实执行租约，不把默认候选冒充插件决定。
+            if route.plugin_plan.as_ref().is_some_and(|p| p.enabled()) {
+                break ("requires_select_route", None);
+            }
+            let Some(child) = self.select(&route.id, &parts, &context, None) else {
                 break ("no_child", None);
             };
             route = child;

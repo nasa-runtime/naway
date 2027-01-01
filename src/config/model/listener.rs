@@ -27,6 +27,12 @@ pub struct ServerCfg {
 /// 一个数据面入口:独立监听地址、可选 TLS、PROXY protocol、路由表和资源预算。
 #[derive(Debug, Deserialize, Clone)]
 pub struct ProxyCfg {
+    /// 在本代理公开路由匹配前按真实 HTTP 方法启用入口和分组阶段。
+    #[serde(
+        default,
+        deserialize_with = "crate::extensions::platform::model::present"
+    )]
+    pub ingress_plugins: Option<crate::extensions::platform::model::References>,
     /// 按物理入口与传输协议授权，和路由引用分别编译。
     #[serde(
         default,

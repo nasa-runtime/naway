@@ -32,6 +32,7 @@ pub(super) mod entity;
 pub(super) mod error;
 #[cfg(feature = "lua-scripts")]
 pub(super) mod notices;
+mod routing;
 #[cfg(feature = "lua-scripts")]
 pub(super) mod stream;
 pub(super) mod udp;
@@ -446,9 +447,9 @@ impl Call {
                 return Err(RequestRejected.into());
             }
             if let Some(choice) = choice {
-                // 预读只能生成连接内标签，其余选择必须属于本次宿主提供的候选。
+                // 入口和预读只能生成当前请求或连接内标签，其余选择必须属于本次宿主提供的候选。
                 if self.choice.is_some()
-                    || (phase != "stream_preread"
+                    || (!matches!(phase, "ingress" | "stream_preread")
                         && !self
                             .event
                             .as_ref()

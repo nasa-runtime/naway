@@ -91,6 +91,27 @@ impl Plan {
         })
     }
 
+    /// 构造父链允许的直接候选。每层拓扑最多 64 个子项，禁止扩展到孙层或其它入口。
+    pub(crate) fn candidates(
+        &self,
+        parent: &str,
+        parts: &http::request::Parts,
+        context: &context::Context,
+    ) -> Vec<&str> {
+        self.topology
+            .children
+            .get(parent)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| {
+                let route = &self.routes[id];
+                (route.predicates.iter().all(|p| p.matches(parts))
+                    && context.matches(&self.topology.nodes[id].config.matches))
+                .then_some(id.as_str())
+            })
+            .collect()
+    }
+
     /// 业务作用：仅在当前父策略完成后选择一个直接子节点，不搜索孙节点或回退已执行路径。
     ///
     /// 参数说明：
@@ -104,8 +125,12 @@ impl Plan {
         parent: &str,
         parts: &http::request::Parts,
         context: &context::Context,
+        choice: Option<&str>,
     ) -> Option<Arc<crate::routing::Route>> {
         self.topology.children.get(parent)?.iter().find_map(|id| {
+            if choice.is_some_and(|selected| selected != id) {
+                return None;
+            }
             let route = &self.routes[id];
             (route.predicates.iter().all(|p| p.matches(parts))
                 && context.matches(&self.topology.nodes[id].config.matches))

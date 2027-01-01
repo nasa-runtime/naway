@@ -441,7 +441,10 @@ impl Contract {
         let before_attempt = hook.phase == "before_attempt";
         let event = matches!(
             hook.phase.as_str(),
-            "tls_client_hello"
+            "ingress"
+                | "before_route"
+                | "select_route"
+                | "tls_client_hello"
                 | "tls_established"
                 | "connection_open"
                 | "stream_preread"
@@ -582,6 +585,7 @@ impl Contract {
             ensure!(
                 !(capability.starts_with("request.header.")
                     && hook.phase != "request_headers"
+                    && hook.phase != "ingress"
                     && !before_attempt
                     && !lookup
                     || matches!(
@@ -716,7 +720,10 @@ impl Contract {
                 && (!has("event.reject")
                     || matches!(
                         hook.phase.as_str(),
-                        "tls_client_hello"
+                        "ingress"
+                            | "before_route"
+                            | "select_route"
+                            | "tls_client_hello"
                             | "tls_established"
                             | "connection_open"
                             | "stream_preread"
@@ -725,7 +732,12 @@ impl Contract {
                 && (!has("event.choose")
                     || matches!(
                         hook.phase.as_str(),
-                        "tls_client_hello" | "stream_preread" | "stream_route"
+                        "ingress"
+                            | "before_route"
+                            | "select_route"
+                            | "tls_client_hello"
+                            | "stream_preread"
+                            | "stream_route"
                     ))
                 && (!has("stream.prefix.read") || hook.phase == "stream_preread"),
             "invalid event capabilities or phase"
@@ -829,7 +841,17 @@ impl Contract {
             || response_body
         {
             ensure!(
-                hook.reads.headers.is_empty()
+                (hook.reads.headers.is_empty()
+                    || (hook.phase == "ingress"
+                        && hook
+                            .reads
+                            .headers
+                            .iter()
+                            .all(|field| field.starts_with("x-public-")
+                                || matches!(
+                                    field.as_str(),
+                                    "accept" | "accept-language" | "content-type"
+                                ))))
                     && hook.writes.headers.is_empty()
                     && hook.inputs.is_empty()
                     && hook.outputs.is_empty()

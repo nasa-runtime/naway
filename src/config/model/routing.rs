@@ -100,6 +100,9 @@ pub(super) const fn default_gateway_redirect_status_code() -> u16 {
 /// 一条 HTTP 路由及其断言、过滤器、后端和资源预算。
 #[derive(Debug, Deserialize, Clone)]
 pub struct RouteCfg {
+    /// 仅当本次公开请求由入口计划选入对应组时才参与正常匹配。
+    #[serde(default)]
+    pub entry_group: Option<String>,
     /// 按阶段显式启用的工作区绑定。安装和授权本身不会添加引用。
     #[serde(
         default,

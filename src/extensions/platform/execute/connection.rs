@@ -204,6 +204,10 @@ impl ConnectionHooks {
 impl Call {
     /// 单阶段选择只在本次调用内有效。输出经宿主复验后才能使用。
     pub(crate) async fn event(&mut self, phase: &str, mut data: Value) -> Result<Option<String>> {
+        // 未提供的可选字段在 Lua 中必须是 nil，JSON null 在 Lua 里是真值。
+        if let Some(fields) = data.as_object_mut() {
+            fields.retain(|_, v| !v.is_null());
+        }
         data["phase"] = json!(phase);
         self.event = Some(data);
         self.choice = None;

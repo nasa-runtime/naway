@@ -191,7 +191,34 @@ impl GatewayProxy {
                 return Some(text_status(403, "trusted layer context unavailable"));
             }
             // 选择之后不回退；无命中与父层显式拒绝使用不同响应，不能借兄弟路由绕过已选中的策略。
-            let Some(child) = input.plan.select(&route.id, parts, &context) else {
+            // 父级身份、配额和并发准入已经完成。插件只获得匹配子集，返回后逐项重新核对。
+            let choice = if let Some(selector) = &route.plugin_plan {
+                let candidates = input.plan.candidates(&route.id, parts, &context);
+                if candidates.is_empty() {
+                    return Some(text_status(404, "no matching child route"));
+                }
+                match selector
+                    .choose_child(
+                        parts,
+                        input.request_id,
+                        input.snap.version,
+                        &candidates,
+                        context.authenticated,
+                    )
+                    .await
+                {
+                    Ok(value) => value,
+                    Err(status) => {
+                        return Some(text_status(status.as_u16(), "child selection denied"))
+                    }
+                }
+            } else {
+                None
+            };
+            let Some(child) = input
+                .plan
+                .select(&route.id, parts, &context, choice.as_deref())
+            else {
                 return Some(text_status(404, "no matching child route"));
             };
             *route = child;

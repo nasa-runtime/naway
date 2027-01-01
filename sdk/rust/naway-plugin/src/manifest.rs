@@ -306,7 +306,10 @@ impl Hook {
         let phase = self.phase.as_str();
         let event = matches!(
             phase,
-            "tls_client_hello"
+            "ingress"
+                | "before_route"
+                | "select_route"
+                | "tls_client_hello"
                 | "tls_established"
                 | "connection_open"
                 | "stream_preread"
@@ -389,6 +392,8 @@ impl Hook {
                 && self.protocols
                     == [if grpc {
                         "grpc"
+                    } else if matches!(phase, "ingress" | "before_route" | "select_route") {
+                        "http"
                     } else if matches!(phase, "tls_client_hello" | "tls_established") {
                         "tls"
                     } else if matches!(phase, "connection_open" | "connection_close")
@@ -528,12 +533,13 @@ impl Hook {
                 "trailer fields require a trailer phase"
             );
         }
-        if headers || before_attempt || lookup {
-            let prefix = if phase == "request_headers" || before_attempt || lookup {
-                "request"
-            } else {
-                "response"
-            };
+        if headers || before_attempt || lookup || phase == "ingress" {
+            let prefix =
+                if phase == "request_headers" || before_attempt || lookup || phase == "ingress" {
+                    "request"
+                } else {
+                    "response"
+                };
             ensure!(
                 self.reads.principal.is_none(),
                 "header entry cannot read principal"

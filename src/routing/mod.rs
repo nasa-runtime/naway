@@ -165,6 +165,7 @@ pub struct Route {
     pub upstream_template: ValueTemplate,
     /// 路由断言集合,所有断言命中才选择本 route。
     pub predicates: Vec<Predicate>,
+    entry_group: Option<String>,
     /// 是否为内部 route。内部 route 只能被 error_page/reroute/X-Accel 类内部跳转命中。
     pub internal: bool,
     /// `StripPrefix` 要剥离的 path 段数。
@@ -1977,7 +1978,22 @@ impl Router {
                 c.plugins.is_none() || c.plugin_plan.is_some(),
                 "route plugins require a compiled plan"
             );
-            if !c.script_plugins.is_empty() || c.plugin_plan.is_some() {
+            if c.entry_group.is_some() {
+                anyhow::ensure!(
+                    c.unified_plugins
+                        && !internal
+                        && !predicates
+                            .iter()
+                            .any(|p| matches!(p, Predicate::Weight { .. })),
+                    "entry groups require public non-weighted routes"
+                );
+            }
+            // 分层分支只允许只读选择器，不能把终端变换、任意外部处理器带入父保护之前。
+            let selector = branch
+                && c.plugins
+                    .as_ref()
+                    .is_some_and(|refs| refs.len() == 1 && refs.contains_key("select_route"));
+            if !c.script_plugins.is_empty() || c.plugin_plan.is_some() && !selector {
                 // 固定错误页可与独立的错误或终态入口共存。需要重新路由的动作仍会改变执行归属。
                 let fixed_error_pages_only = c.script_plugins.is_empty()
                     && c.plugin_plan
@@ -2200,6 +2216,7 @@ impl Router {
                         .as_ref()
                         .is_some_and(|plan| plan.is_child(&route.id))
                         && *order == c.order
+                        && route.entry_group == c.entry_group
                         && predicates_signature(&route.predicates) == signature
                 })
             })
@@ -2229,6 +2246,7 @@ impl Router {
                     upstream: c.uri.clone(),
                     upstream_template,
                     predicates,
+                    entry_group: c.entry_group.clone(),
                     internal,
                     strip_prefix,
                     rewrite_prefix,
@@ -2376,8 +2394,19 @@ impl Router {
     /// 原有顺序找到首个可用组，再用 `group + request_key` 的稳定哈希落桶；相同 key 在配置
     /// 不变时始终落到同一成员。遍历与查表均借用快照内存，不在热路径分配候选集合。
     pub fn match_route_with_key(&self, parts: &Parts, request_key: &[u8]) -> Option<Arc<Route>> {
+        self.match_entry(parts, request_key, None)
+    }
+
+    /// 在公开根路由的正常断言之前限定入口组，未选组的请求不能命中带组的路由。
+    pub(crate) fn match_entry(
+        &self,
+        parts: &Parts,
+        request_key: &[u8],
+        group: Option<&str>,
+    ) -> Option<Arc<Route>> {
         for route in &self.routes {
-            if route.internal
+            if route.entry_group.as_deref() != group
+                || route.internal
                 || self
                     .layers
                     .as_ref()
