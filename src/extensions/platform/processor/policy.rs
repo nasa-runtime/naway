@@ -726,6 +726,41 @@ impl Protection {
 /// 返回: 普通固定回源满足约束时通过。改派、重试或协议组合无法证明时拒绝。
 pub(super) fn direct_route(route: &RouteCfg) -> Result<()> {
     ensure!(
+        route.filters.is_empty(),
+        "processor requires a direct HTTP route"
+    );
+    check_direct_target(route)
+}
+
+/// 业务作用: 允许熔断绑定复用具有单一请求归属的新鲜缓存。
+/// 参数说明:
+/// - `route`：宣布普通回源及可选本机缓存的路由。
+///
+/// 返回: 精确回源及单一本机缓存通过，后台刷新、共享缓存和其它过滤器使候选失败。
+pub(super) fn direct_route_with_cache(route: &RouteCfg) -> Result<()> {
+    check_direct_target(route)?;
+    match route.filters.as_slice() {
+        [] => Ok(()),
+        [filter] => {
+            ensure!(
+                filter.split_ascii_whitespace().next() == Some("proxy_cache")
+                    && crate::routing::parse_proxy_cache(filter)?
+                        .is_some_and(|cache| { !cache.l2_enabled() && !cache.stale_enabled() }),
+                "circuit allows only one fresh local cache filter"
+            );
+            Ok(())
+        }
+        _ => anyhow::bail!("circuit allows only one fresh local cache filter"),
+    }
+}
+
+/// 业务作用: 确认请求只交付到已经批准的普通固定目标。
+/// 参数说明:
+/// - `route`：附加受管保护的候选目标。
+///
+/// 返回: 排除会改变交付方式或并行发送的路由形态。
+fn check_direct_target(route: &RouteCfg) -> Result<()> {
+    ensure!(
         route.layer.is_none()
             && route.serve.is_none()
             && route.cgi.is_none()
@@ -733,7 +768,6 @@ pub(super) fn direct_route(route: &RouteCfg) -> Result<()> {
             && route.media.is_none()
             && route.gateway_redirect.is_none()
             && route.hedge.is_none()
-            && route.filters.is_empty()
             && route.upstream_credentials.is_empty()
             && route.inference_pool.is_none()
             && route.bff_aggregation.is_none()

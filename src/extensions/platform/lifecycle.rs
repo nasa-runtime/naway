@@ -283,6 +283,19 @@ impl Generation {
         book.validate_rates(next)
     }
 
+    #[cfg(feature = "plugin-processor")]
+    /// 业务作用: 从同代关联的本机权威读取熔断保护概况。
+    /// 参数说明:
+    /// - `op`：路由中已启用的熔断策略。
+    ///
+    /// 返回: 当前状态和待核对的证据摘要。
+    pub(super) fn describe_circuit(
+        &self,
+        op: &super::processor::circuit::Operation,
+    ) -> serde_json::Value {
+        self.registry.read().book.describe_circuit(op)
+    }
+
     /// 业务作用：确认当前代仍需初次准备，旧代与失权节点不再派发预热任务。
     ///
     /// 参数说明: 无。
@@ -941,6 +954,35 @@ impl Lease {
                 .rates
                 .iter()
                 .all(|op| used.get(op.position) == Some(&true))
+            && plan.circuit.as_ref().is_none_or(|op| {
+                used.get(op.acquire) == Some(&true) && used.get(op.record) == Some(&true)
+            })
+    }
+
+    #[cfg(feature = "plugin-processor")]
+    /// 业务作用: 允许仍获授权的原持有者在代际排空时结算既有上游请求。
+    /// 参数说明:
+    /// - `position`：原许可所指定的结算入口位置。
+    ///
+    /// 返回: 原结算许可未撤销时持有同步门；失权仅能保留事实并释放宿主资源。
+    pub(super) fn validate_circuit_record(
+        &self,
+        position: usize,
+    ) -> Result<parking_lot::RwLockReadGuard<'_, ()>> {
+        let guard = self.commit.read();
+        ensure!(
+            self.plan
+                .circuit
+                .as_ref()
+                .is_some_and(|op| op.record == position)
+                && self
+                    .slots
+                    .get(position)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|slot| slot.valid()),
+            "circuit settlement grant unavailable"
+        );
+        Ok(guard)
     }
 
     /// 状态只在最终响应时确定。逐次移交复验全部潜在响应步骤，不能提前按某次状态放弃许可。
@@ -956,6 +998,25 @@ impl Lease {
                         && step.binding.binding.phase == "response_headers")
             })
             .collect()
+    }
+
+    /// 业务作用: 在取得熔断许可或提交协议请求时确认原计划仍能写入数据面。
+    /// 参数说明:
+    /// - `used`：从请求入口到当前发送点经过的授权。
+    ///
+    /// 返回: 许可有效且涉及准入的计划仍可提交时返回同步读门。已发送请求可单独结算及交付。
+    #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
+    pub(super) fn validate_submission(
+        &self,
+        used: &[bool],
+    ) -> Result<parking_lot::RwLockReadGuard<'_, ()>> {
+        let guard = self.validate(used)?;
+        #[cfg(feature = "plugin-processor")]
+        ensure!(
+            self.plan.circuit.is_none() || !self.plan.generation.retired.load(Ordering::Acquire),
+            "retired circuit writer"
+        );
+        Ok(guard)
     }
 
     /// 业务作用：在提交点复核已使用的每份许可，使迟到响应和多阶段属性不能跨越撤权提交。

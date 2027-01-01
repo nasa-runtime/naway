@@ -1,4 +1,4 @@
-//! 第 54 项。规则身份、实现与路由授权相交后才生成操作，普通阶段遍历器不投递计量。
+//! 规则身份、实现与路由授权相交后才生成流量保护操作。
 mod invoke;
 mod ledger;
 mod remote;
@@ -9,7 +9,7 @@ pub(super) use remote::Checked;
 
 use super::super::model::{self, Extensions, FailureMode, RateDomain};
 use super::{Bound, Deployment, Grant, Plan, RouteRequirement};
-use crate::config::model::{GatewayConfig, ManagedFlow, RouteCfg, SentinelFile};
+use crate::config::model::{GatewayConfig, ManagedCircuit, ManagedFlow, RouteCfg, SentinelFile};
 use anyhow::{ensure, Context, Result};
 use naway_plugin::{digest, identifier, rate::RatePolicy, RateContract};
 use serde_json::{json, Value};
@@ -22,6 +22,7 @@ pub(in crate::extensions::platform) enum Binding {
     Builtin(Box<dyn RatePolicy>),
     Queue(crate::runtime::sentinel::queue::Policy),
     Concurrency(u64),
+    Circuit(Box<dyn naway_plugin::circuit::Policy>),
     Remote(Box<remote::Provider>),
 }
 
@@ -169,6 +170,8 @@ pub(in crate::extensions::platform) struct Rules {
     flows: BTreeMap<Key, Vec<ManagedFlow>>,
     attached: BTreeSet<Key>,
     builtins: BTreeMap<String, ManagedFlow>,
+    circuits: BTreeMap<Key, ManagedCircuit>,
+    circuit_builtins: BTreeMap<String, ManagedCircuit>,
 }
 
 /// 业务作用: 确定规则实际覆盖的显式 HTTP 方法。
@@ -288,6 +291,13 @@ fn prepare_builtin(
     ))
 }
 
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(untagged)]
+enum BuiltinRule<'a> {
+    Flow(&'a ManagedFlow),
+    Circuit(&'a ManagedCircuit),
+}
+
 impl Rules {
     /// 业务作用: 从同一个配置候选登记速率规则和容量域。
     ///
@@ -303,7 +313,8 @@ impl Rules {
         let mut domains = BTreeMap::new();
         let mut total = 0usize;
         ensure!(
-            spec.rate_domains.len() <= 1024 && doc.managed.len() <= 4096,
+            spec.rate_domains.len() <= 1024
+                && doc.managed.len() + doc.managed_circuits.len() <= 4096,
             "rate inventory capacity"
         );
         for d in &spec.rate_domains {
@@ -375,11 +386,61 @@ impl Rules {
                     .push(r.clone());
             }
         }
+        let mut circuits = BTreeMap::new();
+        let mut circuit_builtins = BTreeMap::new();
+        for rule in &doc.managed_circuits {
+            for id in [
+                &rule.id,
+                &rule.proxy,
+                &rule.route,
+                &rule.providers.acquire.binding,
+                &rule.providers.record.binding,
+                &rule.state.domain,
+            ] {
+                identifier(id)?;
+            }
+            // 在准备之前证明整对来自同一获准目标，不能取得无处结算的许可。
+            ensure!(
+                rule.providers.acquire.kind == "builtin"
+                    && rule.providers.record.kind == "builtin"
+                    && rule.providers.acquire.binding != rule.providers.record.binding
+                    && rule.state.scope == "local"
+                    && rule.state.max_active_keys == 1
+                    && (512..=65_536).contains(&rule.state.max_state_bytes)
+                    && (1..=86_400_000).contains(&rule.state.idle_ttl_ms)
+                    && rule.state.max_conflict_retries == 0,
+                "invalid builtin circuit provider or state"
+            );
+            for (phase, provider) in [
+                ("circuit_acquire", &rule.providers.acquire),
+                ("circuit_record", &rule.providers.record),
+            ] {
+                ensure!(
+                    spec.bindings
+                        .iter()
+                        .any(|b| b.id == provider.binding && b.phase == phase)
+                        && circuit_builtins
+                            .insert(provider.binding.clone(), rule.clone())
+                            .is_none(),
+                    "missing or shared circuit binding"
+                );
+            }
+            if rule.enabled {
+                ensure!(
+                    circuits
+                        .insert((rule.proxy.clone(), rule.route.clone()), rule.clone())
+                        .is_none(),
+                    "only one managed circuit per route"
+                );
+            }
+        }
         Ok(Self {
             domains,
             flows,
             attached: BTreeSet::new(),
             builtins,
+            circuits,
+            circuit_builtins,
         })
     }
 
@@ -410,7 +471,11 @@ impl Rules {
                 && b.config == json!({})
                 && matches!(
                     b.phase.as_str(),
-                    "rate_limit" | "queue_schedule" | "concurrency_acquire"
+                    "rate_limit"
+                        | "queue_schedule"
+                        | "concurrency_acquire"
+                        | "circuit_acquire"
+                        | "circuit_record"
                 )
                 && b.inputs.is_empty()
                 && b.order == 0
@@ -419,46 +484,75 @@ impl Rules {
                 && (1..=5000).contains(&b.timeout_ms),
             "invalid builtin rate binding"
         );
-        let mut matching = self.builtins.values().filter(|r| {
-            r.provider.binding == b.id
-                && phase(r) == b.phase
-                && super::super::compile::owner(ownership, &r.proxy, &r.route).ok()
-                    == Some(&b.workspace)
-        });
-        let flow = matching
-            .next()
-            .context("builtin binding requires a corresponding rule")?;
+        let (rule, proxy, route_id, state, parameters) =
+            if matches!(b.phase.as_str(), "circuit_acquire" | "circuit_record") {
+                let rule = self
+                    .circuit_builtins
+                    .get(&b.id)
+                    .context("missing managed circuit rule")?;
+                (
+                    BuiltinRule::Circuit(rule),
+                    &rule.proxy,
+                    &rule.route,
+                    &rule.state,
+                    &rule.parameters,
+                )
+            } else {
+                let mut matching = self.builtins.values().filter(|r| {
+                    r.provider.binding == b.id
+                        && phase(r) == b.phase
+                        && super::super::compile::owner(ownership, &r.proxy, &r.route).ok()
+                            == Some(&b.workspace)
+                });
+                let flow = matching
+                    .next()
+                    .context("builtin binding requires a corresponding rule")?;
+                ensure!(
+                    matching.next().is_none(),
+                    "give each builtin policy a distinct binding"
+                );
+                (
+                    BuiltinRule::Flow(flow),
+                    &flow.proxy,
+                    &flow.route,
+                    &flow.state,
+                    &flow.parameters,
+                )
+            };
         ensure!(
-            matching.next().is_none(),
-            "give each builtin policy a distinct binding"
+            super::super::compile::owner(ownership, proxy, route_id)? == b.workspace,
+            "builtin target workspace mismatch"
         );
-        let routes = if cfg.proxies.is_empty() && flow.proxy == "default" {
+        let routes = if cfg.proxies.is_empty() && proxy == "default" {
             &cfg.routes
         } else {
             &cfg.proxies
                 .iter()
-                .find(|p| p.id == flow.proxy)
+                .find(|p| p.id == *proxy)
                 .context("missing rate proxy")?
                 .routes
         };
         let route = routes
             .iter()
-            .find(|r| r.id == flow.route)
+            .find(|r| r.id == *route_id)
             .context("missing rate route")?;
         let methods = methods(route)?;
         ensure!(
             b.methods.is_empty() || b.methods == methods,
             "builtin method mismatch"
         );
-        let config = serde_json::to_value(&flow.parameters)?;
+        let config = serde_json::to_value(parameters)?;
         let domain = self
             .domains
-            .get(&(b.workspace.clone(), flow.state.domain.clone()))
+            .get(&(b.workspace.clone(), state.domain.clone()))
             .context("missing local rate domain")?;
         // 只为已验证归属的目标运行发行版算法，异常不能把未准备的实例写入候选。
         let (policy, schema, implementation, format) =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                prepare_builtin(b, source, &config, flow, domain)
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match rule {
+                BuiltinRule::Flow(flow) => prepare_builtin(b, source, &config, flow, domain),
+                BuiltinRule::Circuit(circuit) => {
+                    super::circuit::prepare(b, source, &config, circuit, domain)
+                }
             }))
             .map_err(|_| anyhow::anyhow!("builtin rate preparation failed"))??;
         let artifact = digest(implementation);
@@ -469,7 +563,7 @@ impl Rules {
             phase: b.phase.clone(),
             entry: b.entry.clone(),
             scope: model::Scope {
-                proxy: flow.proxy.clone(),
+                proxy: proxy.clone(),
                 routes: vec![route.id.clone()],
                 methods: methods.clone(),
             },
@@ -487,7 +581,7 @@ impl Rules {
             "naway",
             ownership.binding(&b.workspace).map(|v| v.owner),
         )?;
-        let identity = digest(&serde_json::to_vec(&(b, &*grant, flow, format, schema))?);
+        let identity = digest(&serde_json::to_vec(&(b, &*grant, rule, format, schema))?);
         Ok(Bound {
             binding: b.clone(),
             grant,
@@ -528,6 +622,7 @@ impl Rules {
         requirement: Option<&RouteRequirement>,
         plan: &mut Plan,
     ) -> Result<()> {
+        self.link_circuit(workspace, proxy, route, requirement, plan)?;
         let mut pending = self
             .flows
             .remove(&(proxy.to_owned(), route.id.clone()))
@@ -546,7 +641,12 @@ impl Rules {
             .steps
             .iter()
             .enumerate()
-            .filter(|(_, step)| step.binding.rate.is_some())
+            .filter(|(_, step)| {
+                step.binding
+                    .rate
+                    .as_ref()
+                    .is_some_and(|b| !matches!(b, Binding::Circuit(_)))
+            })
             .map(|(i, _)| i)
             .collect::<BTreeSet<_>>();
         if pending.is_empty() {
@@ -586,6 +686,8 @@ impl Rules {
                     "rate_limit"
                         | "queue_schedule"
                         | "concurrency_acquire"
+                        | "circuit_acquire"
+                        | "circuit_record"
                         | "authenticate"
                         | "authorize"
                         | "admit"
@@ -656,6 +758,7 @@ impl Rules {
                     );
                     "concurrency.lease.v1"
                 }
+                Binding::Circuit(_) => anyhow::bail!("circuit binding in flow policy"),
                 Binding::Remote(provider) => {
                     let grant = bound.grant.rate.as_ref().context("missing rate grant")?;
                     ensure!(
@@ -746,6 +849,119 @@ impl Rules {
         Ok(())
     }
 
+    /// 业务作用: 在实际路由上关联不可拆分的熔断申请与记录入口。
+    /// 参数说明:
+    /// - `workspace`：路由权威归属。
+    /// - `proxy`：拥有实际路由的代理。
+    /// - `route`：候选的固定回源路由。
+    /// - `requirement`：独立配置的路由保护下限。
+    /// - `plan`：已确认位置的绑定计划。
+    ///
+    /// 返回: 整对入口可执行且合同唯一时关联到计划；缺失或歧义使候选失败。
+    fn link_circuit(
+        &mut self,
+        workspace: &str,
+        proxy: &str,
+        route: &RouteCfg,
+        requirement: Option<&RouteRequirement>,
+        plan: &mut Plan,
+    ) -> Result<()> {
+        let required = requirement.map_or(&[][..], |r| &r.required_circuits[..]);
+        let mut entries = plan
+            .steps
+            .iter()
+            .enumerate()
+            .filter(|(_, step)| matches!(step.binding.rate, Some(Binding::Circuit(_))));
+        let Some(rule) = self.circuits.remove(&(proxy.to_owned(), route.id.clone())) else {
+            ensure!(
+                required.is_empty() && entries.next().is_none(),
+                "orphan circuit binding or missing required policy"
+            );
+            return Ok(());
+        };
+        super::policy::direct_route_with_cache(route)?;
+        let uri = route.uri.parse::<http::Uri>()?;
+        // 固定且单次发送才能将一个许可与唯一真实响应对应。其它尝试拓扑须先有独立结算合同。
+        ensure!(
+            matches!(uri.scheme_str(), Some("http" | "https"))
+                && uri.authority().is_some_and(|a| !a.as_str().contains('@'))
+                && uri.query().is_none()
+                && matches!(uri.path(), "" | "/")
+                && route.entry_group.is_none()
+                && route.early_data.is_none()
+                && route.predicates.len() == 2
+                && route.predicates.iter().any(|p| p
+                    .strip_prefix("PathExact=")
+                    .is_some_and(super::policy::literal))
+                && plan.steps.iter().all(|s| matches!(
+                    s.binding.binding.phase.as_str(),
+                    "rate_limit"
+                        | "queue_schedule"
+                        | "concurrency_acquire"
+                        | "circuit_acquire"
+                        | "circuit_record"
+                        | "authenticate"
+                        | "authorize"
+                        | "admit"
+                        | "request_headers"
+                        | "response_headers"
+                        | "route_matched"
+                        | "on_error"
+                        | "complete"
+                        | "cache_lookup"
+                        | "cache_store"
+                )),
+            "managed circuit requires an exact ordinary HTTP route with a single origin"
+        );
+        let domain = self
+            .domains
+            .get(&(workspace.to_owned(), rule.state.domain.clone()))
+            .context("circuit domain not in this workspace")?;
+        let (acquire, a) = entries.next().context("missing circuit_acquire")?;
+        let (record, r) = entries.next().context("missing circuit_record")?;
+        ensure!(
+            entries.next().is_none()
+                && a.binding.binding.id == rule.providers.acquire.binding
+                && r.binding.binding.id == rule.providers.record.binding
+                && a.binding.binding.builtin == r.binding.binding.builtin
+                && a.binding.artifact == r.binding.artifact
+                && a.binding.config == r.binding.config
+                && a.binding.methods == r.binding.methods
+                && required.iter().all(|id| id == &rule.id)
+                && self
+                    .attached
+                    .insert((workspace.to_owned(), domain.id.clone())),
+            "managed circuit requires both roles, one provider and an exclusive domain"
+        );
+        let contract = digest(&serde_json::to_vec(&(
+            "circuit.samples.v1",
+            &a.binding.artifact,
+            &a.binding.config,
+            &route.uri,
+            &route.predicates,
+            &rule.state,
+            domain,
+        ))?);
+        let key = digest(&serde_json::to_vec(&(
+            workspace, proxy, &route.id, &rule.id,
+        ))?);
+        plan.digest = digest(&serde_json::to_vec(&(&plan.digest, &rule, &contract))?);
+        plan.required.insert(rule.providers.acquire.binding);
+        plan.required.insert(rule.providers.record.binding);
+        plan.circuit = Some(super::circuit::Operation {
+            acquire,
+            record,
+            policy: rule.id,
+            domain: domain.id.clone(),
+            key,
+            contract,
+            max_samples: super::circuit::samples(rule.state.max_state_bytes),
+            max_pending: domain.max_pending,
+        });
+        plan.conditional_http = true;
+        Ok(())
+    }
+
     /// 业务作用: 在候选发布前核对每条声明都已找到真实路由。
     ///
     /// 参数说明: 无。
@@ -753,7 +969,7 @@ impl Rules {
     /// 返回: 不存在未消费声明时通过；孤立规则会阻止发布。
     pub(in crate::extensions::platform) fn finish(&self) -> Result<()> {
         ensure!(
-            self.flows.is_empty(),
+            self.flows.is_empty() && self.circuits.is_empty(),
             "managed rate rule has no matching route"
         );
         Ok(())

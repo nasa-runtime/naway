@@ -1,5 +1,7 @@
-//! 随发行版注册的本地连续令牌桶。配置和算法均由插件持有。
+//! 随发行版注册的本地流量保护策略，配置与决策算法由插件持有。
+mod circuit;
 use anyhow::{ensure, Context, Result};
+pub use circuit::CIRCUIT;
 use naway_plugin::rate::{
     ConcurrencyDescriptor, Descriptor, Proposal, QueueDescriptor, QueueSchedule, RatePolicy,
     Verdict,

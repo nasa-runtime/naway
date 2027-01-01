@@ -23,6 +23,7 @@ pub struct SentinelFile {
     pub flow: Vec<SentinelFlowRuleCfg>,
     pub managed: Vec<ManagedFlow>,
     pub degrade: Vec<SentinelDegradeRuleCfg>,
+    pub managed_circuits: Vec<ManagedCircuit>,
 }
 
 /// 插件规则单独解码，避免默认值掩盖显式指定的内置参数。
@@ -41,6 +42,27 @@ pub struct ManagedFlow {
     #[serde(flatten)]
     pub parameters: std::collections::BTreeMap<String, serde_json::Value>,
 }
+/// 成对授权的熔断规则，宿主只接收获准的本地状态合同。
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+pub struct ManagedCircuit {
+    pub id: String,
+    pub proxy: String,
+    pub route: String,
+    pub providers: CircuitProviders,
+    pub state: FlowState,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(flatten)]
+    pub parameters: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CircuitProviders {
+    pub acquire: FlowProvider,
+    pub record: FlowProvider,
+}
+
 #[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FlowProvider {
@@ -73,13 +95,19 @@ impl<'de> Deserialize<'de> for SentinelFile {
             Managed(ManagedFlow),
         }
         #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Degrade {
+            Legacy(SentinelDegradeRuleCfg),
+            Managed(ManagedCircuit),
+        }
+        #[derive(Deserialize)]
         struct Document {
             #[serde(default)]
             schema_version: Option<u32>,
             #[serde(default)]
             flow: Vec<Flow>,
             #[serde(default)]
-            degrade: Vec<SentinelDegradeRuleCfg>,
+            degrade: Vec<Degrade>,
             #[serde(flatten)]
             extra: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
         }
@@ -89,13 +117,18 @@ impl<'de> Deserialize<'de> for SentinelFile {
         }
         let mut rules = Self {
             schema_version: doc.schema_version,
-            degrade: doc.degrade,
             ..Self::default()
         };
         for flow in doc.flow {
             match flow {
                 Flow::Builtin(rule) => rules.flow.push(rule),
                 Flow::Managed(rule) => rules.managed.push(rule),
+            }
+        }
+        for rule in doc.degrade {
+            match rule {
+                Degrade::Legacy(rule) => rules.degrade.push(rule),
+                Degrade::Managed(rule) => rules.managed_circuits.push(rule),
             }
         }
         Ok(rules)

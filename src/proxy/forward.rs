@@ -2297,6 +2297,12 @@ impl super::GatewayProxy {
                     .is_some_and(|g| g.covers_rates(plan))
             };
             if !granted
+                || (plan.uses_circuit()
+                    && ctx
+                        .parts
+                        .extensions
+                        .get::<crate::extensions::platform::CircuitReceipt>()
+                        .is_none())
                 || ctx.upstream_override.is_some()
                 || ctx.path_override.is_some()
                 || ctx.downstream_upgrade.is_some()

@@ -73,6 +73,8 @@ impl Plan {
                 }
                 // 后台刷新使用上游传输管线，不能代替本地处理器生成缓存表示。
                 "handle" if !policy.stale_enabled() => {}
+                // 熔断许可只覆盖当前前台回源，缓存刷新不能继承或绕过同一许可。
+                "circuit_acquire" | "circuit_record" if !policy.stale_enabled() => {}
                 // 最终头在命中和未命中时分别执行，不能进入缓存的原始表示。
                 "response_headers" | "prepare" | "activate" | "drain" | "dispose" | "complete"
                 | "on_error" => {}

@@ -7231,7 +7231,9 @@ fn parse_compression_content_type(raw: &str) -> Result<CompressionContentType> {
 /// 参数说明：
 /// - `spec`: `proxy_cache public=true ttl_ms=60000 max_body_bytes=1m max_entries=10000
 ///   statuses=200,301,404 vary=Accept-Language l2=true`；`proxy_cache off` 关闭。
-fn parse_proxy_cache(spec: &str) -> Result<Option<Arc<HttpCachePolicy>>> {
+///
+/// 返回：启用时返回经过约束检查的策略，显式关闭时返回空；无效参数拒绝候选。
+pub(crate) fn parse_proxy_cache(spec: &str) -> Result<Option<Arc<HttpCachePolicy>>> {
     let rest = filter_args(spec, "proxy_cache");
     if rest.eq_ignore_ascii_case("off") {
         return Ok(None);

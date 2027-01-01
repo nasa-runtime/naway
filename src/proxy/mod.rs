@@ -2914,6 +2914,36 @@ impl GatewayProxy {
                 } else {
                     Vec::new()
                 };
+                #[cfg(feature = "plugin-processor")]
+                let _managed_circuit = if let Some(call) = plugin_call.as_mut() {
+                    let deadline = started
+                        + Duration::from_millis(
+                            route
+                                .request_timeout_ms
+                                .filter(|ms| *ms > 0)
+                                .unwrap_or(60_000),
+                        );
+                    // 只有确定转发的普通请求才取得许可。命中缓存或本地终止没有上游样本。
+                    match call.acquire_circuit(&mut parts, deadline) {
+                        Ok(permit) => permit,
+                        Err(crate::extensions::platform::CircuitRejected::Open) => {
+                            no_upstream();
+                            break 'dispatch ErrorScope::classified(
+                                text_status(503, "upstream circuit is open"),
+                                ErrorKind::CircuitOpen,
+                            );
+                        }
+                        Err(_) => {
+                            no_upstream();
+                            break 'dispatch ErrorScope::classified(
+                                text_status(503, "circuit settlement unavailable"),
+                                ErrorKind::PolicyUnavailable,
+                            );
+                        }
+                    }
+                } else {
+                    None
+                };
                 // 3. 流式转发上游。
                 let circuit_started = (!circuit_permits.is_empty()).then(Instant::now);
                 match self
@@ -3023,6 +3053,7 @@ impl GatewayProxy {
                     kind @ (ErrorKind::RateLimited
                     | ErrorKind::QueueLimited
                     | ErrorKind::ConcurrencyLimited
+                    | ErrorKind::CircuitOpen
                     | ErrorKind::PolicyUnavailable),
                 ) => Some(kind),
                 _ => None,
@@ -3035,6 +3066,11 @@ impl GatewayProxy {
                         .remove::<crate::extensions::platform::RateRejection>(),
                 )
             });
+        #[cfg(feature = "plugin-processor")]
+        if managed_denial.is_some() {
+            // 即使缓存显式接受相同 HTTP 状态，保护拒绝也不能进入回填或共享给后续请求。
+            response_cache_key = None;
+        }
         // 保留入口路由作为写失效和策略归属。只有内部跳转成功才持有另一份响应路由。
         let mut redirected_route = None;
         if let Some(route) = matched_route.as_ref() {
@@ -3567,6 +3603,7 @@ impl GatewayProxy {
                     ErrorKind::RateLimited => "rate limit exceeded",
                     ErrorKind::QueueLimited => "request queue unavailable",
                     ErrorKind::ConcurrencyLimited => "concurrency limit exceeded",
+                    ErrorKind::CircuitOpen => "upstream circuit is open",
                     _ => "plugin execution unavailable",
                 };
                 resp = text_status(status.as_u16(), text);

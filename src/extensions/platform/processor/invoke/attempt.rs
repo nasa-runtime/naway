@@ -222,7 +222,7 @@ impl Attempt {
         dispatch: impl FnOnce() -> T,
     ) -> Result<T> {
         // 建连、协商和排队都可能跨过授权截止点，只有完成同步提交才能计一次业务交付。
-        let _gate = self.guard.lease.validate(&self.guard.used)?;
+        let _gate = self.guard.lease.validate_submission(&self.guard.used)?;
         ensure!(
             self.stage == Stage::Queued && target_valid() && Instant::now() < self.guard.expires,
             "attempt authorization expired"

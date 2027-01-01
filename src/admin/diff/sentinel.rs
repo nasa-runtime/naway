@@ -8,6 +8,7 @@ enum Rule<'a> {
     Flow(&'a SentinelFlowRuleCfg),
     Managed(&'a crate::config::model::ManagedFlow),
     Degrade(&'a SentinelDegradeRuleCfg),
+    Circuit(&'a crate::config::model::ManagedCircuit),
 }
 
 #[derive(PartialEq, Eq)]
@@ -49,6 +50,15 @@ fn index(rules: &SentinelFile) -> BTreeMap<(bool, &str), Entry<'_>> {
             Entry {
                 order: None,
                 rule: Rule::Managed(rule),
+            },
+        );
+    }
+    for rule in &rules.managed_circuits {
+        index.insert(
+            (true, rule.id.as_str()),
+            Entry {
+                order: None,
+                rule: Rule::Circuit(rule),
             },
         );
     }

@@ -27,6 +27,7 @@ use std::{
 #[derive(Default, Debug)]
 pub(in crate::extensions::platform) struct Book {
     pub(super) rates: super::rate::Ledger,
+    pub(super) circuits: super::circuit::Book,
     pub(super) queues: OnceLock<Arc<crate::runtime::sentinel::queue::local::Local>>,
     pub(super) concurrency: OnceLock<Arc<crate::runtime::state::LocalConnLimiter>>,
     epoch: OnceLock<Instant>,
@@ -209,17 +210,20 @@ impl ReclaimExpired for Book {
 }
 
 impl Book {
-    /// 业务作用: 在现有账本上复核候选内各计量操作是否能承接。
+    /// 业务作用: 在现有账本上复核候选内各准入操作能否承接计量和熔断状态。
     ///
     /// 参数说明:
     /// - `next`：包含待发布操作的候选目录。
     ///
-    /// 返回: 全部活动桶状态兼容时通过，否则停止候选。
+    /// 返回: 全部活动计量与保护状态兼容时通过，否则停止候选。
     pub(in crate::extensions::platform) fn validate_rates(&self, next: &Catalog) -> Result<()> {
         ensure!(
-            next.routes
-                .iter()
-                .all(|route| route.plan.rates.iter().all(|op| op.compatible(
+            next.routes.iter().all(|route| route
+                .plan
+                .circuit
+                .as_ref()
+                .is_none_or(|op| self.circuits.compatible(op))
+                && route.plan.rates.iter().all(|op| op.compatible(
                     &route.plan.steps[op.position].binding,
                     &self.rates,
                     self.queues.get().map(Arc::as_ref),
@@ -228,6 +232,18 @@ impl Book {
             "incompatible active rate state"
         );
         Ok(())
+    }
+
+    /// 业务作用: 向本机管理目录投影熔断状态。
+    /// 参数说明:
+    /// - `op`：请求查询的实际路由策略。
+    ///
+    /// 返回: 本机保护态及持有和证据摘要。
+    pub(in crate::extensions::platform) fn describe_circuit(
+        &self,
+        op: &super::circuit::Operation,
+    ) -> serde_json::Value {
+        self.circuits.describe(op)
     }
 
     /// 业务作用：在跨代共享的本地窗口中原子判限和扣减，不随单次建议上限创建新桶。

@@ -301,7 +301,9 @@ impl Operation {
                     })?
                     .map_err(|_| Fault::InvalidReply)?
                 }
-                Binding::Queue(_) | Binding::Concurrency(_) => return Err(Fault::Unavailable),
+                Binding::Queue(_) | Binding::Concurrency(_) | Binding::Circuit(_) => {
+                    return Err(Fault::Unavailable);
+                }
                 Binding::Remote(provider) => {
                     let client = slot
                         .channels

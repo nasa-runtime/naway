@@ -617,9 +617,11 @@ impl<'a> Registry<'a> {
             unique(&rule.required_rates, MAX_REFERENCES)?;
             unique(&rule.required_queues, MAX_REFERENCES)?;
             unique(&rule.required_concurrency, MAX_REFERENCES)?;
+            unique(&rule.required_circuits, 1)?;
             let managed = !rule.required_rates.is_empty()
                 || !rule.required_queues.is_empty()
-                || !rule.required_concurrency.is_empty();
+                || !rule.required_concurrency.is_empty()
+                || !rule.required_circuits.is_empty();
             ensure!(
                 !managed || (cfg!(feature = "plugin-processor") && rule.resource.is_some()),
                 "managed policy needs an independent resource requirement"
@@ -2184,6 +2186,8 @@ fn plan(
         retry: None,
         #[cfg(feature = "plugin-processor")]
         rates: Vec::new(),
+        #[cfg(feature = "plugin-processor")]
+        circuit: None,
         on_error,
         complete,
         request_entity,

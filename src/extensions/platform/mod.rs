@@ -65,6 +65,8 @@ pub use naway_plugin::headers::UdpReason;
 #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
 pub(crate) use observation::Samples;
 #[cfg(feature = "plugin-processor")]
+pub(crate) use processor::circuit::{Receipt as CircuitReceipt, Rejected as CircuitRejected};
+#[cfg(feature = "plugin-processor")]
 pub(crate) use processor::rate::Rejection as RateRejection;
 #[cfg(feature = "plugin-processor")]
 pub(crate) use processor::{signing_dependencies, Attempt, SendGuard};
@@ -82,6 +84,8 @@ const BUILTIN_QUEUES: &[naway_plugin::rate::QueueDescriptor] = &[naway_builtin_s
 #[cfg(feature = "plugin-processor")]
 const BUILTIN_CONCURRENCY: &[naway_plugin::rate::ConcurrencyDescriptor] =
     &[naway_builtin_sentinel::CONCURRENCY];
+#[cfg(feature = "plugin-processor")]
+const BUILTIN_CIRCUIT: naway_plugin::circuit::Descriptor = naway_builtin_sentinel::CIRCUIT;
 const MAX_REFERENCES: usize = 16;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 
@@ -209,6 +213,8 @@ pub(crate) struct Plan {
     retry: Option<Box<crate::upstream::NextUpstreamPolicy>>,
     #[cfg(feature = "plugin-processor")]
     rates: Vec<processor::rate::Operation>,
+    #[cfg(feature = "plugin-processor")]
+    circuit: Option<processor::circuit::Operation>,
     on_error: bool,
     complete: bool,
     request_entity: bool,
@@ -329,6 +335,8 @@ impl Plan {
             retry: None,
             #[cfg(feature = "plugin-processor")]
             rates: Vec::new(),
+            #[cfg(feature = "plugin-processor")]
+            circuit: None,
             on_error: false,
             complete: false,
             request_entity: false,
@@ -347,13 +355,21 @@ impl Plan {
     }
 
     #[cfg(feature = "plugin-processor")]
-    /// 业务作用: 让适配器识别需要完成受管速率、排队或并发准入后才允许发送的计划。
+    /// 业务作用: 让适配器识别必须完成受管流量或熔断准入后才允许发送的计划。
     ///
     /// 参数说明: 无。
     ///
     /// 返回: 计划包含任一受管准入操作时返回真。
     pub(crate) fn rate_limited(&self) -> bool {
-        !self.rates.is_empty()
+        !self.rates.is_empty() || self.circuit.is_some()
+    }
+
+    /// 业务作用: 确认直连回源还必须出示本次熔断许可的唯一收据。
+    /// 参数说明: 无。
+    /// 返回: 当前计划包含成对熔断步骤时为真。
+    #[cfg(feature = "plugin-processor")]
+    pub(crate) fn uses_circuit(&self) -> bool {
+        self.circuit.is_some()
     }
 
     /// 业务作用: 仅为实际包含排队的路由准备实体预算与原始等待期限。
@@ -695,6 +711,14 @@ impl Catalog {
                     .map(|policy| policy.attempts.describe());
                 #[cfg(not(feature = "plugin-processor"))]
                 let attempts = Option::<Value>::None;
+                #[cfg(feature = "plugin-processor")]
+                let circuit = route
+                    .plan
+                    .circuit
+                    .as_ref()
+                    .map(|op| self.generation.describe_circuit(op));
+                #[cfg(not(feature = "plugin-processor"))]
+                let circuit = Option::<Value>::None;
                 let mut row = json!({
                     "workspace":route.workspace,
                     "proxy":route.proxy,
@@ -703,6 +727,7 @@ impl Catalog {
                     "principal_traffic":route.principal_traffic,
                     "quota":quota,
                     "rates":rates,
+                    "circuit":circuit,
                     "attempts":attempts,
                     "references":route.plan.references,
                     "steps":steps
@@ -760,6 +785,22 @@ impl Catalog {
             .collect::<Vec<_>>();
         #[cfg(not(feature = "plugin-processor"))]
         let builtin_concurrency = Vec::<Value>::new();
+        #[cfg(feature = "plugin-processor")]
+        let builtin_circuits = {
+            let entry = &BUILTIN_CIRCUIT;
+            vec![json!({
+                "id": entry.id,
+                "api": entry.api,
+                "entries": {
+                    "circuit_acquire": entry.acquire,
+                    "circuit_record": entry.record,
+                },
+                "schema": (entry.schema)(),
+                "artifact": naway_plugin::digest(entry.implementation),
+            })]
+        };
+        #[cfg(not(feature = "plugin-processor"))]
+        let builtin_circuits = Vec::<Value>::new();
         json!({
             "generation":generation,
             "scope":"local",
@@ -774,6 +815,7 @@ impl Catalog {
                 "builtin_rates":builtin_rates,
                 "builtin_queues":builtin_queues,
                 "builtin_concurrency":builtin_concurrency,
+                "builtin_circuits":builtin_circuits,
                 "grpc_protocols":if cfg!(feature="plugin-processor") {json!({
                     "naway.sentinel.v1.RatePolicy":{"phases":["rate_limit"],"features":naway_plugin::RATE_FEATURES,
                     "mode":"managed","scope":"local","key":"route"},

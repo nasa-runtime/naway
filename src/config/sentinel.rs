@@ -85,6 +85,12 @@ pub(super) fn load_sentinel_rules(
         }
     }
     ids.clear();
+    for rule in &rules.managed_circuits {
+        anyhow::ensure!(
+            version == 2 && cfg!(feature = "plugin-processor") && ids.insert(rule.id.as_str()),
+            "managed circuit requires Sentinel v2, a processor and a unique id"
+        );
+    }
     for rule in &rules.degrade {
         validate_sentinel_token("sentinel degrade id", &rule.id)?;
         anyhow::ensure!(

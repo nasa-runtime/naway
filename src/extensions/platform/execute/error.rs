@@ -106,6 +106,7 @@ impl ErrorScope {
                     | ErrorKind::RateLimited
                     | ErrorKind::QueueLimited
                     | ErrorKind::ConcurrencyLimited
+                    | ErrorKind::CircuitOpen
                     | ErrorKind::PolicyUnavailable
             )
         )

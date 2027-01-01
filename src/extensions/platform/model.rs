@@ -364,6 +364,8 @@ pub struct RouteRequirement {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_concurrency: Vec<String>,
     #[serde(default)]
+    pub required_circuits: Vec<String>,
+    #[serde(default)]
     pub resource: Option<Resource>,
     #[serde(default)]
     pub authentication: Option<Authentication>,

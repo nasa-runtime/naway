@@ -124,6 +124,10 @@ pub(super) async fn dispatch(
         _ => return Err(Box::new(Closed)),
     };
     let mut request = request.map(DirectRequestBody::new);
+    #[cfg(feature = "plugin-processor")]
+    let receipt = request
+        .extensions_mut()
+        .remove::<crate::extensions::platform::CircuitReceipt>();
     let sender = tokio::select! {
         biased;
         _ = attempt.closed() => return Err(Box::new(Closed)),
@@ -135,15 +139,24 @@ pub(super) async fn dispatch(
             .as_ref()
             .is_none_or(|profile| profile.allows_new_requests())
     };
+    let mark = || {
+        // 发送门的身份期限和传输条件全部通过后才冻结提交事实，防止把授权过期算成已发送。
+        #[cfg(feature = "plugin-processor")]
+        if receipt.as_ref().is_some_and(|r| !r.submit()) {
+            return Err(Closed);
+        }
+        Ok::<(), Closed>(())
+    };
     let response = match sender {
         Sender::H1(mut sender) => {
             origin_form(&mut request)?;
             let waiting = attempt
                 .commit(valid, || {
+                    mark()?;
                     proxy.metrics.inc_upstream_attempt();
-                    sender.tx.send_request(request)
+                    Ok::<_, Closed>(sender.tx.send_request(request))
                 })
-                .map_err(|_| Closed)?;
+                .map_err(|_| Closed)??;
             let response = waiting.await?;
             recycle(sender);
             response.map(UpstreamResponseBody::Pooled)
@@ -152,10 +165,11 @@ pub(super) async fn dispatch(
             *request.version_mut() = http::Version::HTTP_2;
             let waiting = attempt
                 .commit(valid, || {
+                    mark()?;
                     proxy.metrics.inc_upstream_attempt();
-                    sender.send_request(request)
+                    Ok::<_, Closed>(sender.send_request(request))
                 })
-                .map_err(|_| Closed)?;
+                .map_err(|_| Closed)??;
             // 直连 h2c 与普通流共用响应头积压采样，等待期间不持有授权锁。
             let _head_probe = match &client.inner {
                 UpstreamHttpTransport::Direct(client) => client.state.sample_head_wait(),
@@ -167,6 +181,10 @@ pub(super) async fn dispatch(
             )
         }
     };
+    #[cfg(feature = "plugin-processor")]
+    if let Some(receipt) = receipt {
+        receipt.responded(response.status());
+    }
     #[cfg(feature = "plugin-processor")]
     match attempt {
         Submission::Decision(attempt) => attempt.responded(response.status()),

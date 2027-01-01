@@ -562,6 +562,7 @@ pub(in crate::extensions::platform) fn prepare(catalog: &Catalog, start: bool) -
                 super::rate::Binding::Builtin(_)
                     | super::rate::Binding::Queue(_)
                     | super::rate::Binding::Concurrency(_)
+                    | super::rate::Binding::Circuit(_)
             )
         ) {
             if start {

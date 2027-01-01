@@ -145,7 +145,7 @@ impl HeaderPermit {
         valid: impl FnOnce() -> bool,
         send: impl FnOnce() -> T,
     ) -> Result<T> {
-        let _gate = self.lease.validate(&self.send)?;
+        let _gate = self.lease.validate_submission(&self.send)?;
         ensure!(valid(), "upstream identity expired");
         Ok(send())
     }
@@ -357,6 +357,26 @@ impl Call {
         Ok(holds)
     }
 
+    /// 业务作用: 仅在确定走普通直连时取得熔断许可并更新发送掩码。
+    /// 参数说明:
+    /// - `parts`：原请求的同代发送元数据。
+    /// - `deadline`：还能取得受管保护资源的最迟时刻。
+    ///
+    /// 返回: 取得后由当前请求持有唯一结算守卫；没有规则时返回空。
+    #[cfg(feature = "plugin-processor")]
+    pub(crate) fn acquire_circuit(
+        &mut self,
+        parts: &mut http::request::Parts,
+        deadline: std::time::Instant,
+    ) -> Result<Option<super::processor::circuit::Permit>, super::CircuitRejected> {
+        let permit =
+            super::processor::circuit::acquire(&self.lease, &mut self.used, parts, deadline)?;
+        if permit.is_some() {
+            self.include_send_permissions(parts);
+        }
+        Ok(permit)
+    }
+
     /// 业务作用: 固定在发送前使用过的请求阶段权限，签名及协议交付前再次核对。
     ///
     /// 参数说明:
@@ -391,6 +411,7 @@ impl Call {
                             | "rate_limit"
                             | "queue_schedule"
                             | "concurrency_acquire"
+                            | "circuit_acquire"
                     )
             })
             && !self.plan.websocket()

@@ -760,7 +760,7 @@ flow:
 在插件中心的“路由执行链”展开“按依赖排序的插件链与本机支持范围”，或读取 `GET /api/plugins/capabilities` 的 `capabilities.stages`。编号由 [SDK 阶段表](../sdk/rust/naway-plugin/src/stages.rs) 固定。按生命周期和触发事件识别分支，同阶段先满足数据依赖，再按 `order` 和绑定名排序。只有显式启用、通过预检且实际到达的步骤会运行。
 
 * `compiled` 表示本机编译了相应模块，具体协议、制品、权限与路由组合仍需预检。`not_compiled` 表示本机缺少必要的构建特性。
-* `planned` 仅说明预留的执行位置，不能装配。当前 57–60、62–73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
+* `planned` 仅说明预留的执行位置，不能装配。当前 59–60、62–73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
 * 普通 HTTP 每次回源在 23 之后、24 之前同步移交。重试重入 21。连接、会话、每次依赖调用及后台事件按各自触发条件执行，不能按表循环调用。
 
 <details>
@@ -803,14 +803,14 @@ flow:
 | 20 | `handle` | 路由 | `local_terminal` | Lua |
 | 63 | `authorize_subrequest` | 宿主操作 | `subrequest` | 预留 |
 | 75 | `cache_miss_admit` | 路由 | `origin_fill` | 预留 |
-| 57 | `circuit_acquire` | 路由 | `before_first_attempt` | 预留 |
+| 57 | `circuit_acquire` | 路由 | `before_first_attempt` | 内置熔断许可 |
 | 21 | `select_upstream` | 路由 | `attempt` | Lua 与裁决处理器 |
 | 22 | `before_attempt` | 路由 | `attempt` | Lua 与裁决处理器 |
 | 23 | `sign_attempt` | 路由 | `attempt` | 裁决处理器 |
 | — | **宿主实际发送到选定的业务节点** | 每次尝试 | 传输就绪并复验通过 | 首发、重试分别计数 |
 | 24 | `attempt_result` | 路由 | `attempt_end` | Lua 与裁决处理器 |
 | 61 | `retry_decide` | 路由 | `retry_eligible` | Lua 与裁决处理器 |
-| 58 | `circuit_record` | 路由 | `final_attempt_end` | 预留 |
+| 58 | `circuit_record` | 路由 | `final_attempt_end` | 内置熔断结算 |
 | 59 | `fallback_select` | 路由 | `open_or_failure` | 预留 |
 | 25 | `cache_store` | 路由 | `cache_fill` | Lua |
 | 30 | `on_error` | 路由 | `mappable_failure` | Lua |
@@ -864,6 +864,14 @@ flow:
 `concurrency_acquire` 在请求侧检查通过后、尝试缓存或回源之前，由宿主取得本机并发占位。使用 `builtin: {id: naway.sentinel, api: 1}`、`phase: concurrency_acquire`、`entry: concurrency` 和 `failure_mode: closed` 定义绑定，并在路由 `plugins.concurrency_acquire` 中显式引用。独立规则选择该绑定，并以 `limit` 声明正的并发上限。规则的 `rate`、`behavior` 及排队参数不得同时出现。域的 `max_pending` 至少等于该上限。可用 `required_concurrency` 在独立保护要求中锁定策略 ID。
 
 当前范围为普通 HTTP 精确路由、固定回源和单进程账本。每条策略有独立的稳定身份。多条并发策略按 `after` 确定顺序，任一拒绝会立即归还尚未移交的前序许可。等待中的请求持有排队资源，完成请求侧检查后才申请并发。宿主只把实际取得的许可交给对应响应实体，保留到正文结束或请求退出。热重载沿用同一计数，调低上限后等现有占用自然收回。资源耗尽返回 429，错误分类为 `concurrency_limited`。无权取得许可或状态不可用时返回 503。拒绝响应不可缓存。
+
+#### 受管熔断
+
+在 Sentinel 规则文件的 `degrade` 中声明 `id`、`proxy`、`route`、`state` 及同一策略的 `providers.acquire` 和 `providers.record`。两方均使用 `{kind: builtin, binding: <绑定 ID>}`。主配置以 `builtin: {id: naway.sentinel, api: 1}` 注册两个绑定，分别使用同名的 `phase` 与 `entry`，选择 `circuit_acquire` 和 `circuit_record`，并在路由的 `plugins` 中同时启用。可在独立保护要求的 `required_circuits` 中锁定规则 ID。每条受管规则使用独有的本机域，`state.max_active_keys` 取 1，`state.max_conflict_retries` 取 0。
+
+`strategy` 支持 `error_count`、`error_ratio` 与 `slow_ratio`。公共参数为 `window_ms`、`min_requests` 和 `break_ms`。计数策略使用 `failure_threshold`，比例策略使用 `ratio_bps`，慢请求比例另外需要 `slow_ms`。域和规则所批准的内存必须容纳统计窗口与待结算许可。宿主从规则的 `max_state_bytes` 扣除 256 字节后按每项 64 字节换算窗口与许可的合计上限。来量超出可保留窗口或结算权限失效时停止回源并返回 503。
+
+普通 HTTP 固定回源在确定需要发出请求时取得许可，兼容关闭后台刷新的本机公共缓存。路由须声明适用的缓存入口，缓存命中时跳过熔断两方。冷却后仅允许一个实际探测。原始上游响应头在任何响应改写之前结算，客户端或网关提前终止且未提交发送时仅归还许可。已提交而结果未知、或者结算许可失效时保留证据并封闭本机规则。`GET /api/plugins` 的路由 `circuit` 字段显示保护状态、在途数和未决证据。兼容热更承接当前保护态，仍有状态时禁止变更合同。开路返回不可缓存的 503，并标记 `circuit_open`。未决证据依赖本机进程保留，操作人员应先核对上游结果，再决定是否恢复该策略。
 
 #### 普通 HTTP 插件的逐次回源复验
 
