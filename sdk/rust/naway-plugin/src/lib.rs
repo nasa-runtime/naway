@@ -13,6 +13,7 @@ mod package;
 pub mod rate;
 pub mod response_seal;
 pub mod schema;
+pub mod session_revalidate;
 pub mod stages;
 pub mod subrequest;
 pub mod usage_settle;

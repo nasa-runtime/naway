@@ -760,7 +760,7 @@ flow:
 在插件中心的“路由执行链”展开“按依赖排序的插件链与本机支持范围”，或读取 `GET /api/plugins/capabilities` 的 `capabilities.stages`。编号由 [SDK 阶段表](../sdk/rust/naway-plugin/src/stages.rs) 固定。按生命周期和触发事件识别分支，同阶段先满足数据依赖，再按 `order` 和绑定名排序。只有显式启用、通过预检且实际到达的步骤会运行。
 
 * `compiled` 表示本机编译了相应模块，具体协议、制品、权限与路由组合仍需预检。`not_compiled` 表示本机缺少必要的构建特性。
-* `planned` 仅说明预留的执行位置，不能装配。当前 65–73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
+* `planned` 仅说明预留的执行位置，不能装配。当前 66–73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
 * 普通 HTTP 每次回源在 23 之后、24 之前同步移交。重试重入 21。连接、会话、每次依赖调用及后台事件按各自触发条件执行，不能按表循环调用。
 
 <details>
@@ -838,7 +838,7 @@ flow:
 | 68 | `body_work_admit` | 宿主操作 | `before_body_work` | 预留 |
 | 69 | `tunnel_stream_admit` | 会话 | `before_tunnel` | 预留 |
 | 72 | `protocol_operation_admit` | 会话 | `operation_decoded` | 预留 |
-| 65 | `session_revalidate` | 会话 | `renewal` | 预留 |
+| 65 | `session_revalidate` | 会话 | `renewal` | 内置 WebSocket 会话复验 |
 | 71 | `delivery_grant` | 会话 | `before_delivery` | 预留 |
 | 73 | `pressure_policy` | 后台 | `window_closed` | 预留 |
 | 51 | `connection_close` | 监听器 | `connection_end` | Lua |
@@ -919,6 +919,12 @@ fallback:
 在固定 HTTP(S) 直连、精确匹配 GET 的路由上配置 `traffic_limit`，使用 `backend: local`、`scope: route`、`fail_mode: fail_closed` 和 `quota.cost_source: response_bytes`。额度窗按 `quota.windows` 声明，超额动作设为 `reject`。绑定使用 `builtin: {id: naway.usage, api: 1}`、`phase: usage_settle`、`entry: settle` 和 `failure_mode: closed`。通过 `plugins.usage_settle` 挂载，并在 `extensions.route_requirements` 用 `usage_settlement` 及精确 GET 资源保留独立要求。对应的 `extensions.usage_settlements` 条目包含 `id`、`workspace`、`proxy`、`route`、`binding` 和 `surcharge_units`。
 
 网关在回源前预留 `quota.reserve` 个单位。固定成本必须小于预留，每 `quota.bytes_per_unit` 个最终实体字节向上取整为一个单位。固定成本和实际移交字节组成终态用量。已知实体超出预留覆盖时，在交付上游响应头前返回 502。未知长度按实际数据帧受限，越界帧在交付前阻断。提前取消只计已移交的帧。原授权无法复核或结算提议无效时保留全部预留，结算步骤记为失败，并在启用 `traffic_limit.events` 时登记未知终态。账本和退款由同一个预留凭据持有，生命周期结束时最多结算一次。
+
+#### WebSocket 会话复验
+
+在已有 `ws_upgrade` 子协议保护和 `ws_frame` 预算的固定 HTTP(S) 直连 WebSocket 路由上，绑定 `builtin: {id: naway.session, api: 1}`、`phase: session_revalidate`、`entry: revalidate` 和 `failure_mode: closed`。需要 `plugin-processor` 与 `lua-scripts`。在路由 `plugins.session_revalidate` 启用，并以 `extensions.route_requirements.session_policy` 保留独立保护。策略位于 `extensions.session_policies`，需声明 `id`、`workspace`、`proxy`、`route`、`binding`、`interval_ms` 和 `max_age_ms`。接入资源是精确匹配 GET 的一个入口路径。
+
+两端都升级后才开始计时。网关按单调时间定时检查原会话授权，空闲连接也参加复验。消息开始处理及插件返回后均检查寿命和许可。活动计划更新、权限撤回或绝对寿命耗尽会中止业务传输，并在协议边界允许时发送 WebSocket 1008。定时复验不可扩大授权或延长绝对寿命。权限来源是网关已确认的原子协议及消息授权。
 
 #### 普通 HTTP 插件的逐次回源复验
 

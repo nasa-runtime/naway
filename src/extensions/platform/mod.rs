@@ -243,6 +243,8 @@ pub(crate) struct Plan {
     subrequests: Option<processor::subrequests::Operation>,
     #[cfg(feature = "plugin-processor")]
     usage_settlement: Option<processor::settlements::Operation>,
+    #[cfg(feature = "plugin-processor")]
+    session_revalidation: Option<processor::session::Operation>,
     on_error: bool,
     complete: bool,
     request_entity: bool,
@@ -377,6 +379,8 @@ impl Plan {
             subrequests: None,
             #[cfg(feature = "plugin-processor")]
             usage_settlement: None,
+            #[cfg(feature = "plugin-processor")]
+            session_revalidation: None,
             on_error: false,
             complete: false,
             request_entity: false,
@@ -947,6 +951,16 @@ impl Catalog {
         };
         #[cfg(not(feature = "plugin-processor"))]
         let builtin_usage_settlements = Vec::<Value>::new();
+        #[cfg(feature = "plugin-processor")]
+        let builtin_session_policies = {
+            let descriptor = &naway_builtin_boundary_policy::SESSION;
+            vec![
+                json!({"id":descriptor.id,"api":descriptor.api,"entry":descriptor.entry,
+                "phase":"session_revalidate","artifact":naway_plugin::digest(descriptor.implementation)}),
+            ]
+        };
+        #[cfg(not(feature = "plugin-processor"))]
+        let builtin_session_policies = Vec::<Value>::new();
         json!({
             "generation":generation,
             "scope":"local",
@@ -967,6 +981,7 @@ impl Catalog {
                 "builtin_response_seals":builtin_response_seals,
                 "builtin_subrequests":builtin_subrequests,
                 "builtin_usage_settlements":builtin_usage_settlements,
+                "builtin_session_policies":builtin_session_policies,
                 "grpc_protocols":if cfg!(feature="plugin-processor") {json!({
                     "naway.sentinel.v1.RatePolicy":{"phases":["rate_limit"],"features":naway_plugin::RATE_FEATURES,
                     "mode":"managed","scope":"local","key":"route"},

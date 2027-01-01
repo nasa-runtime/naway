@@ -67,6 +67,8 @@ struct Registry<'a> {
     subrequests: super::processor::subrequests::Rules,
     #[cfg(feature = "plugin-processor")]
     settlements: super::processor::settlements::Rules,
+    #[cfg(feature = "plugin-processor")]
+    sessions: super::processor::session::Rules,
     packages: BTreeMap<String, Package>,
     grants: Index<Arc<Grant>>,
     revoked: BTreeSet<Key>,
@@ -246,6 +248,14 @@ pub(crate) fn compile(
     for policy in &spec.usage_settlements {
         check_owner(ownership, &policy.workspace)?;
     }
+    ensure!(
+        spec.session_policies.is_empty()
+            || cfg!(all(feature = "plugin-processor", feature = "lua-scripts")),
+        "session policies require plugin-processor and lua-scripts"
+    );
+    for policy in &spec.session_policies {
+        check_owner(ownership, &policy.workspace)?;
+    }
     let mut registry = Registry {
         #[cfg(feature = "plugin-processor")]
         rates: super::processor::rate::Rules::new(spec, sentinel)?,
@@ -257,6 +267,8 @@ pub(crate) fn compile(
         subrequests: super::processor::subrequests::Rules::new(spec)?,
         #[cfg(feature = "plugin-processor")]
         settlements: super::processor::settlements::Rules::new(spec)?,
+        #[cfg(feature = "plugin-processor")]
+        sessions: super::processor::session::Rules::new(spec)?,
         packages: BTreeMap::new(),
         grants: BTreeMap::new(),
         revoked: BTreeSet::new(),
@@ -326,6 +338,8 @@ pub(crate) fn compile(
     registry.subrequests.finish()?;
     #[cfg(feature = "plugin-processor")]
     registry.settlements.finish()?;
+    #[cfg(feature = "plugin-processor")]
+    registry.sessions.finish()?;
     registry.listeners(&cfg.stream.listeners, ownership)?;
     registry.connections(&cfg.proxies, ownership)?;
     registry.ingress(&cfg.proxies, ownership)?;
@@ -688,6 +702,9 @@ impl<'a> Registry<'a> {
             if let Some(policy) = &rule.usage_settlement {
                 identifier(policy)?;
             }
+            if let Some(policy) = &rule.session_policy {
+                identifier(policy)?;
+            }
             let managed = !rule.required_rates.is_empty()
                 || !rule.required_queues.is_empty()
                 || !rule.required_concurrency.is_empty()
@@ -695,7 +712,8 @@ impl<'a> Registry<'a> {
                 || rule.operation_claim.is_some()
                 || rule.response_seal.is_some()
                 || rule.subrequest_policy.is_some()
-                || rule.usage_settlement.is_some();
+                || rule.usage_settlement.is_some()
+                || rule.session_policy.is_some();
             ensure!(
                 !managed || (cfg!(feature = "plugin-processor") && rule.resource.is_some()),
                 "managed policy needs an independent resource requirement"
@@ -906,6 +924,8 @@ impl<'a> Registry<'a> {
                     } else if binding.phase == "usage_settle" {
                         self.settlements
                             .builtin(binding, &self.catalog, ownership)?
+                    } else if binding.phase == "session_revalidate" {
+                        self.sessions.builtin(binding, &self.catalog, ownership)?
                     } else {
                         self.rates.builtin(
                             binding,
@@ -1060,6 +1080,8 @@ impl<'a> Registry<'a> {
             self.subrequests.link(route, required, &mut plan)?;
             #[cfg(feature = "plugin-processor")]
             self.settlements.link(route, required, &mut plan)?;
+            #[cfg(feature = "plugin-processor")]
+            self.sessions.link(route, required, &mut plan)?;
             if plan.decides_retry() {
                 let service = route
                     .uri
@@ -2032,7 +2054,8 @@ fn plan(
                 && active.values().filter(|entry| entry.binding.phase == "ws_upgrade").count() == 1
                 && active.values().all(|entry| {
                     match entry.binding.phase.as_str() {
-                        "ws_upgrade" | "ws_message_in" | "ws_message_out" | "ws_close" => entry.methods.contains("GET"),
+                        "ws_upgrade" | "ws_message_in" | "ws_message_out" | "ws_close"
+                        | "session_revalidate" => entry.methods.contains("GET"),
                         "prepare" | "activate" | "drain" | "dispose" | "route_matched" | "complete" => true,
                         _ => false,
                     }
@@ -2301,6 +2324,8 @@ fn plan(
         subrequests: None,
         #[cfg(feature = "plugin-processor")]
         usage_settlement: None,
+        #[cfg(feature = "plugin-processor")]
+        session_revalidation: None,
         on_error,
         complete,
         request_entity,

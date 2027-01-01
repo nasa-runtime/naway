@@ -23,6 +23,8 @@ pub(crate) struct WebSocketOffer {
 pub(crate) struct WebSocketSession {
     offer: WebSocketOffer,
     code: AtomicU16,
+    #[cfg(feature = "plugin-processor")]
+    revalidation: Option<super::super::processor::session::Check>,
 }
 
 impl Call {
@@ -72,6 +74,10 @@ impl Call {
             close |= step.binding.contract.ws_close;
             self.used[position] |= step.binding.contract.ws_message;
         }
+        #[cfg(feature = "plugin-processor")]
+        if let Some(operation) = &self.plan.session_revalidation {
+            self.used[operation.position] = true;
+        }
         // 关闭观察独立取得许可，撤销只读观察不能让握手或业务消息被拒绝。
         let observer = if close {
             self.plan
@@ -110,9 +116,15 @@ impl WebSocketOffer {
     /// 返回: 子协议唯一、逐字匹配且业务许可保持连续时为真，否则拒绝移交。
     pub(crate) fn accepts(&self, headers: &HeaderMap) -> bool {
         let mut values = headers.get_all(SEC_WEBSOCKET_PROTOCOL).iter();
-        values.next() == Some(&self.protocol)
-            && values.next().is_none()
-            && self.call.lease.validate(&self.call.used).is_ok()
+        if values.next() != Some(&self.protocol) || values.next().is_some() {
+            return false;
+        }
+        #[cfg(feature = "plugin-processor")]
+        if self.call.plan.session_revalidation.is_some() {
+            // 两侧升级必须在原会话计划仍活动时成立，迟到握手不能开启新的受管会话。
+            return self.call.lease.validate_session(&self.call.used).is_ok();
+        }
+        self.call.lease.validate(&self.call.used).is_ok()
     }
 
     /// 业务作用: 双端升级都成功后建立独占收尾权，无升级的握手没有会话终态。
@@ -120,6 +132,12 @@ impl WebSocketOffer {
     /// 返回: 保持原请求处理许可的会话，初始没有可证明的关闭码。
     pub(crate) fn open(self) -> WebSocketSession {
         WebSocketSession {
+            #[cfg(feature = "plugin-processor")]
+            revalidation: super::super::processor::session::Check::start(
+                &self.call.lease,
+                &self.call.used,
+                &self.call.trace,
+            ),
             offer: self,
             code: AtomicU16::new(0),
         }
@@ -127,9 +145,9 @@ impl WebSocketOffer {
 }
 
 impl WebSocketSession {
-    /// 业务作用: 监听活动会话的必要授权，空闲时撤权也必须中止两个方向。
+    /// 业务作用: 监听必要授权和定时复验，空闲时撤权或寿命耗尽也必须中止两个方向。
     /// 参数说明: 无。
-    /// 返回: 任一已使用的必要许可失效时完成，普通透明连接不参与此等待。
+    /// 返回: 任一必要许可失效或定时复验收紧会话至关闭时完成。
     pub(crate) async fn revoked(&self) {
         let call = &self.offer.call;
         let mut waiting = FuturesUnordered::new();
@@ -137,6 +155,15 @@ impl WebSocketSession {
             if let Some(slot) = slot.as_ref().filter(|_| *used) {
                 waiting.push(slot.revoked());
             }
+        }
+        #[cfg(feature = "plugin-processor")]
+        if let Some(check) = &self.revalidation {
+            // 撤权通知和定时复验都能结束空闲会话，先发生的结果取得传输关闭权。
+            tokio::select! {
+                _ = waiting.next() => {},
+                _ = check.closed() => {},
+            }
+            return;
         }
         waiting.next().await;
     }
@@ -158,6 +185,15 @@ impl WebSocketSession {
         payload: Bytes,
     ) -> Result<Bytes, crate::protocols::ws_frame::FrameError> {
         use crate::protocols::ws_frame::FrameError;
+        #[cfg(feature = "plugin-processor")]
+        if self
+            .revalidation
+            .as_ref()
+            .is_some_and(|check| !check.valid())
+        {
+            // 寿命或授权已结束时不能启动新的消息处理。
+            return Err(FrameError::PolicyDenied);
+        }
         let mut call = self.offer.call.as_ref().clone();
         call.frame = Some(FrameView {
             index,
@@ -181,6 +217,15 @@ impl WebSocketSession {
                     FrameError::PluginFailure
                 }
             })?;
+        #[cfg(feature = "plugin-processor")]
+        if self
+            .revalidation
+            .as_ref()
+            .is_some_and(|check| !check.valid())
+        {
+            // 消息插件可能跨过授权期限，拒绝迟到结果以保持原会话边界。
+            return Err(FrameError::PolicyDenied);
+        }
         call.body.take().ok_or(FrameError::PluginFailure)
     }
 

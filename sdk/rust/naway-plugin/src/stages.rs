@@ -177,7 +177,7 @@ pub const STAGES: &[Stage] = &[
         Planned,
         "operation_decoded",
     ),
-    stage(65, "session_revalidate", Session, Planned, "renewal"),
+    stage(65, "session_revalidate", Session, Builtin, "renewal"),
     stage(71, "delivery_grant", Session, Planned, "before_delivery"),
     stage(73, "pressure_policy", Background, Planned, "window_closed"),
     stage(51, "connection_close", Listener, Lua, "connection_end"),

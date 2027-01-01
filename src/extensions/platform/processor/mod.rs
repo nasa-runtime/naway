@@ -17,6 +17,7 @@ mod quota;
 pub(in crate::extensions::platform) mod rate;
 mod remote;
 pub(in crate::extensions::platform) mod seals;
+pub(in crate::extensions::platform) mod session;
 pub(in crate::extensions::platform) mod settlements;
 mod signing;
 pub(in crate::extensions::platform) mod subrequests;

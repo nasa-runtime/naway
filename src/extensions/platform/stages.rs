@@ -15,6 +15,7 @@ fn availability(stage: &Stage) -> &'static str {
     let compiled = match stage.support {
         Support::Planned => return "planned",
         Support::IncludedIn(_) => return "included",
+        Support::Builtin if stage.name == "session_revalidate" => lua && processor,
         Support::Processor | Support::Builtin => processor,
         Support::LuaOrHeaderProcessor => lua || processor,
         Support::LuaWithProcessor => lua && processor,
@@ -43,7 +44,11 @@ pub(super) fn require_route(name: &str) -> Result<()> {
         stage.id
     );
     ensure!(
-        stage.scope == Scope::Route || matches!(name, "authorize_subrequest" | "usage_settle"),
+        stage.scope == Scope::Route
+            || matches!(
+                name,
+                "authorize_subrequest" | "usage_settle" | "session_revalidate"
+            ),
         "phase {name} cannot be bound on routes"
     );
     Ok(())
