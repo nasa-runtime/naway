@@ -79,6 +79,8 @@ struct Registry<'a> {
     tunnels: super::processor::tunnels::Rules,
     #[cfg(all(feature = "plugin-processor", feature = "grpc-edge"))]
     fanout: super::processor::fanouts::Rules,
+    #[cfg(feature = "plugin-processor")]
+    delivery: super::processor::delivery::Rules,
     packages: BTreeMap<String, Package>,
     grants: Index<Arc<Grant>>,
     revoked: BTreeSet<Key>,
@@ -307,6 +309,13 @@ pub(crate) fn compile(
     for policy in &spec.fanout_policies {
         check_owner(ownership, &policy.workspace)?;
     }
+    ensure!(
+        spec.delivery_policies.is_empty() || cfg!(feature = "plugin-processor"),
+        "delivery policies require plugin-processor"
+    );
+    for policy in &spec.delivery_policies {
+        check_owner(ownership, &policy.workspace)?;
+    }
     let mut registry = Registry {
         #[cfg(feature = "plugin-processor")]
         rates: super::processor::rate::Rules::new(spec, sentinel)?,
@@ -330,6 +339,8 @@ pub(crate) fn compile(
         tunnels: super::processor::tunnels::Rules::new(spec)?,
         #[cfg(all(feature = "plugin-processor", feature = "grpc-edge"))]
         fanout: super::processor::fanouts::Rules::new(spec)?,
+        #[cfg(feature = "plugin-processor")]
+        delivery: super::processor::delivery::Rules::new(spec)?,
         packages: BTreeMap::new(),
         grants: BTreeMap::new(),
         revoked: BTreeSet::new(),
@@ -411,6 +422,8 @@ pub(crate) fn compile(
     registry.tunnels.finish()?;
     #[cfg(all(feature = "plugin-processor", feature = "grpc-edge"))]
     registry.fanout.finish()?;
+    #[cfg(feature = "plugin-processor")]
+    registry.delivery.finish()?;
     registry.listeners(&cfg.stream.listeners, ownership)?;
     registry.connections(&cfg.proxies, ownership)?;
     registry.ingress(&cfg.proxies, ownership)?;
@@ -803,6 +816,9 @@ impl<'a> Registry<'a> {
                     "fanout policy unavailable"
                 );
             }
+            if let Some(policy) = &rule.delivery_policy {
+                identifier(policy)?;
+            }
             let managed = !rule.required_rates.is_empty()
                 || !rule.required_queues.is_empty()
                 || !rule.required_concurrency.is_empty()
@@ -816,7 +832,8 @@ impl<'a> Registry<'a> {
                 || rule.dependency_policy.is_some()
                 || rule.body_work_policy.is_some()
                 || rule.tunnel_policy.is_some()
-                || rule.fanout_policy.is_some();
+                || rule.fanout_policy.is_some()
+                || rule.delivery_policy.is_some();
             ensure!(
                 !managed || (cfg!(feature = "plugin-processor") && rule.resource.is_some()),
                 "managed policy needs an independent resource requirement"
@@ -1052,6 +1069,8 @@ impl<'a> Registry<'a> {
                         }
                         #[cfg(not(feature = "grpc-edge"))]
                         anyhow::bail!("fanout admission requires grpc-edge");
+                    } else if binding.phase == "delivery_grant" {
+                        self.delivery.builtin(binding, &self.catalog, ownership)?
                     } else {
                         self.rates.builtin(
                             binding,
@@ -1218,6 +1237,8 @@ impl<'a> Registry<'a> {
             self.tunnels.link(route, required, &mut plan)?;
             #[cfg(all(feature = "plugin-processor", feature = "grpc-edge"))]
             self.fanout.link(route, required, &mut plan)?;
+            #[cfg(feature = "plugin-processor")]
+            self.delivery.link(route, required, &mut plan)?;
             if plan.decides_retry() {
                 let service = route
                     .uri
@@ -2476,6 +2497,8 @@ fn plan(
         tunnels: None,
         #[cfg(all(feature = "plugin-processor", feature = "grpc-edge"))]
         fanout: None,
+        #[cfg(feature = "plugin-processor")]
+        delivery: None,
         on_error,
         complete,
         request_entity,

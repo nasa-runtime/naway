@@ -2,6 +2,7 @@
 
 pub mod body_work_admit;
 pub mod circuit;
+pub mod delivery_grant;
 pub mod dependency_admit;
 pub mod fallback;
 pub mod fanout_admit;

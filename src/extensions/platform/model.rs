@@ -37,6 +37,8 @@ pub struct Extensions {
     pub tunnel_policies: Vec<TunnelPolicy>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub fanout_policies: Vec<FanoutPolicy>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub delivery_policies: Vec<DeliveryPolicy>,
     pub bindings: Vec<Binding>,
     pub route_requirements: Vec<RouteRequirement>,
     pub revocations: Vec<Revocation>,
@@ -496,6 +498,20 @@ pub struct FanoutPolicy {
     pub max_delivery_bytes: usize,
 }
 
+/// 普通 HTTP 响应的独立分段窗口预算。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryPolicy {
+    pub id: String,
+    pub workspace: String,
+    pub proxy: String,
+    pub route: String,
+    pub binding: String,
+    pub max_total_bytes: u64,
+    pub window_bytes: u64,
+    pub window_timeout_ms: u64,
+}
+
 /// 路由保护由独立记录持有，删除路由上的引用不能静默释放保护要求。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -533,6 +549,8 @@ pub struct RouteRequirement {
     pub tunnel_policy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fanout_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_policy: Option<String>,
     #[serde(default)]
     pub resource: Option<Resource>,
     #[serde(default)]

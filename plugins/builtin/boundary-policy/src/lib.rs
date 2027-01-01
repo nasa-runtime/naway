@@ -21,5 +21,8 @@ pub use tunnel_stream_admit::TUNNEL;
 mod fanout_admit;
 pub use fanout_admit::FANOUT;
 
+mod delivery_grant;
+pub use delivery_grant::DELIVERY;
+
 mod session_revalidate;
 pub use session_revalidate::SESSION;

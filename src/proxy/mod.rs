@@ -18,6 +18,8 @@ mod layers;
 mod llm_stream;
 mod observation;
 pub use observation::HttpConnection;
+#[cfg(feature = "plugin-processor")]
+mod delivery_budget;
 #[cfg(feature = "lua-scripts")]
 mod plugin_body;
 #[cfg(feature = "lua-scripts")]
@@ -1495,6 +1497,8 @@ impl GatewayProxy {
         // 只为命中且启用的路由固定执行计划，普通连接与后续请求不继承业务属性。
         let mut plugin_call = None;
         #[cfg(feature = "plugin-processor")]
+        let mut delivery_permit = None;
+        #[cfg(feature = "plugin-processor")]
         let mut response_seal_target = None;
         #[cfg(feature = "plugin-processor")]
         let mut response_seal_permit = None;
@@ -2147,6 +2151,33 @@ impl GatewayProxy {
                 .as_ref()
                 .filter(|plan| plan.enabled_for_request())
             {
+                #[cfg(feature = "plugin-processor")]
+                {
+                    delivery_permit =
+                        match crate::extensions::platform::prepare_delivery(plan, &parts) {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                break 'dispatch text_status(
+                                    503,
+                                    "response delivery authorization unavailable",
+                                )
+                            }
+                        };
+                    if delivery_permit.is_some()
+                        && (websocket_upgrade
+                            || connect_request
+                            || grpc_request
+                            || sse_request
+                            || webtransport_request
+                            || early_data_request)
+                    {
+                        // 专用流拥有不同的交付位置，不能借普通响应的窗口派发。
+                        break 'dispatch text_status(
+                            400,
+                            "response delivery requires ordinary HTTP",
+                        );
+                    }
+                }
                 #[cfg(feature = "plugin-processor")]
                 if plan.seals_response() {
                     // 签封认证的是完整普通表示。部分读取和专用协议在回源前拒绝。
@@ -3883,6 +3914,11 @@ impl GatewayProxy {
         }
         for permit in layer_execution.permits {
             resp = resp.map(|body| permit.wrap(body));
+        }
+        #[cfg(feature = "plugin-processor")]
+        if let Some(permit) = delivery_permit.filter(|_| resp.status().is_success()) {
+            // 所有表示变换已完成，最后取得本次真实交付的第一个窗口。
+            resp = delivery_budget::wrap(resp, permit);
         }
         let status = resp.status();
         if let Some(scope) = &mut plugin_trace {

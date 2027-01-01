@@ -760,7 +760,7 @@ flow:
 在插件中心的“路由执行链”展开“按依赖排序的插件链与本机支持范围”，或读取 `GET /api/plugins/capabilities` 的 `capabilities.stages`。编号由 [SDK 阶段表](../sdk/rust/naway-plugin/src/stages.rs) 固定。按生命周期和触发事件识别分支，同阶段先满足数据依赖，再按 `order` 和绑定名排序。只有显式启用、通过预检且实际到达的步骤会运行。
 
 * `compiled` 表示本机编译了相应模块，具体协议、制品、权限与路由组合仍需预检。`not_compiled` 表示本机缺少必要的构建特性。
-* `planned` 仅说明预留的执行位置，不能装配。当前 71–73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
+* `planned` 仅说明预留的执行位置，不能装配。当前 72、73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
 * 普通 HTTP 每次回源在 23 之后、24 之前同步移交。重试重入 21。连接、会话、每次依赖调用及后台事件按各自触发条件执行，不能按表循环调用。
 
 <details>
@@ -839,7 +839,7 @@ flow:
 | 69 | `tunnel_stream_admit` | 会话 | `before_tunnel` | 内置 WebTransport 会话及子流准入 |
 | 72 | `protocol_operation_admit` | 会话 | `operation_decoded` | 预留 |
 | 65 | `session_revalidate` | 会话 | `renewal` | 内置 WebSocket 会话复验 |
-| 71 | `delivery_grant` | 会话 | `before_delivery` | 预留 |
+| 71 | `delivery_grant` | 会话 | `before_delivery` | 内置普通 HTTP 响应交付窗口 |
 | 73 | `pressure_policy` | 后台 | `window_closed` | 预留 |
 | 51 | `connection_close` | 监听器 | `connection_end` | Lua |
 | 52 | `drain` | 路由 | `retired` | Lua |
@@ -955,6 +955,12 @@ fallback:
 在只启用本地投递、精确匹配一个 unary Publish 或 Push 的 gRPC Edge 路由上启用 `plugins.fanout_admit`。保留对应的 `edge_publish` 或 `edge_push` 授权绑定。扇出入口用 `builtin: {id: naway.fanout, api: 1}`、`entry: admit` 和 `failure_mode: closed`，需要 `plugin-processor`、`grpc-edge` 和 `lua-scripts`。在 `extensions.route_requirements.fanout_policy` 保留独立的精确 POST 资源保护。 `extensions.fanout_policies` 声明 `id`、`workspace`、`proxy`、`route`、`binding`、`max_members`、`max_payload_bytes` 和 `max_delivery_bytes`。
 
 网关先核对发布方和组或用户作用域，再有界枚举本地队列。扇出准入分别核对受众数量、唯一帧大小、总交付字节。完整帧包含 gRPC 长度前缀。整批超限返回 `RESOURCE_EXHAUSTED`，入队数为零。入队时连续复验原发布许可与扇出许可。中途失权后清点已入队的份数并停止其余投递，已经入队的份数保留在原回执中。
+
+#### 分段响应交付
+
+普通 HTTP 固定 GET 通过 `plugins.delivery_grant` 启用响应分段授权。绑定使用 `builtin: {id: naway.delivery, api: 1}`、`entry: grant` 和 `failure_mode: closed`，需要 `plugin-processor`。 `extensions.route_requirements.delivery_policy` 指向独立批准的精确 GET 资源。 `extensions.delivery_policies` 以 `id`、`workspace`、`proxy`、`route`、`binding` 关联入口，并设置 `max_total_bytes`、`window_bytes` 和 `window_timeout_ms`。
+
+宿主对最终成功表示逐段计量，累计长于上限的已知长度返回 502。交付窗口限制单次移交的字节数和等待期限。已经发出响应头时，耗尽预算、等待到期或权限失效会终止原响应流。特殊协议、接管处理和由其它实体所有者变换的入口拒绝装配。
 
 #### 普通 HTTP 插件的逐次回源复验
 
