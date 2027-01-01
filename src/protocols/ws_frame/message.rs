@@ -18,6 +18,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub(crate) struct Context<'a> {
     pub policy: &'a FramePolicy,
+    pub platform: Option<&'a crate::extensions::platform::WebSocketSession>,
     pub stats: &'a FrameStats,
     pub from_client: bool,
     pub compressed: bool,
@@ -90,6 +91,7 @@ where
         &policy.server_plugins
     };
     let mut flow = chain.flow();
+    let mut index = 0u32;
     let mut assembler = MessageAssembler::default();
     let mut payload = Vec::new();
     let mut retained = None;
@@ -146,8 +148,12 @@ where
                 decoded[..header.payload_len as usize]
                     .copy_from_slice(&control[header.header_len..end]);
                 unmask(&mut decoded[..header.payload_len as usize], mask);
-                super::validate_close_payload(&decoded[..header.payload_len as usize])
+                let code = super::validate_close_payload(&decoded[..header.payload_len as usize])
                     .map_err(End::Protocol)?;
+                if let (Some(session), Some(code)) = (context.platform, code) {
+                    // 仅传递通过协议检查的关闭码，对端提供的自由文本始终留在控制帧中。
+                    session.closing(code);
+                }
             }
             // 只有完整合法控制帧才写出；取消 write_all 后保留 writing=true，外层不得追加 Close。
             context.writing.store(true, Ordering::Release);
@@ -222,7 +228,7 @@ where
             return Err(End::Protocol(FrameError::InvalidUtf8));
         }
         // 变换可能保留原正文并产生新正文，保留额在整个插件链和发送阶段持续有效。
-        let extra_output = if chain.is_empty() {
+        let extra_output = if chain.is_empty() && context.platform.is_none() {
             0
         } else {
             2 * policy.max_plugin_payload_bytes as u64
@@ -274,6 +280,31 @@ where
             Err(plugins::Failure::Dependency | plugins::Failure::Invalid) => {
                 return Err(End::Protocol(FrameError::PluginFailure))
             }
+        };
+        let body = if let Some(session) = context.platform {
+            // 消息完整、解压和 UTF-8 校验都成功后才允许投影。执行与交付共用首帧开始的期限。
+            if body.len() > policy.max_plugin_payload_bytes {
+                return Err(End::Protocol(FrameError::MessageTooLarge));
+            }
+            index = index
+                .checked_add(1)
+                .ok_or(End::Protocol(FrameError::MessageTooLarge))?;
+            let transformed = budget
+                .run(tokio::time::timeout(
+                    policy.plugin_timeout(),
+                    session.message(context.from_client, opcode == OpCode::Text, index, body),
+                ))
+                .await
+                .map_err(|_| End::Protocol(FrameError::MessageDeadline))?
+                .map_err(|_| End::Protocol(FrameError::MessageDeadline))?
+                .map_err(End::Protocol)?;
+            // 输出同样占用消息预算，不允许插件新生成的内容通过分片扩大批准上限。
+            if transformed.len() > policy.max_plugin_payload_bytes {
+                return Err(End::Protocol(FrameError::MessageTooLarge));
+            }
+            transformed
+        } else {
+            body
         };
         if body.len() as u64 > policy.max_message_bytes {
             return Err(End::Protocol(FrameError::MessageTooLarge));

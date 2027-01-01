@@ -23,6 +23,22 @@ pub(crate) struct Suite {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub(super) struct WebSocketFixture {
+    pub(super) protocol: String,
+    pub(super) messages: Vec<WebSocketMessage>,
+    pub(super) close_code: Option<u16>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WebSocketMessage {
+    pub(super) from_client: bool,
+    pub(super) text: bool,
+    pub(super) body_base64: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct RpcFixture {
     pub(super) input_base64: Vec<String>,
     pub(super) output_base64: Vec<String>,
@@ -55,6 +71,8 @@ pub(crate) struct Sample {
     pub(super) candidate_zones: Vec<Vec<Option<String>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) grpc: Option<RpcFixture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) websocket: Option<WebSocketFixture>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) gateway_error: Option<ErrorView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -284,6 +302,40 @@ impl Suite {
                     ),
                     "unknown expected terminal"
                 );
+            }
+            if let Some(ws) = &sample.websocket {
+                // 握手未升级不能附带消息或关闭事实，保留宿主对关闭码和文本编码的校验。
+                ensure!(
+                    sample.method == "GET"
+                        && sample.grpc.is_none()
+                        && sample.gateway_error.is_none()
+                        && sample.cache.is_none()
+                        && sample.upstream.len() <= 1
+                        && sample.request_body_base64.is_none()
+                        && sample.response_body_base64.is_none()
+                        && sample.request_trailers.is_empty()
+                        && sample.response_trailers.is_empty()
+                        && (sample.upstream == [101]
+                            || (ws.messages.is_empty() && ws.close_code.is_none()))
+                        && !ws.protocol.is_empty()
+                        && ws.protocol.len() <= 128
+                        && ws.messages.len() <= 16,
+                    "invalid WebSocket fixture"
+                );
+                if let Some(code) = ws.close_code {
+                    ensure!(
+                        crate::protocols::ws_frame::validate_close_payload(&code.to_be_bytes())
+                            .is_ok(),
+                        "invalid WebSocket close code"
+                    );
+                }
+                for message in &ws.messages {
+                    let body = decode_body(&message.body_base64)?;
+                    ensure!(
+                        !message.text || std::str::from_utf8(&body).is_ok(),
+                        "invalid WebSocket text"
+                    );
+                }
             }
             if let Some(grpc) = &sample.grpc {
                 // 合成 RPC 只接收完整消息与独立的协议状态，不与普通实体或多次发送事实混用。

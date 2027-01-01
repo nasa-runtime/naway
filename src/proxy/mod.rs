@@ -2056,6 +2056,10 @@ impl GatewayProxy {
                 .as_ref()
                 .filter(|plan| plan.enabled_for_request())
             {
+                // 专用升级路由不能让普通 HTTP 在缺少消息保护和会话收尾的情况下回源。
+                if plan.websocket() && !websocket_upgrade {
+                    break 'dispatch text_status(400, "WebSocket upgrade required");
+                }
                 // 在创建业务发送副本前提交整组请求变更。失败时原始请求不能发送到业务上游。
                 match crate::extensions::platform::Call::begin(
                     plan,

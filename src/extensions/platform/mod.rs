@@ -39,6 +39,7 @@ pub(crate) use execute::entity::EntityActionError;
 pub(crate) use execute::error::ErrorScope;
 #[cfg(feature = "lua-scripts")]
 pub(crate) use execute::stream::StreamEntity;
+pub(crate) use execute::websocket::{WebSocketOffer, WebSocketSession};
 pub(crate) use execute::Call;
 #[cfg(feature = "node-actions")]
 pub(crate) use fleet::revision;
@@ -309,6 +310,15 @@ impl Plan {
     /// 返回: 开启流式响应正文入口时为真。
     pub(crate) fn response_stream(&self) -> bool {
         self.response_stream
+    }
+
+    /// 业务作用: 识别必须通过已授权子协议握手后才能交付的会话路由。
+    /// 参数说明: 无。
+    /// 返回: 当前计划含有唯一 WebSocket 握手入口时为真。
+    pub(crate) fn websocket(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|step| !step.binding.contract.ws_protocols.is_empty())
     }
 
     /// 业务作用: 识别由独立 RPC 消息层负责实体边界的路由。

@@ -691,7 +691,7 @@ impl Generation {
     /// - `observer`：指定独立的只读观察阶段，为空时冻结参与请求处理的槽位。
     ///
     /// 返回: 位置固定的可用槽位；必需请求入口失权时整组拒绝。
-    fn acquire_for(
+    pub(super) fn acquire_for(
         &self,
         plan: &Arc<Plan>,
         method: &http::Method,
@@ -716,6 +716,7 @@ impl Generation {
                             | "complete"
                             | "attempt_result"
                             | "grpc_end"
+                            | "ws_close"
                             | "on_error"
                     )
                 },

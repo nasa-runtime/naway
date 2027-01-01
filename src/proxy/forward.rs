@@ -4886,6 +4886,17 @@ impl super::GatewayProxy {
             .filter(|timeout| *timeout > 0)
             .map(|timeout| TokioInstant::now() + Duration::from_millis(timeout));
         let final_upstream = reservation.base.clone();
+        let platform = parts
+            .extensions
+            .remove::<crate::extensions::platform::WebSocketOffer>();
+        if let Some(offer) = &platform {
+            // 执行器排队和上游头处理都可能改变交付依据，失权或失去消息治理时禁止发起握手。
+            if frame_policy.is_none() || !offer.accepts(&parts.headers) {
+                return Err(ForwardError::BadGateway(anyhow::anyhow!(
+                    "WebSocket offer unavailable"
+                )));
+            }
+        }
         let extension_offer = match frame_policy
             .as_ref()
             .map(|policy| {
@@ -4962,6 +4973,15 @@ impl super::GatewayProxy {
             false
         };
         if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+            if platform
+                .as_ref()
+                .is_some_and(|offer| !offer.accepts(resp.headers()))
+            {
+                // 子协议必须与唯一的已批准提议一致。迟到或越界的升级不能交给下游，也没有会话关闭通知。
+                return Err(ForwardError::BadGateway(anyhow::anyhow!(
+                    "WebSocket subprotocol mismatch"
+                )));
+            }
             let upstream_upgrade = hyper::upgrade::on(&mut resp);
             // WebSocket task 与注册表共享一份 route id；长连接生命周期内日志和关闭匹配都只
             // clone Arc，不能先造 String、register 时再复制第二份相同字节。
@@ -5001,7 +5021,11 @@ impl super::GatewayProxy {
                 );
                 let close = guard.closed();
                 tokio::pin!(close);
-                let writes = WsFrameWrites::default();
+                // 双端都已取得升级传输，才把请求期的业务授权移交给会话。
+                let writes = WsFrameWrites {
+                    session: platform.map(|offer| offer.open()),
+                    ..WsFrameWrites::default()
+                };
                 tokio::select! {
                     // 透明模式(默认)与帧级模式共用同一套 idle/lifetime/撤权治理,
                     // 只有数据搬运方式不同:透明模式一个字节都不解析。
@@ -5017,6 +5041,16 @@ impl super::GatewayProxy {
                         if let Err(e) = r {
                             tracing::debug!(route = %route_id, error = %e, "websocket tunnel closed");
                         }
+                    }
+                    // 空闲连接也要响应业务失权。半帧方向不能再写 Close，沿用宿主的边界判定。
+                    _ = async {
+                        if let Some(session) = &writes.session {
+                            session.revoked().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        close_websocket(&mut downstream, &mut upstream, 1008, &writes).await;
                     }
                     // 先取消转发，再按已记录的完整帧边界关闭，半帧方向只能断流。
                     _ = &mut close => {
@@ -9474,6 +9508,7 @@ impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for BudgetIo<T> {
 
 #[derive(Default)]
 struct WsFrameWrites {
+    session: Option<crate::extensions::platform::WebSocketSession>,
     downstream: AtomicBool,
     upstream: AtomicBool,
 }
@@ -9522,11 +9557,12 @@ where
     // 用同一份状态会让其中一个方向的判定必然出错。
     let (outcome, violation_from_client) = {
         let client_side = async {
-            if policy.needs_message(true, deflate_negotiated) {
+            if writes.session.is_some() || policy.needs_message(true, deflate_negotiated) {
                 crate::protocols::ws_frame::message::govern(
                     down_read,
                     &mut up_write,
                     crate::protocols::ws_frame::message::Context {
+                        platform: writes.session.as_ref(),
                         policy,
                         stats: &stats,
                         from_client: true,
@@ -9550,11 +9586,12 @@ where
             }
         };
         let server_side = async {
-            if policy.needs_message(false, deflate_negotiated) {
+            if writes.session.is_some() || policy.needs_message(false, deflate_negotiated) {
                 crate::protocols::ws_frame::message::govern(
                     up_read,
                     &mut down_write,
                     crate::protocols::ws_frame::message::Context {
+                        platform: writes.session.as_ref(),
                         policy,
                         stats: &stats,
                         from_client: false,
@@ -9642,6 +9679,9 @@ async fn write_governance_close<D, U>(
     D: tokio::io::AsyncWrite + Unpin,
     U: tokio::io::AsyncWrite + Unpin,
 {
+    if let Some(session) = &writes.session {
+        session.closing(code);
+    }
     let down = async {
         if !writes.downstream.load(Ordering::Acquire) {
             let _ = downstream

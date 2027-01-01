@@ -128,6 +128,14 @@ impl Catalog {
             .context("route missing")?;
         ensure!(plan.digest == digest, "plan changed");
         ensure!(
+            plan.websocket()
+                || suite
+                    .samples
+                    .iter()
+                    .all(|sample| sample.websocket.is_none()),
+            "WebSocket sample requires a WebSocket plan"
+        );
+        ensure!(
             plan.grpc() || suite.samples.iter().all(|sample| sample.grpc.is_none()),
             "RPC sample requires an RPC plan"
         );

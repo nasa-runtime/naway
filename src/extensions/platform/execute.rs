@@ -31,6 +31,7 @@ pub(super) mod error;
 pub(super) mod notices;
 #[cfg(feature = "lua-scripts")]
 pub(super) mod stream;
+pub(super) mod websocket;
 
 #[derive(Clone, Copy)]
 struct AttemptFacts {
@@ -45,6 +46,7 @@ pub(super) struct InputFacts<'a> {
     pub(super) candidates: &'a [naway_plugin::headers::Candidate],
     pub(super) terminal: Option<TerminalView>,
     pub(super) rpc: Option<naway_plugin::headers::RpcView>,
+    pub(super) ws: Option<naway_plugin::headers::WebSocketView>,
     pub(super) result: Option<AttemptResultView>,
     pub(super) error: Option<ErrorView>,
     pub(super) lifecycle: Option<LifecycleView>,
@@ -66,6 +68,7 @@ pub(crate) struct Call {
     attempt: Option<AttemptFacts>,
     candidates: Vec<naway_plugin::headers::Candidate>,
     selected: Option<usize>,
+    ws: Option<naway_plugin::headers::WebSocketView>,
     result: Option<AttemptResultView>,
     stop_retry: bool,
     cache: Option<cache::Decision>,
@@ -130,6 +133,7 @@ impl Call {
             attempt: None,
             candidates: Vec::new(),
             selected: None,
+            ws: None,
             result: None,
             stop_retry: false,
             cache: None,
@@ -181,6 +185,9 @@ impl Call {
                 call.used[position] = true;
             }
             call.include_send_permissions(parts);
+        }
+        if plan.websocket() {
+            Box::pin(call.websocket_offer(parts)).await?;
         }
         Ok(call)
     }
@@ -307,6 +314,7 @@ impl Call {
                             .map(|target| (target, self.method.as_str())),
                         attempt: self.attempt.map(|facts| facts.ordinal),
                         candidates: &self.candidates,
+                        ws: self.ws.clone(),
                         rpc: if entry.contract.grpc_start {
                             self.plan.grpc_method.as_ref().map(|method| {
                                 naway_plugin::headers::RpcView::Start {
@@ -536,6 +544,7 @@ impl Step {
             } else {
                 Vec::new()
             },
+            ws: facts.ws,
             rpc: facts
                 .rpc
                 .filter(|_| entry.contract.grpc_start || entry.contract.grpc_end),

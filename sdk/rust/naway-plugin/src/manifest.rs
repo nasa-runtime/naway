@@ -92,6 +92,8 @@ pub struct Hook {
     pub reason_codes: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cache_partitions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ws_protocols: Vec<String>,
     #[serde(default)]
     pub inputs: BTreeMap<String, String>,
     #[serde(default)]
@@ -302,6 +304,10 @@ impl Hook {
     /// 返回：入口可由对应协议表达时成功；字段、阶段或权限缺失则拒绝登记。
     fn validate(&self, package: &Manifest) -> Result<()> {
         let phase = self.phase.as_str();
+        let websocket = matches!(
+            phase,
+            "ws_upgrade" | "ws_message_in" | "ws_message_out" | "ws_close"
+        );
         let grpc = matches!(
             phase,
             "grpc_start" | "grpc_message_in" | "grpc_message_out" | "grpc_end"
@@ -324,6 +330,7 @@ impl Hook {
             } => {
                 headers
                     || grpc
+                    || websocket
                     || before_attempt
                     || trailers
                     || lookup
@@ -362,6 +369,8 @@ impl Hook {
                 && self.protocols
                     == [if grpc {
                         "grpc"
+                    } else if websocket {
+                        "websocket"
                     } else {
                         "http"
                     }],
@@ -371,6 +380,11 @@ impl Hook {
         unique(&self.effects, 8)?;
         unique(&self.reason_codes, 64)?;
         unique(&self.cache_partitions, 32)?;
+        unique(&self.ws_protocols, 16)?;
+        ensure!(
+            (phase == "ws_upgrade") != self.ws_protocols.is_empty(),
+            "missing or misplaced WebSocket subprotocols"
+        );
         ensure!(
             lookup || self.cache_partitions.is_empty(),
             "cache partitions require cache_lookup"
@@ -381,6 +395,7 @@ impl Hook {
             .chain(&self.effects)
             .chain(&self.reason_codes)
             .chain(&self.cache_partitions)
+            .chain(&self.ws_protocols)
         {
             identifier(item)?;
         }

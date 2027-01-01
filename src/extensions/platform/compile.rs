@@ -1149,6 +1149,9 @@ fn bind(
                 | "response_body_stream"
                 | "handle"
                 | "select_upstream"
+                | "ws_upgrade"
+                | "ws_message_in"
+                | "ws_message_out"
                 | "grpc_start"
                 | "grpc_message_in"
                 | "grpc_message_out"
@@ -1169,6 +1172,7 @@ fn bind(
                 | "attempt_result"
                 | "on_error"
                 | "grpc_end"
+                | "ws_close"
         ) || binding.failure_mode == FailureMode::Open,
         "observer and error hooks must not gate delivery"
     );
@@ -1333,6 +1337,10 @@ fn plan(
                     | "response_body"
                     | "response_body_stream"
                     | "handle"
+                    | "ws_upgrade"
+                    | "ws_message_in"
+                    | "ws_message_out"
+                    | "ws_close"
                     | "grpc_start"
                     | "grpc_message_in"
                     | "grpc_message_out"
@@ -1519,6 +1527,7 @@ fn plan(
         "authorize",
         "admit",
         "request_headers",
+        "ws_upgrade",
         "grpc_start",
         "grpc_message_in",
         "request_body",
@@ -1539,6 +1548,9 @@ fn plan(
         "grpc_message_out",
         "grpc_end",
         "complete",
+        "ws_message_in",
+        "ws_message_out",
+        "ws_close",
         "drain",
         "dispose",
     ] {
@@ -1574,6 +1586,25 @@ fn plan(
                 metrics: Stats::default(),
             });
         }
+    }
+    if active
+        .values()
+        .any(|entry| entry.binding.phase.starts_with("ws_"))
+    {
+        // 消息入口依赖宿主的帧重组和预算。握手授权不能在透明复制、特殊终端或其它实体链间复用。
+        ensure!(
+            route.ws_frame.is_some() && route.filters.is_empty()
+                && route.predicates.iter().any(|value| value == "Method=GET")
+                && active.values().filter(|entry| entry.binding.phase == "ws_upgrade").count() == 1
+                && active.values().all(|entry| {
+                    match entry.binding.phase.as_str() {
+                        "ws_upgrade" | "ws_message_in" | "ws_message_out" | "ws_close" => entry.methods.contains("GET"),
+                        "prepare" | "activate" | "drain" | "dispose" | "route_matched" | "complete" => true,
+                        _ => false,
+                    }
+                }),
+            "WebSocket hooks require one GET upgrade, explicit frame limits and exclusive session ownership"
+        );
     }
     let grpc_method = if active
         .values()

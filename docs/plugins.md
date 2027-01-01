@@ -148,6 +148,17 @@ return { reject = true }
 
 结束时 `ctx.rpc.outcome` 为 `completed`、`body_error` 或 `cancelled`。仅头部终态或真实尾部提供有效的 `grpc-status` 时，`ctx.rpc.status` 才包含 0 至 16 的整数。HTTP 200 不能证明 RPC 成功。观察失败不会改变交付结果。模拟样本用 `grpc.input_base64` 和 `grpc.output_base64` 提供两个方向的完整消息数组，合计最多 16 条，可用 `grpc.status` 声明模拟终态。整链缺少 RPC 样本时标为未覆盖。
 
+### 在 WebSocket 会话中核验子协议和消息
+
+为 HTTP/1.1 代理路由明确配置 `Method=GET` 和 `ws_frame`，使用隔离 Lua 与 `protocols: [websocket]`。路由需要一个 `ws_upgrade`，可选配两个方向的消息入口及独立关闭观察。可与 `route_matched`、`complete` 和生命周期通知共用，不能同时配置路由过滤器或普通实体处理。握手和消息处理均要求 `failure_mode: closed`。
+
+- `ws_upgrade` 通过 `ws.protocol.read` 读取 `ctx.ws.protocol`，清单用 `ws_protocols` 声明 1 至 16 个允许的子协议，例如 `[shop.v1]`。宿主按客户端提议顺序选择第一个获准值，并仅发送此值。没有交集或入口主动拒绝时返回 403。上游升级未选中同一子协议时返回 502，不移交会话。
+- `ws_message_in`、`ws_message_out` 分别处理客户端和上游的完整消息。授予 `ws.message.read` 后从 `ctx.body` 读取无掩码的消息字节串，`ctx.ws.text` 表示文本类型。授予 `frame.read` 后可读取各方向独立从 1 起计的 `ctx.frame.index`。控制帧不计入序号。消息变换需要 `ws.message.write` 和方向对应的 `request_mutation` 或 `response_mutation`，返回 `{body = bytes}`，必须保持原始类型、文本编码和宿主预算。无写入时声明 `read_only`。
+- 握手或消息入口另获 `ws.reject` 后可返回 `{reject = true}`。升级后的拒绝按宿主帧策略关闭。撤销必要的业务授权会终止空闲或活跃会话，已交付的消息不会撤回。
+- `ws_close` 仅使用 `read_only`、`ws.close.read` 和 `failure_mode: open`。双端升级成功后，在双向转发结束时安排一次观察。有效的对端或宿主关闭码通过 `ctx.ws.code` 提供，传输中断且无关闭码时该字段缺失。观察失权或容量不足时跳过，不阻塞回收。
+
+模拟样本在 `websocket.protocol` 指定子协议，`upstream: [101]` 表示握手成功。用 `websocket.messages` 按交付顺序提供最多 16 条含 `from_client`、`text` 和 `body_base64` 的消息，可选填 `websocket.close_code`。握手未升级时消息数组须为空，不能提供关闭码。
+
 ### 限制公共响应缓存的复用和写入
 
 启用 `proxy_cache public=true` 的普通 HTTP 转发或本地处理器路由可以绑定隔离 Lua `cache_lookup` 和 `cache_store`，每阶段最多一个入口。配置插件时至少启用一个缓存阶段。绑定使用 `failure_mode: closed` 和 `effects: [read_only]`，方法限于 GET 和 HEAD。未覆盖的方法不使用共享结果。可以同时绑定最终响应头、生命周期、终态观察和错误映射入口。请求变换、身份裁决和正文处理不能与此公共缓存组合。原生缓存对授权头、Cookie、条件请求和私有响应的限制始终有效。

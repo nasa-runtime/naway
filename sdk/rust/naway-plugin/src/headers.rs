@@ -7,6 +7,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// WebSocket 握手只暴露签名清单允许的子协议，关闭时不投影对端自由文本。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WebSocketView {
+    Upgrade {
+        protocol: String,
+    },
+    Message {
+        text: bool,
+    },
+    Close {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<u16>,
+    },
+}
+
 /// RPC 方法只来自命中的精确路由。未观察到有效 grpc-status 时保留缺失状态。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -33,6 +49,8 @@ pub struct Candidate {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct View {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws: Option<WebSocketView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rpc: Option<RpcView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -262,6 +280,12 @@ pub struct Contract {
     pub read_zone: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub grpc_start: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub ws_protocols: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ws_message: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ws_close: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub grpc_end: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -310,6 +334,11 @@ impl Contract {
         let lookup = hook.phase == "cache_lookup";
         let store = hook.phase == "cache_store";
         let before_attempt = hook.phase == "before_attempt";
+        let ws_upgrade = hook.phase == "ws_upgrade";
+        let ws_in = hook.phase == "ws_message_in";
+        let ws_message = ws_in || hook.phase == "ws_message_out";
+        let ws_close = hook.phase == "ws_close";
+        let ws = ws_upgrade || ws_message || ws_close;
         let grpc_start = hook.phase == "grpc_start";
         let grpc_end = hook.phase == "grpc_end";
         let grpc_in = hook.phase == "grpc_message_in";
@@ -335,6 +364,7 @@ impl Contract {
         ensure!(
             matched
                 || grpc
+                || ws
                 || handle
                 || select_upstream
                 || lookup
@@ -381,6 +411,11 @@ impl Contract {
                         | "request.body.reject"
                         | "response.body.read"
                         | "response.body.write"
+                        | "ws.protocol.read"
+                        | "ws.message.read"
+                        | "ws.message.write"
+                        | "ws.reject"
+                        | "ws.close.read"
                         | "grpc.method.read"
                         | "grpc.end.read"
                         | "grpc.reject"
@@ -514,7 +549,7 @@ impl Contract {
             );
         }
         ensure!(
-            !has("frame.read") || streaming || grpc_message,
+            !has("frame.read") || streaming || grpc_message || ws_message,
             "frame facts require streaming body"
         );
         ensure!(
@@ -525,14 +560,25 @@ impl Contract {
                 && (!has("grpc.reject") || grpc_start || grpc_message),
             "invalid RPC capability or stage"
         );
-        let read_body = has("request.body.read") || has("response.body.read") || grpc_message;
-        let write_body =
-            has("request.body.write") || has("response.body.write") || has("grpc.message.write");
-        if grpc {
+        ensure!(
+            has("ws.protocol.read") == ws_upgrade
+                && has("ws.close.read") == ws_close
+                && has("ws.message.read") == ws_message
+                && (!has("ws.message.write") || ws_message)
+                && (!has("ws.reject") || ws_upgrade || ws_message),
+            "invalid WebSocket capability or stage"
+        );
+        let read_body =
+            has("request.body.read") || has("response.body.read") || grpc_message || ws_message;
+        let write_body = has("request.body.write")
+            || has("response.body.write")
+            || has("grpc.message.write")
+            || has("ws.message.write");
+        if grpc || ws {
             // 消息权限不能转为普通 HTTP 头、主体或属性的可见性。两个方向的写权相互独立。
             let effect = if !write_body {
                 "read_only"
-            } else if grpc_in {
+            } else if grpc_in || ws_in {
                 "request_mutation"
             } else {
                 "response_mutation"
@@ -541,7 +587,7 @@ impl Contract {
                 hook.effects == [effect]
                     && hook.reads.target.is_empty()
                     && hook.reads.principal.is_none(),
-                "invalid gRPC projection or effect"
+                "invalid protocol projection or effect"
             );
         }
         if request_body || response_body {
@@ -581,6 +627,7 @@ impl Contract {
         }
         if matched
             || grpc
+            || ws
             || handle
             || select_upstream
             || trailers
@@ -665,6 +712,9 @@ impl Contract {
             read_frame: has("frame.read"),
             grpc_start,
             grpc_end,
+            ws_protocols: hook.ws_protocols.iter().cloned().collect(),
+            ws_message,
+            ws_close,
             error_codes: if on_error {
                 hook.reason_codes.iter().cloned().collect()
             } else {
@@ -677,7 +727,8 @@ impl Contract {
             select_upstream,
             read_zone: has("upstream.zone.read"),
             cache_partitions: hook.cache_partitions.iter().cloned().collect(),
-            reject: has("grpc.reject")
+            reject: has("ws.reject")
+                || has("grpc.reject")
                 || matched && has("route.reject")
                 || request_body && has("request.body.reject")
                 || request_trailers && has("request.trailer.reject"),
@@ -691,6 +742,25 @@ impl Contract {
     ///
     /// 返回：仅当视图符合声明、未夹带额外字段并且各头值有界时成功。
     pub fn validate_input(&self, view: &View) -> Result<()> {
+        // 子协议必须来自已批准集合，载荷类型与关闭状态只在各自阶段可见。
+        let ws_valid = match &view.ws {
+            Some(WebSocketView::Upgrade {
+                protocol,
+            }) => self.ws_protocols.contains(protocol),
+            Some(WebSocketView::Message {
+                ..
+            }) => self.ws_message,
+            Some(WebSocketView::Close {
+                code,
+            }) => {
+                self.ws_close
+                    && code.is_none_or(
+                        |value| matches!(value, 1000..=1003 | 1007..=1014 | 3000..=4999),
+                    )
+            }
+            None => self.ws_protocols.is_empty() && !self.ws_message && !self.ws_close,
+        };
+        ensure!(ws_valid, "invalid WebSocket facts");
         match &view.rpc {
             Some(RpcView::Start {
                 method,

@@ -12,6 +12,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use http::{HeaderMap, StatusCode};
 use naway_plugin::headers::{
     decode_body, AttemptOutcome, AttemptResultView, ErrorView, TerminalOutcome, TerminalView,
+    WebSocketView,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -43,6 +44,7 @@ struct Run<'a> {
     body: Option<Vec<u8>>,
     cache_skipped: bool,
     local_body: Option<Vec<u8>>,
+    ws: Option<WebSocketView>,
     rpc: Option<naway_plugin::headers::RpcView>,
     frame: Option<naway_plugin::headers::FrameView>,
 }
@@ -119,6 +121,67 @@ impl Expected {
 }
 
 impl Run<'_> {
+    /// 业务作用: 升级成功后按样本顺序交错处理两个方向的消息，保持已经交付的握手状态。
+    ///
+    /// 参数说明:
+    /// - `trial`：与握手相同的隔离计划。
+    /// - `fixture`：按时间顺序排列的消息和可选的对端关闭码。
+    /// - `control`：执行期限、取消与授权状态。
+    ///
+    /// 返回: 处理到首个异常或样本结束后投递一次关闭观察，失去运行资格时立即中止。
+    async fn websocket(
+        &mut self,
+        trial: &Trial,
+        fixture: &super::sample::WebSocketFixture,
+        control: &Control,
+    ) -> Result<(), &'static str> {
+        let mut indices = [0, 0];
+        let mut code = fixture.close_code;
+        self.status = Some(StatusCode::SWITCHING_PROTOCOLS);
+        for message in &fixture.messages {
+            let phase = if message.from_client {
+                "ws_message_in"
+            } else {
+                "ws_message_out"
+            };
+            let index = &mut indices[usize::from(message.from_client)];
+            *index += 1;
+            self.frame = Some(naway_plugin::headers::FrameView {
+                index: *index,
+                end_of_stream: false,
+            });
+            self.ws = Some(WebSocketView::Message {
+                text: message.text,
+            });
+            self.body = Some(decode_body(&message.body_base64).map_err(|_| "invalid_sample")?);
+            self.phase(trial, phase, control).await?;
+            self.partially_hidden = true;
+            self.frame = None;
+            let output = self.body.take().ok_or("invalid_sample")?;
+            // 变换不能改变文本类型。握手已提交，失败只影响本次会话的关闭原因。
+            if self.terminal.is_none() && message.text && std::str::from_utf8(&output).is_err() {
+                self.terminal = Some("failed");
+                code = Some(1007);
+                break;
+            }
+            if let Some(terminal) = self.terminal {
+                self.status = Some(StatusCode::SWITCHING_PROTOCOLS);
+                code = Some(if terminal == "denied" {
+                    1008
+                } else {
+                    1011
+                });
+                break;
+            }
+        }
+        self.ws = Some(WebSocketView::Close {
+            code,
+        });
+        self.phase(trial, "ws_close", control).await?;
+        self.ws = None;
+        Ok(())
+    }
+
     /// 业务作用: 用逐条合成的完整消息驱动独立执行器，不读取真实连接或回显变换后的内容。
     ///
     /// 参数说明:
@@ -270,7 +333,7 @@ impl Run<'_> {
         let initial = self.fields(phase).clone();
         let observer = matches!(
             phase,
-            "complete" | "attempt_result" | "on_error" | "grpc_end"
+            "complete" | "attempt_result" | "on_error" | "grpc_end" | "ws_close"
         );
         let mut staged = None;
         for (index, step) in trial.plan.steps.iter().enumerate() {
@@ -280,7 +343,7 @@ impl Run<'_> {
                 continue;
             }
             control.check()?;
-            if self.terminal.is_some() && phase != "complete" {
+            if self.terminal.is_some() && !matches!(phase, "complete" | "ws_close") {
                 self.record(index, step, "earlier_terminal", "host");
                 continue;
             }
@@ -359,6 +422,7 @@ impl Run<'_> {
                     attempt: self.attempt,
                     candidates: &candidates,
                     terminal: self.observed_terminal,
+                    ws: self.ws.clone(),
                     rpc: self.rpc.clone(),
                     frame: self.frame,
                     result: self.observed_result,
@@ -432,6 +496,9 @@ impl Run<'_> {
             }
             if let Some(terminal) = view.terminal {
                 event["projection"]["terminal"] = json!(terminal);
+            }
+            if let Some(ws) = &view.ws {
+                event["projection"]["ws"] = json!(ws);
             }
             if let Some(rpc) = &view.rpc {
                 event["projection"]["rpc"] = json!(rpc);
@@ -610,6 +677,7 @@ impl Trial {
             body: None,
             cache_skipped: false,
             local_body: None,
+            ws: None,
             rpc: None,
             frame: None,
         };
@@ -645,6 +713,36 @@ impl Trial {
                 run.decisions(self, ledger, suite.now_ms + sample.elapsed_ms);
             }
             run.phase(self, "request_headers", control).await?;
+        }
+        let websocket = self.plan.websocket()
+            && run.error.is_none()
+            && run.terminal.is_none()
+            && selected.is_none_or(|id| {
+                self.plan.steps.iter().any(|step| {
+                    step.binding.binding.id == id && step.binding.binding.phase.starts_with("ws_")
+                })
+            });
+        if websocket {
+            // 只把签名许可内的提议交给入口。缺少握手证据的样本不构造会话。
+            if let Some(fixture) = &sample.websocket {
+                if self.plan.steps.iter().any(|step| {
+                    step.binding
+                        .contract
+                        .ws_protocols
+                        .contains(&fixture.protocol)
+                }) {
+                    run.ws = Some(WebSocketView::Upgrade {
+                        protocol: fixture.protocol.clone(),
+                    });
+                    run.phase(self, "ws_upgrade", control).await?;
+                    run.ws = None;
+                } else {
+                    run.status = Some(StatusCode::FORBIDDEN);
+                    run.terminal = Some("denied");
+                }
+            } else {
+                run.terminal = Some("uncovered");
+            }
         }
         let rpc = self.plan.grpc_method.as_deref().filter(|_| {
             run.error.is_none()
@@ -900,6 +998,11 @@ impl Trial {
                     },
                 });
                 run.phase(self, "complete", control).await?;
+            }
+        }
+        if websocket && run.terminal.is_none() && sample.upstream == [101] {
+            if let Some(fixture) = &sample.websocket {
+                run.websocket(self, fixture, control).await?;
             }
         }
         control.check()?;
