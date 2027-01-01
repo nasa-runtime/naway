@@ -753,14 +753,26 @@ pub(super) async fn run() -> Result<()> {
     tokio::select! {
             // 停机:先置 /readyz=503(前置 LB 摘流)。
             _ = sigint.recv() => {
-                info!("SIGINT received, shutting down"); ready.store(false, Ordering::Relaxed);
+                info!("SIGINT received, shutting down");
+                ready.store(false, Ordering::Release);
             }
             _ = sigterm.recv() => {
-                info!("SIGTERM received, shutting down"); ready.store(false, Ordering::Relaxed);
+                info!("SIGTERM received, shutting down");
+                ready.store(false, Ordering::Release);
             }
     }
+    let data_drain = Duration::from_millis(
+        snap.load()
+            .proxies
+            .iter()
+            .map(|proxy| proxy.timeouts.drain_timeout_ms)
+            .max()
+            .unwrap_or(0),
+    );
+    // 停机各阶段共用已冻结的期限，允许在途业务排空，但不能因后续等待而续长旧写权。
+    let managed_shutdown_deadline = NacosDiscoveryManager::managed_shutdown_deadline(data_drain);
     #[cfg(feature = "managed-registration")]
-    discovery.withdraw_managed().await;
+    discovery.withdraw_managed(managed_shutdown_deadline).await;
     #[cfg(feature = "xds-server")]
     xds_server_manager.shutdown();
     #[cfg(feature = "admin-grpc")]
@@ -791,22 +803,16 @@ pub(super) async fn run() -> Result<()> {
     traffic_meter.stop_admissions();
     listener_supervisor.shutdown();
 
-    let drain_timeout_ms = snap
-        .load()
-        .proxies
-        .iter()
-        .map(|proxy| proxy.timeouts.drain_timeout_ms)
-        .max()
-        .unwrap_or(0);
-    if drain_timeout_ms > 0 {
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(drain_timeout_ms);
+    if !data_drain.is_zero() {
+        let deadline = managed_shutdown_deadline.min(tokio::time::Instant::now() + data_drain);
         while active_connections.load(Ordering::Relaxed) > 0
             && tokio::time::Instant::now() < deadline
         {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            let next = deadline.min(tokio::time::Instant::now() + Duration::from_millis(50));
+            tokio::time::sleep_until(next).await;
         }
     }
-    discovery.close_managed().await;
+    discovery.close_managed(managed_shutdown_deadline).await;
 
     #[cfg(feature = "rate-preallocation")]
     {
@@ -819,13 +825,13 @@ pub(super) async fn run() -> Result<()> {
     }
     // 已停止新入口且完成连接 drain 后再等结束事实，故障时由固定预算退出并保留远端 incomplete 证据。
     if !usage_meter
-        .flush(Duration::from_millis(drain_timeout_ms.min(5000)))
+        .flush(data_drain.min(Duration::from_secs(5)))
         .await
     {
         warn!("usage meter flush deadline reached; remote admissions may remain incomplete");
     }
     if !traffic_meter
-        .flush(Duration::from_millis(drain_timeout_ms.min(5000)))
+        .flush(data_drain.min(Duration::from_secs(5)))
         .await
     {
         warn!("traffic meter flush deadline reached; remote admissions may remain incomplete");

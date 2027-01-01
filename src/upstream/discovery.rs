@@ -46,6 +46,9 @@ pub struct NacosDiscoveryManager {
 }
 
 const MAX_REGISTRY_RESPONSE_BYTES_HARD: usize = 16 * 1024 * 1024;
+const MANAGED_WITHDRAW_BUDGET: Duration = Duration::from_secs(6);
+const MANAGED_CLOSE_BUDGET: Duration = Duration::from_secs(5);
+const MANAGED_RELEASE_BUDGET: Duration = Duration::from_secs(6);
 const MAX_REGISTRY_INSTANCES_HARD: usize = 4_096;
 
 /// 业务作用：解析 registry SecretSource 并 fail-fast 校验所有后台资源预算。
@@ -691,6 +694,20 @@ async fn register_gateway_spec(
 }
 
 impl NacosDiscoveryManager {
+    /// 业务作用: 为摘流、既有业务排空及写权回收分配同一个停止期限。
+    ///
+    /// 参数说明:
+    /// - `data_drain`：当前业务监听允许已有连接继续的总时长。
+    ///
+    /// 返回: 本轮停机绝对截止时刻，后续各阶段只能缩短自己的预算。
+    pub fn managed_shutdown_deadline(data_drain: Duration) -> tokio::time::Instant {
+        tokio::time::Instant::now()
+            + MANAGED_WITHDRAW_BUDGET
+            + data_drain
+            + MANAGED_CLOSE_BUDGET
+            + MANAGED_RELEASE_BUDGET
+    }
+
     /// 业务作用：以默认指标注册表构造管理器。
     pub fn new(dynamic: Arc<DynamicUpstreamStore>) -> Arc<Self> {
         Self::with_metrics(dynamic, Arc::new(Metrics::default()))
@@ -816,8 +833,9 @@ impl NacosDiscoveryManager {
                 }
             }
             // 发布超时可能已有部分目标接纳，先启动撤销，再按逐目标确认归还写权。
-            self.withdraw_managed().await;
-            self.close_managed().await;
+            let deadline = Self::managed_shutdown_deadline(Duration::ZERO);
+            self.withdraw_managed(deadline).await;
+            self.close_managed(deadline).await;
             return Err(error).context("publish managed gateway registrations");
         }
         Ok(())
@@ -825,11 +843,12 @@ impl NacosDiscoveryManager {
 
     /// 业务作用: 停机时先撤去外部注册和写入资格，数据连接排空期间仍可使用发现观察。
     ///
-    /// 参数说明: 无。
+    /// 参数说明:
+    /// - `deadline`：本次停机共享的绝对期限，覆盖后续数据排空和关闭。
     ///
     /// 返回: 在固定期限内收集逐目标注销证据，之后由关闭路径按证据归还持久写权。
     #[cfg(feature = "managed-registration")]
-    pub async fn withdraw_managed(&self) {
+    pub async fn withdraw_managed(&self, deadline: tokio::time::Instant) {
         let Some(owner) = self.managed_owner.get() else {
             return;
         };
@@ -837,32 +856,40 @@ impl NacosDiscoveryManager {
             return;
         }
         // 摘流必须在关闭出站观察之前，避免在途业务因目录提前终止而失去正常回源范围。
-        let drained = owner.begin_quiesce(tokio::time::Instant::now() + Duration::from_secs(6));
-        if let Err(error) = drained.wait().await {
-            self.log
-                .record(|| tracing::warn!(%error, "managed registration withdrawal incomplete"));
+        let drained = owner.begin_quiesce(deadline);
+        let until = deadline.min(tokio::time::Instant::now() + MANAGED_WITHDRAW_BUDGET);
+        match tokio::time::timeout_at(until, drained.wait()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => self.log.record(|| {
+                tracing::warn!(%error, "managed registration withdrawal incomplete");
+            }),
+            Err(_) => self.log.record(|| {
+                tracing::warn!("managed registration withdrawal moving to connection drain");
+            }),
         }
     }
 
     /// 业务作用: 数据面排空后归还具名发现的连接、观察和后台任务。
     ///
-    /// 参数说明: 无。
+    /// 参数说明:
+    /// - `deadline`：先于摘流确定的绝对期限，关闭和写权归还共用。
     ///
     /// 返回: 在固定停机时限内等待发现 owner 完成关闭；错误记入独立上游日志。
-    pub async fn close_managed(&self) {
+    pub async fn close_managed(&self, deadline: tokio::time::Instant) {
         let Some(owner) = self.managed_owner.get() else {
             return;
         };
-        let close = owner.begin_close(tokio::time::Instant::now() + Duration::from_secs(5));
-        match close.wait().await {
-            Ok(report) => {
+        let close = owner.begin_close(deadline);
+        let until = deadline.min(tokio::time::Instant::now() + MANAGED_CLOSE_BUDGET);
+        match tokio::time::timeout_at(until, close.wait()).await {
+            Ok(Ok(report)) => {
                 #[cfg(feature = "managed-registration")]
                 {
                     let writer = self.managed_writer.lock().await.take();
                     if let Some(writer) = writer {
                         // 只释放明确完成注销的目标，未知写入仍留在共享权威中阻止重放。
-                        match tokio::time::timeout(
-                            Duration::from_secs(6),
+                        match tokio::time::timeout_at(
+                            deadline.min(tokio::time::Instant::now() + MANAGED_RELEASE_BUDGET),
                             writer.release(&report.registrations),
                         )
                         .await
@@ -891,10 +918,13 @@ impl NacosDiscoveryManager {
                 #[cfg(not(feature = "managed-registration"))]
                 let _ = report;
             }
-            Err(error) => {
+            Ok(Err(error)) => {
                 self.log
                     .record(|| tracing::warn!(%error, "managed discovery shutdown incomplete"));
             }
+            Err(_) => self.log.record(|| {
+                tracing::warn!("managed discovery shutdown deadline exceeded");
+            }),
         }
     }
 
