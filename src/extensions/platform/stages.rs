@@ -47,7 +47,7 @@ pub(super) fn require_route(name: &str) -> Result<()> {
         stage.scope == Scope::Route
             || matches!(
                 name,
-                "authorize_subrequest" | "usage_settle" | "session_revalidate"
+                "authorize_subrequest" | "usage_settle" | "session_revalidate" | "dependency_admit"
             ),
         "phase {name} cannot be bound on routes"
     );

@@ -29,6 +29,8 @@ pub struct Extensions {
     pub session_policies: Vec<SessionPolicy>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pre_auth_policies: Vec<PreAuthPolicy>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dependency_policies: Vec<DependencyPolicy>,
     pub bindings: Vec<Binding>,
     pub route_requirements: Vec<RouteRequirement>,
     pub revocations: Vec<Revocation>,
@@ -426,6 +428,22 @@ pub struct PreAuthPolicy {
     pub challenge_realm: Option<String>,
 }
 
+/// 由部署方批准的外部 OPA 依赖受众及尝试期限。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DependencyPolicy {
+    pub id: String,
+    pub workspace: String,
+    pub proxy: String,
+    pub route: String,
+    pub binding: String,
+    pub uri: String,
+    pub path: String,
+    pub timeout_ms: u64,
+    #[serde(default)]
+    pub deny: bool,
+}
+
 /// 路由保护由独立记录持有，删除路由上的引用不能静默释放保护要求。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -455,6 +473,8 @@ pub struct RouteRequirement {
     pub session_policy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_auth_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependency_policy: Option<String>,
     #[serde(default)]
     pub resource: Option<Resource>,
     #[serde(default)]

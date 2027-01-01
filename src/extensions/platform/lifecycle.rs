@@ -1034,7 +1034,8 @@ impl Lease {
         ensure!(
             (self.plan.circuit.is_none()
                 && self.plan.claim.is_none()
-                && self.plan.subrequests.is_none())
+                && self.plan.subrequests.is_none()
+                && self.plan.dependencies.is_none())
                 || !self.plan.generation.retired.load(Ordering::Acquire),
             "retired operation writer"
         );

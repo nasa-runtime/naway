@@ -159,7 +159,7 @@ pub const STAGES: &[Stage] = &[
         67,
         "dependency_admit",
         Operation,
-        Planned,
+        Builtin,
         "before_client_acquire",
     ),
     stage(

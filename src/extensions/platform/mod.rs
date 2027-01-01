@@ -69,6 +69,8 @@ pub(crate) use processor::circuit::{Receipt as CircuitReceipt, Rejected as Circu
 #[cfg(feature = "plugin-processor")]
 pub(crate) use processor::claims::{Receipt as OperationReceipt, Rejected as OperationRejected};
 #[cfg(feature = "plugin-processor")]
+pub(crate) use processor::dependencies::{admit as admit_dependency, Permit as DependencyPermit};
+#[cfg(feature = "plugin-processor")]
 pub(crate) use processor::fallback::Delivery as FallbackDelivery;
 #[cfg(feature = "plugin-processor")]
 pub(crate) use processor::pre_auth::{
@@ -251,6 +253,8 @@ pub(crate) struct Plan {
     session_revalidation: Option<processor::session::Operation>,
     #[cfg(feature = "plugin-processor")]
     pre_auth: Option<processor::pre_auth::Operation>,
+    #[cfg(feature = "plugin-processor")]
+    dependencies: Option<processor::dependencies::Operation>,
     on_error: bool,
     complete: bool,
     request_entity: bool,
@@ -389,6 +393,8 @@ impl Plan {
             session_revalidation: None,
             #[cfg(feature = "plugin-processor")]
             pre_auth: None,
+            #[cfg(feature = "plugin-processor")]
+            dependencies: None,
             on_error: false,
             complete: false,
             request_entity: false,
@@ -979,6 +985,16 @@ impl Catalog {
         };
         #[cfg(not(feature = "plugin-processor"))]
         let builtin_pre_auth_policies = Vec::<Value>::new();
+        #[cfg(feature = "plugin-processor")]
+        let builtin_dependency_policies = {
+            let descriptor = &naway_builtin_boundary_policy::DEPENDENCY;
+            vec![
+                json!({"id":descriptor.id,"api":descriptor.api,"entry":descriptor.entry,
+                "phase":"dependency_admit","artifact":naway_plugin::digest(descriptor.implementation)}),
+            ]
+        };
+        #[cfg(not(feature = "plugin-processor"))]
+        let builtin_dependency_policies = Vec::<Value>::new();
         json!({
             "generation":generation,
             "scope":"local",
@@ -1001,6 +1017,7 @@ impl Catalog {
                 "builtin_usage_settlements":builtin_usage_settlements,
                 "builtin_session_policies":builtin_session_policies,
                 "builtin_pre_auth_policies":builtin_pre_auth_policies,
+                "builtin_dependency_policies":builtin_dependency_policies,
                 "grpc_protocols":if cfg!(feature="plugin-processor") {json!({
                     "naway.sentinel.v1.RatePolicy":{"phases":["rate_limit"],"features":naway_plugin::RATE_FEATURES,
                     "mode":"managed","scope":"local","key":"route"},

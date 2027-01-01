@@ -4139,6 +4139,8 @@ impl super::GatewayProxy {
     /// - `payload`：已完成脱敏和容量限制的 OPA 输入。
     /// - `request_id`：网关生成的请求关联标识。
     /// - `trace`：当前服务端追踪上下文。
+    /// - `timeout`：允许该依赖占用传输的总头部期限。
+    /// - `admission`：固定目的地址经过批准时获得的真实发送资格。
     ///
     /// 返回：OPA 响应头和持有额度的正文；本地拒绝不记后端失败，实际连接或响应超时计入健康判断。
     #[allow(clippy::too_many_arguments)]
@@ -4151,7 +4153,16 @@ impl super::GatewayProxy {
         payload: OpaInputPayload,
         request_id: &str,
         trace: &crate::observability::telemetry::ServerTrace,
+        timeout: Duration,
+        #[cfg(feature = "plugin-processor")] admission: Option<
+            &crate::extensions::platform::DependencyPermit,
+        >,
     ) -> Result<Response<BoxBody>, ForwardError> {
+        #[cfg(feature = "plugin-processor")]
+        if admission.is_some_and(|permit| !permit.valid()) {
+            // 失效的授权不能进入连接预留、凭据组装或发送。
+            return Err(ForwardError::PluginDecision);
+        }
         validate_upstream_target(snap, policy.upstream.as_str(), false)?;
         let mut reservation = self.resolve_upstream_base_excluding(
             snap,
@@ -4196,17 +4207,21 @@ impl super::GatewayProxy {
         let client_trace = trace.begin_client(&mut parts.headers, reservation.base.as_ref(), 1);
         parts.extensions.clear();
         let request = Request::from_parts(parts, full_body(payload.body));
+        #[cfg(feature = "plugin-processor")]
+        let guarded = admission.is_some();
+        #[cfg(not(feature = "plugin-processor"))]
+        let guarded = false;
         let use_h2c = reservation.protocol == UpstreamProtocol::H2c;
         #[cfg(feature = "http3")]
         let use_h3 = reservation.protocol == UpstreamProtocol::H3;
         #[cfg(not(feature = "http3"))]
         let use_h3 = false;
         let h2_request = request.version() == http::Version::HTTP_2;
-        let client =
-            (!use_h2c && !use_h3).then(|| self.http_client_for(&reservation, h2_request, None));
-        let h2c_client = use_h2c.then(|| self.h2c_client_for(&reservation, None));
+        let client = (!guarded && !use_h2c && !use_h3)
+            .then(|| self.http_client_for(&reservation, h2_request, None));
+        let h2c_client = (!guarded && use_h2c).then(|| self.h2c_client_for(&reservation, None));
         #[cfg(feature = "http3")]
-        let h3_client = if use_h3 {
+        let h3_client = if !guarded && use_h3 {
             Some(
                 self.h3_client_for(&reservation)
                     .map_err(|error| map_client_error("build HTTP/3 OPA client", error))?,
@@ -4214,7 +4229,24 @@ impl super::GatewayProxy {
         } else {
             None
         };
+        let outlier = reservation.outlier.take();
         let send = async {
+            #[cfg(feature = "plugin-processor")]
+            if let Some(permit) = admission {
+                // 仅在协议发送端就绪并再次验证原代资格后移交请求。
+                let mut gate = protected::Submission::Headers(&permit.header);
+                return protected::dispatch(
+                    self,
+                    request,
+                    &reservation,
+                    ShardHint {
+                        id: 0,
+                        prefer_idle: true,
+                    },
+                    &mut gate,
+                )
+                .await;
+            }
             #[cfg(feature = "http3")]
             if use_h3 {
                 return h3_client
@@ -4236,12 +4268,12 @@ impl super::GatewayProxy {
             }
         };
         let result = super::health::observe(
-            reservation.outlier.take(),
+            outlier,
             async {
                 send.await
                     .map_err(|error| map_client_error("OPA request", error))
             },
-            policy.timeout().as_millis() as u64,
+            timeout.as_millis() as u64,
         )
         .await;
         let response = match result {

@@ -222,6 +222,7 @@ impl Rules {
                         | "request_headers"
                         | "response_headers"
                         | "complete"
+                        | "dependency_admit"
                 )),
             "pre-auth requires a single exact ordinary route without another challenge owner"
         );

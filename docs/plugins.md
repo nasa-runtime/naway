@@ -760,7 +760,7 @@ flow:
 在插件中心的“路由执行链”展开“按依赖排序的插件链与本机支持范围”，或读取 `GET /api/plugins/capabilities` 的 `capabilities.stages`。编号由 [SDK 阶段表](../sdk/rust/naway-plugin/src/stages.rs) 固定。按生命周期和触发事件识别分支，同阶段先满足数据依赖，再按 `order` 和绑定名排序。只有显式启用、通过预检且实际到达的步骤会运行。
 
 * `compiled` 表示本机编译了相应模块，具体协议、制品、权限与路由组合仍需预检。`not_compiled` 表示本机缺少必要的构建特性。
-* `planned` 仅说明预留的执行位置，不能装配。当前 67–73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
+* `planned` 仅说明预留的执行位置，不能装配。当前 68–73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
 * 普通 HTTP 每次回源在 23 之后、24 之前同步移交。重试重入 21。连接、会话、每次依赖调用及后台事件按各自触发条件执行，不能按表循环调用。
 
 <details>
@@ -834,7 +834,7 @@ flow:
 | 48 | `udp_session_open` | 监听器 | `udp_open` | Lua |
 | 49 | `udp_datagram` | 监听器 | `datagram` | Lua |
 | 50 | `udp_session_close` | 监听器 | `udp_end` | Lua |
-| 67 | `dependency_admit` | 宿主操作 | `before_client_acquire` | 预留 |
+| 67 | `dependency_admit` | 宿主操作 | `before_client_acquire` | 内置外部 OPA 依赖准入 |
 | 68 | `body_work_admit` | 宿主操作 | `before_body_work` | 预留 |
 | 69 | `tunnel_stream_admit` | 会话 | `before_tunnel` | 预留 |
 | 72 | `protocol_operation_admit` | 会话 | `operation_decoded` | 预留 |
@@ -931,6 +931,12 @@ fallback:
 普通固定 HTTP(S) 路由可在入口 ACL 和方法校验之后、认证和正文读取之前执行 `route_pre_auth`。使用 `builtin: {id: naway.ingress, api: 1}`、`entry: pre_auth` 和 `failure_mode: closed`，由路由 `plugins.route_pre_auth` 启用。 `extensions.route_requirements.pre_auth_policy` 与精确路径和方法共同保留独立保护。`extensions.pre_auth_policies` 中声明 `id`、`workspace`、`proxy`、`route`、`binding`、`methods`，以及可选的 `deny`、`max_body_bytes` 或 `challenge_realm`。路由明确允许 GET 或 POST。设置字节上限后，以协议提供的原始实体长度作准，长度未知或超限返回 413。固定拒绝返回 403，必要权限无法核对时返回 503。
 
 `challenge_select` 是 `route_pre_auth` 的一个动作。仅精确 GET 可设置 `challenge_realm`。代理使用禁用明文端口和 HTTP/3 的专用 TLS listener，且在 `tls.client_auth` 为该入口声明 `mode: optional` 和信任的边缘 CA。已由传输层确认边缘证书的请求继续通过同样的应用认证；缺少证明时返回 401、固定 `WWW-Authenticate: NawayEdge realm="<名称>"` 和 `Cache-Control: no-store`。客户端声明的证书结果或代理头不构成证明。挑战直接交给客户端，无需读取实体或调用认证服务。
+
+#### 外部 OPA 依赖准入
+
+为固定 GET 路由上的外部 `opa_authorization` 使用 `builtin: {id: naway.dependency, api: 1}`、`phase: dependency_admit`、`entry: admit` 和 `failure_mode: closed`。通过 `plugins.dependency_admit` 启用，并以 `extensions.route_requirements.dependency_policy` 与精确 GET 资源声明保留独立保护。`extensions.dependency_policies` 中指定 `id`、`workspace`、`proxy`、`route`、`binding`、固定的 `uri` 和 `path` 及 `timeout_ms`。可用 `deny: true` 关闭真实外呼。
+
+本地决策缓存命中时无需取得依赖许可。实际外呼在选定用途与受众后核对许可，期限采用 OPA 原限制与依赖配置的较小值，共同限制连接、响应头和正文。传输就绪后复验同代授权，受影响的拒绝返回 503。只有同一有效许可的完整决定可进入业务授权或缓存。受管路由使用固定 HTTP(S) 直连的外部 OPA、关闭 `fail_open`、共享决策缓存和请求正文投影。
 
 #### 普通 HTTP 插件的逐次回源复验
 

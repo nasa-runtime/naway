@@ -8796,9 +8796,29 @@ impl GatewayProxy {
             }
         };
         let cache_key = payload.cache_key;
+        #[cfg(feature = "plugin-processor")]
+        let admission = if let Some(plan) = route.plugin_plan.as_ref() {
+            // 缓存命中与没有取得单飞派发权的请求已返回，本处只裁决一次真实依赖尝试。
+            match crate::extensions::platform::admit_dependency(plan, parts, policy) {
+                Ok(permit) => permit,
+                Err(_) => return Some(text_status(503, "OPA dependency admission unavailable")),
+            }
+        } else {
+            None
+        };
         let decision = match if policy.is_external() {
-            self.evaluate_external_opa(snap, proxy, route, policy, payload, request_id, trace)
-                .await
+            self.evaluate_external_opa(
+                snap,
+                proxy,
+                route,
+                policy,
+                payload,
+                request_id,
+                trace,
+                #[cfg(feature = "plugin-processor")]
+                admission.as_ref(),
+            )
+            .await
         } else {
             policy.evaluate_embedded(&payload)
         } {
@@ -8828,6 +8848,7 @@ impl GatewayProxy {
     /// - `payload`：是有界 input
     /// - `request_id`：关联子请求。
     /// - `trace`：关联子请求。
+    /// - `admission`：依赖入口核发的本次发送权限和收紧期限。
     ///
     /// 返回：仅合法 2xx JSON 与完整 decision 返回成功；网络、超时、media type、大小或 obligation 错误返回 dependency failure。
     #[allow(clippy::too_many_arguments)]
@@ -8840,10 +8861,27 @@ impl GatewayProxy {
         payload: crate::security::opa::OpaInputPayload,
         request_id: &str,
         trace: &crate::observability::telemetry::ServerTrace,
+        #[cfg(feature = "plugin-processor")] admission: Option<
+            &crate::extensions::platform::DependencyPermit,
+        >,
     ) -> anyhow::Result<OpaDecision> {
         let started = Instant::now();
+        let timeout = policy.timeout();
+        #[cfg(feature = "plugin-processor")]
+        let timeout = admission.map_or(timeout, |permit| timeout.min(permit.timeout));
         let response = self
-            .send_opa_request(snap, proxy, route, policy, payload, request_id, trace)
+            .send_opa_request(
+                snap,
+                proxy,
+                route,
+                policy,
+                payload,
+                request_id,
+                trace,
+                timeout,
+                #[cfg(feature = "plugin-processor")]
+                admission,
+            )
             .await
             .context("send OPA authorization request")?;
         if !response.status().is_success()
@@ -8854,8 +8892,7 @@ impl GatewayProxy {
                 response.status()
             );
         }
-        let remaining = policy
-            .timeout()
+        let remaining = timeout
             .checked_sub(started.elapsed())
             .filter(|remaining| !remaining.is_zero())
             .context("OPA authorization response deadline elapsed")?;
@@ -8870,6 +8907,11 @@ impl GatewayProxy {
         )
         .await
         .context("OPA authorization response body timeout")??;
+        #[cfg(feature = "plugin-processor")]
+        if admission.is_some_and(|permit| !permit.valid()) {
+            // 外部授权结果返回较晚时，失权的依赖只能结束，不能给本请求或缓存发布允许决定。
+            anyhow::bail!("OPA dependency authorization expired");
+        }
         policy.parse_decision(&body)
     }
 

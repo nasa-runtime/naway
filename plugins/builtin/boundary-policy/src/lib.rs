@@ -9,5 +9,8 @@ pub use usage_settle::USAGE;
 mod route_pre_auth;
 pub use route_pre_auth::PRE_AUTH;
 
+mod dependency_admit;
+pub use dependency_admit::DEPENDENCY;
+
 mod session_revalidate;
 pub use session_revalidate::SESSION;
