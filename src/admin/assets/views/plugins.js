@@ -20,6 +20,7 @@ const phases = {
   request_trailers: "请求尾部",
   cache_lookup: "查询公共缓存前",
   handle: "本地业务响应",
+  select_upstream: "选择业务节点",
   cache_store: "写入公共缓存前",
   response_trailers: "响应尾部",
   response_body_stream: "流式响应正文",

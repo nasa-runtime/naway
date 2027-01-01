@@ -113,6 +113,8 @@ function outcomeView(title, outcome) {
       ["头部写入", event.set_headers],
       ["尾部写入", event.set_trailers],
       ["缓存决定", event.cache],
+      ["本地响应", event.local_response],
+      ["合成候选选择", event.selection],
     ]) {
       if (value && Object.keys(value).length) {
         row.append(

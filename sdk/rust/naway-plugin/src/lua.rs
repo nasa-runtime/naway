@@ -171,6 +171,12 @@ impl Program {
         let (lua, function) = self.prepare()?;
         let ctx = lua.create_table()?;
         ctx.raw_set("status", view.status)?;
+        if !view.candidates.is_empty() {
+            ctx.raw_set(
+                "candidates",
+                json_value(&lua, &serde_json::to_value(&view.candidates)?, 0)?,
+            )?;
+        }
         if let Some(attempt) = view.attempt {
             ctx.raw_set("attempt", attempt)?;
         }
@@ -317,6 +323,15 @@ impl Program {
                                 value.as_boolean().context("stop_retry must be a boolean")?;
                             ensure!(self.contract.stop_retry, "stop retry field outside grant");
                         }
+                        "selected_upstream" => {
+                            action.selected_upstream = Some(
+                                value
+                                    .as_string()
+                                    .context("expected candidate handle")?
+                                    .to_str()?
+                                    .to_string(),
+                            );
+                        }
                         "local_response" => {
                             let fields =
                                 value.as_table().context("local_response must be a table")?;
@@ -382,6 +397,13 @@ impl Program {
             _ => bail!("invalid Lua result"),
         }
         self.contract.validate_action(&action)?;
+        if let Some(handle) = &action.selected_upstream {
+            // 与不可变输入核对，插件对 Lua 表的改动不能扩展宿主的候选集合。
+            ensure!(
+                view.candidates.iter().any(|node| &node.handle == handle),
+                "unknown candidate handle"
+            );
+        }
         let mut reply = Reply {
             action,
             events: events.take(),

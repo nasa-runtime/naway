@@ -42,6 +42,7 @@ struct AttemptFacts {
 pub(super) struct InputFacts<'a> {
     pub(super) target: Option<(&'a MatchedTarget, &'a str)>,
     pub(super) attempt: Option<u32>,
+    pub(super) candidates: &'a [naway_plugin::headers::Candidate],
     pub(super) terminal: Option<TerminalView>,
     pub(super) result: Option<AttemptResultView>,
     pub(super) error: Option<ErrorView>,
@@ -62,6 +63,8 @@ pub(crate) struct Call {
     method: Method,
     outputs: Vec<BTreeMap<String, String>>,
     attempt: Option<AttemptFacts>,
+    candidates: Vec<naway_plugin::headers::Candidate>,
+    selected: Option<usize>,
     result: Option<AttemptResultView>,
     stop_retry: bool,
     cache: Option<cache::Decision>,
@@ -124,6 +127,8 @@ impl Call {
             method: parts.method.clone(),
             outputs: vec![BTreeMap::new(); plan.steps.len()],
             attempt: None,
+            candidates: Vec::new(),
+            selected: None,
             result: None,
             stop_retry: false,
             cache: None,
@@ -165,7 +170,17 @@ impl Call {
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         #[cfg(feature = "plugin-processor")]
-        call.include_send_permissions(parts);
+        {
+            // 在请求头、正文和逐次发送共用的许可集合里锁定必需的选址授权，后续副本不得将其移除。
+            if let Some(position) = plan
+                .steps
+                .iter()
+                .position(|step| step.binding.contract.select_upstream)
+            {
+                call.used[position] = true;
+            }
+            call.include_send_permissions(parts);
+        }
         Ok(call)
     }
 
@@ -179,7 +194,8 @@ impl Call {
     fn include_send_permissions(&self, parts: &mut http::request::Parts) {
         if let Some(guard) = parts.extensions.get_mut::<super::SendGuard>() {
             guard.include_headers(&self.used);
-            if self.plan.before_attempt || self.plan.attempt_result {
+            if self.plan.before_attempt || self.plan.attempt_result || self.plan.selects_upstream()
+            {
                 guard.attempt_hooks = Some(AttemptHooks::new(self));
             }
         }
@@ -289,6 +305,7 @@ impl Call {
                             .as_ref()
                             .map(|target| (target, self.method.as_str())),
                         attempt: self.attempt.map(|facts| facts.ordinal),
+                        candidates: &self.candidates,
                         result: self.result,
                         error: self.error,
                         body: self.body.as_deref(),
@@ -338,6 +355,7 @@ impl Call {
             };
             step.diagnostics(&reply, context);
             let Action {
+                selected_upstream,
                 local_response,
                 set_headers,
                 set_trailers,
@@ -356,6 +374,18 @@ impl Call {
                 #[cfg(feature = "admin-grpc")]
                 trial.deny();
                 return Err(RequestRejected.into());
+            }
+            if let Some(handle) = selected_upstream {
+                // 进程返回值不可信。只从本次请求副本的有序表取索引，未知句柄不能回落到默认负载均衡。
+                self.selected = self
+                    .candidates
+                    .iter()
+                    .position(|node| node.handle == handle);
+                if self.selected.is_none() {
+                    event.finish("invalid_selection");
+                    step.metrics.errors.fetch_add(1, Ordering::Relaxed);
+                    anyhow::bail!("candidate not in current attempt");
+                }
             }
             if let Some(response) = local_response {
                 self.local = Some(Box::new(response));
@@ -491,6 +521,11 @@ impl Step {
             trailers_base64: BTreeMap::new(),
             target: BTreeMap::new(),
             attempt: facts.attempt.filter(|_| entry.contract.read_attempt),
+            candidates: if entry.contract.select_upstream {
+                facts.candidates.to_vec()
+            } else {
+                Vec::new()
+            },
             terminal: facts.terminal.filter(|_| entry.contract.read_terminal),
             result: facts.result.filter(|_| entry.contract.read_result),
             error: facts.error.filter(|_| entry.contract.read_error),

@@ -49,6 +49,8 @@ naway-plugin publish label.nwp --namespace team --public-key "$PUBLIC_KEY" --reg
 
 `cache_lookup` 的 Lua 样本通过 `input.headers` 提供获准的协商头。声明 `cache.partition` 后，从清单的 `cache_partitions` 中选择一个 `cache_partition`。`cache_store` 可通过 `response.status.read` 读取 `input.status` 对应的状态，并在具有 `cache.ttl.limit` 时返回新鲜期上限 `cache_ttl_ms`。两个阶段均可授予 `cache.skip`，返回 `skip_cache = true` 时不再返回分区或时长。
 
+`select_upstream` 的 Lua 入口声明 `upstream.select` 和 `effects: [upstream_selection]`。使用 `input.candidates` 提供 1 至 32 个样本节点，每个 `handle` 为不同的 32 位十六进制字符串。拥有 `upstream.zone.read` 才能提供 `zone`，拥有 `attempt.index.read` 时提供从 1 开始的 `input.attempt`。用 `expected.selected_upstream` 核对所选句柄。真实调用只能返回本次 `ctx.candidates` 内的句柄，不能持久保存或跨尝试复用。
+
 `before_attempt` 的 Lua 样本仅在入口声明 `attempt.index.read` 时提供 `input.attempt`。运行时的 `ctx.attempt` 是从 1 开始的单次上游尝试编号。逐次入口只能写入已批准的普通请求头。
 
 对声明 `attempt.result.read` 的 `attempt_result` 样本，`input.result` 包含 `attempt`、`outcome`、`cancelled` 和收到响应头时的 `status`。Lua 通过 `ctx.result` 读取。入口持有 `retry.stop` 时可以返回 `{ stop_retry = true }`，让网关保留这次尝试的结果。

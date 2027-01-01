@@ -1033,8 +1033,11 @@ fn check_grant(grant: &Grant, package: &Package, entry: &Hook) -> Result<()> {
             "route match target fields not granted"
         );
         ensure!(
-            grant.services.is_empty()
-                && grant.prepare.is_none()
+            (if entry.phase == "select_upstream" {
+                grant.services.len() == 1
+            } else {
+                grant.services.is_empty()
+            }) && grant.prepare.is_none()
                 && grant.audiences.is_empty()
                 && grant.principal.is_none()
                 && grant.admission.is_none()
@@ -1125,6 +1128,7 @@ fn bind(
                 | "request_body_stream"
                 | "response_body_stream"
                 | "handle"
+                | "select_upstream"
                 | "cache_lookup"
                 | "cache_store"
                 | "request_trailers"
@@ -1312,6 +1316,7 @@ fn plan(
                     "authenticate"
                         | "authorize"
                         | "admit"
+                        | "select_upstream"
                         | "before_attempt"
                         | "sign_attempt"
                         | "attempt_result"
@@ -1486,6 +1491,7 @@ fn plan(
         "request_trailers",
         "cache_lookup",
         "handle",
+        "select_upstream",
         "before_attempt",
         "sign_attempt",
         "attempt_result",
@@ -1553,6 +1559,27 @@ fn plan(
             proxy: proxy.to_owned(),
             route: route.id.clone(),
         });
+    #[cfg(feature = "plugin-processor")]
+    {
+        let mut selectors = active
+            .values()
+            .filter(|entry| entry.contract.select_upstream);
+        if let Some(selector) = selectors.next() {
+            // 仅受保护的业务发送路径能把选址授权带到同步交付门；拒绝跨服务、缺失方法或多个选择者。
+            let service = route
+                .uri
+                .strip_prefix("lb://")
+                .context("selection requires a fixed service")?;
+            ensure!(
+                selectors.next().is_none()
+                    && protection.is_some()
+                    && can_require(selector)
+                    && selector.grant.services == [service]
+                    && required.contains(&selector.binding.id),
+                "selection requires one mandatory protected binding for this service"
+            );
+        }
+    }
     let mut handlers = active
         .values()
         .filter(|entry| entry.binding.phase == "handle");

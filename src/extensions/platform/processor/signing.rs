@@ -341,6 +341,23 @@ pub(in crate::extensions::platform) fn validate_targets(
                 );
             }
         }
+        if route.plan.selects_upstream() {
+            let service = upstreams
+                .services
+                .get(&policy.service)
+                .context("selection service missing")?;
+            // 只有固定单源才能用本次调用内的节点句柄。缺少完整目录或存在其他路由亲和要求时拒绝启用。
+            ensure!(
+                (1..=32).contains(&service.instances.len())
+                    && service.source.as_deref().is_none_or(|source| source == "static")
+                    && !service.registry_service_import && service.registry_service.is_none()
+                    && service.nacos_service.is_none() && service.upstream_credentials.is_empty()
+                    && service.session_affinity.is_none() && service.hash_on.is_none()
+                    && service.lb.as_deref().is_none_or(|lb| matches!(lb, "round_robin" | "first"))
+                    && service.lb_policy.as_deref().is_none_or(|lb| matches!(lb, "round_robin" | "first")),
+                "selection requires one bounded static source without competing affinity or hash routing"
+            );
+        }
         let Some(signing) = &policy.requirement.signing else {
             continue;
         };

@@ -324,6 +324,7 @@ impl Hook {
                     || lookup
                     || phase == "cache_store"
                     || phase == "handle"
+                    || phase == "select_upstream"
                     || body
                     || matches!(
                         phase,

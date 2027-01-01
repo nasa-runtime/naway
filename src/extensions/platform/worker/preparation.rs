@@ -22,6 +22,7 @@ pub(super) fn startup_input(bound: &Bound) -> Result<Option<View>> {
         target: Default::default(),
         status: None,
         attempt: None,
+        candidates: Vec::new(),
         terminal: None,
         result: None,
         error: None,

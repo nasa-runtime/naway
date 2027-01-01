@@ -38,6 +38,54 @@ impl AttemptHooks {
         }
     }
 
+    /// 业务作用: 在固定来源的可用层内投影一次性句柄，由同一次调用将返回值解析回宿主实例。
+    ///
+    /// 参数说明:
+    /// - `ordinal`：从一开始的本次业务尝试序号。
+    /// - `nodes`：宿主排除历史、失效和越界目标后冻结的有序候选。
+    ///
+    /// 返回: 本次获准的唯一实例。失权、无候选或句柄不匹配时不分派。
+    pub(in crate::extensions::platform) async fn choose(
+        &self,
+        ordinal: usize,
+        nodes: &[Arc<crate::upstream::UpstreamInstance>],
+    ) -> Result<Arc<crate::upstream::UpstreamInstance>> {
+        use anyhow::Context;
+        let mut call = self.call.as_ref().clone();
+        let entry = call
+            .plan
+            .steps
+            .iter()
+            .find(|step| step.binding.contract.select_upstream)
+            .context("missing selection binding")?;
+        ensure!((1..=32).contains(&nodes.len()), "invalid candidate count");
+        {
+            // 不向失权执行器投影服务拓扑，等待异步结果期间不持有许可锁。
+            let _gate = call.lease.validate(&call.used)?;
+            for node in nodes {
+                let mut nonce = [0u8; 16];
+                getrandom::getrandom(&mut nonce)
+                    .map_err(|_| anyhow::anyhow!("candidate nonce unavailable"))?;
+                call.candidates.push(naway_plugin::headers::Candidate {
+                    handle: format!("{:032x}", u128::from_be_bytes(nonce)),
+                    zone: if entry.binding.contract.read_zone {
+                        node.zone.as_deref().map(str::to_owned)
+                    } else {
+                        None
+                    },
+                });
+            }
+        }
+        call.attempt = Some(AttemptFacts {
+            ordinal: u32::try_from(ordinal)?,
+            trace: None,
+        });
+        call.phase("select_upstream", None, &mut HeaderMap::new())
+            .await?;
+        let _gate = call.lease.validate(&call.used)?;
+        Ok(nodes[call.selected.context("no upstream selected")?].clone())
+    }
+
     /// 业务作用: 判断业务副本是否需要单独处理普通请求头。
     /// 参数说明: 无。
     /// 返回: 绑定了逐次普通字段策略时为真。

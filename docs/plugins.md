@@ -163,6 +163,28 @@ end
 
 本地处理器的公共缓存只接受 GET，不能启用陈旧响应刷新。命中时跳过处理器，未命中时根据宿主资格执行写入入口。最终响应仍通过响应出口。整链模拟无需上游样本，记录状态、媒体类型和字节数，隐藏本地正文。
 
+### 在获准的静态服务内选择业务节点
+
+启用 `lua-scripts` 与 `plugin-processor` 后，已配置插件身份保护的普通 HTTP 路由可向一个隔离 Lua `select_upstream` 入口授予 `upstream.select`。路由必须固定为 `lb://服务名`。授权的 `services` 只列这个服务，入口声明 `effects: [upstream_selection]`，绑定使用 `failure_mode: closed`、覆盖全部路由方法并列入 `required_bindings`。业务选择不参与身份依赖、镜像和旁路请求。
+
+服务须来自单一静态目录，配置 1 至 32 个实例。允许默认、`first` 或 `round_robin` 策略，插件选点替代同层排序。会话亲和、哈希分流、动态发现、多来源切换和上游凭据替换不能与此入口组合。签名模板对全部目标的限制保持有效。
+
+网关按健康状态、主备、地域和重试排除规则生成 `ctx.candidates`。每项只含本次尝试内有效的 `handle`。另行授予 `upstream.zone.read` 后可见实例的 `zone`，授予 `attempt.index.read` 后可见 `ctx.attempt`。下例优先选择 west 区域，缺少对应实例时沿用候选顺序。
+
+```lua
+return function(ctx)
+  local nodes = ctx.candidates
+  for i = 1, #nodes do
+    if nodes[i].zone == "west" then
+      return {selected_upstream = nodes[i].handle}
+    end
+  end
+  return {selected_upstream = nodes[1].handle}
+end
+```
+
+每次重试重新生成候选与句柄。宿主核对返回值属于本次集合，按当前健康和层级重新检查实例再预留，之后才执行逐次普通头与签名。空集、未知句柄、失权或复核失败均停止本次分派。模拟样本的 `candidate_zones` 按尝试提供合成集合，例如 `[["east","west"],["east"]]`。内层空数组表示没有合格节点，缺少对应轮次则标为未覆盖。模拟结果只展示候选总数和从 1 开始的选择位置。
+
 ### 在每次业务尝试上设置普通头
 
 已启用插件身份保护的普通 HTTP 路由可绑定位于隔离 Lua 的 `before_attempt`。网关选定本次业务实例后，入口只修改该尝试的普通头副本。使用 `attempt.index.read` 可读取从 1 开始的 `ctx.attempt`。

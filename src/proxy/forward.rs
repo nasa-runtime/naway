@@ -2758,15 +2758,22 @@ impl super::GatewayProxy {
             });
             let mut original = ctx.parts;
             loop {
-                let reservation = match self.resolve_upstream_base_excluding(
-                    ctx.snap,
-                    upstream_target.as_ref(),
-                    &attempted,
-                    &ctx.proxy.limits,
-                    lb_hints,
-                    ctx.inference_endpoints,
-                ) {
+                let reservation = match self
+                    .reserve_business_upstream(
+                        ctx.snap,
+                        upstream_target.as_ref(),
+                        &attempted,
+                        &ctx.proxy.limits,
+                        lb_hints,
+                        ctx.inference_endpoints,
+                        ctx.route,
+                        &original,
+                    )
+                    .await
+                {
                     Ok(reservation) => reservation,
+                    #[cfg(feature = "plugin-processor")]
+                    Err(ForwardError::PluginDecision) => return Err(ForwardError::PluginDecision),
                     Err(e) => {
                         if let Some(resp) = last_response {
                             self.metrics.inc_upstream_retry_exhausted();
@@ -2955,14 +2962,18 @@ impl super::GatewayProxy {
             }
         }
 
-        let reservation = self.resolve_upstream_base_excluding(
-            ctx.snap,
-            upstream_target.as_ref(),
-            &[],
-            &ctx.proxy.limits,
-            lb_hints,
-            ctx.inference_endpoints,
-        )?;
+        let reservation = self
+            .reserve_business_upstream(
+                ctx.snap,
+                upstream_target.as_ref(),
+                &[],
+                &ctx.proxy.limits,
+                lb_hints,
+                ctx.inference_endpoints,
+                ctx.route,
+                &ctx.parts,
+            )
+            .await?;
         let target = attempt_target(
             &reservation.base,
             reservation.http_origin.as_deref(),
@@ -7348,6 +7359,137 @@ impl super::GatewayProxy {
         (hints, None)
     }
 
+    /// 业务作用: 只对主业务尝试执行已批准的节点选择，依赖、镜像和其它协议不取得该选择权。
+    ///
+    /// 参数说明:
+    /// - `snap`：请求固定的服务和健康策略快照。
+    /// - `upstream`：路由已经确定的业务目标。
+    /// - `excluded`：本请求已尝试的实例身份。
+    /// - `limits`：实例预留的并发和传输预算。
+    /// - `hints`：原生负载选择所需的提示。
+    /// - `inference_endpoints`：宿主已限定的推理节点子集。
+    /// - `route`：持有选址许可的业务路由。
+    /// - `parts`：未写入逐次字段的原始请求副本。
+    ///
+    /// 返回: 经重新核验的单次实例预留。未知句柄、失权或空集都不能触发默认选址。
+    #[allow(clippy::too_many_arguments)]
+    async fn reserve_business_upstream(
+        &self,
+        snap: &GatewaySnapshot,
+        upstream: &str,
+        excluded: &[Arc<str>],
+        limits: &crate::config::model::ServerLimitsCfg,
+        hints: crate::upstream::LbSelectHints,
+        inference_endpoints: Option<&InferenceEndpointSelection>,
+        route: &Route,
+        parts: &Parts,
+    ) -> Result<UpstreamReservation, ForwardError> {
+        #[cfg(not(feature = "plugin-processor"))]
+        let _ = (route, parts);
+        #[cfg(feature = "plugin-processor")]
+        if route
+            .plugin_plan
+            .as_ref()
+            .is_some_and(|plan| plan.selects_upstream())
+        {
+            // 未经批准的目标与其它选择器不能共用业务实例句柄。
+            let guard = parts
+                .extensions
+                .get::<crate::extensions::platform::SendGuard>()
+                .ok_or(ForwardError::PluginDecision)?;
+            if inference_endpoints.is_some()
+                || route.upstream_template.static_literal() != Some(upstream)
+                || is_grpc_request(parts)
+            {
+                return Err(ForwardError::PluginDecision);
+            }
+            let service = upstream
+                .strip_prefix("lb://")
+                .ok_or(ForwardError::PluginDecision)?;
+            let ordinal = excluded.len() + 1;
+            let nodes = self.business_candidates(snap, service, excluded)?;
+            let reserved = match guard.select_upstream(ordinal, &nodes).await {
+                Ok(node) => self.reserve_upstream_choice(
+                    snap,
+                    upstream,
+                    excluded,
+                    limits,
+                    hints,
+                    None,
+                    Some(&node),
+                ),
+                Err(_) => Err(ForwardError::PluginDecision),
+            };
+            if reserved.is_err() {
+                // 选址失败属于未发送的业务尝试，不增加签名次数，也不记入被动摘除。
+                guard.selection_failed(ordinal).await;
+            }
+            return reserved;
+        }
+        self.resolve_upstream_base_excluding(
+            snap,
+            upstream,
+            excluded,
+            limits,
+            hints,
+            inference_endpoints,
+        )
+    }
+
+    /// 业务作用: 对固定单源应用宿主当前的健康、层级及重试排除策略，冻结插件可见范围。
+    ///
+    /// 参数说明:
+    /// - `snap`：请求持有的服务目录和健康配置。
+    /// - `service`：已经获准选择的逻辑业务服务。
+    /// - `excluded`：同一请求此前已经使用的健康身份。
+    ///
+    /// 返回: 本层可用实例的完整集合，缺失健康依据时不向插件投递候选。
+    #[cfg(feature = "plugin-processor")]
+    fn business_candidates(
+        &self,
+        snap: &GatewaySnapshot,
+        service: &str,
+        excluded: &[Arc<str>],
+    ) -> Result<Vec<Arc<crate::upstream::UpstreamInstance>>, ForwardError> {
+        let config = snap
+            .upstreams
+            .service_snapshot(service)
+            .ok_or(ForwardError::Overloaded(UpstreamOverload::OutlierState))?;
+        let passive_policy = config.passive_health;
+        let outlier_group = if config.outlier.is_some() {
+            // 启用窗口策略后必须从当前发布代际取得状态，缺失时不能绕过摘除继续回源。
+            snap.upstreams
+                .outlier_group(&self.upstream_health, service, snap.version)
+                .map_err(|_| ForwardError::Overloaded(UpstreamOverload::OutlierState))?
+        } else {
+            None
+        };
+        let window_excluded = outlier_group
+            .as_ref()
+            .map(|group| group.blocked())
+            .unwrap_or_default();
+        // 被后台探测判为不健康的实例也要排除，与被动摘除叠加后才能避免继续选择已失效目标。
+        // 只借用本服务当前策略的拒绝集合，不把整份事实克隆进 Vec，也不沿用旧策略或其它服务状态。
+        let passive_excluded = self.ejected_upstreams(passive_policy);
+        let active_facts = config.active_health.as_ref().map(|policy| {
+            (
+                self.active_health.unhealthy_set(),
+                policy.identity(config.protocol),
+            )
+        });
+        let active_unhealthy = active_facts
+            .as_ref()
+            .map(|(facts, identity)| facts.service(service, Some(*identity)));
+        Ok(config.business_candidates(|key| {
+            excluded.iter().any(|prior| prior.as_ref() == key)
+                || window_excluded
+                    .iter()
+                    .any(|blocked| blocked.as_ref() == key)
+                || passive_excluded.iter().any(|blocked| blocked == key)
+                || active_unhealthy.is_some_and(|set| set.contains(key))
+        }))
+    }
+
     /// 业务作用：解析直连或 `lb://service` 上游、执行健康/LB 选择，并同时占用 least_conn 与过载预算。
     ///
     /// 参数说明：
@@ -7367,6 +7509,40 @@ impl super::GatewayProxy {
         limits: &crate::config::model::ServerLimitsCfg,
         hints: crate::upstream::LbSelectHints,
         inference_endpoints: Option<&InferenceEndpointSelection>,
+    ) -> Result<UpstreamReservation, ForwardError> {
+        self.reserve_upstream_choice(
+            snap,
+            upstream,
+            excluded,
+            limits,
+            hints,
+            inference_endpoints,
+            None,
+        )
+    }
+
+    /// 业务作用：解析直连或 `lb://service` 上游、执行健康/LB 选择，并同时占用 least_conn 与过载预算。
+    ///
+    /// 参数说明：
+    /// - `snap`: 当前请求固定持有的配置快照；整个重试链不得跨版本读取新快照。
+    /// - `upstream`: route 渲染后的上游目标，允许静态 http(s) URI 或已声明的 `lb://service`。
+    /// - `excluded`: 当前重试链已经尝试的完整 `health_key`，避免再次命中同一逻辑实例。
+    /// - `limits`: 当前 proxy 的资源预算；pending 与连接池参数都随本次预留固化。
+    /// - `inference_endpoints`: EPP 已批准的当前池子集；存在时所有选择与重试都不得越界。
+    /// - `hints`：本请求冻结的哈希、亲和与负载选择上下文。
+    /// - `selected`：由本次插件从当前单源候选中选出的实例，未绑定时沿用宿主算法。
+    ///
+    /// 返回：成功时给出 RAII `UpstreamReservation`；无健康实例或预算满时返回 503 类错误。
+    #[allow(clippy::too_many_arguments)]
+    fn reserve_upstream_choice(
+        &self,
+        snap: &GatewaySnapshot,
+        upstream: &str,
+        excluded: &[Arc<str>],
+        limits: &crate::config::model::ServerLimitsCfg,
+        hints: crate::upstream::LbSelectHints,
+        inference_endpoints: Option<&InferenceEndpointSelection>,
+        selected: Option<&Arc<crate::upstream::UpstreamInstance>>,
     ) -> Result<UpstreamReservation, ForwardError> {
         if let Some(service) = upstream.strip_prefix("lb://") {
             // 一次分派使用同一份服务策略。无法确认被动健康策略时关闭分派，不能按未配置处理。
@@ -7418,30 +7594,36 @@ impl super::GatewayProxy {
             let has_inference_subset = inference_endpoints.is_some();
             // least_conn 计数放在 DashMap entry 的 AtomicU64 中：不同 hash shard 可并行，命中
             // 同一实例也只拿共享读 guard。选择仍是并发近似快照；最终 reserve 在 Arc 原子上完成。
-            let inst = snap
-                .upstreams
-                .select_instance_observed(
+            let is_excluded = |health_key: &str| {
+                // 重试/被动摘除集合通常很短，直接借用扫描比每请求合并 HashSet 更省分配；
+                // 主动健康集合本身已是快照 HashSet，保持 O(1) 查询。三个 `has_*`
+                // 分支在无故障首请求上都稳定为 false，避免为已知空集合计算字符串哈希；
+                // 这里只借用现有 slice/ArcSwap 快照，不合并、不复制任何身份字符串。
+                (has_attempted && excluded.iter().any(|excluded| &**excluded == health_key))
+                    || window_excluded
+                        .iter()
+                        .any(|excluded| excluded.as_ref() == health_key)
+                    || (has_passive_excluded
+                        && passive_excluded
+                            .iter()
+                            .any(|excluded| excluded == health_key))
+                    || active_unhealthy.is_some_and(|set| set.contains(health_key))
+                    || (has_inference_subset
+                        && !inference_endpoints
+                            .expect("subset presence was checked")
+                            .permits(health_key))
+            };
+            let inst = if let Some(choice) = selected {
+                // 插件等待期间健康或主备层可能改变。重新计算完整可用层，绝不把未选节点伪装成故障节点。
+                config
+                    .business_candidates(is_excluded)
+                    .into_iter()
+                    .find(|node| Arc::ptr_eq(node, choice))
+            } else {
+                snap.upstreams.select_instance_observed(
                     service,
                     hints,
-                    |health_key| {
-                        // 重试/被动摘除集合通常很短，直接借用扫描比每请求合并 HashSet 更省分配；
-                        // 主动健康集合本身已是快照 HashSet，保持 O(1) 查询。三个 `has_*`
-                        // 分支在无故障首请求上都稳定为 false，避免为已知空集合计算字符串哈希；
-                        // 这里只借用现有 slice/ArcSwap 快照，不合并、不复制任何身份字符串。
-                        (has_attempted && excluded.iter().any(|excluded| &**excluded == health_key))
-                            || window_excluded
-                                .iter()
-                                .any(|excluded| excluded.as_ref() == health_key)
-                            || (has_passive_excluded
-                                && passive_excluded
-                                    .iter()
-                                    .any(|excluded| excluded == health_key))
-                            || active_unhealthy.is_some_and(|set| set.contains(health_key))
-                            || (has_inference_subset
-                                && !inference_endpoints
-                                    .expect("subset presence was checked")
-                                    .permits(health_key))
-                    },
+                    is_excluded,
                     |instance| {
                         // 反馈可用时整服务统一用反馈分数比较;不可用(未配置/样本不足/
                         // 过期/低于 panic 阈值)时统一回退在途请求数。两种口径**绝不混用**,
@@ -7458,7 +7640,8 @@ impl super::GatewayProxy {
                     },
                     || self.upstream_rr_next(service),
                 )
-                .ok_or_else(|| ForwardError::NoHealthyUpstream(service.to_string()))?;
+            }
+            .ok_or_else(|| ForwardError::NoHealthyUpstream(service.to_owned()))?;
             let base = inst.uri.clone();
             let health_key = inst.health_key.clone();
             // 选择与发送之间可能已有并发请求取得恢复权；独占门再次拒绝，不能放大探测流量。

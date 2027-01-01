@@ -132,6 +132,7 @@ impl Package {
                     | "request_body_stream"
                     | "response_body_stream"
                     | "handle"
+                    | "select_upstream"
                     | "cache_lookup"
                     | "cache_store"
                     | "request_trailers"

@@ -7,9 +7,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// 单次业务尝试的候选。句柄只在本次调用的宿主表内有效，不携带网络地址。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Candidate {
+    pub handle: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct View {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<Candidate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
     #[serde(default)]
@@ -147,6 +158,8 @@ pub struct LocalResponse {
 #[serde(deny_unknown_fields)]
 pub struct Action {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_upstream: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_response: Option<LocalResponse>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub set_headers: BTreeMap<String, String>,
@@ -228,6 +241,10 @@ pub struct Contract {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub handle: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub select_upstream: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_zone: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stop_retry: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skip_cache: bool,
@@ -247,6 +264,7 @@ impl Contract {
     pub fn compile(manifest: &Manifest, hook: &Hook, enabled_logs: &[String]) -> Result<Self> {
         let matched = hook.phase == "route_matched";
         let handle = hook.phase == "handle";
+        let select_upstream = hook.phase == "select_upstream";
         let lookup = hook.phase == "cache_lookup";
         let store = hook.phase == "cache_store";
         let before_attempt = hook.phase == "before_attempt";
@@ -270,6 +288,7 @@ impl Contract {
         ensure!(
             matched
                 || handle
+                || select_upstream
                 || lookup
                 || store
                 || before_attempt
@@ -316,6 +335,8 @@ impl Contract {
                         | "response.body.write"
                         | "frame.read"
                         | "response.local"
+                        | "upstream.select"
+                        | "upstream.zone.read"
                         | "cache.skip"
                         | "cache.partition"
                         | "cache.ttl.limit"
@@ -345,8 +366,8 @@ impl Contract {
             );
         }
         ensure!(
-            !has("attempt.index.read") || before_attempt,
-            "attempt index requires before_attempt"
+            !has("attempt.index.read") || before_attempt || select_upstream,
+            "attempt index requires an attempt stage"
         );
         ensure!(
             !has("terminal.read") || complete,
@@ -375,6 +396,20 @@ impl Contract {
             has("response.local") == handle,
             "local response requires handle"
         );
+        ensure!(
+            has("upstream.select") == select_upstream
+                && (!has("upstream.zone.read") || select_upstream),
+            "upstream capability outside selection"
+        );
+        if select_upstream {
+            // 选址只能缩小宿主给出的范围，不可从头字段或身份内容取得新目标。
+            ensure!(
+                hook.effects == ["upstream_selection"]
+                    && hook.reads.principal.is_none()
+                    && hook.reads.target.is_empty(),
+                "invalid selection effect or projection"
+            );
+        }
         if handle {
             // 本地响应不能使用未经批准的身份、头部或输入作为表示内容。
             ensure!(
@@ -468,6 +503,7 @@ impl Contract {
         }
         if matched
             || handle
+            || select_upstream
             || trailers
             || complete
             || attempt_result
@@ -540,7 +576,7 @@ impl Contract {
             outputs: slots(&hook.outputs)?,
             diagnostics,
             read_target: hook.reads.target.iter().cloned().collect(),
-            read_attempt: before_attempt && has("attempt.index.read"),
+            read_attempt: has("attempt.index.read"),
             read_terminal: complete && has("terminal.read"),
             read_result: attempt_result && has("attempt.result.read"),
             read_error: on_error && has("error.read"),
@@ -557,6 +593,8 @@ impl Contract {
             skip_cache: has("cache.skip"),
             limit_cache_ttl: has("cache.ttl.limit"),
             handle,
+            select_upstream,
+            read_zone: has("upstream.zone.read"),
             cache_partitions: hook.cache_partitions.iter().cloned().collect(),
             reject: matched && has("route.reject")
                 || request_body && has("request.body.reject")
@@ -571,6 +609,24 @@ impl Contract {
     ///
     /// 返回：仅当视图符合声明、未夹带额外字段并且各头值有界时成功。
     pub fn validate_input(&self, view: &View) -> Result<()> {
+        // 候选必须完整且可区分。缺少地域许可时连可选字段也不得出现。
+        let mut handles = BTreeSet::new();
+        ensure!(
+            self.select_upstream != view.candidates.is_empty()
+                && view.candidates.len() <= 32
+                && view.candidates.iter().all(|node| {
+                    node.handle.len() == 32
+                        && node.handle.bytes().all(|byte| byte.is_ascii_hexdigit())
+                        && handles.insert(&node.handle)
+                        && node.zone.as_ref().is_none_or(|zone| {
+                            self.read_zone
+                                && !zone.is_empty()
+                                && zone.len() <= 128
+                                && !zone.chars().any(char::is_control)
+                        })
+                }),
+            "invalid candidate projection"
+        );
         ensure!(
             view.config.is_object() && view.status.is_some() == self.read_status,
             "wrong view"
@@ -695,6 +751,13 @@ impl Contract {
     ///
     /// 返回：全部动作及必需输出均通过校验时成功，任一越界则整组丢弃。
     pub fn validate_action(&self, action: &Action) -> Result<()> {
+        ensure!(
+            action.selected_upstream.is_some() == self.select_upstream
+                && action.selected_upstream.as_ref().is_none_or(|handle| {
+                    handle.len() == 32 && handle.bytes().all(|byte| byte.is_ascii_hexdigit())
+                }),
+            "missing or unapproved selection"
+        );
         ensure!(
             action.local_response.is_some() == self.handle,
             "missing or unapproved local response"

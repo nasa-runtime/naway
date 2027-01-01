@@ -51,6 +51,8 @@ impl ErrorScope {
                     method: method.clone(),
                     outputs: vec![Default::default(); plan.steps.len()],
                     attempt: None,
+                    candidates: Vec::new(),
+                    selected: None,
                     result: None,
                     stop_retry: false,
                     cache: None,

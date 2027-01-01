@@ -309,6 +309,15 @@ impl Plan {
         self.response_stream
     }
 
+    /// 业务作用: 区分需逐次选址的受保护业务请求和沿用宿主负载均衡的请求。
+    /// 参数说明: 无。
+    /// 返回: 当前计划包含已获准的节点选择入口时为真。
+    pub(crate) fn selects_upstream(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|step| step.binding.contract.select_upstream)
+    }
+
     /// 业务作用: 标识普通路由是否由唯一的插件终端负责业务响应。
     /// 参数说明: 无。
     /// 返回: 存在已启用的本地处理器时为真，此路由不能再交给上游。

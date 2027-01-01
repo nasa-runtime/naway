@@ -275,6 +275,32 @@ impl Run<'_> {
                     continue;
                 }
             }
+            let mut candidates = Vec::new();
+            if entry.contract.select_upstream {
+                // 隔离运行只消费逐次合成集合。缺席和已确认空集必须分别报告，不接触线上目录。
+                let ordinal = self.attempt.ok_or("invalid_sample")?;
+                let Some(nodes) = self.sample.candidate_zones.get(ordinal as usize - 1) else {
+                    self.record(index, step, "fixture_missing", "host");
+                    self.terminal = Some("uncovered");
+                    continue;
+                };
+                if nodes.is_empty() {
+                    self.record(index, step, "no_candidates", "host");
+                    self.terminal = Some("failed");
+                    self.status = Some(StatusCode::SERVICE_UNAVAILABLE);
+                    continue;
+                }
+                for (position, zone) in nodes.iter().enumerate() {
+                    candidates.push(naway_plugin::headers::Candidate {
+                        handle: format!("{ordinal:016x}{position:016x}"),
+                        zone: if entry.contract.read_zone {
+                            zone.clone()
+                        } else {
+                            None
+                        },
+                    });
+                }
+            }
             let base = &initial;
             let Ok(input) = step.encode(
                 self.status,
@@ -287,6 +313,7 @@ impl Run<'_> {
                         .as_ref()
                         .map(|target| (target, self.sample.method.as_str())),
                     attempt: self.attempt,
+                    candidates: &candidates,
                     terminal: self.observed_terminal,
                     result: self.observed_result,
                     error: self.error,
@@ -415,6 +442,17 @@ impl Run<'_> {
                     "partition":reply.action.cache_partition,
                     "ttl_ms":reply.action.cache_ttl_ms,
                 });
+            }
+            if let Some(handle) = &reply.action.selected_upstream {
+                let Some(position) = candidates.iter().position(|node| &node.handle == handle)
+                else {
+                    event["result"] = json!("invalid_selection");
+                    self.terminal = Some("failed");
+                    self.status = Some(StatusCode::SERVICE_UNAVAILABLE);
+                    continue;
+                };
+                // 只报告合成样本中的相对位置，永远不传出候选句柄。
+                event["selection"] = json!({"count":candidates.len(),"position":position + 1});
             }
             if let Some(local) = &reply.action.local_response {
                 event["local_response"] = json!({
@@ -584,6 +622,16 @@ impl Trial {
                 run.observe_attempt(self, 1, status, control).await?;
             }
         }
+        if selected.is_some_and(|id| {
+            self.plan
+                .steps
+                .iter()
+                .any(|step| step.binding.binding.id == id && step.binding.contract.select_upstream)
+        }) {
+            run.attempt = Some(1);
+            run.phase(self, "select_upstream", control).await?;
+            run.attempt = None;
+        }
         let wants_response = selected.is_none()
             || self.plan.steps.iter().any(|step| {
                 let spec = &step.binding.binding;
@@ -647,6 +695,16 @@ impl Trial {
         if run.error.is_none() && run.terminal.is_none() && wants_response && !hit && !local {
             if selected.is_none() {
                 for (attempt, &status) in sample.upstream.iter().enumerate() {
+                    if self.plan.selects_upstream() {
+                        run.attempt =
+                            Some(u32::try_from(attempt + 1).map_err(|_| "invalid_sample")?);
+                        run.phase(self, "select_upstream", control).await?;
+                        run.attempt = None;
+                        // 没有获准的目标就不能产生逐次头、签名或已发送的证据。
+                        if run.terminal.is_some() {
+                            break;
+                        }
+                    }
                     let original = self
                         .plan
                         .before_attempt

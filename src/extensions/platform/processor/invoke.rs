@@ -50,6 +50,60 @@ pub(crate) struct SendGuard {
 }
 
 impl SendGuard {
+    /// 业务作用: 以受保护的本次业务身份发起选址，不向插件交付主体或实例地址。
+    ///
+    /// 参数说明:
+    /// - `ordinal`：包含重试在内的业务尝试序号。
+    /// - `nodes`：当前获准的单源候选实例。
+    ///
+    /// 返回: 仅在选址前后身份和完整许可仍有效时给出实例，否则停止发送。
+    pub(crate) async fn select_upstream(
+        &self,
+        ordinal: usize,
+        nodes: &[Arc<crate::upstream::UpstreamInstance>],
+    ) -> anyhow::Result<Arc<crate::upstream::UpstreamInstance>> {
+        // 退避和执行器排队都可能跨越身份期限，两侧分别复核。
+        anyhow::ensure!(
+            self.principal_key().is_some(),
+            "selection authority unavailable"
+        );
+        let hooks = self
+            .attempt_hooks
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("selection hooks missing"))?;
+        let node = hooks.choose(ordinal, nodes).await?;
+        anyhow::ensure!(
+            self.principal_key().is_some(),
+            "selection authority expired"
+        );
+        Ok(node)
+    }
+
+    /// 业务作用: 将选址或复核失败投递为未发送结果，不虚构预留、提交或应答事实。
+    ///
+    /// 参数说明:
+    /// - `ordinal`：当前请求的业务尝试序号。
+    ///
+    /// 返回: 有独立观察许可时投递一次结果，观察失败仍保持原本的发送阻断。
+    pub(crate) async fn selection_failed(&self, ordinal: usize) {
+        let Some(hooks) = self
+            .attempt_hooks
+            .as_ref()
+            .filter(|hooks| hooks.has_results())
+        else {
+            return;
+        };
+        if let Ok(attempt) = u32::try_from(ordinal) {
+            let result = naway_plugin::headers::AttemptResultView {
+                attempt,
+                outcome: naway_plugin::headers::AttemptOutcome::NotSent,
+                status: None,
+                cancelled: false,
+            };
+            hooks.observe(result, None).await;
+        }
+    }
+
     /// 业务作用：将一般请求阶段实际消费的授权纳入稍后每次发送的复验范围。
     ///
     /// 参数说明:

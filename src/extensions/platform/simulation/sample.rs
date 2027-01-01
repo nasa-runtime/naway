@@ -43,6 +43,8 @@ pub(crate) struct Sample {
     pub(super) inputs: Fields,
     #[serde(default)]
     pub(super) upstream: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) candidate_zones: Vec<Vec<Option<String>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) gateway_error: Option<ErrorView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -239,6 +241,18 @@ impl Suite {
                 );
                 headers(fields)?;
             }
+            ensure!(
+                sample.candidate_zones.len() <= 8
+                    && sample.candidate_zones.iter().all(|nodes| {
+                        nodes.len() <= 32
+                            && nodes.iter().flatten().all(|zone| {
+                                !zone.is_empty()
+                                    && zone.len() <= 128
+                                    && displayable("zone", &serde_json::json!(zone))
+                            })
+                    }),
+                "invalid candidate fixture"
+            );
             ensure!(
                 sample.upstream.len() <= 8
                     && sample
