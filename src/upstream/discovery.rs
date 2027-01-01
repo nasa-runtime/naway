@@ -1010,24 +1010,28 @@ impl NacosDiscoveryManager {
         self.reconcile_polling_registries(snap);
     }
 
-    /// 业务作用: 将活动逻辑服务与唯一的具名中心观察对账，防止旧订阅跨配置覆盖新来源。
+    /// 业务作用: 对账每个来源各自的发布权，默认来源切换时保留其他候选的已确认事实。
     ///
     /// 参数说明:
-    /// - `snap`：已发布的业务配置和具名来源绑定。
+    /// - `snap`：已发布的业务配置和所有获准来源。
     ///
-    /// 返回: 先撤销不再匹配的发布者，再为新增绑定创建有限观察任务。
+    /// 返回: 先撤销失配槽位的发布权，再启动新增或更换映射的订阅，不给任何旧任务续权。
     fn reconcile_managed(&self, snap: &GatewaySnapshot) {
         let Some(owner) = self.managed_owner.get() else {
             return;
         };
+        let desired = snap
+            .upstreams
+            .managed_watch_specs()
+            .map(|spec| (spec.candidate.slot.clone(), spec))
+            .collect::<HashMap<_, _>>();
         let mut tasks = self
             .managed_tasks
             .lock()
             .expect("managed discovery mutex poisoned");
-        tasks.retain(|logical_service, task| {
-            let keeps_binding = task
-                .publisher
-                .is_current_for(snap.upstreams.discovery_binding(logical_service));
+        tasks.retain(|slot, task| {
+            let binding = desired.get(slot).map(|spec| spec.candidate.binding);
+            let keeps_binding = task.publisher.is_current_for(binding);
             if !keeps_binding {
                 // 必须先收回同步发布权，网络回包可能已经越过任务取消点。
                 task.publisher.revoke();
@@ -1035,21 +1039,17 @@ impl NacosDiscoveryManager {
             }
             keeps_binding
         });
-        for spec in snap.upstreams.managed_watch_specs() {
-            if tasks.contains_key(&spec.logical_service) {
+        for (slot, spec) in desired {
+            if tasks.contains_key(&slot) {
                 continue;
             }
-            let Some(binding) = snap.upstreams.discovery_binding(&spec.logical_service) else {
+            let Ok(client) = owner.client(Some(&spec.candidate.target.qualifier)) else {
                 continue;
             };
-            let Ok(client) = owner.client(Some(&spec.target.qualifier)) else {
-                continue;
-            };
-            let service = spec.logical_service.clone();
-            let publisher = self.dynamic.claim_service(&service, binding);
+            let publisher = self.dynamic.claim_service(&slot, spec.candidate.binding);
             let handle = tokio::spawn(managed_discovery::watch(client, spec, publisher.clone()));
             tasks.insert(
-                service,
+                slot,
                 ManagedWatchTask {
                     publisher,
                     handle,

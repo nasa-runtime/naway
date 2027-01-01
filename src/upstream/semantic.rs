@@ -72,7 +72,7 @@ fn same_service(current: &ServiceSnapshot, candidate: &ServiceSnapshot) -> bool 
         tls_profile,
         nacos_service,
         registry_service,
-        managed_source,
+        managed_sources,
         registry_service_import,
         registry_namespace,
         registry_port,
@@ -102,7 +102,7 @@ fn same_service(current: &ServiceSnapshot, candidate: &ServiceSnapshot) -> bool 
         && same_tls(tls_profile, &candidate.tls_profile)
         && nacos_service == &candidate.nacos_service
         && registry_service == &candidate.registry_service
-        && managed_source == &candidate.managed_source
+        && managed_sources == &candidate.managed_sources
         && registry_service_import == &candidate.registry_service_import
         && registry_namespace == &candidate.registry_namespace
         && registry_port == &candidate.registry_port

@@ -105,10 +105,13 @@ impl std::fmt::Debug for ManagedRegistration {
     }
 }
 
-/// 逻辑服务显式选择一个连接内登记的别名。
+/// 逻辑服务批准使用的具名注册来源。
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct RegistryServiceRef {
+    /// 当前逻辑服务内的来源别名，省略时沿用连接名称。
+    #[serde(default)]
+    pub alias: Option<String>,
     pub qualifier: String,
     pub service: String,
 }

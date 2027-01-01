@@ -1,19 +1,70 @@
 //! 按具名连接消费 NASA 的发现证据，网关只发布当前逻辑服务获准使用的端点。
 
-use super::{dynamic::ServicePublisher, RegistryInstance, ServiceSource, UpstreamProtocol};
+use super::{
+    dynamic::{Availability, BindingIdentity, DynamicServiceState, ServicePublisher},
+    RegistryInstance, ServiceSnapshot, ServiceSource, UpstreamProtocol,
+};
 use crate::config::model::{DiscoveryCfg, RegistryServiceRef, StaticServiceCfg};
 use crate::tls::UpstreamTlsProfile;
 use anyhow::{bail, ensure, Context, Result};
 use nasa::discovery::runtime::{
     assembly::DiscoveryConfig, DiscoveryHandle, DiscoveryOwner, Observation, Snapshot,
 };
-use std::{path::Path, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::Path,
+    time::Duration,
+};
 use tokio::time::Instant;
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Sources {
+    pub candidates: Vec<Candidate>,
+    default: usize,
+}
+
+impl Sources {
+    /// 业务作用: 为同代内没有独立选择许可的调用确定唯一来源。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 启动时已验证的默认来源，每次读取不受其他来源健康变化影响。
+    pub(super) fn default(&self) -> &Candidate {
+        &self.candidates[self.default]
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Candidate {
+    pub alias: String,
+    pub target: RegistryServiceRef,
+    pub slot: String,
+    pub binding: BindingIdentity,
+}
+
+impl Candidate {
+    /// 业务作用: 在同次管理观测中核对来源、确认和期限，避免把未知状态回显成空集。
+    ///
+    /// 参数说明:
+    /// - `directory`：只读且已冻结的发现事实。
+    /// - `now`：本次观测统一采用的单调时刻。
+    ///
+    /// 返回: 已确认且未过期的原来源状态。空集仍返回确认状态，过期或失权返回空。
+    pub(super) fn confirmed<'a>(
+        &self,
+        directory: &'a HashMap<String, DynamicServiceState>,
+        now: std::time::Instant,
+    ) -> Option<&'a DynamicServiceState> {
+        directory.get(&self.slot).filter(|state| {
+            state.availability(Some(self.binding), 0, now) == Availability::Available
+        })
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct WatchSpec {
     pub logical_service: String,
-    pub target: RegistryServiceRef,
+    pub candidate: Candidate,
     pub protocol: UpstreamProtocol,
     pub scheme: String,
     pub tls_profile: Option<UpstreamTlsProfile>,
@@ -75,33 +126,33 @@ pub(crate) fn validate(cfg: &mut DiscoveryCfg, config_dir: &Path) -> Result<()> 
         .context("validate managed discovery connections")
 }
 
-/// 业务作用: 验证逻辑上游只能使用确切中心内已登记的服务，并锁定回源尝试的来源。
+/// 业务作用: 将逻辑上游批准的来源封装为独立目录，默认来源与其他候选由同一服务策略治理。
 ///
 /// 参数说明:
 /// - `name`：待编译逻辑上游。
-/// - `service`：上游声明和来源选择。
-/// - `source`：已规范化的来源类型。
+/// - `service`：候选配置声明的来源及重试边界。
+/// - `policy`：已规范化的来源、协议和端点转换策略。
 /// - `discovery`：当前候选可使用的连接目录。
 ///
-/// 返回: 具名来源获得一条已批准的固定引用，原生来源不得携带具名约束。
+/// 返回: 每个已批准来源获得独立发布身份，未知来源、重复引用或缺少明确默认选择时拒绝候选。
 pub(super) fn bind_service(
     name: &str,
     service: &StaticServiceCfg,
-    source: ServiceSource,
+    policy: &ServiceSnapshot,
     discovery: &DiscoveryCfg,
-) -> Result<Option<RegistryServiceRef>> {
-    if source != ServiceSource::Registry {
+) -> Result<Option<Sources>> {
+    if policy.source != ServiceSource::Registry {
         ensure!(
-            service.sources.is_empty() && service.retry_scope.is_none(),
+            service.sources.is_empty()
+                && service.retry_scope.is_none()
+                && service.default_source.is_none(),
             "service `{name}` named sources require source=registry"
         );
         return Ok(None);
     }
-    let [target] = service.sources.as_slice() else {
-        bail!("service `{name}` source=registry requires one explicit source");
-    };
     ensure!(
-        service.retry_scope.as_deref().unwrap_or("same_source") == "same_source"
+        (1..=16).contains(&service.sources.len())
+            && service.retry_scope.as_deref().unwrap_or("same_source") == "same_source"
             && service.nacos_service.is_none()
             && service.registry_service.is_none()
             && !service.registry_service_import
@@ -109,21 +160,64 @@ pub(super) fn bind_service(
             && service.registry_port.is_none()
             && service.registry_port_name.is_none()
             && service.clusters.is_empty(),
-        "service `{name}` must use one registry binding without legacy overrides"
+        "service `{name}` requires 1..=16 registry sources with same_source retry and no legacy overrides"
     );
-    // 未知或已关闭的具名连接不能退回默认中心，否则会把同名服务路由到不同权限域。
-    let connection = discovery
-        .connections
-        .get(&target.qualifier)
-        .filter(|_| discovery.enabled)
-        .with_context(|| {
-            format!("service `{name}` refers to an unavailable discovery connection")
-        })?;
-    ensure!(
-        connection.connection.has_service(&target.service),
-        "service `{name}` refers to an unknown registry service alias"
-    );
-    Ok(Some(target.clone()))
+    let mut aliases = BTreeSet::new();
+    let mut targets = BTreeSet::new();
+    let candidates = service
+        .sources
+        .iter()
+        .map(|target| {
+            let alias = target.alias.as_deref().unwrap_or(&target.qualifier);
+            // 来源别名仅属于本服务。重复引用或不完整连接不能通过改名获得另一份选择资格。
+            ensure!(
+                (1..=128).contains(&alias.len())
+                    && alias
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+                    && aliases.insert(alias)
+                    && targets.insert((&target.qualifier, &target.service)),
+                "service `{name}` has an invalid or duplicate registry source"
+            );
+            let connection = discovery
+                .connections
+                .get(&target.qualifier)
+                .filter(|_| discovery.enabled)
+                .with_context(|| {
+                    format!("service `{name}` refers to an unavailable discovery connection")
+                })?;
+            ensure!(
+                connection.connection.has_service(&target.service),
+                "service `{name}` refers to an unknown registry service alias"
+            );
+            // 显式声明的来源始终使用互斥槽位。只切换默认来源不撤销已经确认的候选证据。
+            let slot = if service.default_source.is_some() {
+                format!("\0{name}\0{alias}")
+            } else {
+                name.to_owned()
+            };
+            Ok(Candidate {
+                alias: alias.to_owned(),
+                target: target.clone(),
+                slot,
+                binding: BindingIdentity::managed(name, policy, target),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let default = match service.default_source.as_deref() {
+        Some(alias) => candidates
+            .iter()
+            .position(|candidate| candidate.alias == alias),
+        None if candidates.len() == 1 => Some(0),
+        None => None,
+    }
+    .with_context(|| {
+        format!("service `{name}` requires default_source to identify a declared registry source")
+    })?;
+    Ok(Some(Sources {
+        candidates,
+        default,
+    }))
 }
 
 /// 业务作用: 区分仅增删逻辑服务与变更发现权威，防止活动 owner 使用旧连接配置。
@@ -211,14 +305,14 @@ pub(super) async fn prepare(cfg: &DiscoveryCfg) -> Result<Option<DiscoveryOwner>
     Ok(Some(owner))
 }
 
-/// 业务作用: 将确切具名中心的共享观察连续投影到本逻辑服务的发布槽。
+/// 业务作用: 将确切具名中心的共享观察投影到本服务的独立来源槽。
 ///
 /// 参数说明:
 /// - `client`：当前中心的只读句柄。
 /// - `spec`：已经获准的服务别名和端点转换策略。
-/// - `publisher`：逻辑服务当前唯一的目录写权。
+/// - `publisher`：本服务的该来源当前唯一的目录写权。
 ///
-/// 返回: 原发布权退休或公共 owner 已关闭时结束；暂时失败保留恢复机会。
+/// 返回: 原发布权退休时结束。证据失效立即撤下原端点，仍获权时只等待同一来源恢复。
 pub(super) async fn watch(client: DiscoveryHandle, spec: WatchSpec, publisher: ServicePublisher) {
     let mut observation: Option<Observation> = None;
     let mut published = None;
@@ -226,7 +320,7 @@ pub(super) async fn watch(client: DiscoveryHandle, spec: WatchSpec, publisher: S
         if observation.is_none() {
             match client
                 .observe(
-                    &spec.target.service,
+                    &spec.candidate.target.service,
                     Instant::now() + Duration::from_secs(5),
                 )
                 .await
@@ -278,7 +372,7 @@ pub(super) async fn watch(client: DiscoveryHandle, spec: WatchSpec, publisher: S
                     }
                     tracing::warn!(
                         service = %spec.logical_service,
-                        qualifier = %spec.target.qualifier,
+                        qualifier = %spec.candidate.target.qualifier,
                         "managed discovery returned an unusable upstream snapshot"
                     );
                 }

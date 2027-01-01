@@ -3495,9 +3495,27 @@ upstreams:
       retry_scope: same_source
 ```
 
-每个逻辑服务显式绑定一个中心内的服务别名。端点需有该中心的有效观察证据才能参与选址，
-重试保留原来源。已声明中心之间的服务重绑可以热更，连接端点、凭据、观察策略或中心内服务表
-变更需要重启。中心默认参与启动检查，可选中心可设 `startup_required: false`。
+同一逻辑服务也可声明最多 16 个候选来源，并以 `default_source` 指定宿主用于业务请求的来源。
+`alias` 的作用域是当前服务，省略时使用连接名称。
+
+```yaml
+upstreams:
+  services:
+    orders:
+      source: registry
+      default_source: primary
+      sources:
+        - { alias: primary, qualifier: east, service: orders }
+        - { alias: standby, qualifier: west, service: orders }
+      retry_scope: same_source
+```
+
+每个候选独立保有观察证据。已选来源缺少有效证据或可用端点时返回不可用，原请求的重试
+仍在该源内。热更 `default_source` 后，新请求使用新来源已取得的有效证据，在途请求沿用
+原快照。管理端 `/admin/upstreams` 回显默认来源及各候选的证据状态和端点数。
+
+已声明中心之间的服务重绑可以热更。连接端点、凭据、观察策略或中心内服务表变更需要重启。
+中心默认参与启动检查，可选中心可设 `startup_required: false`。
 Consul 的 `credential_ref` 提供 ACL token。Kubernetes 的认证由连接的 `kubernetes.auth` 声明。
 
 #### 向具名中心发布网关节点

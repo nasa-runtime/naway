@@ -38,9 +38,12 @@ pub struct StaticServiceCfg {
     /// 上游实例来源：`static`(默认)、`nacos`、`consul`、`eureka`、`dns`、`kubernetes`、`registry` 或 `xds`。
     #[serde(default)]
     pub source: Option<String>,
-    /// `source: registry` 明确引用具名连接与连接内的服务别名。
+    /// `source: registry` 的已批准来源，各自引用一条具名连接及其服务别名。
     #[serde(default)]
     pub sources: Vec<RegistryServiceRef>,
+    /// 逻辑服务的宿主默认来源。声明多个来源时必须明确指定该来源的绑定内别名。
+    #[serde(default)]
+    pub default_source: Option<String>,
     /// 具名发现重试约束；`same_source` 将所有尝试留在批准的原连接内。
     #[serde(default)]
     pub retry_scope: Option<String>,

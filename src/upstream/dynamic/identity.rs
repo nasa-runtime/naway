@@ -1,6 +1,6 @@
 //! 发现绑定在配置构建期冻结，数据面只比较固定身份，不解析来源或重新散列策略。
 
-use crate::config::model::{DiscoveryCfg, NacosDiscoveryCfg};
+use crate::config::model::{DiscoveryCfg, NacosDiscoveryCfg, RegistryServiceRef};
 use crate::tls::UpstreamTlsProfile;
 use crate::upstream::{ServiceSnapshot, ServiceSource, UpstreamProtocol, XdsWatchSpec};
 use sha2::{Digest, Sha256};
@@ -32,7 +32,7 @@ impl BindingIdentity {
             tls_profile,
             nacos_service,
             registry_service,
-            managed_source,
+            managed_sources,
             registry_service_import,
             registry_namespace,
             registry_port,
@@ -61,6 +61,9 @@ impl BindingIdentity {
         if *source == ServiceSource::Static {
             return None;
         }
+        if *source == ServiceSource::Registry {
+            return Some(managed_sources.as_ref()?.default().binding);
+        }
         if *source == ServiceSource::Xds {
             return Some(Self::xds_fields(
                 name,
@@ -87,10 +90,6 @@ impl BindingIdentity {
         )
             .hash(&mut sink);
         match source {
-            ServiceSource::Registry => {
-                // 某个中心里的别名与其他中心同名服务不共享发布权或已确认端点。
-                managed_source.hash(&mut sink);
-            }
             ServiceSource::Nacos => {
                 (nacos_service, clusters).hash(&mut sink);
                 hash_nacos(&discovery.nacos, &mut sink);
@@ -115,7 +114,7 @@ impl BindingIdentity {
                     _ => unreachable!("native polling source was matched"),
                 }
             }
-            ServiceSource::Static | ServiceSource::Xds => {
+            ServiceSource::Static | ServiceSource::Registry | ServiceSource::Xds => {
                 unreachable!("non-native source returned")
             }
         }
@@ -123,6 +122,40 @@ impl BindingIdentity {
             xds: false,
             digest: sink.0.finalize().into(),
         })
+    }
+
+    /// 业务作用：为同一逻辑服务中的某一具名来源固定转换和读取资格。
+    ///
+    /// 参数说明：
+    /// - `name`：拥有这条来源的逻辑服务。
+    /// - `service`：共享的传输和端点转换策略。
+    /// - `target`：已确认获准的来源及中心内服务。
+    ///
+    /// 返回：仅匹配此来源及转换策略的目录绑定，其他来源或默认来源变化不会替它续期。
+    pub(crate) fn managed(
+        name: &str,
+        service: &ServiceSnapshot,
+        target: &RegistryServiceRef,
+    ) -> Self {
+        let mut sink = HashSink::new();
+        (
+            name,
+            ServiceSource::Registry,
+            service.protocol,
+            &service.tls_profile,
+            service
+                .tls_profile
+                .as_ref()
+                .and_then(|tls| tls.client_identity_policy_identity),
+            &service.scheme,
+            service.slow_start_ms,
+            target,
+        )
+            .hash(&mut sink);
+        Self {
+            xds: false,
+            digest: sink.0.finalize().into(),
+        }
     }
 
     /// 业务作用：让 EDS 发布者使用与当前服务相同的映射身份，协议或实例转换变化不能继承旧数据。

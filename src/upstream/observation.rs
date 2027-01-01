@@ -112,7 +112,7 @@ impl Snapshot {
     }
 }
 
-/// 业务作用：在有限扫描预算内冻结独立逻辑服务状态，所有动态服务共享同次发现表视图。
+/// 业务作用：在有限扫描预算内冻结服务默认来源的状态，所有动态服务共享同次发现表视图。
 ///
 /// 参数说明：
 /// - `snapshot`：当前活动配置及同代对象归属。
@@ -134,7 +134,7 @@ pub(crate) fn capture(
     for (name, service) in &directory.services {
         let (availability, instances) = match service.source {
             ServiceSource::Static => (Availability::Available, Some(service.instances.as_ref())),
-            _ => match dynamic.get(name) {
+            _ => match dynamic.get(service.default_discovery_slot(name)) {
                 None => (Availability::Missing, None),
                 Some(state) => match state.availability(
                     service.discovery_identity,

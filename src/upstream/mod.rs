@@ -28,8 +28,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 
 use crate::config::model::{
-    DiscoveryCfg, RegistryServiceRef, StaticInstanceCfg, StaticServiceCfg, UpstreamPrewarmCfg,
-    UpstreamsCfg,
+    DiscoveryCfg, StaticInstanceCfg, StaticServiceCfg, UpstreamPrewarmCfg, UpstreamsCfg,
 };
 use crate::tls::{build_upstream_tls_profile, UpstreamTlsProfile};
 
@@ -118,12 +117,12 @@ impl UpstreamDirectory {
     /// 完整服务目录；这是候选 Snapshot 发布前的统一 fail-closed 入口。
     ///
     /// 参数说明：
-    /// - `cfg`：是上游声明
-    /// - `dynamic`：是常驻发现事实源
-    /// - `discovery`：提供各后端 freshness 契约
-    /// - `cfg_path`：用于解析 TLS 相对路径。
+    /// - `cfg`：服务负载策略、来源和实例声明。
+    /// - `dynamic`：当前进程的共享发现事实源。
+    /// - `discovery`：提供各后端的证据期限、来源资格和连接映射。
+    /// - `cfg_path`：解析 TLS 相对路径的当前配置入口。
     ///
-    /// 返回：全部服务和实例校验成功时返回不可变目录，任一协议/zone/资源配置非法则失败。
+    /// 返回：服务、来源和实例全部通过校验时返回不可变目录，任一配置非法则拒绝候选。
     pub fn build_with_dynamic_at_discovery(
         cfg: &UpstreamsCfg,
         dynamic: Arc<DynamicUpstreamStore>,
@@ -174,6 +173,8 @@ impl UpstreamDirectory {
             "outlier instance count exceeds 65536"
         );
         for (name, svc) in &cfg.services {
+            // 逻辑服务不能占用具名来源的内部发布地址，否则一个订阅可能撤销另一来源。
+            anyhow::ensure!(!name.contains('\0'), "invalid logical service name");
             // 被动摘除会执行 `Instant + fail_timeout`；给外部配置一个宽松但有限的一年上限，
             // 防止 u64 极值把一次真实上游失败升级成进程 panic。
             const MAX_FAIL_TIMEOUT_MS: u64 = 365 * 24 * 60 * 60 * 1_000;
@@ -183,7 +184,6 @@ impl UpstreamDirectory {
             );
             let source = ServiceSource::parse(svc.source.as_deref().unwrap_or("static"))
                 .with_context(|| format!("service `{name}` source"))?;
-            let managed_source = managed_discovery::bind_service(name, svc, source, discovery)?;
             match source {
                 ServiceSource::Static => {}
                 ServiceSource::Nacos => anyhow::ensure!(
@@ -372,7 +372,7 @@ impl UpstreamDirectory {
                     tls_profile,
                     nacos_service: svc.nacos_service.clone().unwrap_or_else(|| name.clone()),
                     registry_service: svc.registry_service.clone().unwrap_or_else(|| name.clone()),
-                    managed_source,
+                    managed_sources: None,
                     registry_service_import: svc.registry_service_import,
                     registry_namespace: svc.registry_namespace.clone(),
                     registry_port: svc.registry_port,
@@ -401,6 +401,8 @@ impl UpstreamDirectory {
             );
         }
         for (name, service) in &mut services {
+            service.managed_sources =
+                managed_discovery::bind_service(name, &cfg.services[name], service, discovery)?;
             service.discovery_identity =
                 dynamic::BindingIdentity::service(name, service, discovery);
         }
@@ -1015,7 +1017,7 @@ impl UpstreamDirectory {
     /// 参数说明：
     /// - `route_refs`：是逻辑服务到 route id 的低频反向索引。
     ///
-    /// 返回：按服务名稳定排序的 JSON；不会修改发现状态或触发外部查询。
+    /// 返回：按服务名排序的当前选源和目录状态。候选仅回显证据与数量，不公开候选节点地址。
     pub fn service_view_json(
         &self,
         route_refs: &HashMap<String, Vec<String>>,
@@ -1023,6 +1025,8 @@ impl UpstreamDirectory {
         // 按服务名排序,输出稳定(便于 diff / 前端展示)。
         let mut names: Vec<&String> = self.services.keys().collect();
         names.sort();
+        let dynamic = self.dynamic.services.load();
+        let now = Instant::now();
         let services: Vec<serde_json::Value> = names
             .iter()
             .map(|name| {
@@ -1037,7 +1041,12 @@ impl UpstreamDirectory {
                     ServiceSource::Xds => "xds",
                     ServiceSource::Registry => "registry",
                 };
-                let current_instances = self.instances_for(name, svc);
+                let current_instances = match &svc.managed_sources {
+                    // 默认和候选概况必须来自同次目录读取，否则可能组合换代前后的两份证据。
+                    Some(sources) => sources.default().confirmed(&dynamic, now)
+                        .map_or(UpstreamInstances::Empty, |state| UpstreamInstances::Dynamic(state.instances.clone())),
+                    None => self.instances_for(name, svc),
+                };
                 let instances: Vec<serde_json::Value> = current_instances
                     .as_slice()
                     .iter()
@@ -1072,7 +1081,7 @@ impl UpstreamDirectory {
                             && svc.locality.as_ref().is_none_or(|policy| policy.rank(inst).is_some())
                     })
                     .count();
-                serde_json::json!({
+                let mut view = serde_json::json!({
                     "service": name,
                     "source": source,
                     "critical": svc.critical,
@@ -1089,7 +1098,24 @@ impl UpstreamDirectory {
                     "instance_count": instances.len(),
                     "selectable_count": selectable,
                     "instances": instances,
-                })
+                });
+                if let Some(sources) = &svc.managed_sources {
+                    let candidates = sources
+                        .candidates
+                        .iter()
+                        .map(|candidate| {
+                            let confirmed = candidate.confirmed(&dynamic, now);
+                            serde_json::json!({
+                                "alias": candidate.alias,
+                                "confirmed": confirmed.is_some(),
+                                "instance_count": confirmed.map(|state| state.instances.len()),
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    view["default_source"] = serde_json::json!(sources.default().alias);
+                    view["registry_sources"] = serde_json::Value::Array(candidates);
+                }
+                view
             })
             .collect();
         serde_json::json!({
@@ -1200,21 +1226,25 @@ impl UpstreamDirectory {
             .collect()
     }
 
-    /// 业务作用: 遍历具名连接批准的监听目标，向宿主提供完整的转换规格。
+    /// 业务作用: 遍历每个具名来源已批准的监听目标，向宿主提供独立的转换和发布规格。
     ///
     /// 参数说明: 无。
     ///
-    /// 返回: 每条服务仅使用自身冻结的中心和别名，静态与旧发现来源另行管理。
+    /// 返回: 所有服务内合法候选的监听规格，默认来源变更不改变其他候选的观察身份。
     fn managed_watch_specs(&self) -> impl Iterator<Item = managed_discovery::WatchSpec> + '_ {
-        self.services.iter().filter_map(|(name, service)| {
-            let target = service.managed_source.clone()?;
-            Some(managed_discovery::WatchSpec {
-                logical_service: name.clone(),
-                target,
-                protocol: service.protocol,
-                scheme: service.scheme.clone(),
-                tls_profile: service.tls_profile.clone(),
-                slow_start_ms: service.slow_start_ms,
+        self.services.iter().flat_map(|(name, service)| {
+            service.managed_sources.iter().flat_map(move |sources| {
+                sources
+                    .candidates
+                    .iter()
+                    .map(move |candidate| managed_discovery::WatchSpec {
+                        logical_service: name.clone(),
+                        candidate: candidate.clone(),
+                        protocol: service.protocol,
+                        scheme: service.scheme.clone(),
+                        tls_profile: service.tls_profile.clone(),
+                        slow_start_ms: service.slow_start_ms,
+                    })
             })
         })
     }
@@ -1265,10 +1295,10 @@ impl UpstreamDirectory {
     /// registry 执行 freshness 门禁；xDS 则保留最近一次 ACK 的 LKG。
     ///
     /// 参数说明：
-    /// - `service`：是动态表 key
-    /// - `svc`：是同一快照中的来源与 freshness 策略。
+    /// - `service`：同一快照中的逻辑服务名。
+    /// - `svc`：提供本代唯一的宿主默认来源及其证据期限策略。
     ///
-    /// 返回：静态来源借用快照切片；动态来源同次复验绑定与期限后只 clone 一次 `Arc`；失权或缺证据返回空视图。
+    /// 返回：静态来源借用快照切片；动态来源同次复验原绑定和期限后共享实例。默认来源缺证据时返回空视图。
     fn instances_for<'a>(
         &'a self,
         service: &str,
@@ -1286,7 +1316,11 @@ impl UpstreamDirectory {
             | ServiceSource::Registry
             | ServiceSource::Xds => self
                 .dynamic
-                .current_instances(service, svc.discovery_identity, svc.discovery_stale_ttl_ms)
+                .current_instances(
+                    svc.default_discovery_slot(service),
+                    svc.discovery_identity,
+                    svc.discovery_stale_ttl_ms,
+                )
                 .map(UpstreamInstances::Dynamic)
                 .unwrap_or(UpstreamInstances::Empty),
         }
@@ -1378,7 +1412,7 @@ pub struct ServiceSnapshot {
     /// Consul/Eureka/K8s 物理 service 名或 DNS host。
     pub registry_service: String,
     /// 已验证的精确具名连接和连接内服务。
-    managed_source: Option<RegistryServiceRef>,
+    managed_sources: Option<managed_discovery::Sources>,
     /// 是否使用 MCS ServiceImport 的 EndpointSlice label，且不回退 legacy Endpoints。
     pub registry_service_import: bool,
     /// K8s namespace 覆盖。
@@ -2868,6 +2902,41 @@ struct CandidateLayer<'a> {
 }
 
 impl ServiceSnapshot {
+    /// 业务作用：用本代宿主默认来源定位目录，普通路由、探测和观测共享同一个来源。
+    ///
+    /// 参数说明：
+    /// - `name`：参与发现的逻辑服务名。
+    ///
+    /// 返回：默认具名来源的发布槽位；其他服务继续使用原逻辑名称，不搜索健康替代来源。
+    fn default_discovery_slot<'a>(&'a self, name: &'a str) -> &'a str {
+        self.managed_sources
+            .as_ref()
+            .map_or(name, |sources| sources.default().slot.as_str())
+    }
+
+    /// 业务作用：将同代服务拥有的所有发布槽位提供给凭据复验，候选和默认使用同一授权期限。
+    ///
+    /// 参数说明：
+    /// - `name`：拥有这些来源的逻辑服务。
+    ///
+    /// 返回：动态服务的精确槽位和绑定，静态服务跳过外部事实同步。
+    fn discovery_slots<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> impl Iterator<Item = (&'a str, dynamic::BindingIdentity)> + 'a {
+        let native = self
+            .discovery_identity
+            .filter(|_| self.managed_sources.is_none());
+        native.map(|binding| (name, binding)).into_iter().chain(
+            self.managed_sources.iter().flat_map(|sources| {
+                sources
+                    .candidates
+                    .iter()
+                    .map(|candidate| (candidate.slot.as_str(), candidate.binding))
+            }),
+        )
+    }
+
     /// 业务作用: 按原生主备和地域分层枚举单一静态来源的可选节点，供投影及预留时分别复核。
     ///
     /// 参数说明:

@@ -11,7 +11,7 @@ pub(super) struct TlsAuthority {
 }
 
 impl DynamicUpstreamStore {
-    /// 业务作用：让当前发现实例采用已提交配置的凭据期限，保留同来源订阅和端点反馈身份。
+    /// 业务作用：让全部获准来源采用已提交配置的凭据期限，保留同来源订阅和端点反馈身份。
     ///
     /// 参数说明：
     /// - `directory`：已经发布为活动配置的服务目录，不能传入尚未提交的候选。
@@ -24,11 +24,12 @@ impl DynamicUpstreamStore {
             .expect("dynamic upstream write lock poisoned");
         let current = self.services.load();
         let mut next = None;
-        for (name, service) in &directory.services {
-            let Some(previous) = current
-                .get(name)
-                .filter(|state| Some(state.binding) == service.discovery_identity)
-            else {
+        for (slot, binding, service) in directory.services.iter().flat_map(|(name, service)| {
+            service
+                .discovery_slots(name)
+                .map(move |(slot, binding)| (slot, binding, service))
+        }) {
+            let Some(previous) = current.get(slot).filter(|state| state.binding == binding) else {
                 // 新来源必须取得自己的确认，旧目录不能借一次凭据同步跨越绑定权威。
                 continue;
             };
@@ -38,7 +39,7 @@ impl DynamicUpstreamStore {
                 continue;
             }
             let next = next.get_or_insert_with(|| current.as_ref().clone());
-            let state = next.get_mut(name).expect("matched dynamic service");
+            let state = next.get_mut(slot).expect("matched dynamic service");
             if state.instances.iter().any(|instance| {
                 !same_lease(instance.tls_profile.as_ref(), service.tls_profile.as_ref())
             }) {
