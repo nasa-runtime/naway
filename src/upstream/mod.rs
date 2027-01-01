@@ -890,7 +890,27 @@ impl UpstreamDirectory {
     /// - `lookup`：借用实际候选读取版本与实例代际均匹配的反馈。
     ///
     /// 返回：样本覆盖满足策略时返回均值，否则返回 None 并使用基础负载算法。
-    pub fn load_feedback_baseline_observed<F>(&self, service: &str, mut lookup: F) -> Option<u64>
+    pub fn load_feedback_baseline_observed<F>(&self, service: &str, lookup: F) -> Option<u64>
+    where
+        F: FnMut(&UpstreamInstance) -> Option<u64>,
+    {
+        self.load_feedback_baseline_for_source(service, None, lookup)
+    }
+
+    /// 业务作用：根据已选来源自己的新鲜反馈确定中性分数和样本覆盖率。
+    ///
+    /// 参数说明：
+    /// - `service`：当前请求的逻辑业务服务。
+    /// - `source`：已批准的来源。省略时复用宿主默认来源。
+    /// - `lookup`：读取候选节点同一配置代和入场代的反馈。
+    ///
+    /// 返回：同源样本充足时返回中性分数，资料不足时仅恢复本源的基础负载均衡。
+    pub(crate) fn load_feedback_baseline_for_source<F>(
+        &self,
+        service: &str,
+        source: Option<&str>,
+        mut lookup: F,
+    ) -> Option<u64>
     where
         F: FnMut(&UpstreamInstance) -> Option<u64>,
     {
@@ -898,7 +918,7 @@ impl UpstreamDirectory {
         if !svc.load_feedback.enabled() {
             return None;
         }
-        let instances = self.instances_for(service, svc);
+        let instances = self.selection_instances(service, svc, source);
         let slice = instances.as_slice();
         if slice.is_empty() {
             return None;
@@ -1914,8 +1934,13 @@ impl LbPolicy {
         matches!(self, Self::LeastConn | Self::WeightedLeastRequest)
     }
 
-    /// 业务作用：解析支持的负载均衡策略，未知名称不能静默退化成默认选择器。
-    fn parse(raw: &str) -> Result<Self> {
+    /// 业务作用：在服务目录和插件授权中按同一规则识别负载均衡算法。
+    ///
+    /// 参数说明：
+    /// - `raw`：部署声明的策略规范名或受支持的别名。
+    ///
+    /// 返回：已规范化的策略。未知名称拒绝候选，避免在请求期改变选址规则。
+    pub(crate) fn parse(raw: &str) -> Result<Self> {
         match raw {
             "first" => Ok(Self::First),
             "round_robin" | "round-robin" | "weighted" | "wrr" => Ok(Self::RoundRobin),

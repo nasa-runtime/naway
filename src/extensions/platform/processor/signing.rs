@@ -351,6 +351,18 @@ pub(in crate::extensions::platform) fn validate_targets(
                 .steps
                 .iter()
                 .find(|step| step.binding.contract.select_upstream);
+            let source_only = selector.is_some_and(|step| step.binding.contract.source_only);
+            let allows_balance = |policy: &str| {
+                matches!(policy, "round_robin" | "first")
+                    || source_only
+                        && crate::upstream::LbPolicy::parse(policy).is_ok_and(|policy| {
+                            matches!(
+                                policy,
+                                crate::upstream::LbPolicy::LeastConn
+                                    | crate::upstream::LbPolicy::WeightedLeastRequest
+                            )
+                        })
+            };
             let source_approval =
                 selector.and_then(|step| step.binding.grant.registry_source.as_ref());
             let source_choices = selector.map_or(&[][..], |step| {
@@ -374,11 +386,14 @@ pub(in crate::extensions::platform) fn validate_targets(
                     });
                     default == Some(approved.resolved_alias()) && matches_target(approved)
                 } else {
-                    // 负载反馈仍按宿主默认来源对账，其他来源不能借用其反馈样本。
+                    // 仅选源时由宿主在本源使用被动反馈。带外订阅仍只使用宿主默认来源。
                     service.sources.len() > 1
                         && !source_choices.is_empty()
                         && source_choices.iter().all(matches_target)
-                        && service.load_feedback.is_none()
+                        && service
+                            .load_feedback
+                            .as_ref()
+                            .is_none_or(|feedback| source_only && feedback.out_of_band.is_none())
                 };
                 !route.plan.decides_retry()
                     && policy.requirement.signing.is_none()
@@ -398,8 +413,8 @@ pub(in crate::extensions::platform) fn validate_targets(
                     && service.upstream_credentials.is_empty()
                     && service.session_affinity.is_none()
                     && service.hash_on.is_none()
-                    && service.lb.as_deref().is_none_or(|lb| matches!(lb, "round_robin" | "first"))
-                    && service.lb_policy.as_deref().is_none_or(|lb| matches!(lb, "round_robin" | "first")),
+                    && service.lb.as_deref().is_none_or(allows_balance)
+                    && service.lb_policy.as_deref().is_none_or(allows_balance),
                 "selection requires a bounded approved source without competing affinity or hash routing"
             );
         }

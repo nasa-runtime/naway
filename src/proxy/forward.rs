@@ -7868,7 +7868,7 @@ impl super::GatewayProxy {
             let load_baseline = load_policy.and_then(|policy| {
                 let now_ms = crate::upstream::load::monotonic_ms();
                 snap.upstreams
-                    .load_feedback_baseline_observed(service, |instance| {
+                    .load_feedback_baseline_for_source(service, source, |instance| {
                         self.upstream_load_score(instance, snap.version, policy, now_ms)
                     })
                     .map(|baseline| (policy, now_ms, baseline))

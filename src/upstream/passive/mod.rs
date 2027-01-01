@@ -378,7 +378,7 @@ impl Registry {
             .store(failures.len() as u64, Ordering::Release);
     }
 
-    /// 业务作用：周期回收已离开动态目录的反馈，避免长期实例变更耗尽固定状态容量。
+    /// 业务作用：按来源保管仍具备发现资格的反馈，定期回收退场实例以维持状态容量。
     ///
     /// 参数说明：
     /// - `directory`：已发布配置中的唯一上游目录。
@@ -400,9 +400,19 @@ impl Registry {
             if !service.load_feedback.enabled() {
                 continue;
             }
-            for instance in directory.instances_for(name, service).as_slice() {
-                feedback_identities
-                    .insert(instance.feedback_key.clone(), instance.feedback_generation);
+            let mut retain = |instances: super::UpstreamInstances<'_>| {
+                for instance in instances.as_slice() {
+                    feedback_identities
+                        .insert(instance.feedback_key.clone(), instance.feedback_generation);
+                }
+            };
+            if let Some(sources) = &service.managed_sources {
+                // 各来源的反馈键由自己的发布槽生成，回收不能用默认来源的实例否定其它合法来源。
+                for candidate in &sources.candidates {
+                    retain(directory.selection_instances(name, service, Some(&candidate.alias)));
+                }
+            } else {
+                retain(directory.instances_for(name, service));
             }
         }
         self.loads.retain(|key, slot| {
