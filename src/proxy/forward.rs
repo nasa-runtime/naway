@@ -6976,6 +6976,8 @@ impl super::GatewayProxy {
             pool_policy,
             feedback: None,
             outlier: None,
+            #[cfg(feature = "plugin-processor")]
+            discovery: None,
             counter: None,
             pending_counter: None,
             release_on_drop: false,
@@ -7652,7 +7654,7 @@ impl super::GatewayProxy {
         )
     }
 
-    /// 业务作用: 对固定单源应用宿主当前的健康、层级及重试排除策略，冻结插件可见范围。
+    /// 业务作用: 在已批准的静态或宿主固定具名来源内应用健康、层级及重试排除规则。
     ///
     /// 参数说明:
     /// - `snap`：请求持有的服务目录和健康配置。
@@ -7696,7 +7698,7 @@ impl super::GatewayProxy {
         let active_unhealthy = active_facts
             .as_ref()
             .map(|(facts, identity)| facts.service(service, Some(*identity)));
-        Ok(config.business_candidates(|key| {
+        Ok(snap.upstreams.business_candidates(service, |key| {
             excluded.iter().any(|prior| prior.as_ref() == key)
                 || window_excluded
                     .iter()
@@ -7746,7 +7748,7 @@ impl super::GatewayProxy {
     /// - `limits`: 当前 proxy 的资源预算；pending 与连接池参数都随本次预留固化。
     /// - `inference_endpoints`: EPP 已批准的当前池子集；存在时所有选择与重试都不得越界。
     /// - `hints`：本请求冻结的哈希、亲和与负载选择上下文。
-    /// - `selected`：由本次插件从当前单源候选中选出的实例，未绑定时沿用宿主算法。
+    /// - `selected`：插件在本次确定的来源内选出的节点。未使用节点选择时沿用宿主算法。
     ///
     /// 返回：成功时给出 RAII `UpstreamReservation`；无健康实例或预算满时返回 503 类错误。
     #[allow(clippy::too_many_arguments)]
@@ -7831,8 +7833,8 @@ impl super::GatewayProxy {
             };
             let inst = if let Some(choice) = selected {
                 // 插件等待期间健康或主备层可能改变。重新计算完整可用层，绝不把未选节点伪装成故障节点。
-                config
-                    .business_candidates(is_excluded)
+                snap.upstreams
+                    .business_candidates(service, is_excluded)
                     .into_iter()
                     .find(|node| Arc::ptr_eq(node, choice))
             } else {
@@ -7858,6 +7860,19 @@ impl super::GatewayProxy {
                 )
             }
             .ok_or_else(|| ForwardError::NoHealthyUpstream(service.to_owned()))?;
+            #[cfg(feature = "plugin-processor")]
+            let discovery = if selected.is_some()
+                && config.source == crate::upstream::ServiceSource::Registry
+            {
+                // 暂存来源证据后还可能等待并发、头部处理或建连，必须保留同一来源下的交付复验。
+                Some(
+                    snap.upstreams
+                        .registry_endpoint_permit(service, &inst)
+                        .ok_or(ForwardError::PluginDecision)?,
+                )
+            } else {
+                None
+            };
             let base = inst.uri.clone();
             let health_key = inst.health_key.clone();
             // 选择与发送之间可能已有并发请求取得恢复权；独占门再次拒绝，不能放大探测流量。
@@ -7908,6 +7923,8 @@ impl super::GatewayProxy {
                     pool_policy: HttpPoolPolicy::from_limits(limits),
                     feedback,
                     outlier,
+                    #[cfg(feature = "plugin-processor")]
+                    discovery,
                     counter,
                     pending_counter: None,
                     release_on_drop: true,
@@ -7927,6 +7944,8 @@ impl super::GatewayProxy {
                 pool_policy: HttpPoolPolicy::from_limits(limits),
                 feedback: None,
                 outlier: None,
+                #[cfg(feature = "plugin-processor")]
+                discovery: None,
                 counter: None,
                 pending_counter: None,
                 release_on_drop: false,
@@ -8696,6 +8715,9 @@ struct UpstreamReservation {
     feedback: Option<crate::upstream::load::observation::Observation>,
     /// 当前实例窗口观察权；发送完成或取消时归还，不移交响应正文。
     outlier: Option<crate::upstream::passive::window::Attempt>,
+    /// 插件预留的具名端点必须在协议交付时仍由同一目录权威确认。
+    #[cfg(feature = "plugin-processor")]
+    discovery: Option<crate::upstream::dynamic::EndpointPermit>,
     /// least_conn 在途计数器；直连 URI 不参与服务级 LB，故为空。
     counter: Option<Arc<AtomicU64>>,
     ///  每实例在途请求预算计数器。

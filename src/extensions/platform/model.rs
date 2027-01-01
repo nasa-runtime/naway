@@ -191,6 +191,13 @@ pub struct Grant {
     pub capabilities: Vec<String>,
     #[serde(default)]
     pub services: Vec<String>,
+    /// 将节点选择权固定在一个已批准的具名来源及连接内服务。
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub registry_source: Option<crate::config::model::RegistryServiceRef>,
     #[serde(default)]
     pub prepare: Option<Preparation>,
     #[serde(

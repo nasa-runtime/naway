@@ -311,13 +311,13 @@ impl Decision {
         })
     }
 }
-/// 业务作用：在发布前证明每个可能选中的业务实例均有模板，包括被动摘除后才启用的备用节点。
+/// 业务作用：在发布前核对受保护 HTTP 的选址权和签名目标，包括仅在备用层出现的静态签名目标。
 ///
 /// 参数说明:
 /// - `catalog`：已验证的全部路由与唯一签名入口。
 /// - `upstreams`：同一候选的业务服务与协议配置。
 ///
-/// 返回：固定目标被授权且可由受管 HTTP 发送路径复验时成功，缺少目标或协议无法证明时拒绝该代。
+/// 返回：节点候选与签名目标均有相应批准、且能在受管 HTTP 交付时复验则成功，否则拒绝该代。
 pub(in crate::extensions::platform) fn validate_targets(
     catalog: &super::Catalog,
     upstreams: &crate::config::model::UpstreamsCfg,
@@ -346,16 +346,45 @@ pub(in crate::extensions::platform) fn validate_targets(
                 .services
                 .get(&policy.service)
                 .context("selection service missing")?;
-            // 只有固定单源才能用本次调用内的节点句柄。缺少完整目录或存在其他路由亲和要求时拒绝启用。
+            let source_approval = route
+                .plan
+                .steps
+                .iter()
+                .find(|step| step.binding.contract.select_upstream)
+                .and_then(|step| step.binding.grant.registry_source.as_ref());
+            // 动态来源必须单独批准当前默认映射。普通节点权限不能因快照改用另一中心而扩张。
+            let scoped = match (service.source.as_deref(), source_approval) {
+                (Some("registry"), Some(approved)) => {
+                    let default = service.default_source.as_deref().or_else(|| {
+                        let [target] = service.sources.as_slice() else {
+                            return None;
+                        };
+                        Some(target.resolved_alias())
+                    });
+                    !route.plan.decides_retry()
+                        && policy.requirement.signing.is_none()
+                        && service.instances.is_empty()
+                        && default == Some(approved.resolved_alias())
+                        && service.sources.iter().any(|target| {
+                            target.resolved_alias() == approved.resolved_alias()
+                                && target.qualifier == approved.qualifier
+                                && target.service == approved.service
+                        })
+                }
+                (None | Some("static"), None) => (1..=32).contains(&service.instances.len()),
+                _ => false,
+            };
             ensure!(
-                (1..=32).contains(&service.instances.len())
-                    && service.source.as_deref().is_none_or(|source| source == "static")
-                    && !service.registry_service_import && service.registry_service.is_none()
-                    && service.nacos_service.is_none() && service.upstream_credentials.is_empty()
-                    && service.session_affinity.is_none() && service.hash_on.is_none()
+                scoped
+                    && !service.registry_service_import
+                    && service.registry_service.is_none()
+                    && service.nacos_service.is_none()
+                    && service.upstream_credentials.is_empty()
+                    && service.session_affinity.is_none()
+                    && service.hash_on.is_none()
                     && service.lb.as_deref().is_none_or(|lb| matches!(lb, "round_robin" | "first"))
                     && service.lb_policy.as_deref().is_none_or(|lb| matches!(lb, "round_robin" | "first")),
-                "selection requires one bounded static source without competing affinity or hash routing"
+                "selection requires a bounded approved source without competing affinity or hash routing"
             );
         }
         let Some(signing) = &policy.requirement.signing else {

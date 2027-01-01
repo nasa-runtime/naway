@@ -168,7 +168,7 @@ pub(super) fn bind_service(
         .sources
         .iter()
         .map(|target| {
-            let alias = target.alias.as_deref().unwrap_or(&target.qualifier);
+            let alias = target.resolved_alias();
             // 来源别名仅属于本服务。重复引用或不完整连接不能通过改名获得另一份选择资格。
             ensure!(
                 (1..=128).contains(&alias.len())

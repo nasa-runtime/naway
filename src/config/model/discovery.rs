@@ -106,14 +106,25 @@ impl std::fmt::Debug for ManagedRegistration {
 }
 
 /// 逻辑服务批准使用的具名注册来源。
-#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize, Eq, Hash, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct RegistryServiceRef {
     /// 当前逻辑服务内的来源别名，省略时沿用连接名称。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
     pub qualifier: String,
     pub service: String,
+}
+
+impl RegistryServiceRef {
+    /// 业务作用: 解析配置与批准共同使用的逻辑来源别名。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 显式声明或由连接名称提供的别名，不读取连接状态。
+    pub(crate) fn resolved_alias(&self) -> &str {
+        self.alias.as_deref().unwrap_or(&self.qualifier)
+    }
 }
 
 /// 所有服务发现后端的进程级配置。

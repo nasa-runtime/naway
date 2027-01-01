@@ -730,7 +730,7 @@ impl<'a> Registry<'a> {
     /// - `spec`：同一权威声明的授权、保护要求和撤权记录。
     /// - `ownership`：不可从请求中推断的工作区目录。
     ///
-    /// 返回：完整的授权索引和需逐条消耗的保护要求；歧义或越权引用均失败。
+    /// 返回：完整的授权索引、管理投影及需消耗的保护要求。越权或歧义引用阻断候选。
     fn authorize(&mut self, spec: &'a Extensions, ownership: &OwnershipCatalog) -> Result<()> {
         for grant in &spec.grants {
             check_owner(ownership, &grant.workspace)?;
@@ -791,7 +791,7 @@ impl<'a> Registry<'a> {
                 .control
                 .issue(grant.clone(), namespace, owner)?;
             self.catalog.accesses.insert(key.clone(), access);
-            self.catalog.grants.push(json!({
+            let mut view = json!({
                 "workspace":grant.workspace,"id":grant.id,"artifact":grant.artifact,
                 "entry":grant.entry,"phase":grant.phase,"scope":grant.scope,"limits":grant.limits,
                 "capabilities":grant.capabilities,"revoked":self.revoked.contains(key),"expires_at_ms":grant.expires_at_ms,
@@ -805,7 +805,11 @@ impl<'a> Registry<'a> {
                 "rate":grant.rate,"max_retry_delay_ms":grant.max_retry_delay_ms,
                 "signing_templates":grant.signing_templates,
                 "inputs":grant.inputs,"outputs":grant.outputs,"log_templates":grant.log_templates
-            }));
+            });
+            if let Some(source) = &grant.registry_source {
+                view["registry_source"] = serde_json::to_value(source)?;
+            }
+            self.catalog.grants.push(view);
         }
         let mut ids = BTreeSet::new();
         for rule in &spec.route_requirements {
@@ -1576,6 +1580,22 @@ fn check_grant(grant: &Grant, package: &Package, entry: &Hook) -> Result<()> {
             && grant.max_retry_delay_ms.is_none_or(|ms| ms <= 60000),
         "retry decision requires an explicit delay limit"
     );
+    if let Some(source) = &grant.registry_source {
+        // 具名实例列表只交给声明该职责且指向唯一业务服务的入口。
+        ensure!(
+            entry.phase == "select_upstream" && grant.services.len() == 1,
+            "registry source approval requires selection for one service"
+        );
+        for name in [source.resolved_alias(), &source.qualifier, &source.service] {
+            ensure!(
+                (1..=128).contains(&name.len())
+                    && name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte)),
+                "invalid registry source approval"
+            );
+        }
+    }
     let mut required = entry.requires.clone();
     if let Some(approval) = &grant.native {
         // 启动权限只交给监督器，业务入口不能自行申请或转交执行宿主命令的资格。

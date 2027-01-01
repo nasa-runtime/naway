@@ -238,6 +238,8 @@ async fn open(
         pool_policy: pool,
         feedback: None,
         outlier: None,
+        #[cfg(feature = "plugin-processor")]
+        discovery: None,
         counter: None,
         pending_counter: None,
         release_on_drop: false,

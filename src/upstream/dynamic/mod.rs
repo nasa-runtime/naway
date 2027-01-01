@@ -23,6 +23,49 @@ pub struct DynamicUpstreamStore {
     write_lock: Mutex<Option<Arc<()>>>,
 }
 
+/// 一次插件节点选择取得的来源、观察者和不可变端点资格。
+#[cfg(feature = "plugin-processor")]
+pub(crate) struct EndpointPermit {
+    store: Arc<DynamicUpstreamStore>,
+    slot: Arc<str>,
+    binding: BindingIdentity,
+    owner: Arc<()>,
+    endpoint: Arc<UpstreamInstance>,
+}
+
+/// 协议同步交付持有此守卫，新的观察结果和订阅撤权须等待同一发布门。
+#[cfg(feature = "plugin-processor")]
+pub(crate) struct EndpointSubmission<'a> {
+    _write: std::sync::MutexGuard<'a, Option<Arc<()>>>,
+}
+
+#[cfg(feature = "plugin-processor")]
+impl EndpointPermit {
+    /// 业务作用: 将最终来源复验与实际协议入队放在同一发布门内，旧证据不能跨来源交付。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 原观察者、绑定、证据期限及端点均有效时取得短时守卫。失权时不能提交。
+    pub(crate) fn submission(&self) -> Option<EndpointSubmission<'_>> {
+        let write = self.store.write_lock.lock().ok()?;
+        let directory = self.store.services.load();
+        let state = directory.get(self.slot.as_ref())?;
+        // 订阅更替、实例移除和失联都会使原选择失效，即使新来源仍使用相同的地址。
+        if !Arc::ptr_eq(&state.owner, &self.owner)
+            || state.availability(Some(self.binding), 0, Instant::now()) != Availability::Available
+            || !state
+                .instances
+                .iter()
+                .any(|node| Arc::ptr_eq(node, &self.endpoint))
+        {
+            return None;
+        }
+        Some(EndpointSubmission {
+            _write: write,
+        })
+    }
+}
+
 impl Default for DynamicUpstreamStore {
     /// 业务作用：构造尚无获权写者或确认实例的动态目录。
     ///
@@ -86,6 +129,40 @@ impl DynamicUpstreamStore {
             return None;
         }
         Some(state.instances.clone())
+    }
+
+    /// 业务作用: 为已预留的具名节点取得与当前发布者绑定的短时提交凭据。
+    ///
+    /// 参数说明:
+    /// - `slot`：本次业务逻辑服务确定的来源发布槽。
+    /// - `binding`：该候选快照获准读取的精确来源和转换策略。
+    /// - `endpoint`：已完成当前候选层复核的同一节点。
+    ///
+    /// 返回: 同一端点仍有新鲜证据时获得待提交凭据，最终发送还须在发布门内复验。
+    #[cfg(feature = "plugin-processor")]
+    pub(super) fn endpoint_permit(
+        self: &Arc<Self>,
+        slot: &str,
+        binding: BindingIdentity,
+        endpoint: &Arc<UpstreamInstance>,
+    ) -> Option<EndpointPermit> {
+        let directory = self.services.load();
+        let state = directory.get(slot)?;
+        if state.availability(Some(binding), 0, Instant::now()) != Availability::Available
+            || !state
+                .instances
+                .iter()
+                .any(|node| Arc::ptr_eq(node, endpoint))
+        {
+            return None;
+        }
+        Some(EndpointPermit {
+            store: self.clone(),
+            slot: Arc::from(slot),
+            binding,
+            owner: state.owner.clone(),
+            endpoint: endpoint.clone(),
+        })
     }
 
     /// 业务作用：为一个 native 注册订阅取得唯一发布权，同时撤销同名旧写者。
@@ -264,12 +341,14 @@ fn install_owner(
 /// - `previous`：同绑定、同 owner 下原已确认实例。
 /// - `instances`：完整转换和校验通过的端点。
 ///
-/// 返回：共享不可变实例切片；没有逐请求字符串构造或实例复制。
+/// 返回：共享不可变实例切片。只在原证据连续且实例语义无变化时沿用端点身份。
 fn freeze_instances(
     service: &str,
     previous: &DynamicServiceState,
     instances: Vec<UpstreamInstance>,
 ) -> Arc<[Arc<UpstreamInstance>]> {
+    let has_continuity =
+        previous.confirmed && previous.valid_until.is_none_or(|end| Instant::now() < end);
     instances
         .into_iter()
         .map(|mut instance| {
@@ -284,6 +363,20 @@ fn freeze_instances(
             {
                 instance.created_at = old.created_at;
                 instance.feedback_generation = old.feedback_generation;
+                // 普通保鲜不替换未改变的端点身份。断档或材料变化后，旧选择不能采纳新确认。
+                if has_continuity
+                    && old
+                        .tls_profile
+                        .as_ref()
+                        .and_then(|tls| tls.client_identity_not_after)
+                        == instance
+                            .tls_profile
+                            .as_ref()
+                            .and_then(|tls| tls.client_identity_not_after)
+                    && super::semantic::same_instance(old, &instance)
+                {
+                    return old.clone();
+                }
             }
             instance.bind_feedback_service(service);
             Arc::new(instance)

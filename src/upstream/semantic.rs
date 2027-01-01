@@ -118,14 +118,14 @@ fn same_service(current: &ServiceSnapshot, candidate: &ServiceSnapshot) -> bool 
             .all(|(current, next)| same_instance(current, next))
 }
 
-/// 业务作用：比较静态实例的配置事实，重新构建产生的加入时间和反馈代际不能伪装成配置变化。
+/// 业务作用：比较端点的业务定义，使同一个未变化的实例可跨配置或发现刷新承接。
 ///
 /// 参数说明：
-/// - `current`：活动服务中按声明顺序固定的实例。
-/// - `candidate`：相同位置的候选实例，实例顺序本身可以影响 first 等调度策略。
+/// - `current`：活动服务中的原实例。
+/// - `candidate`：需复核的同一端点候选。
 ///
 /// 返回：地址、权重、配置健康、协议、连接与拓扑元数据相同时为真。
-fn same_instance(current: &UpstreamInstance, candidate: &UpstreamInstance) -> bool {
+pub(super) fn same_instance(current: &UpstreamInstance, candidate: &UpstreamInstance) -> bool {
     let UpstreamInstance {
         uri,
         // 请求组件完全由地址派生，重建它们不改变服务成员身份。

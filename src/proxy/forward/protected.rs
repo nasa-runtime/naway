@@ -23,11 +23,29 @@ impl Submission<'_> {
         }
     }
 
+    /// 业务作用: 在同一次同步交付门内复验选址、授权和传输身份，再向就绪协议入口提交。
+    ///
+    /// 参数说明:
+    /// - `reservation`：持有本次固定端点的预留及可能存在的具名来源证据。
+    /// - `valid`：在提交前检查协议与 TLS 身份的本地条件。
+    /// - `send`：同步提交唯一业务副本并返回应答等待句柄。
+    ///
+    /// 返回: 取得本次应答等待句柄，失权、证据过期或传输身份无效时不调用协议入口。
     fn commit<T>(
         &mut self,
+        reservation: &UpstreamReservation,
         valid: impl FnOnce() -> bool,
         send: impl FnOnce() -> T,
     ) -> anyhow::Result<T> {
+        // 发布门只覆盖同步提交，连接就绪前和等待响应时都不持有它。
+        #[cfg(feature = "plugin-processor")]
+        let _source = reservation
+            .discovery
+            .as_ref()
+            .map(|permit| permit.submission().ok_or(Closed))
+            .transpose()?;
+        #[cfg(not(feature = "plugin-processor"))]
+        let _ = reservation;
         match self {
             #[cfg(feature = "plugin-processor")]
             Self::Decision(attempt) => attempt.commit(valid, send),
@@ -169,7 +187,7 @@ pub(super) async fn dispatch(
         Sender::H1(mut sender) => {
             origin_form(&mut request)?;
             let waiting = attempt
-                .commit(valid, || {
+                .commit(reservation, valid, || {
                     mark()?;
                     proxy.metrics.inc_upstream_attempt();
                     Ok::<_, Closed>(sender.tx.send_request(request))
@@ -182,7 +200,7 @@ pub(super) async fn dispatch(
         Sender::H2(mut sender, active) => {
             *request.version_mut() = http::Version::HTTP_2;
             let waiting = attempt
-                .commit(valid, || {
+                .commit(reservation, valid, || {
                     mark()?;
                     proxy.metrics.inc_upstream_attempt();
                     Ok::<_, Closed>(sender.send_request(request))

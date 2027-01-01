@@ -1325,6 +1325,67 @@ impl UpstreamDirectory {
                 .unwrap_or(UpstreamInstances::Empty),
         }
     }
+
+    /// 业务作用: 在宿主确定的唯一业务来源内提供完整可用层，禁止用另一中心补齐候选。
+    ///
+    /// 参数说明:
+    /// - `service`：当前路由已批准的逻辑服务。
+    /// - `excluded`：请求历史及当前健康策略排除的地址或端点身份。
+    ///
+    /// 返回: 主备与地域层筛选后的节点。来源失效、候选超限或缺少有效层时返回空集。
+    pub(crate) fn business_candidates(
+        &self,
+        service: &str,
+        excluded: impl Fn(&str) -> bool,
+    ) -> Vec<Arc<UpstreamInstance>> {
+        let Some(policy) = self.services.get(service) else {
+            return Vec::new();
+        };
+        if !matches!(
+            policy.source,
+            ServiceSource::Static | ServiceSource::Registry
+        ) {
+            return Vec::new();
+        }
+        let current = self.instances_for(service, policy);
+        let instances = current.as_slice();
+        // 超限时不能返回部分候选。具名来源的实例需要当前发布者和时效证据。
+        if instances.len() > 32 {
+            return Vec::new();
+        }
+        let Some(layer) = CandidateLayer::resolve(instances, policy.locality.as_ref(), &excluded)
+        else {
+            return Vec::new();
+        };
+        instances
+            .iter()
+            .filter(|node| layer.accepts(node, &excluded))
+            .cloned()
+            .collect()
+    }
+
+    /// 业务作用: 为已选的具名来源节点保留直到协议交付的复验依据。
+    ///
+    /// 参数说明:
+    /// - `service`：当前快照已经锁定的逻辑服务。
+    /// - `node`：通过当前同源候选层复验的端点。
+    ///
+    /// 返回: 仍由同一来源确认的节点提交凭据。静态服务无须此凭据，由调用方直接保留原路径。
+    #[cfg(feature = "plugin-processor")]
+    pub(crate) fn registry_endpoint_permit(
+        &self,
+        service: &str,
+        node: &Arc<UpstreamInstance>,
+    ) -> Option<dynamic::EndpointPermit> {
+        let source = self
+            .services
+            .get(service)?
+            .managed_sources
+            .as_ref()?
+            .default();
+        self.dynamic
+            .endpoint_permit(&source.slot, source.binding, node)
+    }
 }
 
 /// 一次目录读取的实例视图。
@@ -2935,32 +2996,6 @@ impl ServiceSnapshot {
                     .map(|candidate| (candidate.slot.as_str(), candidate.binding))
             }),
         )
-    }
-
-    /// 业务作用: 按原生主备和地域分层枚举单一静态来源的可选节点，供投影及预留时分别复核。
-    ///
-    /// 参数说明:
-    /// - `excluded`：请求历史及当前健康策略排除的地址或实例身份。
-    ///
-    /// 返回: 完整的最佳层候选。非静态服务、超限目录或缺少合格层时返回空集。
-    pub(crate) fn business_candidates(
-        &self,
-        excluded: impl Fn(&str) -> bool,
-    ) -> Vec<Arc<UpstreamInstance>> {
-        // 不得截取前一部分节点伪装成完整目录，动态来源还需独立的新鲜度证明。
-        if self.source != ServiceSource::Static || self.instances.len() > 32 {
-            return Vec::new();
-        }
-        let Some(layer) =
-            CandidateLayer::resolve(&self.instances, self.locality.as_ref(), &excluded)
-        else {
-            return Vec::new();
-        };
-        self.instances
-            .iter()
-            .filter(|node| layer.accepts(node, &excluded))
-            .cloned()
-            .collect()
     }
 }
 
