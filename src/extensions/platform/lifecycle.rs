@@ -826,9 +826,13 @@ impl Generation {
                 },
             );
             // 观察权单独撤销。受保护业务的必要权限不受只读槽位状态影响。
-            // 重试和降级只约束后续可选动作，撤权时仍保留获准的原请求和原表示。
+            // 重试、降级和回填各自持有操作权。已获准的原请求与已发布的新鲜表示仍按原许可交付。
             if !selected
-                || (observer.is_some() || matches!(phase, "retry_decide" | "fallback_select"))
+                || (observer.is_some()
+                    || matches!(
+                        phase,
+                        "retry_decide" | "fallback_select" | "cache_miss_admit"
+                    ))
                     && bound.blocked()
             {
                 slots.push(None);
@@ -1046,7 +1050,8 @@ impl Lease {
             (self.plan.circuit.is_none()
                 && self.plan.claim.is_none()
                 && self.plan.subrequests.is_none()
-                && self.plan.dependencies.is_none())
+                && self.plan.dependencies.is_none()
+                && !self.plan.cache_fill_used(used))
                 || !self.plan.generation.retired.load(Ordering::Acquire),
             "retired operation writer"
         );

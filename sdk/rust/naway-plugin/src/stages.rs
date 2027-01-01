@@ -104,7 +104,7 @@ pub const STAGES: &[Stage] = &[
     stage(19, "cache_lookup", Route, Lua, "cache_read"),
     stage(20, "handle", Route, Lua, "local_terminal"),
     stage(63, "authorize_subrequest", Operation, Builtin, "subrequest"),
-    stage(75, "cache_miss_admit", Route, Planned, "origin_fill"),
+    stage(75, "cache_miss_admit", Route, Builtin, "origin_fill"),
     stage(
         57,
         "circuit_acquire",

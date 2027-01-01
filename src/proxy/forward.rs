@@ -3315,7 +3315,9 @@ impl super::GatewayProxy {
             .extensions
             .remove::<crate::extensions::platform::HeaderPermit>();
         #[cfg(feature = "plugin-processor")]
-        if (headers.as_ref().is_some_and(|p| p.rate_limited())
+        if (headers
+            .as_ref()
+            .is_some_and(|p| p.rate_limited() || p.fills_cache())
             || parts
                 .extensions
                 .get::<crate::extensions::platform::SubrequestReceipt>()

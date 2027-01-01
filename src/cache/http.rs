@@ -1614,6 +1614,14 @@ impl HttpCachePolicy {
         accept_stale: bool,
     ) -> Option<CacheReady> {
         if let Some(entry) = self.store.get(key).await {
+            #[cfg(feature = "plugin-processor")]
+            if entry
+                .visible
+                .as_ref()
+                .is_some_and(|flag| !flag.load(Ordering::Acquire))
+            {
+                return None;
+            }
             let now = Instant::now();
             if entry.fresh_until > now {
                 return Some(CacheReady::Fresh(entry));
@@ -2033,6 +2041,9 @@ impl HttpCachePolicy {
 
 /// L1 中保存的 post-filter、未压缩 HTTP 表示。
 struct CachedResponse {
+    /// 受管表示只在原发送许可复验后对同键读取方开放。
+    #[cfg(feature = "plugin-processor")]
+    visible: Option<AtomicBool>,
     _workspace_lease: Option<crate::control::ownership::state::Lease>,
     /// 下游状态。
     status: StatusCode,
@@ -2152,6 +2163,11 @@ impl CacheFillBody {
         let lifetime = self.lifetime;
         let stored_at = Instant::now();
         let entry = CachedResponse {
+            #[cfg(feature = "plugin-processor")]
+            visible: approval
+                .as_ref()
+                .filter(|grant| grant.gates_visibility())
+                .map(|_| AtomicBool::new(false)),
             _workspace_lease: workspace_lease,
             status: self.status,
             version: self.version,
@@ -2175,6 +2191,14 @@ impl CacheFillBody {
             let l2_key = key.clone();
             let expires = entry.stale_until;
             let entry = policy.store.insert(key, entry, expires).await;
+            #[cfg(feature = "plugin-processor")]
+            if let (Some(visible), Some(approval)) = (entry.visible.as_ref(), approval.as_ref()) {
+                // 异步准备阶段可能失权。读取方只有在最后的同步授权门开放后才可见此表示。
+                if !approval.publish_fill(|| visible.store(true, Ordering::Release)) {
+                    policy.store.discard(&l2_key, &entry).await;
+                    return;
+                }
+            }
             // L1 已可见后立即释放 leader；follower 醒来只 clone Arc/Bytes，不等待 Redis 网络。
             drop(flight);
             if l2_enabled {
@@ -2815,6 +2839,8 @@ fn decode_cached_response(
         .checked_add(remaining)
         .context("cached stale deadline overflows Instant")?;
     Ok(CachedResponse {
+        #[cfg(feature = "plugin-processor")]
+        visible: None,
         _workspace_lease: None,
         status,
         version,

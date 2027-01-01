@@ -19,18 +19,60 @@ pub(crate) struct CacheApproval {
     pub(crate) ttl: Option<Duration>,
     lease: Arc<Lease>,
     used: Vec<bool>,
+    #[cfg(feature = "plugin-processor")]
+    fill_slot: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
 }
 
 impl CacheApproval {
+    /// 业务作用: 识别需要等真实回填权限复验后才可对读者开放的缓存表示。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 该表示持有前台未命中准入名额时为真。
+    #[cfg(feature = "plugin-processor")]
+    pub(crate) fn gates_visibility(&self) -> bool {
+        self.fill_slot.is_some()
+    }
+
+    /// 业务作用: 在同步权限门内开放已经完成存储准备的公共表示。
+    ///
+    /// 参数说明:
+    /// - `publish`：将单份确定的本机表示设为可读取。
+    ///
+    /// 返回: 原代仍有发布权限时开放该表示，失权则保持不可见。
+    #[cfg(feature = "plugin-processor")]
+    pub(crate) fn publish_fill(&self, publish: impl FnOnce()) -> bool {
+        let Ok(_gate) = self.lease.validate_active(&self.used) else {
+            return false;
+        };
+        publish();
+        true
+    }
+
     /// 业务作用: 在真实正文结束和共享存储之前重新确认本次缓存决策仍获授权。
     /// 参数说明: 无。
     /// 返回: 参与该表示的许可都未中断时为真，失效时必须丢弃回填。
     pub(crate) fn valid(&self) -> bool {
+        #[cfg(feature = "plugin-processor")]
+        if self.lease.plan.cache_fill_used(&self.used) {
+            return self.lease.validate_active(&self.used).is_ok();
+        }
         self.lease.validate(&self.used).is_ok()
     }
 }
 
 impl Plan {
+    /// 业务作用: 识别实际通过前台回填批准的请求，限定回源与存储的同代复验。
+    ///
+    /// 参数说明:
+    /// - `used`：该请求已取得的阶段许可。
+    ///
+    /// 返回: 当前请求使用过本路由的真实缓存未命中入口时为真。
+    #[cfg(feature = "plugin-processor")]
+    pub(in crate::extensions::platform) fn cache_fill_used(&self, used: &[bool]) -> bool {
+        self.cache_miss.as_ref().is_some_and(|op| used[op.position])
+    }
+
     /// 业务作用: 只允许公开、可确定表示归属的 HTTP 路由与缓存插件共同使用。
     ///
     /// 参数说明:
@@ -41,7 +83,7 @@ impl Plan {
         let enabled = self.steps.iter().any(|step| {
             matches!(
                 step.binding.binding.phase.as_str(),
-                "cache_lookup" | "cache_store"
+                "cache_lookup" | "cache_store" | "cache_miss_admit"
             )
         });
         ensure!(
@@ -54,7 +96,7 @@ impl Plan {
         for step in &self.steps {
             let entry = &step.binding;
             match entry.binding.phase.as_str() {
-                "cache_lookup" | "cache_store" => {
+                "cache_lookup" | "cache_store" | "cache_miss_admit" => {
                     ensure!(
                         entry
                             .methods
@@ -87,6 +129,62 @@ impl Plan {
 }
 
 impl Call {
+    /// 业务作用: 识别必须对本次公共表示回填单独授权的路由。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 该缓存关联固定回填策略时为真。
+    #[cfg(feature = "plugin-processor")]
+    pub(crate) fn has_cache_miss_policy(&self) -> bool {
+        self.plan.cache_miss.is_some()
+    }
+
+    /// 业务作用: 在完成真实查找和并发等待后决定是否允许本次回填回源。
+    ///
+    /// 参数说明:
+    /// - `parts`：稍后交给普通 HTTP 传输的原请求。
+    ///
+    /// 返回: 未配置或同代回填许可已绑定到真实发送时为真，拒绝时不得保留回填领导权。
+    #[cfg(feature = "plugin-processor")]
+    pub(crate) fn admit_cache_miss(&mut self, parts: &mut http::request::Parts) -> bool {
+        use std::sync::atomic::Ordering;
+
+        let Some(op) = &self.plan.cache_miss else {
+            return true;
+        };
+        let position = op.position;
+        let step = &self.plan.steps[position];
+        let span = self.trace.span("binding", Some(position), None);
+        let mut used = self.used.clone();
+        used[position] = true;
+        step.metrics.calls.fetch_add(1, Ordering::Relaxed);
+        let reserved = {
+            let gate = self.lease.validate_active(&used);
+            let capacity = self.lease.slots[position]
+                .as_ref()
+                .and_then(|slot| slot.permit().ok());
+            if gate.is_ok() && capacity.is_some() {
+                span.dispatched();
+                op.reserve()
+            } else {
+                None
+            }
+        };
+        if let Some(reservation) = reserved {
+            // 同一许可随请求进入真实发送和 EOF 回填，期间失权时丢弃尚未提交的操作。
+            self.used = used;
+            self.cache_fill_slot = Some(Arc::new(reservation));
+            self.include_send_permissions(parts);
+            step.metrics.continued.fetch_add(1, Ordering::Relaxed);
+            span.finish("continued");
+            true
+        } else {
+            step.metrics.denied.fetch_add(1, Ordering::Relaxed);
+            span.finish("denied");
+            false
+        }
+    }
+
     /// 业务作用: 在原生请求资格成立后调用查询入口，将签名计划和可选有限分区统一加入存储摘要。
     ///
     /// 参数说明:
@@ -172,6 +270,8 @@ impl Call {
             ttl,
             lease: self.lease.clone(),
             used: self.used.clone(),
+            #[cfg(feature = "plugin-processor")]
+            fill_slot: self.cache_fill_slot.take(),
         })
     }
 }

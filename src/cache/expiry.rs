@@ -190,6 +190,26 @@ where
         value
     }
 
+    /// 业务作用: 取消仍不可见的候选公共表示，释放正文占用并保留可能已完成的同键接任。
+    ///
+    /// 参数说明:
+    /// - `key`：回填候选的完整隔离键。
+    /// - `candidate`：需要撤下的精确候选引用。
+    ///
+    /// 返回: 当前保存的仍是同一引用时释放其目录持有的业务值。
+    #[cfg(feature = "plugin-processor")]
+    pub(crate) async fn discard(&self, key: &K, candidate: &Arc<V>) {
+        if let Some(slot) = self.cache.get(key).await {
+            let mut value = slot.value.lock();
+            if value
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, candidate))
+            {
+                value.take();
+            }
+        }
+    }
+
     /// 业务作用：撤下指定键对应的正文与状态凭证，再通知 NASA 缓存删除索引。
     ///
     /// 参数说明：

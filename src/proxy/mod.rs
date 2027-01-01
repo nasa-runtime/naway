@@ -2778,7 +2778,7 @@ impl GatewayProxy {
                     .await
             } else if let Some(resp) = lookup_route_cache(
                 &route,
-                &parts,
+                &mut parts,
                 proxy_runtime.id.as_str(),
                 downstream_proto,
                 &mut response_cache_key,
@@ -10130,7 +10130,7 @@ pub(super) fn wrap_limit_conn_response(
 ///
 /// 参数说明：
 /// - `route`: 当前命中 route；没有 proxy_cache 时立即返回 None。
-/// - `parts`: 尚未移入上游请求的规范化请求 head。
+/// - `parts`: 尚未移入上游请求的规范化请求 head，批准回填后附带真实发送许可。
 /// - `miss_key`: 安全可缓存 GET 未命中时写入 key/leader guard，供响应 EOF 有界回填。
 /// - `metrics`: 共享低基数 hit/miss 计数器。
 /// - `proxy_id`：缓存所属逻辑入口标识。
@@ -10139,11 +10139,11 @@ pub(super) fn wrap_limit_conn_response(
 /// - `plugin_call`：本次请求持有的缓存分区选择与拒绝使用权。
 /// - `runtime`：共享缓存后端与事实源。
 ///
-/// 返回: 命中时返回宿主响应，允许回填的 GET 未命中时交付写入资格，旁路不产生任何写入权。
+/// 返回: 命中时返回宿主响应；回填被拒绝时返回有限 503；批准时交付写入资格。
 #[allow(clippy::too_many_arguments)]
 async fn lookup_route_cache(
     route: &Route,
-    parts: &Parts,
+    parts: &mut Parts,
     proxy_id: &str,
     downstream_proto: &str,
     miss_key: &mut Option<CacheMiss>,
@@ -10156,7 +10156,14 @@ async fn lookup_route_cache(
     let digest = policy.request_key(parts, proxy_id, route.id.as_str(), downstream_proto)?;
     let digest = if let Some(call) = plugin_call.as_deref_mut() {
         // 缓存资格与分区必须先于本地查找、共享读取和并发合并确定。
-        Box::pin(call.cache_key(&digest, &parts.headers)).await?
+        match Box::pin(call.cache_key(&digest, &parts.headers)).await {
+            Some(key) => key,
+            #[cfg(feature = "plugin-processor")]
+            None if call.has_cache_miss_policy() => {
+                return Some(protected_policy_unavailable("cache fill unavailable"))
+            }
+            None => return None,
+        }
     } else {
         digest
     };
@@ -10164,12 +10171,23 @@ async fn lookup_route_cache(
         .lookup(digest, parts, proxy_id, route.id.as_str(), runtime, metrics)
         .await;
     // 共享读取或等待同键领导者期间可能撤权，失去资格就丢弃命中结果与回填权。
-    if plugin_call.is_some_and(|call| !call.cache_valid()) {
-        return None;
+    if let Some(call) = plugin_call.as_deref() {
+        if !call.cache_valid() {
+            #[cfg(feature = "plugin-processor")]
+            if call.has_cache_miss_policy() {
+                return Some(protected_policy_unavailable("cache fill unavailable"));
+            }
+            return None;
+        }
     }
     match result {
         CacheLookup::Bypass => {
             metrics.inc_http_cache_miss();
+            #[cfg(feature = "plugin-processor")]
+            if plugin_call.is_some_and(|call| call.has_cache_miss_policy()) {
+                // 受管缓存只接受本机事实。无法确认缓存状态时，缺少回填授权的旁路也必须关闭。
+                return Some(protected_policy_unavailable("cache fill unavailable"));
+            }
             None
         }
         CacheLookup::Hit(response) => {
@@ -10184,6 +10202,12 @@ async fn lookup_route_cache(
         }
         CacheLookup::Miss(key) => {
             metrics.inc_http_cache_miss();
+            #[cfg(feature = "plugin-processor")]
+            if plugin_call.is_some_and(|call| !call.admit_cache_miss(parts)) {
+                // 终止本次前台回填会立即释放同键领导权，等待方继续使用原缓存等待和裁决规则。
+                drop(key);
+                return Some(protected_policy_unavailable("cache fill unavailable"));
+            }
             // HEAD 与 GET 共享已有表示，但 HEAD miss 的空 body 绝不能回填到 GET key。
             if parts.method == Method::GET {
                 *miss_key = Some(key);

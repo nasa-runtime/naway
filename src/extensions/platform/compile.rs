@@ -84,6 +84,8 @@ struct Registry<'a> {
     #[cfg(feature = "plugin-processor")]
     delivery: super::processor::delivery::Rules,
     #[cfg(feature = "plugin-processor")]
+    cache_misses: super::processor::cache_misses::Rules,
+    #[cfg(feature = "plugin-processor")]
     pressure: super::processor::pressure::Rules,
     #[cfg(all(feature = "plugin-processor", feature = "mqtt-governance"))]
     protocol_operations: super::processor::protocol_operations::Rules,
@@ -340,6 +342,13 @@ pub(crate) fn compile(
     for policy in &spec.pressure_policies {
         check_owner(ownership, &policy.workspace)?;
     }
+    ensure!(
+        spec.cache_miss_policies.is_empty() || cfg!(feature = "plugin-processor"),
+        "cache miss policies require plugin-processor"
+    );
+    for policy in &spec.cache_miss_policies {
+        check_owner(ownership, &policy.workspace)?;
+    }
     let mut registry = Registry {
         #[cfg(feature = "plugin-processor")]
         rates: super::processor::rate::Rules::new(spec, sentinel)?,
@@ -365,6 +374,8 @@ pub(crate) fn compile(
         fanout: super::processor::fanouts::Rules::new(spec)?,
         #[cfg(feature = "plugin-processor")]
         delivery: super::processor::delivery::Rules::new(spec)?,
+        #[cfg(feature = "plugin-processor")]
+        cache_misses: super::processor::cache_misses::Rules::new(spec)?,
         #[cfg(feature = "plugin-processor")]
         pressure: super::processor::pressure::Rules::new(spec)?,
         #[cfg(all(feature = "plugin-processor", feature = "mqtt-governance"))]
@@ -452,6 +463,8 @@ pub(crate) fn compile(
     registry.fanout.finish()?;
     #[cfg(feature = "plugin-processor")]
     registry.delivery.finish()?;
+    #[cfg(feature = "plugin-processor")]
+    registry.cache_misses.finish()?;
     #[cfg(feature = "plugin-processor")]
     registry.pressure.finish()?;
     registry.listeners(&cfg.stream.listeners, ownership)?;
@@ -851,6 +864,9 @@ impl<'a> Registry<'a> {
             if let Some(policy) = &rule.pressure_policy {
                 identifier(policy)?;
             }
+            if let Some(policy) = &rule.cache_miss_policy {
+                identifier(policy)?;
+            }
             if let Some(policy) = &rule.delivery_policy {
                 identifier(policy)?;
             }
@@ -869,7 +885,8 @@ impl<'a> Registry<'a> {
                 || rule.tunnel_policy.is_some()
                 || rule.fanout_policy.is_some()
                 || rule.delivery_policy.is_some()
-                || rule.pressure_policy.is_some();
+                || rule.pressure_policy.is_some()
+                || rule.cache_miss_policy.is_some();
             ensure!(
                 !managed || (cfg!(feature = "plugin-processor") && rule.resource.is_some()),
                 "managed policy needs an independent resource requirement"
@@ -1115,6 +1132,9 @@ impl<'a> Registry<'a> {
                         anyhow::bail!("protocol operation admission requires mqtt-governance");
                     } else if binding.phase == "pressure_policy" {
                         self.pressure.builtin(binding, &self.catalog, ownership)?
+                    } else if binding.phase == "cache_miss_admit" {
+                        self.cache_misses
+                            .builtin(binding, &self.catalog, ownership)?
                     } else if binding.phase == "delivery_grant" {
                         self.delivery.builtin(binding, &self.catalog, ownership)?
                     } else {
@@ -1285,6 +1305,8 @@ impl<'a> Registry<'a> {
             self.fanout.link(route, required, &mut plan)?;
             #[cfg(feature = "plugin-processor")]
             self.delivery.link(route, required, &mut plan)?;
+            #[cfg(feature = "plugin-processor")]
+            self.cache_misses.link(route, required, &mut plan)?;
             #[cfg(feature = "plugin-processor")]
             self.pressure.link(route, required, &mut plan)?;
             if plan.decides_retry() {
@@ -2553,6 +2575,8 @@ fn plan(
         fanout: None,
         #[cfg(feature = "plugin-processor")]
         delivery: None,
+        #[cfg(feature = "plugin-processor")]
+        cache_miss: None,
         #[cfg(feature = "plugin-processor")]
         pressure: None,
         on_error,

@@ -937,6 +937,7 @@ impl Rules {
                         | "on_error"
                         | "complete"
                         | "cache_lookup"
+                        | "cache_miss_admit"
                         | "cache_store"
                 )),
             "managed circuit requires an exact ordinary HTTP route with a single origin"

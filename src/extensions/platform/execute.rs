@@ -88,6 +88,8 @@ pub(crate) struct Call {
     stop_retry: bool,
     retry_vote: Option<naway_plugin::headers::RetryVote>,
     cache: Option<cache::Decision>,
+    #[cfg(feature = "plugin-processor")]
+    cache_fill_slot: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     local: Option<Box<naway_plugin::headers::LocalResponse>>,
     error: Option<ErrorView>,
     error_code: Option<String>,
@@ -124,6 +126,16 @@ impl HeaderPermit {
     /// 返回: 所属计划包含速率操作时返回真。
     pub(crate) fn rate_limited(&self) -> bool {
         self.lease.plan.rate_limited()
+    }
+
+    /// 业务作用: 检查即将交付的 HTTP 请求是否持有一次前台缓存回填批准。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 当前发送属于同代受管缓存回源时为真。
+    #[cfg(feature = "plugin-processor")]
+    pub(crate) fn fills_cache(&self) -> bool {
+        self.lease.plan.cache_fill_used(&self.send)
     }
 
     pub(crate) async fn closed(&self) {
@@ -240,6 +252,8 @@ impl Call {
             stop_retry: false,
             retry_vote: None,
             cache: None,
+            #[cfg(feature = "plugin-processor")]
+            cache_fill_slot: None,
             local: None,
             error: None,
             error_code: None,
@@ -473,7 +487,11 @@ impl Call {
             }
             return;
         }
-        if self
+        #[cfg(feature = "plugin-processor")]
+        let cache_fill = self.plan.cache_fill_used(&self.used);
+        #[cfg(not(feature = "plugin-processor"))]
+        let cache_fill = false;
+        let protected = self
             .plan
             .steps
             .iter()
@@ -489,7 +507,8 @@ impl Call {
                             | "concurrency_acquire"
                             | "circuit_acquire"
                     )
-            })
+            });
+        if (protected || cache_fill)
             && !self.plan.websocket()
             && !self.plan.grpc()
             && !self.plan.edge()

@@ -421,7 +421,8 @@ pub(in crate::extensions::platform) fn check_resources<'a>(
                 || rule.tunnel_policy.is_some()
                 || rule.fanout_policy.is_some()
                 || rule.delivery_policy.is_some()
-                || rule.pressure_policy.is_some())
+                || rule.pressure_policy.is_some()
+                || rule.cache_miss_policy.is_some())
     }) {
         let Some(resource) = rule.resource.as_ref() else {
             anyhow::bail!("identity protection requires a resource range");
@@ -742,7 +743,7 @@ pub(super) fn direct_route(route: &RouteCfg) -> Result<()> {
     check_direct_target(route)
 }
 
-/// 业务作用: 允许熔断绑定复用具有单一请求归属的新鲜缓存。
+/// 业务作用: 让受保护的回源只复用具有单一请求归属的新鲜本机缓存。
 /// 参数说明:
 /// - `route`：宣布普通回源及可选本机缓存的路由。
 ///
@@ -756,11 +757,11 @@ pub(super) fn direct_route_with_cache(route: &RouteCfg) -> Result<()> {
                 filter.split_ascii_whitespace().next() == Some("proxy_cache")
                     && crate::routing::parse_proxy_cache(filter)?
                         .is_some_and(|cache| { !cache.l2_enabled() && !cache.stale_enabled() }),
-                "circuit allows only one fresh local cache filter"
+                "protected forwarding allows only one fresh local cache filter"
             );
             Ok(())
         }
-        _ => anyhow::bail!("circuit allows only one fresh local cache filter"),
+        _ => anyhow::bail!("protected forwarding allows only one fresh local cache filter"),
     }
 }
 

@@ -1,6 +1,7 @@
 //! Naway 发布方与网关共用的插件内容合同。加载包只校验数据，不能执行包内代码。
 
 pub mod body_work_admit;
+pub mod cache_miss_admit;
 pub mod circuit;
 pub mod delivery_grant;
 pub mod dependency_admit;

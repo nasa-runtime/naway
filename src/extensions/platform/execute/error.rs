@@ -63,6 +63,8 @@ impl ErrorScope {
                     stop_retry: false,
                     retry_vote: None,
                     cache: None,
+                    #[cfg(feature = "plugin-processor")]
+                    cache_fill_slot: None,
                     local: None,
                     error: None,
                     error_code: None,

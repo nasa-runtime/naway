@@ -30,5 +30,8 @@ pub use protocol_operation_admit::PROTOCOL;
 mod pressure_policy;
 pub use pressure_policy::PRESSURE;
 
+mod cache_miss_admit;
+pub use cache_miss_admit::CACHE_MISS;
+
 mod session_revalidate;
 pub use session_revalidate::SESSION;

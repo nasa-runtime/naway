@@ -1,0 +1,186 @@
+//! 新鲜公共缓存只有在实际未命中且本次发送获准时才能发起回填。
+
+use super::{
+    super::{model, Bound, Catalog, Plan},
+    host_builtin,
+};
+use crate::{config::model::RouteCfg, control::ownership::OwnershipCatalog};
+use anyhow::{ensure, Context, Result};
+use naway_builtin_boundary_policy::CACHE_MISS;
+use naway_plugin::{cache_miss_admit::Miss, digest, identifier};
+use std::{collections::BTreeMap, sync::Arc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+pub(in crate::extensions::platform) struct Rules(
+    BTreeMap<(String, String), model::CacheMissPolicy>,
+);
+
+pub(in crate::extensions::platform) struct Operation {
+    pub(in crate::extensions::platform) position: usize,
+    approved: bool,
+    capacity: Arc<Semaphore>,
+}
+
+impl Rules {
+    /// 业务作用: 收集各工作区对固定公共表示前台回填的授权。
+    ///
+    /// 参数说明:
+    /// - `spec`：候选版本配置的回填批准目录。
+    ///
+    /// 返回: 配置受限且绑定唯一时返回索引。
+    pub(in crate::extensions::platform) fn new(spec: &model::Extensions) -> Result<Self> {
+        ensure!(
+            spec.cache_miss_policies.len() <= 128,
+            "too many cache miss policies"
+        );
+        let mut rules = BTreeMap::new();
+        for rule in &spec.cache_miss_policies {
+            for id in [&rule.id, &rule.proxy, &rule.route, &rule.binding] {
+                identifier(id)?;
+            }
+            ensure!(
+                (1..=128).contains(&rule.max_in_flight)
+                    && rules
+                        .insert((rule.workspace.clone(), rule.binding.clone()), rule.clone())
+                        .is_none(),
+                "invalid cache miss capacity or binding"
+            );
+        }
+        Ok(Self(rules))
+    }
+
+    /// 业务作用: 为指定路由签发唯一的本机回填裁决入口。
+    ///
+    /// 参数说明:
+    /// - `binding`：节点将调用的确定入口。
+    /// - `catalog`：本代权限与撤权目录。
+    /// - `ownership`：共享的入口和路由归属权威。
+    ///
+    /// 返回: 批准入口与实际资源拥有者一致时得到绑定。
+    pub(in crate::extensions::platform) fn builtin(
+        &self,
+        binding: &model::Binding,
+        catalog: &Catalog,
+        ownership: &OwnershipCatalog,
+    ) -> Result<Bound> {
+        let rule = self
+            .0
+            .get(&(binding.workspace.clone(), binding.id.clone()))
+            .context("cache miss policy missing")?;
+        host_builtin::Contract {
+            id: CACHE_MISS.id,
+            api: CACHE_MISS.api,
+            entry: CACHE_MISS.entry,
+            implementation: CACHE_MISS.implementation,
+            proxy: &rule.proxy,
+            route: &rule.route,
+            methods: &["GET".to_owned()],
+            max_in_flight: 128,
+        }
+        .issue(binding, rule, catalog, ownership)
+    }
+
+    /// 业务作用: 将回填裁决限制在已批准的前台 GET 和单一本机新鲜缓存。
+    ///
+    /// 参数说明:
+    /// - `route`：提供该公共表示的普通入口。
+    /// - `requirement`：独立于绑定启用的资源批准。
+    /// - `plan`：将进入活动代的有序阶段计划。
+    ///
+    /// 返回: 固定入口能使每次真实回填经过同一门禁时关联规则。
+    pub(in crate::extensions::platform) fn link(
+        &mut self,
+        route: &RouteCfg,
+        requirement: Option<&model::RouteRequirement>,
+        plan: &mut Plan,
+    ) -> Result<()> {
+        let expected = requirement.and_then(|rule| rule.cache_miss_policy.as_deref());
+        let mut steps = plan
+            .steps
+            .iter()
+            .enumerate()
+            .filter(|(_, step)| step.binding.binding.phase == "cache_miss_admit");
+        let Some((position, step)) = steps.next() else {
+            ensure!(expected.is_none(), "required cache miss admission missing");
+            return Ok(());
+        };
+        let binding = &step.binding.binding;
+        let rule = self
+            .0
+            .remove(&(binding.workspace.clone(), binding.id.clone()))
+            .context("cache miss admission not independently approved")?;
+        let resource = requirement
+            .and_then(|rule| rule.resource.as_ref())
+            .context("cache miss resource missing")?;
+        let path = route
+            .predicates
+            .iter()
+            .find_map(|item| item.strip_prefix("PathExact="))
+            .context("cache miss admission requires an exact path")?;
+        let origin: http::Uri = route.uri.parse()?;
+        super::policy::direct_route_with_cache(route)?;
+        ensure!(
+            binding.builtin.is_some()
+                && expected == Some(rule.id.as_str())
+                && steps.next().is_none()
+                && resource.proxy == rule.proxy
+                && resource.path_prefix == path
+                && resource.methods == ["GET"]
+                && route.predicates.len() == 2
+                && route.predicates.iter().any(|item| item == "Method=GET")
+                && super::policy::literal(path)
+                && matches!(origin.scheme_str(), Some("http" | "https"))
+                && origin
+                    .authority()
+                    .is_some_and(|authority| !authority.as_str().contains('@'))
+                && !route.uri.contains(['$', '{', '}'])
+                && route.entry_group.is_none()
+                && route.early_data.is_none()
+                && route.filters.len() == 1
+                && plan.steps.iter().all(|step| matches!(
+                    step.binding.binding.phase.as_str(),
+                    "cache_miss_admit"
+                        | "response_headers"
+                        | "complete"
+                        | "on_error"
+                        | "circuit_acquire"
+                        | "circuit_record"
+                        | "fallback_select"
+                )),
+            "cache miss admission requires a fixed GET with one fresh local cache"
+        );
+        plan.digest = digest(&serde_json::to_vec(&(&plan.digest, &rule, &route.uri))?);
+        plan.cache_miss = Some(Operation {
+            position,
+            approved: rule.approved,
+            capacity: Arc::new(Semaphore::new(rule.max_in_flight)),
+        });
+        Ok(())
+    }
+
+    /// 业务作用: 拒绝发布未关联到真实公共缓存的回填批准。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 所有声明均已连接到批准的路由时通过。
+    pub(in crate::extensions::platform) fn finish(&self) -> Result<()> {
+        ensure!(self.0.is_empty(), "cache miss policy not attached");
+        Ok(())
+    }
+}
+
+impl Operation {
+    /// 业务作用: 在真实回源前按批准范围预留一个本机并发填充名额。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 获准且有余量时分配持续到填充终态的守卫，否则立即拒绝本次填充。
+    pub(in crate::extensions::platform) fn reserve(&self) -> Option<OwnedSemaphorePermit> {
+        if !(CACHE_MISS.admit)(Miss {
+            approved: self.approved,
+        }) {
+            return None;
+        }
+        self.capacity.clone().try_acquire_owned().ok()
+    }
+}

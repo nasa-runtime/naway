@@ -278,6 +278,8 @@ pub(crate) struct Plan {
     #[cfg(feature = "plugin-processor")]
     delivery: Option<processor::delivery::Operation>,
     #[cfg(feature = "plugin-processor")]
+    cache_miss: Option<processor::cache_misses::Operation>,
+    #[cfg(feature = "plugin-processor")]
     pressure: Option<processor::pressure::Operation>,
     on_error: bool,
     complete: bool,
@@ -427,6 +429,8 @@ impl Plan {
             fanout: None,
             #[cfg(feature = "plugin-processor")]
             delivery: None,
+            #[cfg(feature = "plugin-processor")]
+            cache_miss: None,
             #[cfg(feature = "plugin-processor")]
             pressure: None,
             on_error: false,

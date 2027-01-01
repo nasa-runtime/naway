@@ -760,7 +760,8 @@ flow:
 在插件中心的“路由执行链”展开“按依赖排序的插件链与本机支持范围”，或读取 `GET /api/plugins/capabilities` 的 `capabilities.stages`。编号由 [SDK 阶段表](../sdk/rust/naway-plugin/src/stages.rs) 固定。按生命周期和触发事件识别分支，同阶段先满足数据依赖，再按 `order` 和绑定名排序。只有显式启用、通过预检且实际到达的步骤会运行。
 
 * `compiled` 表示本机编译了相应模块，具体协议、制品、权限与路由组合仍需预检。`not_compiled` 表示本机缺少必要的构建特性。
-* `planned` 仅说明预留的执行位置，不能装配。当前 75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
+* `included` 表示由其他阶段执行的动作。第 74 项由第 66 项派发。
+* `planned` 表示仅登记执行位置的阶段。当前目录中的 75 项均有明确的宿主接入路径。
 * 普通 HTTP 每次回源在 23 之后、24 之前同步移交。重试重入 21。连接、会话、每次依赖调用及后台事件按各自触发条件执行，不能按表循环调用。
 
 <details>
@@ -802,7 +803,7 @@ flow:
 | 19 | `cache_lookup` | 路由 | `cache_read` | Lua |
 | 20 | `handle` | 路由 | `local_terminal` | Lua |
 | 63 | `authorize_subrequest` | 宿主操作 | `subrequest` | 内置 BFF 子目标授权 |
-| 75 | `cache_miss_admit` | 路由 | `origin_fill` | 预留 |
+| 75 | `cache_miss_admit` | 路由 | `origin_fill` | 内置公共缓存前台回填准入 |
 | 57 | `circuit_acquire` | 路由 | `before_first_attempt` | 内置熔断许可 |
 | 21 | `select_upstream` | 路由 | `attempt` | Lua 与裁决处理器 |
 | 22 | `before_attempt` | 路由 | `attempt` | Lua 与裁决处理器 |
@@ -973,6 +974,12 @@ MQTT 3.1.1 和 5.0 的订阅解析、ACL、报文标识符及在途预算先于�
 对普通固定 HTTP GET 入口，可通过 `plugins.pressure_policy` 选择本机后台压力策略。绑定使用 `builtin: {id: naway.pressure, api: 1}`、`entry: evaluate` 和 `failure_mode: closed`，需要 `plugin-processor`。使用 `extensions.route_requirements.pressure_policy` 声明独立的精确 GET 资源。 `extensions.pressure_policies` 声明 `id`、`workspace`、`proxy`、`route`、`binding`，以及采样的 `window_ms` 和请求数 `threshold`。
 
 请求通过入口 ACL 和方法检查后计入该路由的当前窗口。窗口封存后，后台按聚合请求数评估。超过阈值时只在下一窗口内对该路由的新请求返回 503，且禁止缓存。请求线程读取当前有效的建议，同时保留宿主的准入规则。调度迟到、权限到期、紧急撤权或代际退役时结束相应建议。计数和建议只作用于该节点的指定工作区与路由。
+
+#### 公共缓存回填准入
+
+普通固定 GET 路由使用一个只保留新鲜表示的本机 `proxy_cache` 时，可以启用 `plugins.cache_miss_admit`。绑定使用 `builtin: {id: naway.cache, api: 1}`、`entry: admit_miss` 和 `failure_mode: closed`，需要 `plugin-processor`。 `extensions.route_requirements.cache_miss_policy` 指向独立批准的精确 GET 资源。 `extensions.cache_miss_policies` 通过 `id`、`workspace`、`proxy`、`route` 和 `binding` 确定范围，并声明 `approved` 与最多 128 的 `max_in_flight`。
+
+前台请求在本机查找及同键有限等待结束后，只为确实需要回源的未命中申请一次批准和并发名额。新鲜命中及等待后命中直接使用已发布的表示。回填被拒绝时返回禁止缓存的 503，并释放同键等待者。获准后沿用普通回源保护；真正发送及新表示开放读权限前复验原代授权。原生缓存判定不适用的请求仍按普通路径的回源保护处理。共享缓存、后台刷新及旧值回送使用各自的宿主路径，无法绑定此入口。
 
 #### 普通 HTTP 插件的逐次回源复验
 
