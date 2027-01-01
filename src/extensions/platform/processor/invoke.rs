@@ -111,7 +111,7 @@ impl SendGuard {
     ///
     /// 返回：替换请求副本所携的已用授权集合，后续丧失任一许可都会阻断发送。
     pub(in crate::extensions::platform) fn include_headers(&mut self, used: &[bool]) {
-        self.used = Arc::from(used);
+        self.used = self.lease.send_permissions(used);
     }
 
     /// 业务作用：向共享账本借出已授权主体的稳定指纹，忽略所有来自头表的身份字段。

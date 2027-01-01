@@ -68,9 +68,6 @@ impl Call {
     ///
     /// 返回: 存在发送许可时更新其复验集合；无插件身份保护时沿用普通发送合同。
     pub(crate) fn include_entity_permissions(&self, parts: &mut Parts) {
-        #[cfg(feature = "plugin-processor")]
         self.include_send_permissions(parts);
-        #[cfg(not(feature = "plugin-processor"))]
-        let _ = parts;
     }
 }

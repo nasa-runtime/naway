@@ -738,11 +738,11 @@ impl Generation {
                 continue;
             }
             // 即使授权只用于响应头，也不能先联系上游再发现该请求路径已被紧急封闭。
-            ensure!(!bound.access.blocked(), "plugin grant revoked");
-            if bound.revoked {
+            if observer.is_some() && bound.revoked {
                 slots.push(None);
                 continue;
             }
+            ensure!(!bound.blocked(), "plugin grant revoked");
             // 离线只关闭实际命中插件的方法，静态路由和不涉及该插件的请求仍能处理。
             #[cfg(feature = "admin-grpc")]
             ensure!(!state.waiting, "plugin preparation pending");
@@ -850,6 +850,21 @@ impl Drop for Lease {
 }
 
 impl Lease {
+    /// 状态只在最终响应时确定。逐次移交复验全部潜在响应步骤，不能提前按某次状态放弃许可。
+    #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
+    pub(super) fn send_permissions(&self, used: &[bool]) -> Arc<[bool]> {
+        self.plan
+            .steps
+            .iter()
+            .enumerate()
+            .map(|(index, step)| {
+                used[index]
+                    || (self.slots[index].is_some()
+                        && step.binding.binding.phase == "response_headers")
+            })
+            .collect()
+    }
+
     /// 业务作用：在提交点复核已使用的每份许可，使迟到响应和多阶段属性不能跨越撤权提交。
     ///
     /// 参数说明:
@@ -857,6 +872,10 @@ impl Lease {
     ///
     /// 返回：成功时调用方持有同步读门直至本次投影或提交完成，不能跨异步等待持有。
     pub(super) fn validate(&self, used: &[bool]) -> Result<parking_lot::RwLockReadGuard<'_, ()>> {
+        ensure!(
+            used.len() == self.slots.len(),
+            "invalid plugin permission mask"
+        );
         let guard = self.commit.read();
         for (slot, accessed) in self.slots.iter().zip(used) {
             if *accessed {

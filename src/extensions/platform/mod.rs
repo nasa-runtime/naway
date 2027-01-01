@@ -49,6 +49,8 @@ pub(crate) use execute::stream::StreamEntity;
 pub use execute::udp::UdpSession;
 pub(crate) use execute::websocket::{WebSocketOffer, WebSocketSession};
 pub(crate) use execute::Call;
+#[cfg(feature = "lua-scripts")]
+pub(crate) use execute::HeaderPermit;
 #[cfg(feature = "node-actions")]
 pub(crate) use fleet::revision;
 #[cfg(feature = "admin-grpc")]

@@ -2,8 +2,43 @@
 
 use super::http_pool::{origin_form, recycle, Sender};
 use super::*;
+#[cfg(feature = "plugin-processor")]
 use crate::extensions::platform::Attempt;
+#[cfg(feature = "lua-scripts")]
+use crate::extensions::platform::HeaderPermit;
 use crate::proxy::GatewayProxy;
+
+/// 两类发送共用同一协议边界。带主体的路径已将头部许可合入自己的掩码，禁止重复取读锁。
+pub(super) enum Submission<'a> {
+    #[cfg(feature = "plugin-processor")]
+    Decision(&'a mut Attempt),
+    #[cfg(feature = "lua-scripts")]
+    Headers(&'a HeaderPermit),
+}
+
+impl Submission<'_> {
+    async fn closed(&self) {
+        match self {
+            #[cfg(feature = "plugin-processor")]
+            Self::Decision(attempt) => attempt.closed().await,
+            #[cfg(feature = "lua-scripts")]
+            Self::Headers(permit) => permit.closed().await,
+        }
+    }
+
+    fn commit<T>(
+        &mut self,
+        valid: impl FnOnce() -> bool,
+        send: impl FnOnce() -> T,
+    ) -> anyhow::Result<T> {
+        match self {
+            #[cfg(feature = "plugin-processor")]
+            Self::Decision(attempt) => attempt.commit(valid, send),
+            #[cfg(feature = "lua-scripts")]
+            Self::Headers(permit) => permit.commit(valid, send),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct Closed;
@@ -69,7 +104,7 @@ pub(super) async fn dispatch(
     request: Request<BoxBody>,
     reservation: &UpstreamReservation,
     shard_hint: ShardHint,
-    attempt: &mut Attempt,
+    attempt: &mut Submission<'_>,
 ) -> Result<Response<UpstreamResponseBody>, BoxError> {
     // 热连接也必须复核传输约束。绝不把 TLS 目标交给明文发送端。
     let tls = match request.uri().scheme_str() {
@@ -136,7 +171,12 @@ pub(super) async fn dispatch(
             )
         }
     };
-    attempt.responded(response.status());
+    #[cfg(feature = "plugin-processor")]
+    match attempt {
+        Submission::Decision(attempt) => attempt.responded(response.status()),
+        #[cfg(feature = "lua-scripts")]
+        Submission::Headers(_) => {}
+    }
     let Some(retirement) = client.retirement.take() else {
         return Ok(response);
     };

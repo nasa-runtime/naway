@@ -1,11 +1,11 @@
 //! 上游流式转发:StripPrefix + hop-by-hop 头处理 + body 流式直通(不全量 buffer,少拷贝)。
 
 mod h2_end;
-#[cfg(feature = "plugin-processor")]
+#[cfg(any(feature = "plugin-processor", feature = "lua-scripts"))]
 mod http_pool;
 #[cfg(feature = "upstream-orca")]
 mod orca;
-#[cfg(feature = "plugin-processor")]
+#[cfg(any(feature = "plugin-processor", feature = "lua-scripts"))]
 mod protected;
 mod retirement;
 use retirement::Retirement;
@@ -63,10 +63,10 @@ type HttpDialer = BudgetedConnector<FixedDestinationConnector<PooledConnector>>;
 
 type RawUpstreamHttpClient = Client<HttpDialer, BoxBody>;
 
-#[cfg(not(feature = "plugin-processor"))]
+#[cfg(not(any(feature = "plugin-processor", feature = "lua-scripts")))]
 type PooledHttpClient = RawUpstreamHttpClient;
 
-#[cfg(feature = "plugin-processor")]
+#[cfg(any(feature = "plugin-processor", feature = "lua-scripts"))]
 use http_pool::PooledHttpClient;
 
 /// 连接池按固定实例的协议选择拨号器。物理预算和实例地址在两条路径外统一约束。
@@ -306,9 +306,9 @@ impl UpstreamHttpClient {
         }
         let inner = match &self.inner {
             UpstreamHttpTransport::Direct(client) => return client.request(request).await,
-            #[cfg(not(feature = "plugin-processor"))]
+            #[cfg(not(any(feature = "plugin-processor", feature = "lua-scripts")))]
             UpstreamHttpTransport::Pooled(inner) => inner,
-            #[cfg(feature = "plugin-processor")]
+            #[cfg(any(feature = "plugin-processor", feature = "lua-scripts"))]
             UpstreamHttpTransport::Pooled(inner) => {
                 if let Some(client) = inner.ordinary.load_full() {
                     client
@@ -1850,7 +1850,7 @@ struct MirrorSendContext {
 #[derive(Debug)]
 pub(super) enum ForwardError {
     /// 处理器许可在发送前失效，不能归因于业务节点或触发上游故障重试。
-    #[cfg(feature = "plugin-processor")]
+    #[cfg(any(feature = "plugin-processor", feature = "lua-scripts"))]
     PluginDecision,
     /// 下游取消正在上传的请求，转发端随之终止上游流，不代表后端失效。
     UploadCanceled,
@@ -2003,7 +2003,7 @@ impl ForwardError {
             Self::CgiInput(status, _) => *status,
             Self::BrowserGrpc(error) => error.status(),
             Self::LocalTraffic => StatusCode::SERVICE_UNAVAILABLE,
-            #[cfg(feature = "plugin-processor")]
+            #[cfg(any(feature = "plugin-processor", feature = "lua-scripts"))]
             Self::PluginDecision => StatusCode::SERVICE_UNAVAILABLE,
             Self::BadGateway(_) => StatusCode::BAD_GATEWAY,
             Self::NoHealthyUpstream(_) => StatusCode::SERVICE_UNAVAILABLE,
@@ -2026,7 +2026,7 @@ impl ForwardError {
             Self::CgiInput(_, message) => message,
             Self::BrowserGrpc(error) => error.message(),
             Self::LocalTraffic => "traffic stream resource limit reached",
-            #[cfg(feature = "plugin-processor")]
+            #[cfg(any(feature = "plugin-processor", feature = "lua-scripts"))]
             Self::PluginDecision => "plugin decision unavailable",
             Self::BadGateway(_) => "bad gateway",
             Self::NoHealthyUpstream(_) => "no healthy upstream",
@@ -2049,7 +2049,7 @@ impl ForwardError {
             Self::CgiInput(_, _) => false,
             Self::BrowserGrpc(error) => error.is_upstream_error(),
             Self::LocalTraffic | Self::Overloaded(_) => false,
-            #[cfg(feature = "plugin-processor")]
+            #[cfg(any(feature = "plugin-processor", feature = "lua-scripts"))]
             Self::PluginDecision => false,
             _ => true,
         }
@@ -2069,7 +2069,7 @@ impl ForwardError {
             Self::BrowserGrpc(error) if error.is_upstream_error() => "upstream_protocol_error",
             Self::BrowserGrpc(_) => "client_protocol_error",
             Self::LocalTraffic => "traffic_limited",
-            #[cfg(feature = "plugin-processor")]
+            #[cfg(any(feature = "plugin-processor", feature = "lua-scripts"))]
             Self::PluginDecision => "plugin_decision_unavailable",
             Self::BadGateway(_) => "upstream_error",
             Self::NoHealthyUpstream(_) => "no_healthy_upstream",
@@ -2094,7 +2094,7 @@ impl fmt::Display for ForwardError {
             Self::RequestDecompression(error) => write!(f, "{error}"),
             Self::BrowserGrpc(error) => write!(f, "browser gRPC protocol error: {error}"),
             Self::LocalTraffic => f.write_str("traffic stream resource limit reached"),
-            #[cfg(feature = "plugin-processor")]
+            #[cfg(any(feature = "plugin-processor", feature = "lua-scripts"))]
             Self::PluginDecision => f.write_str(self.message()),
             Self::BadGateway(e) => write!(f, "bad gateway: {e:#}"),
             Self::NoHealthyUpstream(svc) => write!(f, "no healthy upstream for `{svc}`"),
@@ -2117,7 +2117,7 @@ impl std::error::Error for ForwardError {}
 fn map_client_error(context: &'static str, error: BoxError) -> ForwardError {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error.as_ref());
     while let Some(current) = source {
-        #[cfg(feature = "plugin-processor")]
+        #[cfg(any(feature = "plugin-processor", feature = "lua-scripts"))]
         if current.downcast_ref::<protected::Closed>().is_some() {
             // 身份或签名排队期间失效属于本地拒绝，不对业务实例摘除或重试。
             return ForwardError::PluginDecision;
@@ -2772,7 +2772,7 @@ impl super::GatewayProxy {
                     .await
                 {
                     Ok(reservation) => reservation,
-                    #[cfg(feature = "plugin-processor")]
+                    #[cfg(any(feature = "plugin-processor", feature = "lua-scripts"))]
                     Err(ForwardError::PluginDecision) => return Err(ForwardError::PluginDecision),
                     Err(e) => {
                         if let Some(resp) = last_response {
@@ -3183,8 +3183,26 @@ impl super::GatewayProxy {
             }
         }
         #[cfg(feature = "plugin-processor")]
-        let guarded = protected.is_some();
-        #[cfg(not(feature = "plugin-processor"))]
+        let submission = protected.as_mut().map(protected::Submission::Decision);
+        #[cfg(all(feature = "lua-scripts", not(feature = "plugin-processor")))]
+        let submission = None;
+        #[cfg(feature = "lua-scripts")]
+        let headers = parts
+            .extensions
+            .remove::<crate::extensions::platform::HeaderPermit>();
+        #[cfg(feature = "lua-scripts")]
+        let submission = submission.or_else(|| {
+            // 既有 HTTP/3 上游使用独立传输。组合计划在预检中限定为 HTTP/1 或 HTTP/2。
+            headers
+                .as_ref()
+                .filter(|_| reservation.protocol != UpstreamProtocol::H3)
+                .map(protected::Submission::Headers)
+        });
+        #[cfg(any(feature = "plugin-processor", feature = "lua-scripts"))]
+        let mut submission = submission;
+        #[cfg(any(feature = "plugin-processor", feature = "lua-scripts"))]
+        let guarded = submission.is_some();
+        #[cfg(not(any(feature = "plugin-processor", feature = "lua-scripts")))]
         let guarded = false;
         #[cfg(any(feature = "fastcgi", feature = "uwsgi", feature = "scgi"))]
         let cgi = parts.extensions.remove::<crate::protocols::cgi::Input>();
@@ -3235,10 +3253,10 @@ impl super::GatewayProxy {
         let outlier = reservation.outlier.take();
         // 在构造协议任务前取得固定存储，避免先在栈上组装再复制。各层期限只持有句柄，撤销仍释放本次 I/O。
         let storage = Box::new_uninit();
-        #[cfg(feature = "plugin-processor")]
-        let protected_attempt = protected.as_mut();
+        #[cfg(any(feature = "plugin-processor", feature = "lua-scripts"))]
+        let protected_attempt = submission.as_mut();
         let fut = Box::into_pin(Box::write(storage, async {
-            #[cfg(feature = "plugin-processor")]
+            #[cfg(any(feature = "plugin-processor", feature = "lua-scripts"))]
             if let Some(attempt) = protected_attempt {
                 // 只复用传输；本次受保护副本必须在协议就绪后经独立的同步授权门提交。
                 return Box::pin(protected::dispatch(
@@ -6624,7 +6642,7 @@ fn should_retry_status(policy: &NextUpstreamPolicy, status: StatusCode) -> bool 
 /// 返回：仅已获策略授权的上游连接错误或超时允许重试，本地取消和拒绝立即结束。
 fn should_retry_error(policy: &NextUpstreamPolicy, err: &ForwardError) -> bool {
     match err {
-        #[cfg(feature = "plugin-processor")]
+        #[cfg(any(feature = "plugin-processor", feature = "lua-scripts"))]
         ForwardError::PluginDecision => false,
         ForwardError::UploadCanceled
         | ForwardError::RequestBodyTooLarge
@@ -7913,9 +7931,9 @@ fn build_upstream_http_client(
             (policy.idle_timeout_ms > 0).then(|| Duration::from_millis(policy.idle_timeout_ms)),
         )
         .pool_timer(TokioTimer::new());
-    #[cfg(not(feature = "plugin-processor"))]
+    #[cfg(not(any(feature = "plugin-processor", feature = "lua-scripts")))]
     let client = builder.build(connector);
-    #[cfg(feature = "plugin-processor")]
+    #[cfg(any(feature = "plugin-processor", feature = "lua-scripts"))]
     let client = PooledHttpClient::new(builder.build(connector.clone()), connector, policy);
     UpstreamHttpClient {
         inner: UpstreamHttpTransport::Pooled(Arc::new(client)),

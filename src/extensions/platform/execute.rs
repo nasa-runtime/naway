@@ -93,6 +93,41 @@ pub(crate) struct Call {
     frame: Option<FrameView>,
 }
 
+/// 普通 HTTP 只传递许可，绝不借用认证主体。每个重试副本在其各自的传输就绪后再检查一次。
+#[cfg(feature = "lua-scripts")]
+#[derive(Clone)]
+pub(crate) struct HeaderPermit {
+    lease: Arc<Lease>,
+    send: Arc<[bool]>,
+}
+
+#[cfg(feature = "lua-scripts")]
+impl HeaderPermit {
+    pub(crate) async fn closed(&self) {
+        use futures::{stream::FuturesUnordered, StreamExt};
+        let mut events = FuturesUnordered::new();
+        for (slot, needed) in self.lease.slots.iter().zip(self.send.iter()) {
+            if *needed {
+                let Some(slot) = slot else {
+                    return;
+                };
+                events.push(slot.revoked());
+            }
+        }
+        events.next().await;
+    }
+
+    pub(crate) fn commit<T>(
+        &self,
+        valid: impl FnOnce() -> bool,
+        send: impl FnOnce() -> T,
+    ) -> Result<T> {
+        let _gate = self.lease.validate(&self.send)?;
+        ensure!(valid(), "upstream identity expired");
+        Ok(send())
+    }
+}
+
 #[derive(Debug)]
 struct RequestRejected;
 
@@ -232,8 +267,9 @@ impl Call {
             {
                 call.used[position] = true;
             }
-            call.include_send_permissions(parts);
         }
+        #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
+        call.include_send_permissions(parts);
         if plan.websocket() {
             Box::pin(call.websocket_offer(parts)).await?;
         }
@@ -246,14 +282,40 @@ impl Call {
     /// - `parts`：携带本次受保护发送许可的请求视图。
     ///
     /// 返回: 使用最新的完整许可集合和逐次执行基础。
-    #[cfg(feature = "plugin-processor")]
+    #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
     fn include_send_permissions(&self, parts: &mut http::request::Parts) {
+        #[cfg(feature = "plugin-processor")]
         if let Some(guard) = parts.extensions.get_mut::<super::SendGuard>() {
             guard.include_headers(&self.used);
             if self.plan.before_attempt || self.plan.attempt_result || self.plan.selects_upstream()
             {
                 guard.attempt_hooks = Some(AttemptHooks::new(self));
             }
+            return;
+        }
+        #[cfg(feature = "lua-scripts")]
+        if self
+            .plan
+            .steps
+            .iter()
+            .zip(&self.lease.slots)
+            .any(|(step, slot)| {
+                slot.is_some()
+                    && matches!(
+                        step.binding.binding.phase.as_str(),
+                        "request_headers" | "response_headers"
+                    )
+            })
+            && !self.plan.websocket()
+            && !self.plan.grpc()
+            && !self.plan.edge()
+            && !self.plan.local_handler()
+            && self.method != Method::CONNECT
+        {
+            parts.extensions.insert(HeaderPermit {
+                lease: self.lease.clone(),
+                send: self.lease.send_permissions(&self.used),
+            });
         }
     }
 
