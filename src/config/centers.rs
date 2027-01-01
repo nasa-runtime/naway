@@ -28,6 +28,8 @@ pub(super) fn apply(cfg: &mut GatewayConfig) -> anyhow::Result<()> {
     if !cfg.discovery.enabled {
         // 总开关同样撤销具名连接，避免启动阶段读取凭据或建立另一种中心连接。
         cfg.discovery.connections.clear();
+        cfg.discovery.registrations.clear();
+        cfg.discovery.registration_authority = None;
         cfg.discovery.nacos.enabled = false;
         cfg.discovery.nacos.self_register.enabled = false;
         cfg.discovery.consul.enabled = false;
@@ -80,6 +82,10 @@ pub(crate) fn restart_field(
     ) {
         // 连接的启停、身份和服务别名随 owner 签发，热更只允许重绑已冻结的连接目录。
         return Some("discovery.connections");
+    }
+    if !crate::upstream::managed_registration::same_topology(current, candidate) {
+        // 已签发写者正在管理旧远端键。只有退出时核对并归还后才能启用另一组目标。
+        return Some("discovery.registrations");
     }
     if current.config_source.enabled != candidate.config_source.enabled {
         return Some("config_source.enabled");

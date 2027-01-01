@@ -1304,9 +1304,52 @@ fn config_status(state: &AdminState) -> Response<BoxBody> {
             "mode": admin_mode_name(state.mode),
             "ready": readiness(state, &snapshot).is_ok(),
             "summary": snapshot.summary(),
+            "managed_discovery": managed_discovery_summary(&snapshot),
             "ai": ai,
         }),
     )
+}
+
+/// 业务作用: 对管理端展示具名中心准备状态和独立注册结果，隐藏连接参数和凭据。
+///
+/// 参数说明:
+/// - `snapshot`：与当前状态响应一致的数据面快照。
+///
+/// 返回: 当前 owner 的低敏摘要；节点没有相应运行态时为空。
+fn managed_discovery_summary(snapshot: &GatewaySnapshot) -> Option<serde_json::Value> {
+    let status = snapshot.upstreams.managed_registry_status()?;
+    let connections: Vec<_> = status
+        .connections
+        .iter()
+        .map(|item| {
+            serde_json::json!({
+                "qualifier": item.name,
+                "prepared": item.prepared,
+                "observations": item.observations,
+                "usable_observations": item.usable_observations,
+                "query_errors": item.query_errors
+            })
+        })
+        .collect();
+    let registrations: Vec<_> = status
+        .registrations
+        .iter()
+        .map(|item| {
+            serde_json::json!({
+                "id": item.id,
+                "qualifier": item.connection,
+                "state": format!("{:?}", item.state),
+                "error_code": item.error.as_ref().map(|error| format!("{:?}", error.code)),
+                "startup_confirmed": item.startup_confirmed,
+                "readiness_critical": item.readiness_critical,
+                "ready": item.is_ready()
+            })
+        })
+        .collect();
+    Some(serde_json::json!({
+        "connections": connections,
+        "registrations": registrations
+    }))
 }
 
 /// 业务作用：输出本节点 ADS/EDS 权威状态，供发布门区分首次未同步、active 与 LKG degraded。
@@ -3400,6 +3443,26 @@ fn readiness(state: &AdminState, snapshot: &GatewaySnapshot) -> Result<(), Strin
             "critical_upstreams_down={}",
             critical_down.join(",")
         ));
+    }
+    let mut required = snapshot
+        .discovery
+        .registrations
+        .iter()
+        .filter(|(_, target)| target.0.readiness_critical)
+        .peekable();
+    if required.peek().is_some() {
+        let registration_status = snapshot.upstreams.managed_registry_status();
+        // 必需目标以自己的实时健康证明决定对外就绪；曾经注册成功不足以继续接流。
+        if required.any(|(id, _)| {
+            !registration_status.as_ref().is_some_and(|status| {
+                status
+                    .registrations
+                    .iter()
+                    .any(|registration| registration.id == *id && registration.is_ready())
+            })
+        }) {
+            return Err("managed_registration_not_ready".into());
+        }
     }
     Ok(())
 }

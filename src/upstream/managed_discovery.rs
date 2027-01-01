@@ -139,6 +139,9 @@ pub(crate) fn same_connections(current: &DiscoveryCfg, next: &DiscoveryCfg) -> b
             let Some(next) = next.connections.get(name) else {
                 return false;
             };
+            if current.registration_identity != next.registration_identity {
+                return false;
+            }
             match (
                 serde_json::to_value(&current.connection),
                 serde_json::to_value(&next.connection),
@@ -155,13 +158,18 @@ pub(crate) fn same_connections(current: &DiscoveryCfg, next: &DiscoveryCfg) -> b
 /// - `cfg`：已通过本地验证的注册中心配置。
 ///
 /// 返回: 仅包含获准连接的候选；连接名称不由服务数量或排序推断。
-fn owner_config(cfg: &DiscoveryCfg) -> DiscoveryConfig {
+pub(super) fn owner_config(cfg: &DiscoveryCfg) -> DiscoveryConfig {
     DiscoveryConfig {
         enabled: cfg.enabled && !cfg.connections.is_empty(),
         connections: cfg
             .connections
             .iter()
             .map(|(name, binding)| (name.clone(), binding.connection.clone()))
+            .collect(),
+        registrations: cfg
+            .registrations
+            .iter()
+            .map(|(name, target)| (name.clone(), target.0.clone()))
             .collect(),
         ..DiscoveryConfig::default()
     }
@@ -184,8 +192,12 @@ pub(super) async fn prepare(cfg: &DiscoveryCfg) -> Result<Option<DiscoveryOwner>
     let deadline = Instant::now() + Duration::from_secs(15);
     let started = async {
         owner.prepare(deadline).await?;
-        owner.freeze_registrations(Vec::new())?;
-        owner.publish(deadline).await
+        // 需要向注册中心写入时先只准备连接。监听、业务资格与排他写权就绪后才能单独发布。
+        if cfg.registrations.is_empty() {
+            owner.freeze_registrations(Vec::new())?;
+            owner.publish(deadline).await?;
+        }
+        Ok::<_, nasa::discovery::runtime::managed::DiscoveryError>(())
     }
     .await;
     if let Err(error) = started {

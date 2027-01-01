@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 pub struct ManagedRegistryConnection {
     /// 从本节点的 SecretSource 解析注册中心访问凭据。
     pub(crate) credential_ref: Option<String>,
+    /// 部署方为同一物理中心统一批准的注册写入域。
+    pub(crate) registration_identity: Option<String>,
     /// 公共发现组件负责完整验证后端类型、作用域与预算。
     pub(crate) connection: nasa::discovery::runtime::assembly::ConnectionConfig,
 }
@@ -22,6 +24,7 @@ impl<'de> Deserialize<'de> for ManagedRegistryConnection {
         #[derive(Deserialize)]
         struct Wire {
             credential_ref: Option<String>,
+            registration_identity: Option<String>,
             #[serde(flatten)]
             connection: nasa::discovery::runtime::assembly::ConnectionConfig,
             #[serde(flatten)]
@@ -36,6 +39,7 @@ impl<'de> Deserialize<'de> for ManagedRegistryConnection {
         }
         Ok(Self {
             credential_ref: wire.credential_ref,
+            registration_identity: wire.registration_identity,
             connection: wire.connection,
         })
     }
@@ -53,6 +57,50 @@ impl std::fmt::Debug for ManagedRegistryConnection {
             .debug_struct("ManagedRegistryConnection")
             .field("provider", &self.connection.provider)
             .field("startup_required", &self.connection.startup_required)
+            .field("registration_identity", &self.registration_identity)
+            .finish_non_exhaustive()
+    }
+}
+
+/// 受管注册的部署方授权，不暴露数据源口令。
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedRegistrationAuthority {
+    pub(crate) database_url: String,
+}
+
+impl std::fmt::Debug for ManagedRegistrationAuthority {
+    /// 业务作用: 对注册写权数据源提供固定脱敏描述。
+    ///
+    /// 参数说明:
+    /// - `formatter`：配置诊断输出。
+    ///
+    /// 返回: 仅输出已配置的类型，不写入连接 URL。
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ManagedRegistrationAuthority")
+            .finish_non_exhaustive()
+    }
+}
+
+/// 网关携带的单目标发布声明；公共运行时负责解析后端属性。
+#[derive(Clone, Deserialize)]
+#[serde(transparent)]
+pub struct ManagedRegistration(pub(crate) nasa::discovery::runtime::assembly::RegistrationConfig);
+
+impl std::fmt::Debug for ManagedRegistration {
+    /// 业务作用: 只回显注册配置的非敏感引用。
+    ///
+    /// 参数说明:
+    /// - `formatter`：配置诊断输出。
+    ///
+    /// 返回: 输出获准连接、服务与监听引用。
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ManagedRegistration")
+            .field("qualifier", &self.0.connection_ref)
+            .field("service_name", &self.0.service_name)
+            .field("listener_ref", &self.0.listener_ref)
             .finish_non_exhaustive()
     }
 }
@@ -76,6 +124,12 @@ pub struct DiscoveryCfg {
     /// 按名称隔离中心地址、服务别名、认证与观察预算。
     #[serde(default)]
     pub connections: BTreeMap<String, ManagedRegistryConnection>,
+    /// 网关向具名中心发布的独立目标。
+    #[serde(default)]
+    pub registrations: BTreeMap<String, ManagedRegistration>,
+    /// 写入任何中心前用于取得持久排他权的数据源。
+    #[serde(default)]
+    pub registration_authority: Option<ManagedRegistrationAuthority>,
     /// Nacos watch 后端。
     #[serde(default)]
     pub nacos: NacosDiscoveryCfg,
@@ -103,6 +157,8 @@ impl Default for DiscoveryCfg {
         Self {
             enabled: true,
             connections: BTreeMap::new(),
+            registrations: BTreeMap::new(),
+            registration_authority: None,
             nacos: NacosDiscoveryCfg::default(),
             consul: ConsulDiscoveryCfg::default(),
             eureka: EurekaDiscoveryCfg::default(),

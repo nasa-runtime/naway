@@ -11,12 +11,14 @@ pub(crate) use publisher::XdsPublisher;
 use super::UpstreamInstance;
 use arc_swap::ArcSwap;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 pub struct DynamicUpstreamStore {
     pub(super) services: ArcSwap<HashMap<String, DynamicServiceState>>,
     pub(crate) configuration_observations: super::centers::Configuration,
+    /// 共享只读观察权，后台 owner 与真实注册的停止权由启动管理器持有。
+    pub(super) managed_observer: OnceLock<nasa::discovery::runtime::RuntimeObserver>,
     /// 所有目录写入共用串行门，同时保存当前 EDS 整批发布者；不积累已退休身份。
     write_lock: Mutex<Option<Arc<()>>>,
 }
@@ -31,6 +33,7 @@ impl Default for DynamicUpstreamStore {
         Self {
             services: ArcSwap::from_pointee(HashMap::new()),
             configuration_observations: super::centers::Configuration::default(),
+            managed_observer: OnceLock::new(),
             write_lock: Mutex::new(None),
         }
     }

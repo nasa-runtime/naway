@@ -3491,6 +3491,48 @@ upstreams:
 变更需要重启。中心默认参与启动检查，可选中心可设 `startup_required: false`。
 Consul 的 `credential_ref` 提供 ACL token。Kubernetes 的认证由连接的 `kubernetes.auth` 声明。
 
+#### 向具名 Nacos 发布网关节点
+
+启用 `managed-registration` 后，可在同一进程为多个 Nacos 分别声明注册目标。用于发布的连接
+必须有 `registration_identity`。为同一物理中心配置的所有地址和别名须使用相同的身份，并共享一份
+专用 PostgreSQL 写权表。部署时先在有事务持久性的数据库执行
+[注册写权表 SQL](src/upstream/managed_registration/registration_authority.sql)，再通过
+`discovery.registration_authority.database_url` 引用数据库凭据。
+
+```yaml
+discovery:
+  registration_authority:
+    database_url: env://GATEWAY_REGISTRY_WRITER_DATABASE
+  registrations:
+    edge-east:
+      qualifier: east
+      service_name: gateway
+      listener_ref: public
+      startup_required: true
+      readiness_critical: true
+    edge-west:
+      qualifier: west
+      service_name: gateway
+      listener_ref: public
+      startup_required: false
+      readiness_critical: false
+```
+
+在每条连接的 `nacos.services` 中配置 `gateway: { name: naway }`，并分别声明部署方批准的
+`registration_identity`。配置能写入该服务并读取同一服务管理记录的 `nacos.username` 和
+`credential_ref`。管理查询核对实际记录的所有权和健康，只有流量查询权限的账号不能用于注册。
+通告地址与端口默认取 `listener_ref` 对应的固定监听。通配监听须显式
+填写通告 `ip`，经负载均衡或容器端口映射部署时可填写对外可达的 `ip` 和 `port`。
+
+网关先绑定监听并持久登记真实注册键的独占写权，随后启动各中心的确认与续约。必需启动目标
+未确认时网关启动失败。标记为 `readiness_critical` 的目标只有持有有效的健康证据时才贡献
+整体就绪。管理接口 `GET /admin/config/status` 的 `managed_discovery` 分别显示连接及目标状态。
+
+停机先摘除注册，再等待已有连接排空。只有确认摘除的目标才归还写权。连接不可用或写入结果未知时，
+对应写权记录继续阻止重放。运维须先确认旧网关已失去写入能力、对应远端记录已查证且不会迟到，
+才能按共享表中的确切目标键和写者身份处理保留记录。修改注册目标或承载监听需要重启。使用具名注册时
+关闭旧 `discovery.nacos.self_register`。
+
 ## 外部配置来源
 
 `config-providers` 是独立、默认关闭的控制面能力。HTTPS、Redis、Consul KV、etcd 和 ZooKeeper 中的完整声明先转成同一中间模型，

@@ -25,6 +25,8 @@ use crate::observability::logging::scoped::{Module, ModuleLog};
 use crate::observability::metrics::{Metrics, RegistryBackendMetric, RegistryPollMetric};
 use crate::upstream::dynamic::ServicePublisher;
 use crate::upstream::managed_discovery;
+#[cfg(feature = "managed-registration")]
+use crate::upstream::managed_registration;
 use crate::upstream::{
     discovery_instances_to_upstreams, registry_instances_to_upstreams, DynamicUpstreamStore,
     NacosWatchSpec, RegistryInstance, RegistryKind, RegistryWatchSpec,
@@ -38,6 +40,8 @@ pub struct NacosDiscoveryManager {
     registry_tasks: Mutex<HashMap<String, RegistryTask>>,
     managed_owner: OnceLock<nasa::discovery::runtime::DiscoveryOwner>,
     managed_tasks: Mutex<HashMap<String, ManagedWatchTask>>,
+    #[cfg(feature = "managed-registration")]
+    managed_writer: AsyncMutex<Option<managed_registration::authority::Writer>>,
     log: ModuleLog,
 }
 
@@ -701,6 +705,8 @@ impl NacosDiscoveryManager {
             registry_tasks: Mutex::new(HashMap::new()),
             managed_owner: OnceLock::new(),
             managed_tasks: Mutex::new(HashMap::new()),
+            #[cfg(feature = "managed-registration")]
+            managed_writer: AsyncMutex::new(None),
             log: ModuleLog::default(),
         })
     }
@@ -713,6 +719,7 @@ impl NacosDiscoveryManager {
     /// 返回: 具名中心均按各自的启动条件准备完毕，否则拒绝启动。
     pub async fn prepare_managed(&self, cfg: &DiscoveryCfg) -> anyhow::Result<()> {
         if let Some(owner) = managed_discovery::prepare(cfg).await? {
+            let observer = owner.observer();
             if let Err(duplicate) = self.managed_owner.set(owner) {
                 let _ = duplicate
                     .begin_close(tokio::time::Instant::now() + Duration::from_secs(3))
@@ -720,8 +727,121 @@ impl NacosDiscoveryManager {
                     .await;
                 bail!("managed discovery owner is already active");
             }
+            self.dynamic
+                .managed_observer
+                .set(observer)
+                .map_err(|_| anyhow::anyhow!("managed discovery observer is already active"))?;
         }
         Ok(())
+    }
+
+    /// 业务作用: 实际监听就绪后，以已持久提交的排他写权向多处中心发布网关节点。
+    ///
+    /// 参数说明:
+    /// - `snap`：提供监听与安全计划当前代的原子配置。
+    /// - `ready`：真实监听的就绪和停机信号。
+    /// - `active_health`：关键上游使用的健康证据。
+    /// - `additional_ready`：附加控制权的实时限制。
+    ///
+    /// 返回: 必需目标确认后继续启动。权限冲突、超时或结果不明时关闭本轮写入。
+    #[cfg(feature = "managed-registration")]
+    pub async fn publish_managed(
+        &self,
+        snap: Arc<ArcSwap<GatewaySnapshot>>,
+        ready: Arc<AtomicBool>,
+        active_health: Arc<crate::upstream::health::ActiveHealthChecker>,
+        additional_ready: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> anyhow::Result<()> {
+        use nasa::discovery::runtime::Eligibility;
+
+        let current = snap.load_full();
+        if current.discovery.registrations.is_empty() {
+            return Ok(());
+        }
+        let owner = self
+            .managed_owner
+            .get()
+            .context("managed discovery owner absent")?;
+        let authority = current
+            .discovery
+            .registration_authority
+            .as_ref()
+            .context("managed registration authority absent")?;
+        // 所有目标共享同一宿主接流证据。远端健康回查不会反向打开本地资格。
+        let eligibility = Eligibility::from_check(move || {
+            gateway_advertised_ready(
+                &snap.load(),
+                ready.load(Ordering::Acquire),
+                &active_health,
+                additional_ready(),
+            )
+        });
+        let (mut plans, keys) = managed_registration::live_plan(&current, eligibility)?;
+        let identity = managed_registration::authority::writer_identity()?;
+        for target in &mut plans {
+            target
+                .plan
+                .instance
+                .metadata
+                .insert("gateway.registration.writer".to_owned(), identity.clone());
+        }
+        // 先冻结整组合法目标，再持久占有其真实注册键。任一环节失败都没有远端写入。
+        owner.freeze_registrations(plans)?;
+        let writer = tokio::time::timeout(
+            Duration::from_secs(6),
+            managed_registration::authority::Writer::claim(&authority.database_url, identity, keys),
+        )
+        .await
+        .context("managed registration writer acquisition timed out")??;
+        *self.managed_writer.lock().await = Some(writer);
+        if let Err(error) = owner
+            .publish(tokio::time::Instant::now() + Duration::from_secs(25))
+            .await
+        {
+            if let Some(status) = owner.observer().snapshot() {
+                for target in status
+                    .registrations
+                    .iter()
+                    .filter(|target| !target.is_ready())
+                {
+                    self.log.record(|| {
+                        tracing::warn!(
+                            target_id = %target.id,
+                            qualifier = %target.connection,
+                            state = ?target.state,
+                            error_code = ?target.error.as_ref().map(|error| error.code),
+                            "managed registration startup confirmation unavailable"
+                        );
+                    });
+                }
+            }
+            // 发布超时可能已有部分目标接纳，先启动撤销，再按逐目标确认归还写权。
+            self.withdraw_managed().await;
+            self.close_managed().await;
+            return Err(error).context("publish managed gateway registrations");
+        }
+        Ok(())
+    }
+
+    /// 业务作用: 停机时先撤去外部注册和写入资格，数据连接排空期间仍可使用发现观察。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 在固定期限内收集逐目标注销证据，之后由关闭路径按证据归还持久写权。
+    #[cfg(feature = "managed-registration")]
+    pub async fn withdraw_managed(&self) {
+        let Some(owner) = self.managed_owner.get() else {
+            return;
+        };
+        if self.managed_writer.lock().await.is_none() {
+            return;
+        }
+        // 摘流必须在关闭出站观察之前，避免在途业务因目录提前终止而失去正常回源范围。
+        let drained = owner.begin_quiesce(tokio::time::Instant::now() + Duration::from_secs(6));
+        if let Err(error) = drained.wait().await {
+            self.log
+                .record(|| tracing::warn!(%error, "managed registration withdrawal incomplete"));
+        }
     }
 
     /// 业务作用: 数据面排空后归还具名发现的连接、观察和后台任务。
@@ -734,9 +854,47 @@ impl NacosDiscoveryManager {
             return;
         };
         let close = owner.begin_close(tokio::time::Instant::now() + Duration::from_secs(5));
-        if let Err(error) = close.wait().await {
-            self.log
-                .record(|| tracing::warn!(%error, "managed discovery shutdown incomplete"));
+        match close.wait().await {
+            Ok(report) => {
+                #[cfg(feature = "managed-registration")]
+                {
+                    let writer = self.managed_writer.lock().await.take();
+                    if let Some(writer) = writer {
+                        // 只释放明确完成注销的目标，未知写入仍留在共享权威中阻止重放。
+                        match tokio::time::timeout(
+                            Duration::from_secs(6),
+                            writer.release(&report.registrations),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => {
+                                self.log.record(|| tracing::warn!(%error, "release managed registration authority incomplete"));
+                            }
+                            Err(_) => {
+                                self.log.record(|| {
+                                    tracing::warn!(
+                                        "managed registration authority release timed out"
+                                    )
+                                });
+                            }
+                        }
+                    }
+                    for target in report.registrations.iter().filter(|target| {
+                        target.state != nasa::discovery::runtime::RegistrationState::Removed
+                    }) {
+                        self.log.record(|| {
+                            tracing::warn!(target = %target.id, state = ?target.state, "managed registration retained its authority")
+                        });
+                    }
+                }
+                #[cfg(not(feature = "managed-registration"))]
+                let _ = report;
+            }
+            Err(error) => {
+                self.log
+                    .record(|| tracing::warn!(%error, "managed discovery shutdown incomplete"));
+            }
         }
     }
 

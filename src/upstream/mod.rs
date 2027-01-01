@@ -12,6 +12,7 @@ pub mod health;
 pub mod load;
 mod locality;
 pub(crate) mod managed_discovery;
+pub(crate) mod managed_registration;
 pub(crate) mod observation;
 pub mod passive;
 mod semantic;
@@ -1216,6 +1217,17 @@ impl UpstreamDirectory {
                 slow_start_ms: service.slow_start_ms,
             })
         })
+    }
+
+    /// 业务作用: 读取各具名连接与注册目标的当前事实，不借监控抓取访问远端中心。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 活动 owner 的无凭据观测；未启动具名发现时为空。
+    pub(crate) fn managed_registry_status(
+        &self,
+    ) -> Option<nasa::discovery::runtime::RuntimeStatus> {
+        self.dynamic.managed_observer.get()?.snapshot()
     }
 
     /// 业务作用：枚举配置了主动健康探测的服务及其当前实例，并传递实例的

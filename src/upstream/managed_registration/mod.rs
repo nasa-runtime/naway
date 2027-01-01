@@ -1,0 +1,306 @@
+//! 网关注册的持久写权、监听端点与本地接流证据。
+
+#[cfg(feature = "managed-registration")]
+pub(crate) mod authority;
+
+use crate::config::{model::DiscoveryCfg, GatewaySnapshot, ProxyRuntime, StreamRuntime};
+use anyhow::{bail, ensure, Context, Result};
+use nasa::discovery::runtime::{assembly::ListenerEndpoint, Eligibility, RegistrationSpec};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::{IpAddr, SocketAddr},
+    path::Path,
+};
+
+/// 业务作用: 在节点发布前校验实际网关注册的配置、远端争用域及本地监听权威。
+///
+/// 参数说明:
+/// - `cfg`：已验证具名连接的候选发现配置。
+/// - `proxies`：候选 HTTP 与 HTTPS 监听端点。
+/// - `streams`：候选 TCP 与 UDP 监听端点。
+/// - `config_dir`：注册权威凭据的相对路径基准。
+///
+/// 返回: 连接、归属与端点条件可判定时接受。缺少共享写权或存在双写时拒绝启动。
+pub(crate) fn validate(
+    cfg: &mut DiscoveryCfg,
+    proxies: &[ProxyRuntime],
+    streams: &[StreamRuntime],
+    config_dir: &Path,
+) -> Result<()> {
+    if cfg.registrations.is_empty() {
+        ensure!(
+            cfg.registration_authority.is_none(),
+            "discovery.registration_authority requires named registration targets"
+        );
+        return Ok(());
+    }
+    ensure!(
+        cfg!(feature = "managed-registration"),
+        "discovery.registrations requires the managed-registration gateway feature"
+    );
+    ensure!(
+        !cfg.nacos.enabled || !cfg.nacos.self_register.enabled,
+        "named registrations and legacy Nacos self-registration cannot share a process"
+    );
+    let authority = cfg
+        .registration_authority
+        .as_mut()
+        .context("named registrations require a shared discovery.registration_authority")?;
+    authority.database_url = crate::security::secret::resolve_text(
+        &authority.database_url,
+        config_dir,
+        "discovery.registration_authority.database_url",
+    )?;
+    ensure!(
+        authority.database_url.starts_with("postgres://")
+            || authority.database_url.starts_with("postgresql://"),
+        "discovery.registration_authority.database_url must use PostgreSQL"
+    );
+    let listeners = listener_endpoints(cfg, proxies, streams)?;
+    let eligibility = Eligibility::from_check(|| true);
+    resolve(cfg, listeners, eligibility)?;
+    Ok(())
+}
+
+/// 业务作用: 防止热更把尚在持有远端注册写权的目标切换为另一连接或监听端点。
+///
+/// 参数说明:
+/// - `current`：当前运行状态所属快照。
+/// - `next`：尚未获得对外资格的候选。
+///
+/// 返回: 连接分类、写权后端、目标和实际承载监听均相同时允许复用。
+pub(crate) fn same_topology(current: &GatewaySnapshot, next: &GatewaySnapshot) -> bool {
+    let old = &current.discovery;
+    let new = &next.discovery;
+    if old.registration_authority != new.registration_authority
+        || old.registrations.len() != new.registrations.len()
+        || !old.registrations.iter().all(|(key, target)| {
+            let Some(other) = new.registrations.get(key) else {
+                return false;
+            };
+            match (
+                serde_json::to_value(&target.0),
+                serde_json::to_value(&other.0),
+            ) {
+                (Ok(left), Ok(right)) => left == right,
+                _ => false,
+            }
+        })
+    {
+        return false;
+    }
+    if old.registrations.is_empty() {
+        return true;
+    }
+    match (
+        listener_endpoints(old, &current.proxies, &current.stream_listeners),
+        listener_endpoints(new, &next.proxies, &next.stream_listeners),
+    ) {
+        (Ok(old), Ok(new)) => old == new,
+        _ => false,
+    }
+}
+
+/// 业务作用: 从数据面已绑定的固定监听生成“同一宿主可接流”的完整注册计划。
+///
+/// 参数说明:
+/// - `snapshot`：发起首次对外发布时的活动配置信息。
+/// - `eligibility`：同步读取本地服务事实的共同资格。
+///
+/// 返回: 逐目标发布计划与待持久保留的规范远端键。
+#[cfg(feature = "managed-registration")]
+pub(super) fn live_plan(
+    snapshot: &GatewaySnapshot,
+    eligibility: Eligibility,
+) -> Result<(Vec<RegistrationSpec>, BTreeMap<String, String>)> {
+    let listeners = listener_endpoints(
+        &snapshot.discovery,
+        &snapshot.proxies,
+        &snapshot.stream_listeners,
+    )?;
+    resolve(&snapshot.discovery, listeners, eligibility)
+}
+
+/// 业务作用: 读取目标实际引用的固定业务监听，拒绝端口不确定或同名入口歧义。
+///
+/// 参数说明:
+/// - `cfg`：指定了监听引用的注册计划。
+/// - `proxies`：本代所有 HTTP 代理。
+/// - `streams`：本代所有 L4 监听。
+///
+/// 返回: 目标引用到固定本地端点的有限映射，管理监听不参与推导。
+fn listener_endpoints(
+    cfg: &DiscoveryCfg,
+    proxies: &[ProxyRuntime],
+    streams: &[StreamRuntime],
+) -> Result<BTreeMap<String, SocketAddr>> {
+    let mut listeners = BTreeMap::new();
+    for (name, target) in &cfg.registrations {
+        let listener = target
+            .0
+            .listener_ref
+            .as_deref()
+            .with_context(|| format!("registration {name} requires listener_ref"))?;
+        ensure!(
+            target
+                .0
+                .eligibility_ref
+                .as_deref()
+                .is_none_or(|reference| reference == listener),
+            "registration {name} eligibility must belong to its own listener"
+        );
+        if listeners.contains_key(listener) {
+            continue;
+        }
+        let proxy = proxies.iter().find(|proxy| proxy.id == listener);
+        let stream = streams.iter().find(|stream| stream.id == listener);
+        let endpoint = match (proxy, stream) {
+            (Some(proxy), None) if proxy.plain_enabled => proxy.listen.as_str(),
+            (Some(proxy), None) => proxy
+                .tls
+                .as_ref()
+                .map(|tls| tls.listen.as_str())
+                .context("TLS registration listener has no fixed TLS endpoint")?,
+            (None, Some(stream)) => stream.listen.as_str(),
+            _ => bail!("registration {name} listener reference is unknown or ambiguous"),
+        };
+        let bound: SocketAddr = endpoint
+            .parse()
+            .context("invalid registration listener socket")?;
+        ensure!(
+            bound.port() != 0,
+            "registration {name} requires a fixed listener port"
+        );
+        listeners.insert(listener.to_owned(), bound);
+    }
+    Ok(listeners)
+}
+
+/// 业务作用: 以同一组本地监听与连接配置解析远端注册计划，集群别名不能扩大写入身份。
+///
+/// 参数说明:
+/// - `cfg`：经过本地凭据与具名连接校验的发现配置。
+/// - `listeners`：每个实际监听的固定 SocketAddr。
+/// - `eligibility`：发布点复验的本地资格，预检时从不执行。
+///
+/// 返回: 解析后的计划及唯一规范键；未验证身份、地址或重复写入拒绝整组。
+fn resolve(
+    cfg: &DiscoveryCfg,
+    listeners: BTreeMap<String, SocketAddr>,
+    eligibility: Eligibility,
+) -> Result<(Vec<RegistrationSpec>, BTreeMap<String, String>)> {
+    let mut owner = super::managed_discovery::owner_config(cfg);
+    let mut eligibility_by_listener = BTreeMap::new();
+    let listeners = listeners
+        .into_iter()
+        .map(|(name, endpoint)| {
+            eligibility_by_listener.insert(name.clone(), eligibility.clone());
+            (
+                name,
+                ListenerEndpoint {
+                    ip: endpoint.ip().to_string(),
+                    port: endpoint.port(),
+                },
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut scopes = BTreeMap::new();
+    let mut identities = BTreeSet::new();
+    let mut keys = BTreeMap::new();
+    for (name, target) in &mut owner.registrations {
+        let connection = cfg
+            .connections
+            .get(&target.connection_ref)
+            .with_context(|| format!("registration {name} refers to an unknown connection"))?;
+        ensure!(
+            connection.connection.provider == "nacos",
+            "registration {name} requires the Nacos provider"
+        );
+        let scope = connection
+            .registration_identity
+            .as_deref()
+            .context("registration connection requires a physical registration_identity")?;
+        naway_plugin::identifier(scope).context("invalid physical registration identity")?;
+        let provider = connection
+            .connection
+            .nacos
+            .as_ref()
+            .context("registration requires a Nacos provider configuration")?;
+        let address = provider
+            .get("server_addr")
+            .and_then(serde_json::Value::as_str)
+            .context("registration requires an explicit Nacos server address")?;
+        let address =
+            reqwest::Url::parse(address).context("invalid Nacos registration server URL")?;
+        let host = address
+            .host_str()
+            .context("Nacos registration server host is missing")?;
+        let port = address
+            .port_or_known_default()
+            .context("Nacos registration server port is missing")?;
+        if let Some(previous) = scopes.insert((host.to_owned(), port), scope) {
+            ensure!(
+                previous == scope,
+                "same Nacos endpoint has different registration identities"
+            );
+        }
+        let physical_service = provider
+            .get("services")
+            .and_then(|services| services.get(&target.service_name))
+            .and_then(|service| service.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .context("registration requires a configured Nacos service name")?;
+        let listener = target
+            .listener_ref
+            .as_ref()
+            .and_then(|key| listeners.get(key))
+            .context("registration listener must be explicitly bound")?;
+        let ip: IpAddr = target
+            .ip
+            .as_deref()
+            .unwrap_or(&listener.ip)
+            .parse()
+            .context("registration IP must be a concrete IP address")?;
+        let port = target.port.unwrap_or(listener.port);
+        let weight = target
+            .nacos
+            .as_ref()
+            .map_or(1.0, |settings| settings.weight);
+        ensure!(
+            !ip.is_unspecified()
+                && !ip.is_multicast()
+                && port != 0
+                && weight.is_finite()
+                && weight >= 0.0
+                && !target.metadata.contains_key("gateway.registration.writer"),
+            "registration {name} uses an invalid address, weight or reserved metadata"
+        );
+        let namespace = provider
+            .get("namespace")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let namespace = if namespace.is_empty() {
+            "public"
+        } else {
+            namespace
+        };
+        let group = provider
+            .get("group")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("DEFAULT_GROUP");
+        // 远端写入身份不使用配置别名、集群或凭据版本，否则同一实例可能被两份计划覆盖。
+        let key =
+            serde_json::to_string(&("nacos", scope, namespace, group, physical_service, ip, port))?;
+        ensure!(
+            key.len() <= 1024 && identities.insert(key.clone()),
+            "duplicate or oversized managed registration key"
+        );
+        keys.insert(name.clone(), key);
+        target.ip = Some(ip.to_string());
+        target.port = Some(port);
+    }
+    let specs = owner
+        .resolve(&listeners, &eligibility_by_listener)
+        .context("resolve named registration plans")?;
+    Ok((specs, keys))
+}

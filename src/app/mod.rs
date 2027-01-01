@@ -721,6 +721,18 @@ pub(super) async fn run() -> Result<()> {
     };
     #[cfg(not(feature = "xds-client"))]
     let registration_control_ready: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| true);
+    #[cfg(feature = "managed-registration")]
+    if run_mode.runs_data() {
+        // 监听与安全计划已经安装，这时才允许写入中心并等待必需目标确认。
+        discovery
+            .publish_managed(
+                snap.clone(),
+                ready.clone(),
+                active_health.clone(),
+                registration_control_ready.clone(),
+            )
+            .await?;
+    }
     let self_registration = run_mode.runs_data().then(|| {
         GatewaySelfRegistration::spawn(
             snap.clone(),
@@ -747,6 +759,8 @@ pub(super) async fn run() -> Result<()> {
                 info!("SIGTERM received, shutting down"); ready.store(false, Ordering::Relaxed);
             }
     }
+    #[cfg(feature = "managed-registration")]
+    discovery.withdraw_managed().await;
     #[cfg(feature = "xds-server")]
     xds_server_manager.shutdown();
     #[cfg(feature = "admin-grpc")]
