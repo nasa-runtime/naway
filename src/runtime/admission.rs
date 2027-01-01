@@ -85,7 +85,7 @@ struct RetryWindow {
     requests: u64,
     previous_requests: u64,
     retries: u64,
-    started_ms: u64,
+    started_ms: Option<u64>,
 }
 
 /// backend 级 retry budget 运行态。
@@ -105,79 +105,54 @@ impl RetryBudgetState {
     ///
     /// 返回：无返回值。
     pub fn record_request(&self, policy: &RetryBudgetPolicy) {
-        let now = monotonic_ms();
         let mut window = self
             .window
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        rotate_retry_window(&mut window, policy.window_ms, now);
+        rotate_retry_window(&mut window, policy.window_ms, monotonic_ms());
         window.requests = window.requests.saturating_add(1);
     }
 
-    /// 业务作用：尝试为一次重试取得预算名额。
-    ///
-    /// 预算同时受三件事约束:滚动请求量、允许的重试占比、以及**当前活动重试数**。
-    /// 只看比例不看活动数,会在故障瞬间放行远超预算的并发重试;只看活动数不看比例,
-    /// 又会让大流量服务的重试上限固定得离谱。
-    ///
-    /// 参数说明：
-    /// - `policy`：是 backend 级预算策略。
-    ///
-    /// 返回：取得名额时返回 RAII 令牌(Drop 归还);预算耗尽返回 `None`。
-    pub fn try_acquire(self: &Arc<Self>, policy: &RetryBudgetPolicy) -> Option<RetryPermit> {
-        let allowed = {
-            let now = monotonic_ms();
-            let mut window = self
-                .window
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            rotate_retry_window(&mut window, policy.window_ms, now);
-            let requests = window.requests.max(window.previous_requests);
-            let allowed = (requests.saturating_mul(u64::from(policy.budget_percent)) / 100)
-                .max(policy.min_retry_concurrency)
-                .max(policy.min_retries_per_window);
-            // 窗口总量与代次一起提交，避免切窗线程把新请求的重试误清零。
-            if window.retries >= allowed {
-                #[cfg(feature = "telemetry-otlp")]
-                admission(Admission::RetryRejected);
-                return None;
-            }
-            window.retries = window.retries.saturating_add(1);
-            allowed
-        };
+    /// 只检查当前时刻是否有余量，不为等待裁决和退避中的请求预占资源。
+    pub fn available(&self, policy: &RetryBudgetPolicy) -> bool {
+        let mut window = self
+            .window
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.has_room(&mut window, policy)
+    }
 
-        // ② 活动重试**并发**门:限制同一瞬间在飞的重试,避免突发并发把后端打穿。
-        //    CAS 循环而不是 fetch_add 后回退:回退式实现会短暂突破上限,
-        //    在重试风暴场景下这个"短暂"正好是最危险的时刻。
-        let mut active = self.active_retries.load(Ordering::Relaxed);
-        loop {
-            if active >= allowed {
-                // 并发门未过时必须把已占的窗口配额还回去,否则预算会被悄悄漏掉。
-                let mut window = self
-                    .window
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                window.retries = window.retries.saturating_sub(1);
-                #[cfg(feature = "telemetry-otlp")]
-                admission(Admission::RetryRejected);
-                return None;
-            }
-            match self.active_retries.compare_exchange_weak(
-                active,
-                active + 1,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    #[cfg(feature = "telemetry-otlp")]
-                    admission(Admission::RetryGranted);
-                    return Some(RetryPermit {
-                        state: self.clone(),
-                    });
-                }
-                Err(observed) => active = observed,
-            }
+    fn has_room(&self, window: &mut RetryWindow, policy: &RetryBudgetPolicy) -> bool {
+        rotate_retry_window(window, policy.window_ms, monotonic_ms());
+        let requests = window.requests.max(window.previous_requests);
+        let allowed = (requests.saturating_mul(u64::from(policy.budget_percent)) / 100)
+            .max(policy.min_retry_concurrency)
+            .max(policy.min_retries_per_window);
+        window.retries < allowed && self.active_retries.load(Ordering::Acquire) < allowed
+    }
+
+    /// 同一把锁串行化窗口轮换和两种计数的增加。释放只减少活动并发，
+    /// 因此两项都通过后才需计数，不会在并发拒绝时回退另一个窗口。
+    pub fn try_acquire(self: &Arc<Self>, policy: &RetryBudgetPolicy) -> Option<RetryPermit> {
+        let mut window = self
+            .window
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !self.has_room(&mut window, policy) {
+            drop(window);
+            #[cfg(feature = "telemetry-otlp")]
+            admission(Admission::RetryRejected);
+            return None;
         }
+        self.active_retries.fetch_add(1, Ordering::AcqRel);
+        window.retries += 1;
+        drop(window);
+        let permit = RetryPermit {
+            state: self.clone(),
+        };
+        #[cfg(feature = "telemetry-otlp")]
+        admission(Admission::RetryGranted);
+        Some(permit)
     }
 
     /// 业务作用：读取当前活动重试数，供低基数指标导出。
@@ -199,11 +174,8 @@ impl RetryBudgetState {
 ///
 /// 返回：无；跨越多个完整窗口时清除已经失效的 previous 基数。
 fn rotate_retry_window(window: &mut RetryWindow, window_ms: u64, now: u64) {
-    if window.started_ms == 0 {
-        window.started_ms = now;
-        return;
-    }
-    let elapsed = now.saturating_sub(window.started_ms);
+    let start = *window.started_ms.get_or_insert(now);
+    let elapsed = now.saturating_sub(start);
     if elapsed < window_ms.max(1) {
         return;
     }
@@ -214,7 +186,7 @@ fn rotate_retry_window(window: &mut RetryWindow, window_ms: u64, now: u64) {
     };
     window.requests = 0;
     window.retries = 0;
-    window.started_ms = now;
+    window.started_ms = Some(now);
 }
 
 /// retry budget 名额的 RAII 令牌;Drop 即归还,异常路径也不会泄漏预算。
