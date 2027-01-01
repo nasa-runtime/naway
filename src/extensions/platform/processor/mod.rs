@@ -15,6 +15,7 @@ mod policy;
 mod quota;
 pub(in crate::extensions::platform) mod rate;
 mod remote;
+pub(in crate::extensions::platform) mod seals;
 mod signing;
 
 use super::model::{Binding, Extensions, FailureMode, Grant, Installation, RouteRequirement};

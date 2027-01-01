@@ -61,6 +61,8 @@ struct Registry<'a> {
     rates: super::processor::rate::Rules,
     #[cfg(feature = "plugin-processor")]
     claims: super::processor::claims::Rules,
+    #[cfg(feature = "plugin-processor")]
+    seals: super::processor::seals::Rules,
     packages: BTreeMap<String, Package>,
     grants: Index<Arc<Grant>>,
     revoked: BTreeSet<Key>,
@@ -219,11 +221,20 @@ pub(crate) fn compile(
     for domain in &spec.operation_domains {
         check_owner(ownership, &domain.workspace)?;
     }
+    ensure!(
+        spec.response_seals.is_empty() || cfg!(feature = "plugin-processor"),
+        "response seals require plugin-processor"
+    );
+    for seal in &spec.response_seals {
+        check_owner(ownership, &seal.workspace)?;
+    }
     let mut registry = Registry {
         #[cfg(feature = "plugin-processor")]
         rates: super::processor::rate::Rules::new(spec, sentinel)?,
         #[cfg(feature = "plugin-processor")]
         claims: super::processor::claims::Rules::new(spec, directory)?,
+        #[cfg(feature = "plugin-processor")]
+        seals: super::processor::seals::Rules::new(spec, directory)?,
         packages: BTreeMap::new(),
         grants: BTreeMap::new(),
         revoked: BTreeSet::new(),
@@ -287,6 +298,8 @@ pub(crate) fn compile(
     registry.rates.finish()?;
     #[cfg(feature = "plugin-processor")]
     registry.claims.finish()?;
+    #[cfg(feature = "plugin-processor")]
+    registry.seals.finish()?;
     registry.listeners(&cfg.stream.listeners, ownership)?;
     registry.connections(&cfg.proxies, ownership)?;
     registry.ingress(&cfg.proxies, ownership)?;
@@ -640,11 +653,15 @@ impl<'a> Registry<'a> {
                     "operation claim requires authentication and authorization"
                 );
             }
+            if let Some(seal) = &rule.response_seal {
+                identifier(seal)?;
+            }
             let managed = !rule.required_rates.is_empty()
                 || !rule.required_queues.is_empty()
                 || !rule.required_concurrency.is_empty()
                 || !rule.required_circuits.is_empty()
-                || rule.operation_claim.is_some();
+                || rule.operation_claim.is_some()
+                || rule.response_seal.is_some();
             ensure!(
                 !managed || (cfg!(feature = "plugin-processor") && rule.resource.is_some()),
                 "managed policy needs an independent resource requirement"
@@ -846,6 +863,9 @@ impl<'a> Registry<'a> {
                     let bound = if binding.phase == "operation_claim" {
                         self.claims
                             .builtin(binding, _cfg, &self.catalog, ownership)?
+                    } else if binding.phase == "seal_response" {
+                        self.seals
+                            .builtin(binding, _cfg, &self.catalog, ownership)?
                     } else {
                         self.rates.builtin(
                             binding,
@@ -994,6 +1014,8 @@ impl<'a> Registry<'a> {
                 .link(workspace, proxy, route, required, &mut plan)?;
             #[cfg(feature = "plugin-processor")]
             self.claims.link(route, required, &mut plan)?;
+            #[cfg(feature = "plugin-processor")]
+            self.seals.link(route, required, &mut plan)?;
             if plan.decides_retry() {
                 let service = route
                     .uri
@@ -1676,6 +1698,8 @@ fn bind(
         rate,
         #[cfg(feature = "plugin-processor")]
         claim: false,
+        #[cfg(feature = "plugin-processor")]
+        response_seal: false,
         input_contracts: entry.inputs.clone(),
         output_contracts: entry.outputs.clone(),
         warn_on_err,
@@ -2227,6 +2251,8 @@ fn plan(
         circuit: None,
         #[cfg(feature = "plugin-processor")]
         claim: None,
+        #[cfg(feature = "plugin-processor")]
+        response_seal: None,
         on_error,
         complete,
         request_entity,

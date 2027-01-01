@@ -106,13 +106,14 @@ webdav = ["dep:dav-server", "dep:xattr", "dep:xmltree"]
 media-streaming = []
 lua-scripts = ["dep:mlua", "naway-plugin/lua"]
 # 独立的 gRPC 处理器只使用指定的 TLS 身份和阶段契约。
-plugin-processor = ["dep:naway-builtin-operation-claim", "dep:naway-builtin-sentinel", "dep:naway-processor", "dep:prost", "dep:tonic"]
+plugin-processor = ["dep:naway-builtin-operation-claim", "dep:naway-builtin-response-seal", "dep:naway-builtin-sentinel", "dep:naway-processor", "dep:prost", "dep:tonic"]
 native-plugins = ["plugin-processor", "naway-plugin/native"]
 # 沙箱编译器仅进入明确启用 Proxy-Wasm 的制品，插件路由在默认制品的候选阶段拒绝。
 proxy-wasm = ["dep:wasmtime"]
 
 [dependencies]
 naway-builtin-operation-claim = { path = "plugins/builtin/operation-claim", optional = true }
+naway-builtin-response-seal = { path = "plugins/builtin/response-seal", optional = true }
 naway-builtin-sentinel = { path = "plugins/builtin/sentinel", optional = true }
 naway-plugin = { path = "sdk/rust/naway-plugin", default-features = false }
 naway-processor = { path = "sdk/rust/naway-processor", optional = true, default-features = false, features = ["client"] }

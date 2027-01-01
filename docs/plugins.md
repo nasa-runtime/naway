@@ -760,7 +760,7 @@ flow:
 在插件中心的“路由执行链”展开“按依赖排序的插件链与本机支持范围”，或读取 `GET /api/plugins/capabilities` 的 `capabilities.stages`。编号由 [SDK 阶段表](../sdk/rust/naway-plugin/src/stages.rs) 固定。按生命周期和触发事件识别分支，同阶段先满足数据依赖，再按 `order` 和绑定名排序。只有显式启用、通过预检且实际到达的步骤会运行。
 
 * `compiled` 表示本机编译了相应模块，具体协议、制品、权限与路由组合仍需预检。`not_compiled` 表示本机缺少必要的构建特性。
-* `planned` 仅说明预留的执行位置，不能装配。当前 62–73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
+* `planned` 仅说明预留的执行位置，不能装配。当前 63–73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
 * 普通 HTTP 每次回源在 23 之后、24 之前同步移交。重试重入 21。连接、会话、每次依赖调用及后台事件按各自触发条件执行，不能按表循环调用。
 
 <details>
@@ -816,7 +816,7 @@ flow:
 | 30 | `on_error` | 路由 | `mappable_failure` | Lua |
 | 26 | `response_headers` | 路由 | `final_response` | Lua 或头部处理器 |
 | 27 | `response_body` | 路由 | `buffered_response` | Lua |
-| 62 | `seal_response` | 路由 | `representation_frozen` | 预留 |
+| 62 | `seal_response` | 路由 | `representation_frozen` | 内置响应签封 |
 | 28 | `response_body_stream` | 路由 | `response_frame` | Lua |
 | 34 | `grpc_message_out` | 路由 | `response_message` | Lua |
 | 40 | `sse_event` | 路由 | `event` | Lua |
@@ -897,6 +897,16 @@ fallback:
 绑定使用 `builtin: {id: naway.operation, api: 1}`、`phase: operation_claim`、`entry: claim` 和 `failure_mode: closed`，并在路由 `plugins.operation_claim` 中启用。在独立路由保护要求中用 `operation_claim` 锁定域 ID，同时要求经过认证和授权的主体。首批支持固定 HTTP(S) 回源、显式 POST、PUT、PATCH 或 DELETE 与精确路径，要求固定上游主体映射且不转发客户端 Bearer 凭据。支持有界完整实体，拒绝实体压缩和请求尾部。
 
 认证、授权及请求检查通过后才读取单一的 `Idempotency-Key`。宿主冻结实际请求、写入请求指纹并同步本机记录后，传输层才可以移交一次。相同主体、方法、路由和键的已登记请求返回 409，同一键的表示冲突返回 422。只在能核实从未移交时释放该记录。已移交的操作保留可核对的本机记录，收到 HTTP 状态不会自动判定业务已完成。记录跨重启保留，无论原客户是否收到响应。执行方使用业务权威独立核对上游结果。后端不明确或者本机账本无法读取时返回 503，响应禁止缓存。
+
+#### 交付响应签封
+
+在节点配置目录的私有 `naway-response-seal-keys` 子目录中保存 32 字节 Ed25519 种子文件 `<key_id>.key`。在 `extensions.response_seals` 中声明模板的 `id`、`workspace`、`proxy`、`route`、`binding`、`key_id`、`public_key`、`audience`、`max_body_bytes`、`max_in_flight` 和 `valid_for_ms`。`public_key` 是标准 Base64 编码的 Ed25519 验签公钥，节点加载时将它与种子导出的公钥核对。应用通过独立可信渠道取得验签公钥。
+
+绑定使用 `builtin: {id: naway.response, api: 1}`、`phase: seal_response`、`entry: seal` 和 `failure_mode: closed`，并在路由 `plugins.seal_response` 启用。独立路由保护要求的 `response_seal` 锁定模板 ID。普通固定回源支持显式 GET 或 POST，以及精确路径上的完整未编码表示。部分响应、流式实体、尾部和无法确定大小的实体禁止签封。范围请求在回源前拒绝。
+
+网关完成响应字段修改、正文变换与脱敏后，以最终实际交付的字节生成 `x-naway-response-digest` 和 `x-naway-response-seal`。成功响应在签发失败时返回不可缓存的 503。签封失败无需再次回源。已失败的业务响应保留状态和正文，清除来源提供的签封字段。
+
+摘要为 `sha256:<小写十六进制>`。签封字段为 `Naway-Ed25519 <模板>:<密钥>:<签发毫秒>:<有效期毫秒>:<未填充 Base64URL 签名>`。签名原文是 UTF-8 编码的无空格 JSON 数组，成员顺序为协议标识 `naway.http.response-seal/v1`、模板、密钥、受众、由工作区、代理和路由组成的作用域数组、请求方法、路径和原样查询、最终状态、`Content-Type`、`Content-Language`、摘要、签发时间与有效期。没有声明的表示字段序列化为 `null`。接收方根据当前请求及收到的实体重算原文，在声明受众和允许时间范围内用批准公钥验签。HTTP 传输帧不会进入摘要。
 
 #### 普通 HTTP 插件的逐次回源复验
 

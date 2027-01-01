@@ -4375,6 +4375,7 @@ dependencies = [
  "nasaga-backend",
  "nasaga-runtime-core",
  "naway-builtin-operation-claim",
+ "naway-builtin-response-seal",
  "naway-builtin-sentinel",
  "naway-plugin",
  "naway-processor",
@@ -4431,6 +4432,13 @@ dependencies = [
 
 [[package]]
 name = "naway-builtin-operation-claim"
+version = "0.1.0"
+dependencies = [
+ "naway-plugin",
+]
+
+[[package]]
+name = "naway-builtin-response-seal"
 version = "0.1.0"
 dependencies = [
  "naway-plugin",

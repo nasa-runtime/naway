@@ -19,6 +19,8 @@ pub struct Extensions {
     pub rate_domains: Vec<RateDomain>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub operation_domains: Vec<OperationDomain>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub response_seals: Vec<ResponseSeal>,
     pub bindings: Vec<Binding>,
     pub route_requirements: Vec<RouteRequirement>,
     pub revocations: Vec<Revocation>,
@@ -369,6 +371,8 @@ pub struct RouteRequirement {
     pub required_circuits: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_claim: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_seal: Option<String>,
     #[serde(default)]
     pub resource: Option<Resource>,
     #[serde(default)]
@@ -503,6 +507,22 @@ pub struct OperationDomain {
     pub max_body_bytes: usize,
     pub max_in_flight: usize,
     pub max_records: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponseSeal {
+    pub id: String,
+    pub workspace: String,
+    pub proxy: String,
+    pub route: String,
+    pub binding: String,
+    pub key_id: String,
+    pub public_key: String,
+    pub audience: String,
+    pub max_body_bytes: usize,
+    pub max_in_flight: usize,
+    pub valid_for_ms: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

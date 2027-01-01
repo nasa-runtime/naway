@@ -169,6 +169,16 @@ impl std::fmt::Display for RequestRejected {
 impl std::error::Error for RequestRejected {}
 
 impl Call {
+    /// 业务作用: 将完成响应插件后的实际授权保留到最终签封位置。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 签封计划存在时返回独立的同代持有者，未启用时返回空。
+    #[cfg(feature = "plugin-processor")]
+    pub(crate) fn response_seal_permit(&self) -> Option<super::ResponseSealPermit> {
+        super::processor::seals::Permit::capture(&self.lease, &self.used, &self.trace)
+    }
+
     /// 业务作用: 以已取得的同代许可初始化一次请求或会话，隔离每次调用的输出、状态和执行痕迹。
     ///
     /// 参数说明:

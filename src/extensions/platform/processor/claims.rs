@@ -331,6 +331,7 @@ impl Rules {
             remote_headers: None,
             rate: None,
             claim: true,
+            response_seal: false,
             input_contracts: Default::default(),
             output_contracts: Default::default(),
             warn_on_err: binding.warn_on_err.unwrap_or_default(),

@@ -73,6 +73,8 @@ pub(crate) use processor::fallback::Delivery as FallbackDelivery;
 #[cfg(feature = "plugin-processor")]
 pub(crate) use processor::rate::Rejection as RateRejection;
 #[cfg(feature = "plugin-processor")]
+pub(crate) use processor::seals::{strip as strip_response_seal, Permit as ResponseSealPermit};
+#[cfg(feature = "plugin-processor")]
 pub(crate) use processor::{signing_dependencies, Attempt, SendGuard};
 use selection::{Condition, PathLimits, Selection};
 use serde_json::{json, Value};
@@ -95,6 +97,9 @@ const BUILTIN_FALLBACK: naway_plugin::fallback::Descriptor = naway_builtin_senti
 #[cfg(feature = "plugin-processor")]
 const BUILTIN_CLAIM: naway_plugin::operation_claim::Descriptor =
     naway_builtin_operation_claim::CLAIM;
+#[cfg(feature = "plugin-processor")]
+const BUILTIN_RESPONSE_SEAL: naway_plugin::response_seal::Descriptor =
+    naway_builtin_response_seal::SEAL;
 const MAX_REFERENCES: usize = 16;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 
@@ -226,6 +231,8 @@ pub(crate) struct Plan {
     circuit: Option<processor::circuit::Operation>,
     #[cfg(feature = "plugin-processor")]
     claim: Option<processor::claims::Operation>,
+    #[cfg(feature = "plugin-processor")]
+    response_seal: Option<processor::seals::Operation>,
     on_error: bool,
     complete: bool,
     request_entity: bool,
@@ -287,6 +294,8 @@ struct Bound {
     rate: Option<processor::rate::Binding>,
     #[cfg(feature = "plugin-processor")]
     claim: bool,
+    #[cfg(feature = "plugin-processor")]
+    response_seal: bool,
     input_contracts: BTreeMap<String, String>,
     output_contracts: BTreeMap<String, String>,
     warn_on_err: bool,
@@ -352,6 +361,8 @@ impl Plan {
             circuit: None,
             #[cfg(feature = "plugin-processor")]
             claim: None,
+            #[cfg(feature = "plugin-processor")]
+            response_seal: None,
             on_error: false,
             complete: false,
             request_entity: false,
@@ -395,6 +406,16 @@ impl Plan {
     #[cfg(feature = "plugin-processor")]
     pub(crate) fn claims_writes(&self) -> bool {
         self.claim.is_some()
+    }
+
+    /// 业务作用: 识别客户端交付前需要冻结完整表示的签封路由。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 已关联独立签封模板与批准入口时为真。
+    #[cfg(feature = "plugin-processor")]
+    pub(crate) fn seals_response(&self) -> bool {
+        self.response_seal.is_some()
     }
 
     /// 业务作用: 仅为实际包含排队的路由准备实体预算与原始等待期限。
@@ -752,6 +773,14 @@ impl Catalog {
                     .map(|op| json!({"domain":op.id,"authority":"durable_local"}));
                 #[cfg(not(feature = "plugin-processor"))]
                 let claim = Option::<Value>::None;
+                #[cfg(feature = "plugin-processor")]
+                let seal = route
+                    .plan
+                    .response_seal
+                    .as_ref()
+                    .map(processor::seals::Operation::describe);
+                #[cfg(not(feature = "plugin-processor"))]
+                let seal = Option::<Value>::None;
                 let mut row = json!({
                     "workspace":route.workspace,
                     "proxy":route.proxy,
@@ -762,6 +791,7 @@ impl Catalog {
                     "rates":rates,
                     "circuit":circuit,
                     "operation_claim":claim,
+                    "response_seal":seal,
                     "attempts":attempts,
                     "references":route.plan.references,
                     "steps":steps
@@ -856,6 +886,13 @@ impl Catalog {
         })];
         #[cfg(not(feature = "plugin-processor"))]
         let builtin_claims = Vec::<Value>::new();
+        #[cfg(feature = "plugin-processor")]
+        let builtin_response_seals = vec![json!({
+            "id":BUILTIN_RESPONSE_SEAL.id,"api":BUILTIN_RESPONSE_SEAL.api,"entry":BUILTIN_RESPONSE_SEAL.entry,
+            "phase":"seal_response","artifact":naway_plugin::digest(BUILTIN_RESPONSE_SEAL.implementation)
+        })];
+        #[cfg(not(feature = "plugin-processor"))]
+        let builtin_response_seals = Vec::<Value>::new();
         json!({
             "generation":generation,
             "scope":"local",
@@ -873,6 +910,7 @@ impl Catalog {
                 "builtin_circuits":builtin_circuits,
                 "builtin_fallbacks":builtin_fallbacks,
                 "builtin_claims":builtin_claims,
+                "builtin_response_seals":builtin_response_seals,
                 "grpc_protocols":if cfg!(feature="plugin-processor") {json!({
                     "naway.sentinel.v1.RatePolicy":{"phases":["rate_limit"],"features":naway_plugin::RATE_FEATURES,
                     "mode":"managed","scope":"local","key":"route"},

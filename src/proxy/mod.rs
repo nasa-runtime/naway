@@ -1478,6 +1478,10 @@ impl GatewayProxy {
         let mut external_response_request = None;
         // 只为命中且启用的路由固定执行计划，普通连接与后续请求不继承业务属性。
         let mut plugin_call = None;
+        #[cfg(feature = "plugin-processor")]
+        let mut response_seal_target = None;
+        #[cfg(feature = "plugin-processor")]
+        let mut response_seal_permit = None;
         let mut plugin_trace = None;
         let mut plugin_complete = None;
         let mut plugin_error = None;
@@ -2089,6 +2093,31 @@ impl GatewayProxy {
                 .as_ref()
                 .filter(|plan| plan.enabled_for_request())
             {
+                #[cfg(feature = "plugin-processor")]
+                if plan.seals_response() {
+                    // 签封认证的是完整普通表示。部分读取和专用协议在回源前拒绝。
+                    if early_data_request {
+                        break 'dispatch text_status(425, "too early");
+                    }
+                    if websocket_upgrade
+                        || grpc_request
+                        || connect_request
+                        || sse_request
+                        || webtransport_request
+                        || has_native_grpc_content_type(&parts.headers)
+                        || parts.headers.contains_key(http::header::RANGE)
+                        || parts.headers.contains_key(http::header::IF_RANGE)
+                    {
+                        break 'dispatch text_status(
+                            400,
+                            "response seal requires a complete representation",
+                        );
+                    }
+                    response_seal_target = parts
+                        .uri
+                        .path_and_query()
+                        .map(|target| target.as_str().to_owned());
+                }
                 #[cfg(feature = "plugin-processor")]
                 if plan.rate_limited() || plan.claims_writes() {
                     // 重放和专用协议尚无对应的提交与移交合同，必须在账本受理前阻断。
@@ -3369,6 +3398,10 @@ impl GatewayProxy {
                             }
                         };
                     }
+                    #[cfg(feature = "plugin-processor")]
+                    {
+                        response_seal_permit = call.response_seal_permit();
+                    }
                 }
             }
             if let (Some(matched), Some(request_head)) =
@@ -3650,13 +3683,6 @@ impl GatewayProxy {
                 );
             }
         }
-        resp = wrap_limit_conn_response(resp, limit_conn_guards);
-        if let Some(permit) = workspace_permit {
-            resp = resp.map(|body| permit.wrap(body));
-        }
-        for permit in layer_execution.permits {
-            resp = resp.map(|body| permit.wrap(body));
-        }
         if let Some((route, request)) = &layer_execution.cors {
             // 父 CORS 是最终浏览器授权边界；先清除叶子或后端注入的同名输出，拒绝的 Origin 不能残留 allow 头。
             for name in [
@@ -3733,6 +3759,42 @@ impl GatewayProxy {
                 http::header::CACHE_CONTROL,
                 http::HeaderValue::from_static("no-store"),
             );
+        }
+        #[cfg(feature = "plugin-processor")]
+        if matched_route
+            .as_ref()
+            .and_then(|route| route.plugin_plan.as_ref())
+            .is_some_and(|plan| plan.seals_response())
+        {
+            crate::extensions::platform::strip_response_seal(resp.headers_mut());
+            if resp.status().is_success() {
+                // 响应合同与头部变更已经完成。签封失败时必须丢弃原成功表示，禁止再次回源。
+                let sealed = if let (Some(permit), Some(target)) =
+                    (response_seal_permit, response_seal_target.as_deref())
+                {
+                    Box::pin(permit.seal(resp, &response_method, target))
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
+                resp = sealed.unwrap_or_else(|| {
+                    let mut rejected = text_status(503, "response seal unavailable");
+                    rejected.headers_mut().insert(
+                        http::header::CACHE_CONTROL,
+                        http::HeaderValue::from_static("no-store"),
+                    );
+                    rejected
+                });
+            }
+        }
+        // 签封可以收齐原实体，向客户端交付完整结果后才归还响应相关的并发许可。
+        resp = wrap_limit_conn_response(resp, limit_conn_guards);
+        if let Some(permit) = workspace_permit {
+            resp = resp.map(|body| permit.wrap(body));
+        }
+        for permit in layer_execution.permits {
+            resp = resp.map(|body| permit.wrap(body));
         }
         let status = resp.status();
         if let Some(scope) = &mut plugin_trace {

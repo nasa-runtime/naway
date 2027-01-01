@@ -11,6 +11,7 @@ pub mod native;
 pub mod operation_claim;
 mod package;
 pub mod rate;
+pub mod response_seal;
 pub mod schema;
 pub mod stages;
 

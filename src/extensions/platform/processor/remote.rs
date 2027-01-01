@@ -552,7 +552,8 @@ pub(in crate::extensions::platform) fn prepare(catalog: &Catalog, start: bool) -
             (bound.decision.is_some()
                 || bound.remote_headers.is_some()
                 || bound.rate.is_some()
-                || bound.claim)
+                || bound.claim
+                || bound.response_seal)
                 && !bound.blocked()
                 && seen.insert((bound.binding.workspace.clone(), bound.binding.id.clone()))
         })
@@ -560,6 +561,7 @@ pub(in crate::extensions::platform) fn prepare(catalog: &Catalog, start: bool) -
     let mut external = Vec::new();
     for bound in pending {
         if bound.claim
+            || bound.response_seal
             || matches!(
                 &bound.rate,
                 Some(

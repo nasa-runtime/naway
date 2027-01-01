@@ -617,6 +617,7 @@ impl Rules {
             remote_headers: None,
             rate: Some(policy),
             claim: false,
+            response_seal: false,
             input_contracts: Default::default(),
             output_contracts: Default::default(),
             warn_on_err: b.warn_on_err.unwrap_or(warn),

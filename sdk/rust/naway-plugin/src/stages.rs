@@ -136,7 +136,7 @@ pub const STAGES: &[Stage] = &[
         "final_response",
     ),
     stage(27, "response_body", Route, Lua, "buffered_response"),
-    stage(62, "seal_response", Route, Planned, "representation_frozen"),
+    stage(62, "seal_response", Route, Builtin, "representation_frozen"),
     stage(28, "response_body_stream", Route, Lua, "response_frame"),
     stage(34, "grpc_message_out", Route, Lua, "response_message"),
     stage(40, "sse_event", Route, Lua, "event"),

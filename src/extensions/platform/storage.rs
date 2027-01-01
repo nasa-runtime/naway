@@ -217,6 +217,18 @@ impl Files {
         Ok(Some(files))
     }
 
+    /// 业务作用: 打开响应签封的独立私有密钥目录。
+    ///
+    /// 参数说明:
+    /// - `root`：受信节点配置根。
+    ///
+    /// 返回: 返回受限只读目录。未配置或无法证明目录归属时拒绝签封候选。
+    #[cfg(feature = "plugin-processor")]
+    pub(super) fn response_seal_keys(root: &Path) -> Result<Self> {
+        Self::area(root, "naway-response-seal-keys", false)?
+            .context("response seal key directory missing")
+    }
+
     /// 业务作用: 打开部署方预先初始化的业务防重权威。
     ///
     /// 参数说明:
