@@ -214,10 +214,13 @@ impl Call {
         let trace = parts.extensions.get::<Trace>().cloned().unwrap_or_default();
         trace.enter();
         // 在任何插件投影之前取得同代租约，防止旧连接在换代后重新占用已经回收的进程槽。
-        let lease = plan.generation.acquire(plan, &parts.method).map_err(|_| {
-            trace.span("lease", None, None).finish("unavailable");
-            StatusCode::SERVICE_UNAVAILABLE
-        })?;
+        let lease = plan
+            .generation
+            .acquire_selected(plan, &parts.method, Some(parts.uri.path()), None)
+            .map_err(|_| {
+                trace.span("lease", None, None).finish("unavailable");
+                StatusCode::SERVICE_UNAVAILABLE
+            })?;
         let mut call = Self::with_lease(
             plan,
             parts.method.clone(),
@@ -371,12 +374,14 @@ impl Call {
                 continue;
             }
             // 条件未命中时不读取头、不序列化也不占用执行器。必需步骤不能被配置为有条件。
-            if !entry.methods.contains(self.method.as_str())
-                || entry
-                    .when
-                    .as_ref()
-                    .is_some_and(|condition| !status.is_some_and(|code| condition.matches(code)))
-            {
+            let selected = match entry.select(self.method.as_str(), None, status) {
+                super::Selection::Matched => true,
+                // 15 的条件在租约签发时冻结，后续转发重写不能改变选择。
+                super::Selection::NeedsPath => self.lease.slots[position].is_some(),
+                super::Selection::NeedsStatus => anyhow::bail!("response status missing"),
+                _ => false,
+            };
+            if !selected {
                 self.trace
                     .span("binding", Some(position), attempt)
                     .finish("condition_not_matched");

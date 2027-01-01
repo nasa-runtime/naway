@@ -87,6 +87,8 @@ const phases = {
 const reasons = {
   skip_method: "请求方法不匹配，跳过",
   skip_status: "响应状态不匹配，跳过",
+  skip_path: "请求路径不匹配，跳过",
+  needs_request_path: "缺少请求路径",
   needs_response_status: "等待实际响应状态",
   needs_execution: "条件满足，结果取决于实际调用",
   deny_revoked: "授权已撤销，拒绝",
@@ -1260,6 +1262,16 @@ export function mount(root, session, openReviews, focus = {}) {
                     ]),
                   )
                 : null;
+            const pathMode = definition?.phase === "request_headers"
+              ? field(parent, "请求条件", choose([["keep", "保留原条件"], ["eq", "精确路径"], ["segment_prefix", "路径段前缀"], ...(definition.when ? [["all", "全部路径"]] : [])]))
+              : null;
+            const literal = pathMode ? field(parent, "路径字面量", element("input")) : null;
+            if (literal) {
+              literal.disabled = true;
+              pathMode.addEventListener("change", () => {
+                literal.disabled = !["eq", "segment_prefix"].includes(pathMode.value);
+              });
+            }
             const status = mode
               ? field(parent, "响应状态码", element("input"))
               : null;
@@ -1294,7 +1306,8 @@ export function mount(root, session, openReviews, focus = {}) {
                 ...(mode?.value === "eq"
                   ? { when: { eq: ["response.status", Number(status.value)] } }
                   : {}),
-                ...(mode?.value === "all" ? { clear_when: true } : {}),
+                ...(literal && !literal.disabled ? { when: { [pathMode.value]: ["request.path", literal.value] } } : {}),
+                ...(mode?.value === "all" || pathMode?.value === "all" ? { clear_when: true } : {}),
               };
             };
           }),
@@ -1601,7 +1614,7 @@ export function mount(root, session, openReviews, focus = {}) {
           }),
           element(
             "p",
-            `期限 ${definition.timeout_ms} ms · ${definition.failure_mode} · ${definition.when ? JSON.stringify(definition.when) : "无状态条件"}`,
+            `期限 ${definition.timeout_ms} ms · ${definition.failure_mode} · ${definition.when ? JSON.stringify(definition.when) : "无条件"}`,
             "subtle",
           ),
         );
@@ -1623,6 +1636,8 @@ export function mount(root, session, openReviews, focus = {}) {
       const bar = element("div", "", "monitor-toolbar");
       const method = field(bar, "请求方法", element("input"));
       method.value = "GET";
+      const path = field(bar, "公开请求路径，可留空", element("input"));
+      path.placeholder = "/example";
       const code = field(bar, "响应状态，可留空", element("input"));
       code.type = "number";
       code.min = "100";
@@ -1636,6 +1651,7 @@ export function mount(root, session, openReviews, focus = {}) {
             proxy: item.proxy,
             route: item.route,
             method: method.value,
+            ...(path.value ? { request_path: path.value } : {}),
             plan_sha256: item.plan_digest,
             include_parameters: include,
           };
@@ -1652,6 +1668,9 @@ export function mount(root, session, openReviews, focus = {}) {
             data.simulation.plan_digest !== item.plan_digest
           ) {
             throw new Error("该路由的实际计划已变更，请刷新。");
+          }
+          if (data.simulation.send_blockers?.length) {
+            output.append(element("p", "发送前许可已失效，禁止回源 · " + data.simulation.send_blockers.join("、"), "status-pill warning"));
           }
           const denial = data.simulation.reason;
           if (denial === "catalog_withdrawn" || denial === "catalog_unavailable") {

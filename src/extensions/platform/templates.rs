@@ -1,6 +1,6 @@
 //! 模板只在配置构建和管理草稿中展开。请求执行使用展开后编译的普通路由绑定。
 
-use super::{model::FailureMode, ResponseCondition};
+use super::{model::FailureMode, selection::Condition};
 use anyhow::{ensure, Context, Result};
 use naway_plugin::{empty_object, identifier, schema, Hook, Package};
 use serde::{Deserialize, Serialize};
@@ -114,11 +114,7 @@ impl Template {
                 "invalid template method"
             );
             if let Some(condition) = &step.when {
-                ensure!(
-                    step.phase == "response_headers",
-                    "template condition requires response phase"
-                );
-                ResponseCondition::compile(condition)?;
+                Condition::compile(&step.phase, condition)?;
             }
             schema::validate(&package.schema, &step.config, true)?;
             schema::override_fields(

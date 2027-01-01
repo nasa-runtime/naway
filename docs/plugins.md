@@ -301,7 +301,7 @@ end
 通知在正文结束或取消后安排，并复验原请求的观察授权。观察通道满载或失权时记录跳过，子进程异常记录在对应入口。通过授权的诊断模板可报告结果。终态回调不会改变已经形成的响应。
 
 * `config_defaults`、安装配置和获准的绑定覆盖依次合成。对象按键合并，数组整体替换。绑定只能写入包与 Grant 都明确列出的 `overridable_paths`。入口只读到 `reads.config` 在 `config_read` 内的投影。
-* `request_headers` 在生成上游发送副本前执行，`response_headers` 在业务重试完成后执行。`when` 只在响应阶段接受 `response.status` 的 `eq`、`in`、闭区间 `range` 与 `all`、`any`、`not` 组合。不命中时不编码、不调用，后续入口仍可执行。
+* `request_headers` 在生成上游发送副本前执行，`response_headers` 在业务重试完成后执行。可选的 `request_headers` 接受 `when: {eq: [request.path, /docs/index/]}` 或 `when: {segment_prefix: [request.path, /docs]}`。只限普通 HTTP 直连或固定服务和显式方法。前缀匹配自身或其子段，根 `/` 匹配全部绝对路径。匹配公开路由时已合并重复斜杠，保留大小写、合法编码与尾斜杠，忽略查询串。非根前缀末尾不能带斜杠。字面量每段仅支持 ASCII 字母、数字和 `-._~`，禁止点段和空段。路径选择不会给插件附加读取路径的权限。响应阶段接受 `response.status` 的 `eq`、`in`、闭区间 `range` 与 `all`、`any`、`not` 组合。不命中时不编码、不调用，后续入口仍可执行。
 * 生产者在清单声明 `outputs: { selected: content/language@1 }`，消费者声明 `inputs: { locale: content/language@1 }`。两份清单的 `contracts` 必须登记相同的枚举。Grant 分别授予 `property.write` 和 `property.read` 并列出 `outputs: [selected]` 和 `inputs: [locale]`。消费者绑定通过 `inputs: { locale: { installation: languages, entry: choose, output: selected } }` 连接生产者。有多个候选时再指定 `binding`。
 * 入口依赖优先于 `order`，同序按绑定 ID 排列。缺少必需生产者、歧义、循环、逆向依赖、条件生产者、重复绑定与相同方法范围内的同名写入均会阻止发布。请求内输出只在本次请求中可用，不需要通过上游可见的 HTTP 头传递。
 * `extensions.route_requirements` 可声明包含 `id`、`workspace`、`target: {proxy: public, route: guide}` 和 `required_bindings: [guide-label]` 的独立保护要求。必需绑定必须移除 `when`、设置 `failure_mode: closed` 并覆盖该路由全部显式方法。删除或停用必需绑定时，候选无法发布。
@@ -310,7 +310,7 @@ end
 
 在路由详情选择“为此路由复制绑定”，输入工作区内唯一的新 ID，按需勾选获准覆盖的参数。对应的草稿动作可以写成 `{"operation":"fork_binding","target":{"proxy":"public","route":"manual"},"binding_id":"pick","id":"pick-manual","config":{"fallback":"fr-FR"}}`。新定义继承原安装、授权、条件和依赖，仅目标引用在原位置换用新 ID，启用状态保持不变。原定义和其他路由保持原样。此动作需要插件和路由写权。显式指定旧生产者 ID 的消费者也会在本路由复制并重连，按安装与入口自动定位的输入会重新解析。独立的保护要求仍约束原有绑定，未满足要求时拒绝候选。
 
-响应头绑定可在分叉时指定 `"when":{"eq":["response.status",201]}`，或指定 `"clear_when":true` 让本路由的副本适用于全部响应。两者互斥。省略两者保留原条件。`configure_binding` 和 `fork_binding` 可携带 `"inherit":["/fallback"]` 清除已有覆盖，重新跟随安装参数。显式填写的值即使与当前默认值相等也会保留。数组整体处理，路径重叠、缺失或同一字段同时赋值和恢复继承时拒绝。
+请求头绑定可在分叉时指定 `"when":{"segment_prefix":["request.path","/docs"]}`。响应头绑定可在分叉时指定 `"when":{"eq":["response.status",201]}`，或指定 `"clear_when":true` 让本路由的副本适用于全部响应。两者互斥。省略两者保留原条件。`configure_binding` 和 `fork_binding` 可携带 `"inherit":["/fallback"]` 清除已有覆盖，重新跟随安装参数。显式填写的值即使与当前默认值相等也会保留。数组整体处理，路径重叠、缺失或同一字段同时赋值和恢复继承时拒绝。
 
 要让单条路由先用另一版本，在路由详情选择“此路由独立安装”，填写新安装 ID 和每个原授权对应的目标授权。下面的 `artifact` 应换为同一发布者和插件名下已登记的完整摘要。
 
@@ -331,7 +331,7 @@ end
 
 平台管理端可通过插件草稿的 `publish_template` 操作登记 `extensions.templates` 中的模板版本。发布一份声明不会安装包或启用入口。同一工作区用 `id` 和语义化 `version` 标识一份模板。在线候选须保留已登记的版本和原内容。新内容使用新版本。
 
-模板按 `steps` 的键固定步骤身份。每个步骤在 `package` 中声明发布命名空间、包含精确版本的 `plugin` 和完整 `artifact` 摘要。入口使用已有的 `phase`、`entry`、`timeout_ms`、`failure_mode`、`order`、`methods` 和响应条件 `when`。输入通过 `inputs.<名称>.step` 和 `inputs.<名称>.output` 指向同模板的生产者。可用 `optional: true` 允许安装者省略步骤。必选步骤的生产者也须是必选步骤。
+模板按 `steps` 的键固定步骤身份。每个步骤在 `package` 中声明发布命名空间、包含精确版本的 `plugin` 和完整 `artifact` 摘要。入口使用已有的 `phase`、`entry`、`timeout_ms`、`failure_mode`、`order`、`methods` 和头部条件 `when`。输入通过 `inputs.<名称>.step` 和 `inputs.<名称>.output` 指向同模板的生产者。可用 `optional: true` 允许安装者省略步骤。必选步骤的生产者也须是必选步骤。
 
 `GET /api/plugins/templates` 需要插件和制品读取权，返回版本和步骤摘要。管理者以 `copy_template` 为每条实际路由选定安装、授权和参数。下例复制已发布模板中的一个必选步骤。
 
@@ -371,7 +371,7 @@ end
 
 ### 查看实际执行顺序和参数来源
 
-在管理台的“路由执行链”展开路由，选择“解释条件”。静态解释列出阶段、依赖来源、顺序值、方法和状态条件。未提供上游响应时，响应条件保持待定。点击“查看绑定定义”可定位到当前工作区的绑定。解释过程不会调用入口或增加调用计数。
+在管理台的“路由执行链”展开路由，选择“解释条件”。静态解释列出阶段、依赖来源、顺序值、方法、路径和状态条件。解释请求和合成样本可提供 `request_path`。缺少判定所需的路径或状态时，解释标明 `needs_request_path` 或 `needs_response_status`，试跑标明未覆盖。即使指定的状态不命中某个响应入口，发送前仍须复验其许可。检查 `send_blockers` 判断哪些头部绑定会阻断回源。点击“查看绑定定义”可定位到当前工作区的绑定。解释过程不会调用入口或增加调用计数。
 
 显式拥有 `plugins/read`、`plugins/dry-run` 和 `plugin-simulations/read`，且管理审计已启用并开启 `fsync` 时，选择“查看参数来源”可展开每个 JSON Pointer。包默认值、安装配置、绑定覆盖和最终入口投影分别展示，后层显式写入相同值仍视为覆盖。只列出实际投影的字段，每个入口最多 256 项。敏感名称、连接地址、复杂数组和超出展示预算的值不回显。应始终使用专用的凭据引用，避免在普通插件参数中放入秘密。
 
@@ -576,7 +576,7 @@ Lua 入口使用独立工作进程，准备时检查脚本工厂，调用时重�
 ### 本机管理接口
 
 - `GET /api/plugins` 返回本机总览。可分别读取 `/api/plugins/capabilities`、`/api/plugins/artifacts`、`/api/plugins/installations`、`/api/plugins/grants`、`/api/plugins/bindings` 和 `/api/plugins/plans`。
-- 向 `POST /api/plugins/explain` 提交工作区、代理、路由、方法和可选状态码。例如 `{"workspace":"platform","proxy":"public","route":"guide","method":"GET","status":200}`。只推演条件与撤权，不执行回调，也不会模拟未发生的裁决。
+- 向 `POST /api/plugins/explain` 提交工作区、代理、路由、方法、可选的 `request_path` 和状态码。例如 `{"workspace":"platform","proxy":"public","route":"guide","method":"GET","status":200}`。只推演条件与撤权，不执行回调，也不会模拟未发生的裁决。
 - 先取 `GET /api/plugins/drafts/context`，再用该响应中的强 ETag 作为 `If-Match`，向 `POST /api/plugins/preflight` 提交以下格式的 JSON。上下文有效五分钟，每次最多 64 个动作，128 KiB 的请求最多产生 512 项有效变化。
 
 ```json

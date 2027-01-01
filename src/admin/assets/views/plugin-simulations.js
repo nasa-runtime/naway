@@ -22,6 +22,8 @@ const actions = {
   executed: "独立执行",
   simulated: "模拟应答",
   condition_false: "条件不成立",
+  needs_request_path: "未提供请求路径",
+  needs_response_status: "未提供最终响应状态",
   earlier_terminal: "前序已终止",
   fixture_missing: "缺少模拟应答",
   disabled: "已关闭",

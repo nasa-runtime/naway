@@ -19,6 +19,7 @@ mod observation;
 mod processor;
 mod references;
 pub(crate) mod revocation;
+mod selection;
 pub(crate) mod simulation;
 mod stages;
 pub(crate) mod storage;
@@ -33,7 +34,6 @@ mod warmup;
 #[cfg(feature = "lua-scripts")]
 mod worker;
 
-use super::condition::ResponseCondition;
 use anyhow::{ensure, Result};
 pub(crate) use compile::{compile, Authority, Preparation};
 pub(crate) use execute::cache::CacheApproval;
@@ -66,6 +66,7 @@ pub use naway_plugin::headers::UdpReason;
 pub(crate) use observation::Samples;
 #[cfg(feature = "plugin-processor")]
 pub(crate) use processor::{signing_dependencies, Attempt, SendGuard};
+use selection::{Condition, PathLimits, Selection};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -186,6 +187,9 @@ pub(crate) struct Plan {
     references: Vec<Value>,
     steps: Vec<Step>,
     request_steps: bool,
+    path_limits: PathLimits,
+    conditional_http: bool,
+    conditional_service: Option<String>,
     grpc_method: Option<String>,
     grpc_service: Option<String>,
     required: BTreeSet<String>,
@@ -242,7 +246,7 @@ struct Bound {
     plugin: String,
     artifact: String,
     methods: BTreeSet<String>,
-    when: Option<ResponseCondition>,
+    when: Option<Condition>,
     config: Value,
     contract: Contract,
     #[cfg(feature = "plugin-processor")]
@@ -309,9 +313,16 @@ impl Plan {
             request_trailers: false,
             response_trailers: false,
             request_steps: false,
+            path_limits: PathLimits::default(),
+            conditional_http: false,
+            conditional_service: None,
             #[cfg(feature = "plugin-processor")]
             protection: None,
         }
+    }
+
+    pub(crate) fn conditional_http(&self) -> bool {
+        self.conditional_http
     }
 
     /// 业务作用：标记实际转发必须携带本次请求裁决的路由。
@@ -458,7 +469,7 @@ impl Catalog {
     /// - `proxy`：已选中的代理。
     /// - `route`：已选中的路由。
     /// - `method`：模拟的业务请求方法。
-    /// - `status`：可选的最终响应状态，缺失时条件保持未知。
+    /// - `facts`：可选的公开请求路径和最终状态，缺失时条件保持未知。
     /// - `values`：允许查看当前入口已投影的有限业务参数。
     ///
     /// 返回：按步骤列出可证明的跳过、拒绝和运行时依赖，无对应计划时为空。
@@ -468,7 +479,7 @@ impl Catalog {
         proxy: &str,
         route: &str,
         method: &http::Method,
-        status: Option<http::StatusCode>,
+        facts: (Option<&str>, Option<http::StatusCode>),
         values: bool,
     ) -> Option<Value> {
         let record = self
@@ -490,6 +501,11 @@ impl Catalog {
             }));
         }
         let record = record?;
+        let (raw, status) = facts;
+        let Ok(path) = record.plan.sample_path(raw) else {
+            return Some(json!({"reason":"invalid_request_path"}));
+        };
+        let send_blockers = record.plan.send_blockers(method.as_str(), path.as_deref());
         let mut blocked = false;
         let steps = record
             .plan
@@ -498,36 +514,29 @@ impl Catalog {
             .enumerate()
             .map(|(position, step)| {
                 let entry = &step.binding;
+                let condition = entry.select(method.as_str(), path.as_deref(), status);
                 let result = if blocked {
                     "unreachable"
-                } else if !entry.methods.contains(method.as_str()) {
-                    if record.plan.required.contains(&entry.binding.id) {
-                        blocked = true;
-                        "deny_required_method"
-                    } else {
-                        "skip_method"
-                    }
-                } else if let Some(condition) = &entry.when {
-                    match status {
-                        None => "needs_response_status",
-                        Some(code) if !condition.matches(code) => "skip_status",
-                        Some(_) if entry.blocked() => {
-                            blocked = true;
-                            "deny_revoked"
-                        }
-                        Some(_) => "needs_execution",
-                    }
-                } else if entry.blocked() {
+                } else if condition == Selection::MethodMismatch
+                    && record.plan.required.contains(&entry.binding.id)
+                {
+                    blocked = true;
+                    "deny_required_method"
+                } else if condition == Selection::Matched && entry.blocked() {
                     blocked = true;
                     "deny_revoked"
                 } else {
-                    "needs_execution"
+                    condition.reason()
                 };
-                self.explain_step(&record.plan, position, values, result)
+                let mut item = self.explain_step(&record.plan, position, values, result);
+                item["condition"] = json!(condition.reason());
+                item["revoked"] = json!(entry.blocked());
+                item
             })
             .collect::<Vec<_>>();
         Some(json!({
             "executed":false,"plan_digest":record.plan.digest,"steps":steps,
+            "send_blockers":send_blockers,
             "ordering":["phase","dependencies","order","binding"],
             "references": record.plan.references,
             "workspace":record.workspace,"proxy":record.proxy,"route":record.route

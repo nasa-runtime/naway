@@ -34,6 +34,7 @@ struct Explanation {
     proxy: String,
     route: String,
     method: String,
+    request_path: Option<String>,
     #[serde(default)]
     status: Option<u16>,
     #[serde(default)]
@@ -338,16 +339,22 @@ async fn explain(
             &input.proxy,
             &input.route,
             &method,
-            status,
+            (input.request_path.as_deref(), status),
             input.include_parameters,
         )
         .and_then(|mut plan| {
+            if plan["reason"] == "invalid_request_path" {
+                return Some(plan);
+            }
             if let Some(binding) = input.binding.as_deref() {
                 plan["selection"] = catalog.binding_explanation(&plan, binding)?;
             }
             Some(plan)
         });
     match result {
+        Some(ref result) if result["reason"] == "invalid_request_path" => {
+            plain(StatusCode::BAD_REQUEST, "invalid request path\n")
+        }
         // 拒绝在过期页面中把新计划的条件解释误当成原版，生成解释期间换代也要重查。
         Some(ref result)
             if state.snap.load().version != snapshot.version

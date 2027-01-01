@@ -3,10 +3,10 @@
 use super::model::{
     Binding, Extensions, FailureMode, Grant, Installation, References, RouteRequirement,
 };
+use super::selection::{Condition, PathLimits};
 use super::{Bound, Catalog, MatchedTarget, Plan, RouteRecord, Stats, Step, MAX_REFERENCES};
 use crate::config::model::{GatewayConfig, RouteCfg};
 use crate::control::ownership::{OwnershipCatalog, PLATFORM};
-use crate::extensions::condition::ResponseCondition;
 use anyhow::{ensure, Context, Result};
 use naway_plugin::headers::Contract;
 use naway_plugin::{
@@ -231,10 +231,20 @@ pub(crate) fn compile(
             cfg.routes.iter().all(|r| r.entry_group.is_none()),
             "entry group needs an explicit proxy"
         );
-        registry.routes("default", &mut cfg.routes, ownership)?;
+        let limits = cfg
+            .server
+            .as_ref()
+            .map(|s| PathLimits::from(&s.limits))
+            .unwrap_or_default();
+        registry.routes("default", &mut cfg.routes, ownership, limits)?;
     } else {
         for proxy in &mut cfg.proxies {
-            registry.routes(&proxy.id, &mut proxy.routes, ownership)?;
+            registry.routes(
+                &proxy.id,
+                &mut proxy.routes,
+                ownership,
+                PathLimits::from(&proxy.limits),
+            )?;
         }
     }
     registry.listeners(&cfg.stream.listeners, ownership)?;
@@ -246,6 +256,22 @@ pub(crate) fn compile(
         "protected plugin route missing from candidate"
     );
     for route in &registry.catalog.routes {
+        if route.plan.conditional_http {
+            if let Some(name) = &route.plan.conditional_service {
+                ensure!(
+                    cfg.upstreams
+                        .services
+                        .get(name)
+                        .is_some_and(|service| service.protocol.as_ref().is_none_or(
+                            |raw| matches!(
+                                raw.trim().to_ascii_lowercase().as_str(),
+                                "auto" | "http" | "http1" | "h1" | "h2" | "h2c" | "http2"
+                            )
+                        )),
+                    "conditional headers require a fixed HTTP/1 or HTTP/2 service"
+                );
+            }
+        }
         if route.plan.grpc_method.is_some() {
             // HTTP/1 降级无法维持消息与尾部状态，发布前要求明确的 HTTP/2 传输。
             let target = route
@@ -795,6 +821,7 @@ impl<'a> Registry<'a> {
         proxy: &str,
         routes: &mut [RouteCfg],
         ownership: &OwnershipCatalog,
+        limits: PathLimits,
     ) -> Result<()> {
         #[cfg(feature = "plugin-processor")]
         super::processor::check_resources(proxy, routes, self.requirements.values().copied())?;
@@ -842,18 +869,53 @@ impl<'a> Registry<'a> {
                 continue;
             };
             let workspace = owner(ownership, proxy, &route.id)?;
-            let plan = Arc::new(
-                plan(
-                    &self.bindings,
-                    self.catalog.generation.clone(),
-                    workspace,
-                    proxy,
-                    route,
-                    references,
-                    required,
-                )
-                .with_context(|| format!("route {proxy}/{} plugin plan", route.id))?,
-            );
+            let mut plan = plan(
+                &self.bindings,
+                self.catalog.generation.clone(),
+                workspace,
+                proxy,
+                route,
+                references,
+                required,
+            )
+            .with_context(|| format!("route {proxy}/{} plugin plan", route.id))?;
+            plan.path_limits = limits;
+            for step in &plan.steps {
+                if let Some(Condition::Path {
+                    literal,
+                    ..
+                }) = &step.binding.when
+                {
+                    limits.check(literal).with_context(|| {
+                        format!(
+                            "route {proxy}/{} binding {}",
+                            route.id, step.binding.binding.id
+                        )
+                    })?;
+                }
+            }
+            plan.digest = digest(&serde_json::to_vec(&(
+                "headers.v2",
+                "normalize_path.v1",
+                limits,
+                &plan.digest,
+                &route.predicates,
+                &plan.references,
+                plan.steps
+                    .iter()
+                    .map(|s| {
+                        (
+                            &s.binding.binding.id,
+                            &s.binding.methods,
+                            &s.binding.when,
+                            &s.inputs,
+                            &s.binding.config,
+                            &s.binding.contract.write_headers,
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            ))?);
+            let plan = Arc::new(plan);
             ensure!(
                 self.catalog.routes.len() < 4096,
                 "plugin route limit exceeded"
@@ -1201,10 +1263,6 @@ fn bind(
         &binding.methods
     };
     ensure!(
-        binding.when.is_none() || binding.phase == "response_headers",
-        "when requires the response phase"
-    );
-    ensure!(
         !matches!(
             binding.phase.as_str(),
             "prepare"
@@ -1265,7 +1323,7 @@ fn bind(
     let when = binding
         .when
         .as_ref()
-        .map(ResponseCondition::compile)
+        .map(|raw| Condition::compile(&binding.phase, raw))
         .transpose()?;
     let schema = &installed.package.schema;
     schema::validate(schema, &binding.config, true)?;
@@ -1347,10 +1405,12 @@ fn bind(
         .warn_on_err
         .or(installed.spec.warn_on_err)
         .unwrap_or(warn);
+    let mut normalized = serde_json::to_value(binding)?;
+    normalized["when"] = serde_json::to_value(&when)?;
     let identity = digest(&serde_json::to_vec(&(
         installed.spec,
         grant,
-        binding,
+        normalized,
         revoked,
         warn_on_err,
         #[cfg(feature = "plugin-processor")]
@@ -1835,7 +1895,55 @@ fn plan(
             "prepare" | "activate" | "complete" | "on_error" | "drain" | "dispose"
         )
     });
+    let conditional_http = active
+        .values()
+        .any(|b| matches!(b.when, Some(Condition::Path { .. })));
+    if conditional_http {
+        let mut declared = route
+            .predicates
+            .iter()
+            .filter_map(|item| item.strip_prefix("Method="));
+        let allowed = declared
+            .next()
+            .context("conditional headers require explicit route methods")?
+            .split(',')
+            .map(str::trim)
+            .collect::<BTreeSet<_>>();
+        ensure!(
+            declared.next().is_none()
+                && !allowed.contains("CONNECT")
+                && active
+                    .values()
+                    .filter(|entry| matches!(entry.when, Some(Condition::Path { .. })))
+                    .all(|entry| entry
+                        .methods
+                        .iter()
+                        .any(|name| allowed.contains(name.as_str()))),
+            "request path condition requires a reachable HTTP method"
+        );
+        ensure!(
+            route.layer.is_none()
+                && route.grpc_edge.is_none()
+                && grpc_method.is_none()
+                && !active.values().any(|entry| entry.contract.handle
+                    || entry.contract.edge
+                    || entry.contract.sse_event
+                    || !entry.contract.ws_protocols.is_empty())
+                && ["http://", "https://", "lb://"]
+                    .iter()
+                    .any(|prefix| route.uri.starts_with(prefix))
+                && !route.uri.contains(['{', '}', '$']),
+            "request path condition requires ordinary HTTP forwarding"
+        );
+    }
     Ok(Plan {
+        conditional_http,
+        conditional_service: route
+            .uri
+            .strip_prefix("lb://")
+            .filter(|_| conditional_http)
+            .map(str::to_owned),
+        path_limits: PathLimits::default(),
         grpc_service: grpc_method
             .as_ref()
             .and_then(|_| route.uri.strip_prefix("lb://").map(str::to_owned)),

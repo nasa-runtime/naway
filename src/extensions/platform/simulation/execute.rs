@@ -22,6 +22,7 @@ mod processor;
 
 struct Run<'a> {
     sample: &'a Sample,
+    path: Option<&'a str>,
     selected: Option<&'a str>,
     request: HeaderMap,
     response: HeaderMap,
@@ -486,11 +487,14 @@ impl Run<'_> {
                 self.record(index, step, "earlier_terminal", "host");
                 continue;
             }
-            if !entry.methods.contains(&self.sample.method)
-                || entry.when.as_ref().is_some_and(|condition| {
-                    !self.status.is_some_and(|code| condition.matches(code))
-                })
-            {
+            let condition = entry.select(&self.sample.method, self.path, self.status);
+            use super::super::Selection;
+            if matches!(condition, Selection::NeedsPath | Selection::NeedsStatus) {
+                self.record(index, step, condition.reason(), "host");
+                self.terminal = Some("uncovered");
+                continue;
+            }
+            if condition != Selection::Matched {
                 self.record(index, step, "condition_false", "host");
                 if observer {
                     continue;
@@ -812,8 +816,20 @@ impl Trial {
         control.check()?;
         let sample = &suite.samples[index];
         let selected = suite.binding.as_deref();
+        let path = self.paths[index].as_deref();
+        let blockers = self.plan.send_blockers(&sample.method, path);
+        if !blockers.is_empty() {
+            return Ok(json!({
+                "terminal":"denied","status":503,"calls":0,"simulated_calls":0,
+                "request_headers":{},"response_headers":{},"request_trailers":{},"response_trailers":{},
+                "outputs":{},"events":[{"source":"host","reason":"deny_revoked","bindings":blockers}],
+                "send_blockers":blockers,"attempts":[],"partially_hidden":true,"verdict":"failed",
+                "expectation_misses":["send_blocked"],"now_ms":suite.now_ms+sample.elapsed_ms
+            }));
+        }
         let mut run = Run {
             sample,
+            path,
             selected,
             request: headers(&sample.request_headers).map_err(|_| "invalid_sample")?,
             response: headers(&sample.response_headers).map_err(|_| "invalid_sample")?,

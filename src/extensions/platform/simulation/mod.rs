@@ -22,6 +22,8 @@ pub(crate) struct Ledger {
 
 pub(crate) struct Trial {
     plan: Arc<Plan>,
+    eligible: Vec<bool>,
+    paths: Vec<Option<String>>,
     #[cfg(feature = "lua-scripts")]
     sources: Vec<Option<Arc<[u8]>>>,
     pub(crate) manifest: Value,
@@ -168,11 +170,37 @@ impl Catalog {
                 "unexpected entry input"
             );
         }
-        // 即使是静态构建的候选，也不能用它执行已撤销或过期的入口。
-        ensure!(
-            plan.steps.iter().all(|step| !step.binding.blocked()),
-            "grant unavailable"
-        );
+        // 路径明确不匹配的绑定不参与试跑。响应状态尚未知时保留所有潜在发送约束。
+        let paths = suite
+            .samples
+            .iter()
+            .map(|sample| plan.sample_path(sample.request_path.as_deref()))
+            .collect::<Result<Vec<_>>>()?;
+        let mut eligible = plan
+            .steps
+            .iter()
+            .map(|step| {
+                suite.samples.iter().zip(&paths).any(|(sample, path)| {
+                    !matches!(
+                        step.binding.select(&sample.method, path.as_deref(), None),
+                        super::Selection::MethodMismatch | super::Selection::PathMismatch
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        for (step, needed) in plan.steps.iter().zip(&mut eligible) {
+            if *needed && step.binding.blocked() {
+                ensure!(
+                    matches!(
+                        step.binding.binding.phase.as_str(),
+                        "request_headers" | "response_headers"
+                    ),
+                    "grant unavailable"
+                );
+                // 已失权的头部步骤只交付拒绝证据，不能再取得脚本。
+                *needed = false;
+            }
+        }
         let steps = (0..plan.steps.len())
             .map(|position| self.explain_step(&plan, position, true, "pending"))
             .collect::<Vec<_>>();
@@ -185,12 +213,21 @@ impl Catalog {
             "plan description exceeds budget"
         );
         Ok(Trial {
+            paths,
             #[cfg(feature = "lua-scripts")]
             sources: plan
                 .steps
                 .iter()
-                .map(|step| self.trial_sources.get(&step.binding.artifact).cloned())
+                .zip(&eligible)
+                .map(|(step, needed)| {
+                    if *needed {
+                        self.trial_sources.get(&step.binding.artifact).cloned()
+                    } else {
+                        None
+                    }
+                })
                 .collect(),
+            eligible,
             plan,
             manifest,
         })
@@ -204,7 +241,11 @@ impl Trial {
     ///
     /// 返回：所有参与执行的授权仍有效时为真。
     pub(crate) fn available(&self) -> bool {
-        self.plan.steps.iter().all(|step| !step.binding.blocked())
+        self.plan
+            .steps
+            .iter()
+            .zip(&self.eligible)
+            .all(|(step, eligible)| !eligible || !step.binding.blocked())
     }
 }
 

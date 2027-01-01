@@ -2089,6 +2089,11 @@ impl GatewayProxy {
                 .as_ref()
                 .filter(|plan| plan.enabled_for_request())
             {
+                if plan.conditional_http()
+                    && (websocket_upgrade || grpc_request || connect_request || sse_request)
+                {
+                    break 'dispatch text_status(400, "conditional headers require ordinary HTTP");
+                }
                 if plan.sse() && (websocket_upgrade || grpc_request || connect_request) {
                     // 不允许升级或其它消息协议接管必须接受事件策略的路由。
                     break 'dispatch text_status(400, "SSE route requires ordinary HTTP");

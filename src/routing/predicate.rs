@@ -348,7 +348,7 @@ pub(crate) fn parse_predicate(spec: &str) -> Result<Predicate> {
 /// - `path`：是请求 URI path。
 ///
 /// 返回：两者相等，或请求在 prefix 后紧接 `/` 时为 true；根前缀匹配所有绝对路径。
-fn path_element_prefix_matches(prefix: &str, path: &str) -> bool {
+pub(crate) fn path_element_prefix_matches(prefix: &str, path: &str) -> bool {
     prefix == "/"
         || path == prefix
         || path

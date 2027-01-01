@@ -697,6 +697,18 @@ impl Generation {
         method: &http::Method,
         observer: Option<&str>,
     ) -> Result<Lease> {
+        self.acquire_selected(plan, method, None, observer)
+    }
+
+    /// 路径只在签发时读取，跳过的原始位置留下空槽，后继属性和跟踪仍引用同一序号。
+    pub(super) fn acquire_selected(
+        &self,
+        plan: &Arc<Plan>,
+        method: &http::Method,
+        path: Option<&str>,
+        observer: Option<&str>,
+    ) -> Result<Lease> {
+        use super::Selection;
         let state = self.registry.read();
         ensure!(!state.closed, "plugin generation retired");
         // 获取和登记请求占用必须与撤权互斥，避免回收已确认后又出现新租约。
@@ -730,19 +742,23 @@ impl Generation {
                 },
             );
             // 观察权单独撤销。受保护业务的必要权限不受只读槽位状态影响。
-            if !selected
-                || !bound.methods.contains(method.as_str())
-                || observer.is_some() && bound.access.blocked()
-            {
+            if !selected || observer.is_some() && bound.blocked() {
                 slots.push(None);
                 continue;
+            }
+            match bound.select(method.as_str(), path, None) {
+                Selection::Matched | Selection::NeedsStatus => {}
+                Selection::NeedsPath => anyhow::bail!("validated request path missing"),
+                _ => {
+                    slots.push(None);
+                    continue;
+                }
             }
             // 即使授权只用于响应头，也不能先联系上游再发现该请求路径已被紧急封闭。
-            if observer.is_some() && bound.revoked {
-                slots.push(None);
-                continue;
+            if bound.blocked() {
+                step.metrics.denied.fetch_add(1, Ordering::Relaxed);
+                anyhow::bail!("plugin grant revoked");
             }
-            ensure!(!bound.blocked(), "plugin grant revoked");
             // 离线只关闭实际命中插件的方法，静态路由和不涉及该插件的请求仍能处理。
             #[cfg(feature = "admin-grpc")]
             ensure!(!state.waiting, "plugin preparation pending");

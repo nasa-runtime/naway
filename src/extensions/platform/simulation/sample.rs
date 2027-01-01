@@ -90,6 +90,8 @@ pub(crate) struct Sample {
     pub(crate) id: String,
     pub(crate) route: Option<String>,
     pub(super) method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) request_path: Option<String>,
     #[serde(default)]
     pub(super) elapsed_ms: u64,
     #[serde(default)]

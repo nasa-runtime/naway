@@ -252,10 +252,16 @@ pub(super) fn apply(
         let source = rows.get_mut(binding_id).context("binding missing")?;
         parameters(source, config, inherit)?;
         if when.is_some() || *clear_when {
-            // 仅允许响应入口调整状态判断，不能借分叉给认证或授权增加跳过条件。
+            // 复制的绑定仍由同一条件编译器核对字段及必需依赖。
             ensure!(
-                source["phase"] == "response_headers" && !(when.is_some() && *clear_when),
-                "invalid response condition"
+                matches!(
+                    source["phase"].as_str(),
+                    Some("request_headers" | "response_headers")
+                ) && !(when.is_some() && *clear_when)
+                    && (!*clear_when
+                        || source["phase"] == "response_headers"
+                        || !source["when"].is_null()),
+                "invalid header condition"
             );
             if let Some(condition) = when {
                 source["when"] = condition.clone();

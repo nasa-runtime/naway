@@ -11,7 +11,7 @@ const MIN_STATUS: u16 = 100;
 const MAX_STATUS: u16 = 599;
 
 /// 未登记的状态没有可见值，否定操作也不得将其变成命中。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct ResponseCondition([u64; 8]);
 
 impl ResponseCondition {
@@ -24,6 +24,10 @@ impl ResponseCondition {
     pub(crate) fn compile(expression: &Value) -> Result<Self> {
         let mut remaining = MAX_NODES;
         Self::compile_node(expression, 1, &mut remaining)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.iter().all(|word| *word == 0)
     }
 
     /// 业务作用：按共享的深度和节点预算合并各分支，限制候选构建成本。
