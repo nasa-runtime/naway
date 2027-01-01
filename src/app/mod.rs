@@ -67,8 +67,8 @@ pub(super) async fn run() -> Result<()> {
         .map(Arc::new);
     // 本地三文档动作持有不同的落盘权威，不能写回由 Nacos 掌管的模块。
     anyhow::ensure!(
-        named_nacos.is_none() || args.node_journal.is_none(),
-        "named Nacos configuration cannot use the local node journal"
+        named_nacos.is_none() || (args.node_journal.is_none() && args.catalog_state.is_none()),
+        "named Nacos configuration cannot use local journal or catalog state"
     );
     let cfg_path = named_nacos
         .as_ref()
@@ -149,6 +149,21 @@ pub(super) async fn run() -> Result<()> {
         snapshot
             .validate_sidecar_listeners()
             .context("validate sidecar listener isolation")?;
+    }
+    let history_root = cfg_path
+        .parent()
+        .map(|parent| parent.join(".gateway-config-history"))
+        .unwrap_or_else(|| PathBuf::from(".gateway-config-history"));
+    let config_history = gateway::control::history::ConfigHistory::new(history_root, 128);
+    node_journal.attach(&config_history)?;
+    // 在绑定监听之前恢复持久决定。显式初始化只登记首个决定，不接流。
+    config_history.bind_catalog_state(
+        &snapshot,
+        args.catalog_state.as_deref(),
+        args.catalog_state_init,
+    )?;
+    if args.catalog_state_init {
+        return Ok(());
     }
     // 管理端可在发布任务启动前接受连接；先接管 SIGHUP，才能避免启动期间按操作系统默认行为退出。
     let sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
@@ -297,12 +312,6 @@ pub(super) async fn run() -> Result<()> {
     #[cfg(feature = "xds-client")]
     let xds_status = run_mode.runs_data().then(gateway::control::xds::new_status);
     http_cache.spawn_invalidation_worker(snap.clone());
-    let history_root = cfg_path
-        .parent()
-        .map(|parent| parent.join(".gateway-config-history"))
-        .unwrap_or_else(|| PathBuf::from(".gateway-config-history"));
-    let config_history = gateway::control::history::ConfigHistory::new(history_root, 128);
-    node_journal.attach(&config_history)?;
     {
         let initial = snap.load();
         config_history.record_initial(&cfg_path, &initial);

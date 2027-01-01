@@ -33,6 +33,8 @@ pub struct ConfigHistory {
     archive_root: Arc<PathBuf>,
     /// 本进程 local rollback 写三文件时独占；reload build 持共享锁，不能观察到中间态。
     file_transaction: Arc<RwLock<()>>,
+    #[cfg(feature = "node-journal")]
+    pub(crate) catalog_state: Arc<std::sync::OnceLock<crate::control::journal::catalog::Store>>,
     /// 永久节点目录与所有本地配置写者共用同一owner，不因快照换代重新取得锁。
     #[cfg(feature = "node-journal")]
     node_journal: Arc<std::sync::OnceLock<Arc<crate::control::journal::Journal>>>,
@@ -199,6 +201,38 @@ impl ConfigHistory {
             .map_err(|_| anyhow::anyhow!("configuration history already has a node journal owner"))
     }
 
+    /// 固定本机的发布权威。YAML 既不能接管持久目录，也不能解除已登记的目录。
+    pub fn bind_catalog_state(
+        &self,
+        snapshot: &GatewaySnapshot,
+        path: Option<&Path>,
+        init: bool,
+    ) -> Result<()> {
+        #[cfg(feature = "node-journal")]
+        {
+            anyhow::ensure!(
+                snapshot.plugins.requires_catalog_state() == path.is_some(),
+                "durable catalog identity and --catalog-state must be used together"
+            );
+            if let Some(root) = path {
+                anyhow::ensure!(
+                    self.node_journal.get().is_none(),
+                    "conflicting publication authorities"
+                );
+                let owner = crate::control::journal::catalog::Store::open(root, snapshot, init)?;
+                self.catalog_state
+                    .set(owner)
+                    .map_err(|_| anyhow::anyhow!("duplicate catalog state"))?;
+            }
+        }
+        #[cfg(not(feature = "node-journal"))]
+        {
+            let _ = (snapshot, init);
+            anyhow::ensure!(path.is_none(), "catalog state requires node-journal");
+        }
+        Ok(())
+    }
+
     /// 业务作用：候选在资源准备或文件提交前必须保持永久节点与发行集群绑定。
     ///
     /// 参数说明：
@@ -206,6 +240,15 @@ impl ConfigHistory {
     ///
     /// 返回：未使用journal时无副作用；启用时身份及目录事实匹配才可继续。
     pub(crate) fn validate_candidate(&self, snapshot: &GatewaySnapshot) -> Result<()> {
+        #[cfg(feature = "node-journal")]
+        if let Some(owner) = self.catalog_state.get() {
+            owner.validate(snapshot)?;
+        } else {
+            anyhow::ensure!(
+                !snapshot.plugins.requires_catalog_state(),
+                "durable catalog requires --catalog-state and explicit initialization"
+            );
+        }
         #[cfg(feature = "node-actions")]
         anyhow::ensure!(
             !snapshot
@@ -267,6 +310,10 @@ impl ConfigHistory {
     /// 返回：持久记录与完整文件集合一致并结束时成功；未启用时无副作用，失败拒绝开放候选。
     pub fn complete_local_publication(&self, snapshot: &GatewaySnapshot) -> Result<()> {
         #[cfg(feature = "node-journal")]
+        if let Some(owner) = self.catalog_state.get() {
+            return owner.verify_startup(snapshot);
+        }
+        #[cfg(feature = "node-journal")]
         if let Some(journal) = self.node_journal.get() {
             return journal.complete_local_publication(snapshot);
         }
@@ -294,6 +341,8 @@ impl ConfigHistory {
             file_transaction: Arc::new(RwLock::new(())),
             #[cfg(feature = "node-journal")]
             node_journal: Arc::new(std::sync::OnceLock::new()),
+            #[cfg(feature = "node-journal")]
+            catalog_state: Arc::new(std::sync::OnceLock::new()),
         }
     }
 

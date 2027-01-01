@@ -254,10 +254,25 @@ pub struct Reference {
     pub enabled: bool,
 }
 
+/// 独立于代理展示名的部署身份。只有固定的本地目录决定可以授权使用此身份。
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogIdentity {
+    pub owner_uid: String,
+    pub proxy_uid: String,
+    pub source_uid: String,
+}
+
 /// 完整目录修订与预批准声明集合。空方案可作为显式撤回。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PluginCatalog {
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub identity: Option<CatalogIdentity>,
     pub revision: u64,
     pub variants: BTreeMap<String, Vec<String>>,
     pub plugins: References,

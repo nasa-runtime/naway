@@ -1349,6 +1349,29 @@ async fn apply_reload_input(
             let mut archive = None;
             let archive_ready =
                 prepared_archive.is_some() || (awaiting_startup && publication_error.is_none());
+            // 在文件事务外排空撤回范围，等待超时不改变持久决定，亦不能跳过监听补偿。
+            #[cfg(feature = "node-journal")]
+            let mut withdrawals = Vec::new();
+            #[cfg(feature = "node-journal")]
+            let archive_ready = if archive_ready && history.catalog_state.get().is_some() {
+                let previous = snap.load().plugins.clone();
+                let budget = nabudget::RequestBudget::from_now(std::time::Duration::from_secs(5));
+                match budget
+                    .run(previous.drain_withdrawals(&new_snap.plugins))
+                    .await
+                {
+                    Ok(Ok(permits)) => {
+                        withdrawals = permits;
+                        true
+                    }
+                    _ => {
+                        publication_error = Some("catalog withdrawal could not drain".to_owned());
+                        false
+                    }
+                }
+            } else {
+                archive_ready
+            };
             let published = archive_ready && history.with_stable_local_files(|| {
                 // 归档完成后仍要在文件事务内复验权威和期限，禁止准备期间失权或到期的候选开放路由。
                 if candidate_fingerprint.is_none()
@@ -1374,7 +1397,15 @@ async fn apply_reload_input(
                     return false;
                 }
                 // 资源准备和最终文件门均已通过；先确认持久文件决定完成，再在同一文件事务内发布快照。
-                if let Err(error) = history.complete_local_publication(&new_snap) {
+                #[cfg(feature = "node-journal")]
+                let completed = if let Some(owner) = history.catalog_state.get() {
+                    owner.publish(&snap.load(), &new_snap, &mut withdrawals)
+                } else {
+                    history.complete_local_publication(&new_snap)
+                };
+                #[cfg(not(feature = "node-journal"))]
+                let completed = history.complete_local_publication(&new_snap);
+                if let Err(error) = completed {
                     tracing::error!(%error, "local file publication completion was not confirmed");
                     return false;
                 }
@@ -1445,6 +1476,8 @@ async fn apply_reload_input(
                 }
                 true
             });
+            #[cfg(feature = "node-journal")]
+            drop(withdrawals);
             if !published {
                 // 候选从未取得发布权；撤销候选传输并恢复旧监听，随后恢复旧依赖观察集合。
                 #[cfg(feature = "grpc-edge")]

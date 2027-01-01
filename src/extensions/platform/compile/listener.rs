@@ -538,10 +538,9 @@ impl Registry<'_> {
             ))?);
             let plan =
                 self.publish_listener(workspace, "catalog", id, fingerprint, steps, records)?;
-            self.catalog.catalogs.insert(
-                id.clone(),
-                super::super::candidate::Release::new(plan, source, members),
-            );
+            let release =
+                super::super::candidate::Release::new(plan, source, members, workspace, proxy)?;
+            self.catalog.catalogs.insert(id.clone(), release);
         }
         Ok(())
     }

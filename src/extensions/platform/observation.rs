@@ -66,7 +66,6 @@ impl Samples {
 enum Outcome {
     Failed,
     Passed,
-    #[cfg(feature = "plugin-processor")]
     Denied,
 }
 
@@ -151,12 +150,11 @@ impl Trial<'_> {
         self.outcome = Outcome::Passed;
     }
 
-    /// 业务作用：将有效的业务拒绝和服务故障分开，避免拒绝率变化被计入可用性。
+    /// 业务作用：将插件的明确拒绝和执行故障分开，避免拒绝率变化被计入可用性。
     ///
     /// 参数说明: 无。
     ///
     /// 返回：结束计时并登记受策略拒绝的样本。
-    #[cfg(feature = "plugin-processor")]
     pub(super) fn deny(mut self) {
         self.outcome = Outcome::Denied;
     }
@@ -192,7 +190,6 @@ impl Drop for Trial<'_> {
                 row.errors += 1;
             }
             Outcome::Passed => {}
-            #[cfg(feature = "plugin-processor")]
             Outcome::Denied => {
                 row.denied += 1;
             }

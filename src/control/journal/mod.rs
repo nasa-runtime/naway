@@ -2,6 +2,7 @@
 
 #[cfg(feature = "node-actions")]
 mod actions;
+pub(crate) mod catalog;
 mod filesystem;
 mod identity;
 mod local;

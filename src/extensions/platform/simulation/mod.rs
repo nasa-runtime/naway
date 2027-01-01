@@ -104,6 +104,9 @@ impl Catalog {
             })
             .context("route missing")?;
         ensure!(plan.digest == digest, "plan changed");
+        if let Some(reason) = self.catalog_denial(proxy, route) {
+            anyhow::bail!(reason);
+        }
         ensure!(
             !plan
                 .steps

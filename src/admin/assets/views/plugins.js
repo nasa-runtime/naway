@@ -1332,7 +1332,32 @@ export function mount(root, session, openReviews, focus = {}) {
    */
   function routeInfo(box, item) {
     box.append(element("code", item.plan_digest));
-    if (report.capabilities.simulate && item.plan_digest) {
+    if (item.catalog) {
+      const { revision, declarations, tombstones, publication } = item.catalog;
+      box.append(
+        element("p", `目录修订 ${revision} · ${item.catalog.available ? "授权有效" : "授权不可用"}`),
+        element("p", `已批准  ${declarations.join("、") || "无"}`),
+        element("p", `已撤回  ${tombstones.join("、") || "无"}`),
+      );
+      if (publication) {
+        const { identity, decision, unavailable } = publication;
+        box.append(
+          element("p", `归属 ${identity.owner_uid} · 代理 ${identity.proxy_uid} · 来源 ${identity.source_uid}`),
+        );
+        if (decision) {
+          box.append(
+            element("p", `第 ${decision.sequence} 次决定 · ${decision.recovered ? "启动恢复" : "在线发布"} · ${new Date(decision.confirmed_at_ms).toLocaleString()}`),
+            element("code", decision.operation),
+          );
+        } else {
+          box.append(element("p", "尚未确认持久决定"));
+        }
+        if (unavailable?.length) {
+          box.append(element("p", `暂停接流  ${unavailable.join("、")}`));
+        }
+      }
+    }
+    if (report.capabilities.simulate && item.plan_digest && !item.catalog) {
       box.append(button("打开隔离试跑", () => openTrial(item)));
     }
     if (report.capabilities.traces && item.plan_digest) {
@@ -1605,6 +1630,13 @@ export function mount(root, session, openReviews, focus = {}) {
             data.simulation.plan_digest !== item.plan_digest
           ) {
             throw new Error("该路由的实际计划已变更，请刷新。");
+          }
+          const denial = data.simulation.reason;
+          if (denial === "catalog_withdrawn" || denial === "catalog_unavailable") {
+            output.append(element("p", denial === "catalog_withdrawn"
+              ? "该路由已从目录撤回，执行链停止。"
+              : "目录暂不可用，执行链停止。"));
+            return;
           }
           const chain = element("ol", "", "plugin-steps");
           chain.append(...data.simulation.steps.map(explainStep));

@@ -68,6 +68,12 @@ pub(super) struct Args {
     /// 确认Nacos全部读写者均支持控制字段且配置require_existing=true。
     #[arg(long, requires = "runtime_domain_init_expected")]
     pub(super) runtime_domain_nacos_upgraded: bool,
+    /// 固定的本地目录发布决定存储。持久目录的每次启动必须使用同一私有目录。
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["signal", "node_journal", "domain_maintenance", "operations_maintenance"])]
+    pub(super) catalog_state: Option<PathBuf>,
+    /// 将已审核的新目录配置登记为首个决定后退出。目录必须预先创建且为空。
+    #[arg(long, requires = "catalog_state")]
+    pub(super) catalog_state_init: bool,
     /// 固定节点journal目录；启用时先验证存储owner，再自动补齐配置或开放资源。
     #[arg(long, value_name = "DIR", conflicts_with_all = ["signal", "operations_maintenance"])]
     pub(super) node_journal: Option<PathBuf>,

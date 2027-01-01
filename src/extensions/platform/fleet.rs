@@ -14,7 +14,7 @@ pub(super) struct Layout {
 }
 
 /// 发布前后共用的静态计划凭据，进程健康和排空计数不参与批准。
-#[cfg(feature = "node-actions")]
+#[cfg(feature = "node-journal")]
 pub(crate) struct Revision {
     pub inventory: [u8; 32],
     pub plan: [u8; 32],
@@ -43,7 +43,7 @@ impl Catalog {
     /// 业务作用：为尚未启动执行器的审阅计划和已接流计划取得相同口径的静态身份。
     /// 参数说明: 无。
     /// 返回：同一份不可变计划和一次撤权观察的摘要，不把未运行的进程描述为就绪。
-    #[cfg(feature = "node-actions")]
+    #[cfg(feature = "node-journal")]
     pub(crate) fn revision(&self) -> Revision {
         let layout = self.layout.get_or_init(|| self.layout());
         let (watermark, revocations) = self.revocation_evidence();
@@ -146,7 +146,7 @@ impl Catalog {
 /// - `watermark`：同一次观察取得的撤权水位。
 ///
 /// 返回：固定长度的配置承诺，运行时调用和在途数量不影响其身份。
-#[cfg(feature = "node-actions")]
+#[cfg(feature = "node-journal")]
 pub(crate) fn revision(
     inventory: &[u8],
     plan: &[u8],
@@ -164,7 +164,7 @@ pub(crate) fn revision(
     hash.finalize().into()
 }
 
-#[cfg(feature = "node-actions")]
+#[cfg(feature = "node-journal")]
 impl Revision {
     /// 业务作用：按同一配置承诺核对节点预检、文件决定和重新接流的实际计划。
     ///

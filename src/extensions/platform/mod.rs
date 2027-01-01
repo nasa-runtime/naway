@@ -1,6 +1,8 @@
 //! 路由插件的签名安装、逐入口授权与不可变执行计划。
 
 mod candidate;
+#[cfg(feature = "node-journal")]
+pub(crate) use candidate::durable::{CatalogDecision, Confirmation};
 mod compile;
 mod diagnostics;
 pub(crate) mod distribution;
@@ -466,20 +468,25 @@ impl Catalog {
         status: Option<http::StatusCode>,
         values: bool,
     ) -> Option<Value> {
-        let Some(record) = self
+        let record = self
             .routes
             .iter()
-            .find(|item| item.workspace == workspace && item.proxy == proxy && item.route == route)
-        else {
-            let digest = self
-                .unbound
-                .get(&(workspace.into(), proxy.into(), route.into()))?;
+            .find(|item| item.workspace == workspace && item.proxy == proxy && item.route == route);
+        let denial = self.catalog_denial(proxy, route);
+        if record.is_none() || denial.is_some() {
+            let digest = if let Some(bound) = record {
+                &bound.plan.digest
+            } else {
+                self.unbound
+                    .get(&(workspace.into(), proxy.into(), route.into()))?
+            };
             return Some(json!({
                 "workspace":workspace,"proxy":proxy,"route":route,"executed":false,
-                "plan_digest":digest,"steps":[],"references":[],"reason":"not_bound",
+                "plan_digest":digest,"steps":[],"references":[],"reason":denial.unwrap_or("not_bound"),
                 "ordering":["phase","dependencies","order","binding"],
             }));
-        };
+        }
+        let record = record?;
         let mut blocked = false;
         let steps = record
             .plan

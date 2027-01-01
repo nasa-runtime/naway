@@ -1,10 +1,15 @@
 //! 候选目录采用完整修订。声明只在授信配置的有限集合内选择，旧代和拒绝候选不共享结果。
+#[cfg(feature = "node-journal")]
+pub(crate) mod durable;
+
 use super::{model::PluginCatalog, Catalog, Plan};
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, sync::Arc};
 
 pub(super) struct Release {
+    #[cfg(feature = "node-journal")]
+    durable: Option<durable::Scope>,
     plan: Arc<Plan>,
     source: PluginCatalog,
     members: BTreeSet<String>,
@@ -15,15 +20,35 @@ pub(super) struct Release {
 
 impl Release {
     /// 冻结声明全集。尚未执行的预览没有任何运行资格。
-    pub(super) fn new(plan: Arc<Plan>, source: &PluginCatalog, members: BTreeSet<String>) -> Self {
-        Self {
+    pub(super) fn new(
+        plan: Arc<Plan>,
+        source: &PluginCatalog,
+        members: BTreeSet<String>,
+        workspace: &str,
+        proxy: &crate::config::model::ProxyCfg,
+    ) -> Result<Self> {
+        #[cfg(not(feature = "node-journal"))]
+        {
+            let _ = (workspace, proxy);
+            ensure!(
+                source.identity.is_none(),
+                "durable catalogs require node-journal"
+            );
+        }
+        Ok(Self {
+            #[cfg(feature = "node-journal")]
+            durable: source
+                .identity
+                .as_ref()
+                .map(|identity| durable::Scope::compile(identity, workspace, proxy, &members))
+                .transpose()?,
             plan,
             source: source.clone(),
             members,
             active: Default::default(),
             discovered: None,
             selected: None,
-        }
+        })
     }
 
     /// 两个阶段各有一个独占槽，不和业务执行器复用。
@@ -34,8 +59,18 @@ impl Release {
 
     /// 仅回显修订、批准方案和路由标识，不输出配置值、服务地址或认证字段。
     pub(super) fn describe(&self) -> Value {
-        json!({"revision":self.source.revision,"discovered":self.discovered,"selected":self.selected,
-            "declarations":self.active,"tombstones":self.members.difference(&self.active).collect::<Vec<_>>()})
+        let mut result = json!({"revision":self.source.revision,"discovered":self.discovered,"selected":self.selected,
+            "declarations":self.active,"tombstones":self.members.difference(&self.active).collect::<Vec<_>>()});
+        result["available"] = json!(!self.unavailable());
+        #[cfg(feature = "node-journal")]
+        if let Some(scope) = &self.durable {
+            result["publication"] = scope.report();
+        }
+        result
+    }
+
+    fn unavailable(&self) -> bool {
+        self.plan.steps.iter().any(|s| s.binding.blocked())
     }
 }
 
@@ -78,20 +113,74 @@ impl Catalog {
     }
 
     /// 在宿主已经匹配的公开目标上做减法。撤回或撤权都不允许退回通配路由。
-    pub(crate) fn catalog_route(&self, proxy: &str, route: &str) -> Result<(), http::StatusCode> {
+    pub(super) fn catalog_route(&self, proxy: &str, route: &str) -> Result<(), http::StatusCode> {
         let Some(release) = self.catalogs.get(proxy) else {
             return Ok(());
         };
         if !release.members.contains(route) {
             return Ok(());
         }
-        if release.plan.steps.iter().any(|s| s.binding.blocked()) {
+        if release.unavailable() {
             return Err(http::StatusCode::SERVICE_UNAVAILABLE);
         }
         if !release.active.contains(route) {
             return Err(http::StatusCode::NOT_FOUND);
         }
         Ok(())
+    }
+
+    /// 试跑和解释均先判定目录，未实际选择的候选不能假装可执行。
+    pub(super) fn catalog_denial(&self, proxy: &str, route: &str) -> Option<&'static str> {
+        let release = self.catalogs.get(proxy)?;
+        if !release.members.contains(route) {
+            return None;
+        }
+        if release.unavailable() {
+            return Some("catalog_unavailable");
+        }
+        if !release.active.contains(route) {
+            return Some("catalog_withdrawn");
+        }
+        #[cfg(feature = "node-journal")]
+        if release
+            .durable
+            .as_ref()
+            .is_some_and(|scope| scope.enter(route).is_err())
+        {
+            return Some("catalog_unavailable");
+        }
+        None
+    }
+
+    /// 持久目录先比对公开范围，再核实真正的匹配目标。读许可覆盖该请求的全部回源尝试。
+    pub(crate) fn enter_catalog(
+        &self,
+        proxy: &str,
+        route: &str,
+        parts: &http::request::Parts,
+    ) -> Result<Option<tokio::sync::OwnedRwLockReadGuard<bool>>, http::StatusCode> {
+        #[cfg(feature = "node-journal")]
+        if let Some(scope) = self
+            .catalogs
+            .get(proxy)
+            .and_then(|release| release.durable.as_ref())
+        {
+            if let Some(expected) = scope.member(parts) {
+                self.catalog_route(proxy, expected)?;
+                if expected != route {
+                    return Err(http::StatusCode::SERVICE_UNAVAILABLE);
+                }
+                return scope.enter(expected).map(Some);
+            }
+            if self.catalogs[proxy].members.contains(route) {
+                return Err(http::StatusCode::SERVICE_UNAVAILABLE);
+            }
+            return Ok(None);
+        }
+        #[cfg(not(feature = "node-journal"))]
+        let _ = parts;
+        self.catalog_route(proxy, route)?;
+        Ok(None)
     }
 
     /// 正式准备许可已成立。先生成目录声明，再以其子集为候选校验参数；任何失败丢弃整代。

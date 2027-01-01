@@ -1654,9 +1654,16 @@ impl GatewayProxy {
                 }
             };
             // 已撤回的显式声明不能落到其它路由，尤其不能绕过原路由的保护下限。
-            if let Err(status) = snap.plugins.catalog_route(&proxy_runtime.id, &route.id) {
-                break 'dispatch text_status(status.as_u16(), "catalog route unavailable");
-            }
+            let _catalog_permit =
+                match snap
+                    .plugins
+                    .enter_catalog(&proxy_runtime.id, &route.id, &parts)
+                {
+                    Ok(permit) => permit,
+                    Err(status) => {
+                        break 'dispatch text_status(status.as_u16(), "catalog route unavailable")
+                    }
+                };
             // 内部 listener 标记的唯一职责是 Router 匹配；在任何认证、插件、缓存或上游
             // 处理前移除，避免内部拓扑身份越过网关边界或被业务策略误用。
             parts.headers.remove(&GATEWAY_LISTENER_HEADER);
