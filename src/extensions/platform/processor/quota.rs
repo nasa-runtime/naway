@@ -28,6 +28,7 @@ use std::{
 pub(in crate::extensions::platform) struct Book {
     pub(super) rates: super::rate::Ledger,
     pub(super) queues: OnceLock<Arc<crate::runtime::sentinel::queue::local::Local>>,
+    pub(super) concurrency: OnceLock<Arc<crate::runtime::state::LocalConnLimiter>>,
     epoch: OnceLock<Instant>,
     windows: Mutex<Windows>,
 }
@@ -222,6 +223,7 @@ impl Book {
                     &route.plan.steps[op.position].binding,
                     &self.rates,
                     self.queues.get().map(Arc::as_ref),
+                    self.concurrency.get().map(Arc::as_ref),
                 ))),
             "incompatible active rate state"
         );

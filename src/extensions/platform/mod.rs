@@ -79,6 +79,9 @@ use std::sync::Arc;
 const BUILTIN_RATES: &[naway_plugin::rate::Descriptor] = &[naway_builtin_sentinel::RATE];
 #[cfg(feature = "plugin-processor")]
 const BUILTIN_QUEUES: &[naway_plugin::rate::QueueDescriptor] = &[naway_builtin_sentinel::QUEUE];
+#[cfg(feature = "plugin-processor")]
+const BUILTIN_CONCURRENCY: &[naway_plugin::rate::ConcurrencyDescriptor] =
+    &[naway_builtin_sentinel::CONCURRENCY];
 const MAX_REFERENCES: usize = 16;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 
@@ -344,11 +347,11 @@ impl Plan {
     }
 
     #[cfg(feature = "plugin-processor")]
-    /// 业务作用: 让适配器识别需要完成受管计量并复验发送资格的计划。
+    /// 业务作用: 让适配器识别需要完成受管速率、排队或并发准入后才允许发送的计划。
     ///
     /// 参数说明: 无。
     ///
-    /// 返回: 计划包含速率操作时返回真。
+    /// 返回: 计划包含任一受管准入操作时返回真。
     pub(crate) fn rate_limited(&self) -> bool {
         !self.rates.is_empty()
     }
@@ -741,6 +744,22 @@ impl Catalog {
             .collect::<Vec<_>>();
         #[cfg(not(feature = "plugin-processor"))]
         let builtin_queues = Vec::<Value>::new();
+        #[cfg(feature = "plugin-processor")]
+        let builtin_concurrency = BUILTIN_CONCURRENCY
+            .iter()
+            .map(|entry| {
+                json!({
+                    "id": entry.id,
+                    "api": entry.api,
+                    "phase": "concurrency_acquire",
+                    "entry": entry.entry,
+                    "schema": (entry.schema)(),
+                    "artifact": naway_plugin::digest(entry.implementation),
+                })
+            })
+            .collect::<Vec<_>>();
+        #[cfg(not(feature = "plugin-processor"))]
+        let builtin_concurrency = Vec::<Value>::new();
         json!({
             "generation":generation,
             "scope":"local",
@@ -754,6 +773,7 @@ impl Catalog {
                 })}else{json!({})},
                 "builtin_rates":builtin_rates,
                 "builtin_queues":builtin_queues,
+                "builtin_concurrency":builtin_concurrency,
                 "grpc_protocols":if cfg!(feature="plugin-processor") {json!({
                     "naway.sentinel.v1.RatePolicy":{"phases":["rate_limit"],"features":naway_plugin::RATE_FEATURES,
                     "mode":"managed","scope":"local","key":"route"},

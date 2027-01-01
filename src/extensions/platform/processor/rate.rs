@@ -2,8 +2,8 @@
 mod invoke;
 mod ledger;
 mod remote;
-pub(in crate::extensions::platform) use invoke::admit;
 pub(crate) use invoke::Rejection;
+pub(in crate::extensions::platform) use invoke::{acquire_concurrency, admit};
 pub(super) use ledger::Ledger;
 pub(super) use remote::Checked;
 
@@ -21,6 +21,7 @@ use std::{
 pub(in crate::extensions::platform) enum Binding {
     Builtin(Box<dyn RatePolicy>),
     Queue(crate::runtime::sentinel::queue::Policy),
+    Concurrency(u64),
     Remote(Box<remote::Provider>),
 }
 
@@ -113,9 +114,11 @@ pub(in crate::extensions::platform) struct Operation {
 /// 参数说明:
 /// - `rule`：已解析的受管流控声明。
 ///
-/// 返回: 匀速行为使用排队入口，其余行为使用速率入口。
+/// 返回: 返回速率、排队或并发对应的独立入口。
 fn phase(rule: &ManagedFlow) -> &'static str {
-    if rule.parameters.get("behavior").and_then(Value::as_str) == Some("queue") {
+    if rule.parameters.contains_key("limit") {
+        "concurrency_acquire"
+    } else if rule.parameters.get("behavior").and_then(Value::as_str) == Some("queue") {
         "queue_schedule"
     } else {
         "rate_limit"
@@ -129,19 +132,24 @@ impl Operation {
     /// - `bound`：候选已准备的执行绑定。
     /// - `ledger`：活动代的本机计量权威。
     /// - `queues`：已产生的调度状态。
+    /// - `concurrency`：原请求仍可能持有许可的本机权威。
     ///
-    /// 返回: 无不兼容余额、预约或放行间隔时为真。
+    /// 返回: 余额、预约、放行间隔和既有并发持有者可安全承接时为真。
     pub(super) fn compatible(
         &self,
         bound: &Bound,
         ledger: &Ledger,
         queues: Option<&crate::runtime::sentinel::queue::local::Local>,
+        concurrency: Option<&crate::runtime::state::LocalConnLimiter>,
     ) -> bool {
         let policy = match &bound.rate {
             Some(Binding::Queue(policy)) => Some(*policy),
             _ => None,
         };
-        ledger.compatible(self) && queues.is_none_or(|queues| queues.compatible(&self.key, policy))
+        ledger.compatible(self)
+            && queues.is_none_or(|queues| queues.compatible(&self.key, policy))
+            && (matches!(&bound.rate, Some(Binding::Concurrency(_)))
+                || concurrency.is_none_or(|authority| !authority.occupied(&self.key)))
     }
 
     /// 业务作用: 为管理端投影已编译的速率操作及其前序依赖。
@@ -210,6 +218,26 @@ fn prepare_builtin(
     rule: &ManagedFlow,
     domain: &RateDomain,
 ) -> Result<(Binding, Value, &'static [u8], &'static str)> {
+    if binding.phase == "concurrency_acquire" {
+        let entry = super::super::BUILTIN_CONCURRENCY
+            .iter()
+            .find(|r| r.id == source.id && r.api == source.api && r.entry == binding.entry)
+            .context("unknown builtin concurrency provider")?;
+        let schema = (entry.schema)();
+        naway_plugin::schema::check(&schema)?;
+        naway_plugin::schema::validate(&schema, config, false)?;
+        let limit = (entry.prepare)(config)?;
+        ensure!(
+            (1..=domain.max_pending as u64).contains(&limit),
+            "concurrency exceeds approved bounds"
+        );
+        return Ok((
+            Binding::Concurrency(limit),
+            schema,
+            entry.implementation,
+            "concurrency.lease.v1",
+        ));
+    }
     if binding.phase == "queue_schedule" {
         let entry = super::super::BUILTIN_QUEUES
             .iter()
@@ -380,7 +408,10 @@ impl Rules {
                 && b.installation.is_empty()
                 && b.grant.is_empty()
                 && b.config == json!({})
-                && matches!(b.phase.as_str(), "rate_limit" | "queue_schedule")
+                && matches!(
+                    b.phase.as_str(),
+                    "rate_limit" | "queue_schedule" | "concurrency_acquire"
+                )
                 && b.inputs.is_empty()
                 && b.order == 0
                 && b.when.is_none()
@@ -508,6 +539,9 @@ impl Rules {
         let required_queues = requirement
             .map(|r| r.required_queues.as_slice())
             .unwrap_or_default();
+        let required_concurrency = requirement
+            .map(|r| r.required_concurrency.as_slice())
+            .unwrap_or_default();
         let bindings = plan
             .steps
             .iter()
@@ -517,7 +551,10 @@ impl Rules {
             .collect::<BTreeSet<_>>();
         if pending.is_empty() {
             ensure!(
-                bindings.is_empty() && required.is_empty() && required_queues.is_empty(),
+                bindings.is_empty()
+                    && required.is_empty()
+                    && required_queues.is_empty()
+                    && required_concurrency.is_empty(),
                 "rate_limit missing enabled rule"
             );
             return Ok(());
@@ -548,6 +585,7 @@ impl Rules {
                     s.binding.binding.phase.as_str(),
                     "rate_limit"
                         | "queue_schedule"
+                        | "concurrency_acquire"
                         | "authenticate"
                         | "authorize"
                         | "admit"
@@ -562,12 +600,15 @@ impl Rules {
         let methods = methods(route)?;
         let mut ordered = BTreeSet::new();
         while !pending.is_empty() {
-            // 速率阶段结束后才允许排队，规则依赖不能把任一阶段前移。
-            let scheduling = pending.iter().all(|rule| phase(rule) == "queue_schedule");
-            let mut ready = pending.iter().enumerate().filter(|(_, r)| {
-                (phase(r) == "queue_schedule") == scheduling
-                    && r.after.iter().all(|v| ordered.contains(v))
-            });
+            // 规则依赖只能收窄现有顺序，不能提前取得排队或并发资源。
+            let stage = ["rate_limit", "queue_schedule", "concurrency_acquire"]
+                .into_iter()
+                .find(|stage| pending.iter().any(|rule| *stage == phase(rule)))
+                .context("missing managed admission stage")?;
+            let mut ready = pending
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| phase(r) == stage && r.after.iter().all(|v| ordered.contains(v)));
             let index = ready
                 .next()
                 .context("rate dependency cycle or missing predecessor")?
@@ -607,6 +648,13 @@ impl Rules {
                 Binding::Queue(_) => {
                     ensure!(r.provider.kind == "builtin", "queue provider mismatch");
                     "queue.schedule.v1"
+                }
+                Binding::Concurrency(_) => {
+                    ensure!(
+                        r.provider.kind == "builtin",
+                        "concurrency provider mismatch"
+                    );
+                    "concurrency.lease.v1"
                 }
                 Binding::Remote(provider) => {
                     let grant = bound.grant.rate.as_ref().context("missing rate grant")?;
@@ -664,7 +712,11 @@ impl Rules {
                 && required_queues.iter().all(|id| plan
                     .rates
                     .iter()
-                    .any(|op| op.rule.id == *id && phase(&op.rule) == "queue_schedule")),
+                    .any(|op| op.rule.id == *id && phase(&op.rule) == "queue_schedule"))
+                && required_concurrency.iter().all(|id| plan
+                    .rates
+                    .iter()
+                    .any(|op| op.rule.id == *id && phase(&op.rule) == "concurrency_acquire")),
             "orphan rate binding or missing required policy"
         );
         // 限流入口没有属性输入或输出。仅重新排列这些位置，保持其他步骤的依赖索引不变。

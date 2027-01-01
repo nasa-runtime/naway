@@ -558,7 +558,11 @@ pub(in crate::extensions::platform) fn prepare(catalog: &Catalog, start: bool) -
     for bound in pending {
         if matches!(
             &bound.rate,
-            Some(super::rate::Binding::Builtin(_) | super::rate::Binding::Queue(_))
+            Some(
+                super::rate::Binding::Builtin(_)
+                    | super::rate::Binding::Queue(_)
+                    | super::rate::Binding::Concurrency(_)
+            )
         ) {
             if start {
                 // 内置策略只登记本机执行槽，避免把匀速计划误交给远程握手。

@@ -22,6 +22,16 @@ pub struct QueueDescriptor {
     pub prepare: fn(&Value) -> Result<QueueSchedule>,
 }
 
+/// 向宿主声明并发上限的发行入口。算法不持有实际许可。
+pub struct ConcurrencyDescriptor {
+    pub id: &'static str,
+    pub api: u32,
+    pub entry: &'static str,
+    pub implementation: &'static [u8],
+    pub schema: fn() -> Value,
+    pub prepare: fn(&Value) -> Result<u64>,
+}
+
 /// 由策略计算的固定间隔与等待上限。
 #[derive(Clone, Copy)]
 pub struct QueueSchedule {

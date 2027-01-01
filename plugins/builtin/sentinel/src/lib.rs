@@ -1,7 +1,8 @@
 //! 随发行版注册的本地连续令牌桶。配置和算法均由插件持有。
 use anyhow::{ensure, Context, Result};
 use naway_plugin::rate::{
-    Descriptor, Proposal, QueueDescriptor, QueueSchedule, RatePolicy, Verdict,
+    ConcurrencyDescriptor, Descriptor, Proposal, QueueDescriptor, QueueSchedule, RatePolicy,
+    Verdict,
 };
 use serde_json::{json, Value};
 
@@ -44,6 +45,36 @@ pub const QUEUE: QueueDescriptor = QueueDescriptor {
     },
     prepare: prepare_queue,
 };
+
+pub const CONCURRENCY: ConcurrencyDescriptor = ConcurrencyDescriptor {
+    id: "naway.sentinel",
+    api: 1,
+    entry: "concurrency",
+    implementation: include_bytes!("lib.rs"),
+    schema: || {
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["limit"],
+            "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 256}}
+        })
+    },
+    prepare: prepare_concurrency,
+};
+
+/// 业务作用: 从批准的本机规则提取并发上限，实际占用始终由宿主登记。
+///
+/// 参数说明:
+/// - `config`：规则的有效参数。
+///
+/// 返回: 返回正的并发上限。缺失、零值与超过有限容量的声明均阻断准备。
+fn prepare_concurrency(config: &Value) -> Result<u64> {
+    let limit = config["limit"]
+        .as_u64()
+        .context("missing concurrency limit")?;
+    ensure!((1..=256).contains(&limit), "invalid concurrency limit");
+    Ok(limit)
+}
 
 /// 业务作用: 将匀速规则转换为保守微秒间隔，等待实体仍由宿主管理。
 ///

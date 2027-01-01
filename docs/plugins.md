@@ -760,7 +760,7 @@ flow:
 在插件中心的“路由执行链”展开“按依赖排序的插件链与本机支持范围”，或读取 `GET /api/plugins/capabilities` 的 `capabilities.stages`。编号由 [SDK 阶段表](../sdk/rust/naway-plugin/src/stages.rs) 固定。按生命周期和触发事件识别分支，同阶段先满足数据依赖，再按 `order` 和绑定名排序。只有显式启用、通过预检且实际到达的步骤会运行。
 
 * `compiled` 表示本机编译了相应模块，具体协议、制品、权限与路由组合仍需预检。`not_compiled` 表示本机缺少必要的构建特性。
-* `planned` 仅说明预留的执行位置，不能装配。当前 56–60、62–73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
+* `planned` 仅说明预留的执行位置，不能装配。当前 57–60、62–73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
 * 普通 HTTP 每次回源在 23 之后、24 之前同步移交。重试重入 21。连接、会话、每次依赖调用及后台事件按各自触发条件执行，不能按表循环调用。
 
 <details>
@@ -794,7 +794,7 @@ flow:
 | 17 | `request_body_stream` | 路由 | `request_frame` | Lua |
 | 18 | `request_trailers` | 路由 | `request_trailers` | Lua |
 | 60 | `operation_claim` | 路由 | `request_frozen` | 预留 |
-| 56 | `concurrency_acquire` | 路由 | `logical_request` | 预留 |
+| 56 | `concurrency_acquire` | 路由 | `logical_request` | 内置并发策略 |
 | 42 | `edge_subscribe` | 路由 | `subscribe` | Lua 与 Edge |
 | 43 | `edge_publish` | 路由 | `publish` | Lua 与 Edge |
 | 44 | `edge_push` | 路由 | `push` | Lua 与 Edge |
@@ -858,6 +858,12 @@ flow:
 算法给出微秒级最小间隔，宿主按队首顺序管理预约及领取。实际领取同时受最小间隔、配置等待上限、绑定期限和请求最早截止约束。等待需要已知的正文上界与可用保留预算。饱和、截止或无法保留时返回 429，错误分类为 `queue_limited`。失权或调度状态异常返回 503。两种拒绝都阻止回源并设置 `Cache-Control: no-store`。
 
 取消会释放原预约与内存份额。同一兼容规则热更保留最后实际放行时刻，旧计划不能继续领取。仍持有预约或未结束放行间隔时，变更调度合同的候选不得接管。重新连接不会恢复此前已经排队的请求。外部执行器、集群队列及专用协议使用各自的能力检查。
+
+#### 受管并发许可
+
+`concurrency_acquire` 在请求侧检查通过后、尝试缓存或回源之前，由宿主取得本机并发占位。使用 `builtin: {id: naway.sentinel, api: 1}`、`phase: concurrency_acquire`、`entry: concurrency` 和 `failure_mode: closed` 定义绑定，并在路由 `plugins.concurrency_acquire` 中显式引用。独立规则选择该绑定，并以 `limit` 声明正的并发上限。规则的 `rate`、`behavior` 及排队参数不得同时出现。域的 `max_pending` 至少等于该上限。可用 `required_concurrency` 在独立保护要求中锁定策略 ID。
+
+当前范围为普通 HTTP 精确路由、固定回源和单进程账本。每条策略有独立的稳定身份。多条并发策略按 `after` 确定顺序，任一拒绝会立即归还尚未移交的前序许可。等待中的请求持有排队资源，完成请求侧检查后才申请并发。宿主只把实际取得的许可交给对应响应实体，保留到正文结束或请求退出。热重载沿用同一计数，调低上限后等现有占用自然收回。资源耗尽返回 429，错误分类为 `concurrency_limited`。无权取得许可或状态不可用时返回 503。拒绝响应不可缓存。
 
 #### 普通 HTTP 插件的逐次回源复验
 

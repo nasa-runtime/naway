@@ -616,7 +616,10 @@ impl<'a> Registry<'a> {
             unique(&rule.required_bindings, MAX_REFERENCES)?;
             unique(&rule.required_rates, MAX_REFERENCES)?;
             unique(&rule.required_queues, MAX_REFERENCES)?;
-            let managed = !rule.required_rates.is_empty() || !rule.required_queues.is_empty();
+            unique(&rule.required_concurrency, MAX_REFERENCES)?;
+            let managed = !rule.required_rates.is_empty()
+                || !rule.required_queues.is_empty()
+                || !rule.required_concurrency.is_empty();
             ensure!(
                 !managed || (cfg!(feature = "plugin-processor") && rule.resource.is_some()),
                 "managed policy needs an independent resource requirement"

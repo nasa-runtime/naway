@@ -2431,6 +2431,38 @@ impl GatewayProxy {
                     break 'dispatch resp;
                 }
             }
+            #[cfg(feature = "plugin-processor")]
+            if let Some(call) = plugin_call.as_mut() {
+                let deadline = started
+                    + Duration::from_millis(
+                        route
+                            .request_timeout_ms
+                            .filter(|ms| *ms > 0)
+                            .unwrap_or(60_000),
+                    );
+                match call.acquire_concurrency(&mut parts, deadline) {
+                    Ok(holds) => {
+                        // 计数应覆盖实际响应交付。把唯一守卫交给宿主终态，头部返回不能提前释放。
+                        limit_conn_guards.extend(holds.into_iter().map(|hold| {
+                            LimitConnGuard::Managed {
+                                _hold: hold,
+                            }
+                        }));
+                    }
+                    Err(StatusCode::TOO_MANY_REQUESTS) => {
+                        break 'dispatch ErrorScope::classified(
+                            text_status(429, "concurrency limit exceeded"),
+                            ErrorKind::ConcurrencyLimited,
+                        );
+                    }
+                    Err(status) => {
+                        break 'dispatch ErrorScope::classified(
+                            text_status(status.as_u16(), "plugin execution unavailable"),
+                            ErrorKind::PolicyUnavailable,
+                        );
+                    }
+                }
+            }
             let local_handler = route
                 .plugin_plan
                 .as_ref()
@@ -2980,26 +3012,29 @@ impl GatewayProxy {
                 );
             }
         }
-        // 宿主保留速率拒绝的状态和重试期限，即使没有错误映射许可也要阻止改派。
+        // 宿主保留独立准入的拒绝类别和重试期限，任何错误映射都不能开放改派。
         #[cfg(feature = "plugin-processor")]
-        let rate_denial = if matched_route
+        let managed_denial = matched_route
             .as_ref()
             .and_then(|r| r.plugin_plan.as_ref())
-            .is_some_and(|p| p.rate_limited())
-            && matches!(
-                resp.extensions().get::<ErrorKind>(),
+            .filter(|p| p.rate_limited())
+            .and_then(|_| match resp.extensions().get::<ErrorKind>().copied() {
                 Some(
-                    ErrorKind::RateLimited | ErrorKind::QueueLimited | ErrorKind::PolicyUnavailable
+                    kind @ (ErrorKind::RateLimited
+                    | ErrorKind::QueueLimited
+                    | ErrorKind::ConcurrencyLimited
+                    | ErrorKind::PolicyUnavailable),
+                ) => Some(kind),
+                _ => None,
+            })
+            .map(|kind| {
+                (
+                    resp.status(),
+                    kind,
+                    resp.extensions_mut()
+                        .remove::<crate::extensions::platform::RateRejection>(),
                 )
-            ) {
-            Some((
-                resp.status(),
-                resp.extensions_mut()
-                    .remove::<crate::extensions::platform::RateRejection>(),
-            ))
-        } else {
-            None
-        };
+            });
         // 保留入口路由作为写失效和策略归属。只有内部跳转成功才持有另一份响应路由。
         let mut redirected_route = None;
         if let Some(route) = matched_route.as_ref() {
@@ -3038,7 +3073,7 @@ impl GatewayProxy {
         for _ in 0..MAX_INTERNAL_REROUTES {
             // 受管拒绝只允许替换表示。插件或静态错误页都不能把拒绝重新路由为业务成功。
             #[cfg(feature = "plugin-processor")]
-            if rate_denial.is_some() {
+            if managed_denial.is_some() {
                 break;
             }
             if plugin_error.is_some() && ErrorScope::protects(&resp) {
@@ -3526,18 +3561,15 @@ impl GatewayProxy {
             forward::apply_session_affinity(&mut resp, snap, &trace);
         }
         #[cfg(feature = "plugin-processor")]
-        if let Some((status, denied)) = rate_denial {
+        if let Some((status, kind, denied)) = managed_denial {
             if resp.status() != status {
-                resp = text_status(
-                    status.as_u16(),
-                    if denied.as_ref().is_some_and(|r| r.is_queue()) {
-                        "request queue unavailable"
-                    } else if denied.is_some() {
-                        "rate limit exceeded"
-                    } else {
-                        "plugin execution unavailable"
-                    },
-                );
+                let text = match kind {
+                    ErrorKind::RateLimited => "rate limit exceeded",
+                    ErrorKind::QueueLimited => "request queue unavailable",
+                    ErrorKind::ConcurrencyLimited => "concurrency limit exceeded",
+                    _ => "plugin execution unavailable",
+                };
+                resp = text_status(status.as_u16(), text);
             }
             let headers = resp.headers_mut();
             headers.insert(
@@ -9378,12 +9410,14 @@ impl GatewayProxy {
         } else {
             None
         };
-        Some(LimitConnGuard {
-            key,
-            lease,
-            limiter,
-            release_required: decision.release_required,
-            refresh_task,
+        Some(LimitConnGuard::Backend {
+            _guard: BackendConnGuard {
+                key,
+                lease,
+                limiter,
+                release_required: decision.release_required,
+                refresh_task,
+            },
         })
     }
 }
@@ -9466,7 +9500,17 @@ fn limit_dimension(parts: &Parts, route: &Route, client_ip: IpAddr, key: &LimitR
         .unwrap_or_else(|| "<missing>".to_owned())
 }
 
-pub(super) struct LimitConnGuard {
+pub(super) enum LimitConnGuard {
+    Backend {
+        _guard: BackendConnGuard,
+    },
+    #[cfg(feature = "plugin-processor")]
+    Managed {
+        _hold: crate::runtime::state::LocalConnLease,
+    },
+}
+
+pub(super) struct BackendConnGuard {
     key: String,
     lease: String,
     limiter: Arc<dyn ConnLimiter>,
@@ -9474,8 +9518,10 @@ pub(super) struct LimitConnGuard {
     refresh_task: Option<tokio::task::JoinHandle<()>>,
 }
 
-impl Drop for LimitConnGuard {
-    /// 业务作用：停止并发租约续期并调度额度归还，无法取得异步运行时时记录释放失败。
+impl Drop for BackendConnGuard {
+    /// 业务作用: 停止后端租约续期并归还额度，避免响应结束后继续占用。
+    /// 参数说明: 无。
+    /// 返回: 调度原权威释放。未取得异步运行时时记录失败，由原后端的期限处理。
     fn drop(&mut self) {
         if let Some(task) = self.refresh_task.take() {
             task.abort();

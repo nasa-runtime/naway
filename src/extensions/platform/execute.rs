@@ -106,12 +106,12 @@ pub(crate) struct HeaderPermit {
 #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
 impl HeaderPermit {
     #[cfg(feature = "plugin-processor")]
-    /// 业务作用: 确认匿名和头部链携带本次速率计划全部必要授权。
+    /// 业务作用: 确认匿名和头部链携带本次受管准入计划的全部必要授权。
     ///
     /// 参数说明:
     /// - `plan`：当前回源必须受其约束的路由计划。
     ///
-    /// 返回: 同一计划的全部策略均完成准入时返回真。
+    /// 返回: 同一计划的全部速率、排队和并发义务均完成时返回真。
     pub(crate) fn covers_rates(&self, plan: &Arc<Plan>) -> bool {
         self.lease.covers_rates(plan, &self.send)
     }
@@ -332,6 +332,31 @@ impl Call {
         Ok(call)
     }
 
+    /// 业务作用: 将宿主已取得的并发租约加入本次请求，并更新实际发送需要的授权集合。
+    ///
+    /// 参数说明:
+    /// - `parts`：承载原请求发送资格的元数据。
+    /// - `deadline`：原始请求能够继续受理的最晚时刻。
+    ///
+    /// 返回: 返回供响应体持有的租约。任一取得失败时禁止继续发送。
+    #[cfg(feature = "plugin-processor")]
+    pub(crate) fn acquire_concurrency(
+        &mut self,
+        parts: &mut http::request::Parts,
+        deadline: std::time::Instant,
+    ) -> Result<Vec<crate::runtime::state::LocalConnLease>, StatusCode> {
+        let holds = super::processor::rate::acquire_concurrency(
+            &self.lease,
+            &mut self.used,
+            parts,
+            deadline,
+        )?;
+        if !holds.is_empty() {
+            self.include_send_permissions(parts);
+        }
+        Ok(holds)
+    }
+
     /// 业务作用: 固定在发送前使用过的请求阶段权限，签名及协议交付前再次核对。
     ///
     /// 参数说明:
@@ -361,7 +386,11 @@ impl Call {
                 slot.is_some()
                     && matches!(
                         step.binding.binding.phase.as_str(),
-                        "request_headers" | "response_headers" | "rate_limit" | "queue_schedule"
+                        "request_headers"
+                            | "response_headers"
+                            | "rate_limit"
+                            | "queue_schedule"
+                            | "concurrency_acquire"
                     )
             })
             && !self.plan.websocket()

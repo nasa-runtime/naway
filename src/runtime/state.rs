@@ -3266,9 +3266,113 @@ pub struct ConnLimitDecision {
 }
 
 /// 单进程本地并发限制器。
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct LocalConnLimiter {
     leases: Mutex<HashMap<String, HashSet<String>>>,
+}
+
+#[cfg(feature = "plugin-processor")]
+pub(crate) struct LocalConnLease {
+    authority: Arc<LocalConnLimiter>,
+    key: String,
+    id: String,
+}
+
+#[cfg(feature = "plugin-processor")]
+impl Drop for LocalConnLease {
+    /// 业务作用: 在请求终态或响应实体实际退出时同步归还该许可。
+    /// 参数说明: 无。
+    /// 返回: 只清理原持有者，取消或重复查证不会影响其他请求。
+    fn drop(&mut self) {
+        self.authority.release_exact(&self.key, &self.id);
+    }
+}
+
+impl LocalConnLimiter {
+    /// 业务作用: 由同一个本机权威原子核对占用和登记，适用于可同步复核权限的发送计划。
+    ///
+    /// 参数说明:
+    /// - `key`：策略的稳定共享键。
+    /// - `lease`：当前请求持有的唯一租约。
+    /// - `limit`：当前计划批准的上限。
+    ///
+    /// 返回: 取得名额或确认原许可时允许，容量不足时保持原占用。
+    fn acquire_exact(&self, key: &str, lease: &str, limit: u64) -> ConnLimitDecision {
+        if limit == 0 {
+            return ConnLimitDecision {
+                allowed: true,
+                current: 0,
+                release_required: false,
+            };
+        }
+        let mut leases = self.leases.lock();
+        let active = leases.entry(key.to_owned()).or_default();
+        let allowed = active.contains(lease) || (active.len() as u64) < limit;
+        if allowed {
+            active.insert(lease.to_owned());
+        }
+        ConnLimitDecision {
+            allowed,
+            current: active.len() as u64,
+            release_required: allowed,
+        }
+    }
+
+    /// 业务作用: 幂等归还指定的并发许可，避免迟到析构清掉新持有者。
+    ///
+    /// 参数说明:
+    /// - `key`：申请时固定的状态键。
+    /// - `lease`：唯一的原租约身份。
+    ///
+    /// 返回: 清理对应占用，并收回没有持有者的状态项。
+    fn release_exact(&self, key: &str, lease: &str) {
+        let mut leases = self.leases.lock();
+        let Some(active) = leases.get_mut(key) else {
+            return;
+        };
+        active.remove(lease);
+        if active.is_empty() {
+            leases.remove(key);
+        }
+    }
+
+    /// 业务作用: 在宿主提交门内将本机占位转成由响应寿命管理的唯一持有者。
+    ///
+    /// 参数说明:
+    /// - `key`：实际规则的稳定资源键。
+    /// - `id`：宿主分配的不可复用租约标识。
+    /// - `limit`：该绑定核验后的正并发上限。
+    ///
+    /// 返回: 成功时返回独占守卫，上限耗尽时不产生实体资源。
+    #[cfg(feature = "plugin-processor")]
+    pub(crate) fn hold(
+        self: &Arc<Self>,
+        key: &str,
+        id: String,
+        limit: u64,
+    ) -> Option<LocalConnLease> {
+        self.acquire_exact(key, &id, limit)
+            .release_required
+            .then(|| LocalConnLease {
+                authority: self.clone(),
+                key: key.to_owned(),
+                id,
+            })
+    }
+
+    /// 业务作用: 在更换资源合同前检查是否还有需要向当前权威归还的许可。
+    ///
+    /// 参数说明:
+    /// - `key`：命中规则的稳定计量身份。
+    ///
+    /// 返回: 仍有持有者时返回真，预检期间不改写并发计数。
+    #[cfg(feature = "plugin-processor")]
+    pub(crate) fn occupied(&self, key: &str) -> bool {
+        self.leases
+            .lock()
+            .get(key)
+            .is_some_and(|leases| !leases.is_empty())
+    }
 }
 
 impl ConnLimiter for LocalConnLimiter {
@@ -3287,26 +3391,7 @@ impl ConnLimiter for LocalConnLimiter {
         limit: u64,
         _ttl: Duration,
     ) -> ConnLimitFuture<'a> {
-        Box::pin(async move {
-            if limit == 0 {
-                return ConnLimitDecision {
-                    allowed: true,
-                    current: 0,
-                    release_required: false,
-                };
-            }
-            let mut leases = self.leases.lock();
-            let active = leases.entry(key.to_owned()).or_default();
-            let allowed = active.contains(lease) || (active.len() as u64) < limit;
-            if allowed {
-                active.insert(lease.to_owned());
-            }
-            ConnLimitDecision {
-                allowed,
-                current: active.len() as u64,
-                release_required: allowed,
-            }
-        })
+        Box::pin(async move { self.acquire_exact(key, lease, limit) })
     }
 
     /// 业务作用：归还当前后端的并发占位，供请求结束与取消路径使用同一结算合同。
@@ -3317,16 +3402,7 @@ impl ConnLimiter for LocalConnLimiter {
     ///
     /// 返回：只撤下原租约；维度再无持有者时回收空条目。
     fn release<'a>(&'a self, key: &'a str, lease: &'a str) -> ConnLimitReleaseFuture<'a> {
-        Box::pin(async move {
-            let mut leases = self.leases.lock();
-            let Some(active) = leases.get_mut(key) else {
-                return;
-            };
-            active.remove(lease);
-            if active.is_empty() {
-                leases.remove(key);
-            }
-        })
+        Box::pin(async move { self.release_exact(key, lease) })
     }
 
     /// 业务作用：满足并发租约接口的续期合同；本地占位由生命周期管理，不依赖远端 TTL。

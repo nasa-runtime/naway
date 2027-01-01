@@ -5,6 +5,7 @@ use crate::extensions::platform::{
     diagnostics, lifecycle::Lease, supervision::Fault, trace::Trace, SendGuard,
 };
 use crate::runtime::sentinel::queue::{self, local::QueueKey, Policy, Rejected};
+use crate::runtime::state::LocalConnLease;
 use http::{request::Parts, StatusCode};
 use std::{
     sync::atomic::{AtomicU64, Ordering},
@@ -79,6 +80,9 @@ pub(in crate::extensions::platform) async fn admit(
     for op in &lease.plan.rates {
         let position = op.position;
         let step = &lease.plan.steps[position];
+        if matches!(&step.binding.rate, Some(Binding::Concurrency(_))) {
+            continue;
+        }
         let ctx = diagnostics::Context {
             request: request_id,
             generation,
@@ -114,6 +118,71 @@ pub(in crate::extensions::platform) async fn admit(
         }
     }
     Ok(())
+}
+
+/// 业务作用: 请求侧检查通过后取得全部独立的本机并发许可。
+///
+/// 参数说明:
+/// - `lease`：绑定在实际路由计划上的同代许可。
+/// - `used`：前序阶段已使用的权限，取得并发时须一并复核。
+/// - `parts`：本次发送关联及可信身份期限。
+/// - `deadline`：宿主从请求入口冻结的最迟受理时刻。
+///
+/// 返回: 返回只能由原响应持有的守卫。首个失败使尚未移交的许可全部释放。
+pub(in crate::extensions::platform) fn acquire_concurrency(
+    lease: &Lease,
+    used: &mut [bool],
+    parts: &Parts,
+    mut deadline: Instant,
+) -> Result<Vec<LocalConnLease>, StatusCode> {
+    let trace = parts.extensions.get::<Trace>().cloned().unwrap_or_default();
+    if let Some(identity) = parts.extensions.get::<SendGuard>() {
+        deadline = deadline.min(identity.expires);
+    }
+    let mut holds = Vec::new();
+    for op in &lease.plan.rates {
+        let position = op.position;
+        let step = &lease.plan.steps[position];
+        let Some(Binding::Concurrency(limit)) = &step.binding.rate else {
+            continue;
+        };
+        used[position] = true;
+        let span = trace.span("binding", Some(position), None);
+        span.dispatched();
+        step.metrics.calls.fetch_add(1, Ordering::Relaxed);
+        let obtained = (|| {
+            // 只有当前授权可占用槽位。同步门在进入协议传输前释放，并由真实发送再次校验。
+            let _gate = lease
+                .validate(used)
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            if Instant::now() >= deadline {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            let id = next_id().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            let authority = lease.book.concurrency.get_or_init(Default::default);
+            Ok(authority.hold(&op.key, id, *limit))
+        })();
+        match obtained {
+            Ok(Some(hold)) => {
+                holds.push(hold);
+                step.metrics.continued.fetch_add(1, Ordering::Relaxed);
+                span.finish("continued");
+            }
+            Ok(None) => {
+                // 前序守卫仍归当前函数所有，后项饱和会一并撤下尚未移交的占用。
+                step.metrics.denied.fetch_add(1, Ordering::Relaxed);
+                span.finish("denied");
+                return Err(StatusCode::TOO_MANY_REQUESTS);
+            }
+            Err(status) => {
+                step.metrics.errors.fetch_add(1, Ordering::Relaxed);
+                step.metrics.faults.record(Fault::Unavailable);
+                span.finish("unavailable");
+                return Err(status);
+            }
+        }
+    }
+    Ok(holds)
 }
 
 impl Operation {
@@ -232,7 +301,7 @@ impl Operation {
                     })?
                     .map_err(|_| Fault::InvalidReply)?
                 }
-                Binding::Queue(_) => return Err(Fault::Unavailable),
+                Binding::Queue(_) | Binding::Concurrency(_) => return Err(Fault::Unavailable),
                 Binding::Remote(provider) => {
                     let client = slot
                         .channels

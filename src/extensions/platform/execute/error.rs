@@ -105,6 +105,7 @@ impl ErrorScope {
                     | ErrorKind::QuotaExhausted
                     | ErrorKind::RateLimited
                     | ErrorKind::QueueLimited
+                    | ErrorKind::ConcurrencyLimited
                     | ErrorKind::PolicyUnavailable
             )
         )
