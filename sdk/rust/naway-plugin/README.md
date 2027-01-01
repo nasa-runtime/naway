@@ -4,7 +4,7 @@
 
 ## 从一个响应头插件开始
 
-在本目录运行 `cargo install --path . --locked`。以下命令要求工作目录可写，示例中的工程、密钥、包文件尚未创建。
+本地联调时，`naway` 与 `nasa-runtime-rust` 需位于同一父目录。独立构建通过本目录的 Cargo 清单加载本地 `naml` 和 `nabase`。在本目录运行 `cargo install --path . --locked`。以下命令要求工作目录可写，示例中的工程、密钥、包文件尚未创建。
 
 ```sh
 naway-plugin init label --name my-label

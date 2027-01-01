@@ -749,8 +749,6 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 [[package]]
 name = "nabase"
 version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b28c462e50fae6fd628785192703499b5443fab103e1410474b07e56f13cfde6"
 dependencies = [
  "chrono",
  "serde",
@@ -759,8 +757,6 @@ dependencies = [
 [[package]]
 name = "naml"
 version = "2.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "449c8443489d0ccdf9ad550748dca589c50412dafd0ea40fd70bf86271e8d9a7"
 dependencies = [
  "anyhow",
  "config",

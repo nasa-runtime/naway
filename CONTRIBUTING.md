@@ -10,7 +10,21 @@ design discussions, documentation, and code changes.
 - Use the private process in `SECURITY.md` for vulnerabilities.
 - Discuss large protocol, compatibility, or architecture changes before implementation.
 
+## Component selection
+
+Before selecting a component, check the matching capability in
+[nasa-runtime-rust](https://github.com/nasa-runtime/nasa-runtime-rust),
+including its public APIs, feature flags and supported backends. Use that
+implementation whenever it covers the required behavior. Prefer the
+`nasa` facade when it exposes the capability. Use a third-party crate from
+crates.io only for a gap in the shared runtime, and explain the gap in the
+change description.
+
 ## Development Environment
+
+For local development, check out `naway` and `nasa-runtime-rust` as sibling
+directories. The gateway and the standalone Rust plugin tool each have a
+Cargo patch table so direct and transitive dependencies use the same sources.
 
 Naway requires a stable Rust toolchain. Java SDK work additionally requires
 JDK 11 or later and Maven. Redis, Nacos, Kafka, and other external services are

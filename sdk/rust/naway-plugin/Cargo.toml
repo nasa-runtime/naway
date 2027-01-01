@@ -46,3 +46,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 zeroize = { version = "1", optional = true }
+
+# NASA 本地联调。统一覆盖直接和传递依赖，正式发布后移除此段并刷新锁文件。
+[patch.crates-io]
+nabase = { path = "../../../../nasa-runtime-rust/nabase" }
+naml = { path = "../../../../nasa-runtime-rust/naml" }

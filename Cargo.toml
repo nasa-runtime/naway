@@ -220,7 +220,7 @@ wtransport = { version = "0.7.1", optional = true, default-features = false, fea
 
 # —— 复用 nasa-runtime-rust 生态（YAML 直接使用 naml，日志走 nasa::log）——
 # Nacos、日志、缓存和 Web 通过同一公开门面版本接入；HMAC/JWT 验签复用 nasa::crypto。
-nasa = { version = "2.0.7", features = ["log", "base", "nacos", "crypto", "cache", "web"] }
+nasa = { version = "2.0.8", features = ["log", "base", "nacos", "crypto", "cache", "web"] }
 
 [build-dependencies]
 nagrpc-build = { version = "2.0.1", optional = true }
@@ -240,3 +240,55 @@ codegen-units = 1
 
 [profile.release.package.hyper]
 codegen-units = 1
+
+# NASA 本地联调。统一覆盖直接和传递依赖，正式发布后移除此段并刷新锁文件。
+[patch.crates-io]
+cacheable = { path = "../nasa-runtime-rust/cacheable" }
+macro-support = { path = "../nasa-runtime-rust/macro-support" }
+naauthz = { path = "../nasa-runtime-rust/naauthz" }
+nabase = { path = "../nasa-runtime-rust/nabase" }
+nabudget = { path = "../nasa-runtime-rust/nabudget" }
+nacache-macro = { path = "../nasa-runtime-rust/nacache-macro" }
+nadis = { path = "../nasa-runtime-rust/nadis" }
+nadisc = { path = "../nasa-runtime-rust/nadisc" }
+nafka = { path = "../nasa-runtime-rust/nafka" }
+nafka-macro = { path = "../nasa-runtime-rust/nafka-macro" }
+nagrpc = { path = "../nasa-runtime-rust/nagrpc" }
+nagrpc-build = { path = "../nasa-runtime-rust/nagrpc-build" }
+naidempotency = { path = "../nasa-runtime-rust/naidempotency" }
+naidempotency-pgsql = { path = "../nasa-runtime-rust/naidempotency-pgsql" }
+nainbox-core = { path = "../nasa-runtime-rust/nainbox-core" }
+nainbox-pgsql = { path = "../nasa-runtime-rust/nainbox-pgsql" }
+nalog = { path = "../nasa-runtime-rust/nalog" }
+nametrics-core = { path = "../nasa-runtime-rust/nametrics-core" }
+namigrate-core = { path = "../nasa-runtime-rust/namigrate-core" }
+namigrate-pgsql = { path = "../nasa-runtime-rust/namigrate-pgsql" }
+naml = { path = "../nasa-runtime-rust/naml" }
+nanacos = { path = "../nasa-runtime-rust/nanacos" }
+nanacos-sdk = { path = "../nasa-runtime-rust/nanacos-sdk" }
+nanotify-core = { path = "../nasa-runtime-rust/nanotify-core" }
+naopenapi = { path = "../nasa-runtime-rust/naopenapi" }
+naoutbox-core = { path = "../nasa-runtime-rust/naoutbox-core" }
+naoutbox-pgsql = { path = "../nasa-runtime-rust/naoutbox-pgsql" }
+napart = { path = "../nasa-runtime-rust/napart" }
+napp = { path = "../nasa-runtime-rust/napp" }
+nasa = { path = "../nasa-runtime-rust/nasa" }
+nasaga-backend = { path = "../nasa-runtime-rust/nasaga-backend" }
+nasaga-core = { path = "../nasa-runtime-rust/nasaga-core" }
+nasaga-macro = { path = "../nasa-runtime-rust/nasaga-macro" }
+nasaga-pgsql = { path = "../nasa-runtime-rust/nasaga-pgsql" }
+nasaga-runtime-core = { path = "../nasa-runtime-rust/nasaga-runtime-core" }
+nasaga-runtime-pgsql = { path = "../nasa-runtime-rust/nasaga-runtime-pgsql" }
+nasecret = { path = "../nasa-runtime-rust/nasecret" }
+natelemetry = { path = "../nasa-runtime-rust/natelemetry" }
+natx-core = { path = "../nasa-runtime-rust/natx-core" }
+natx-macro = { path = "../nasa-runtime-rust/natx-macro" }
+natx-pgsql = { path = "../nasa-runtime-rust/natx-pgsql" }
+nauth-oauth = { path = "../nasa-runtime-rust/nauth-oauth" }
+naweb = { path = "../nasa-runtime-rust/naweb" }
+naweb-macro = { path = "../nasa-runtime-rust/naweb-macro" }
+naws-proto = { path = "../nasa-runtime-rust/naws-proto" }
+naws-proto-derive = { path = "../nasa-runtime-rust/naws-proto-derive" }
+ncrypto = { path = "../nasa-runtime-rust/ncrypto" }
+rest-discovery = { path = "../nasa-runtime-rust/rest-discovery" }
+rest-discovery-nacos = { path = "../nasa-runtime-rust/rest-discovery-nacos" }
