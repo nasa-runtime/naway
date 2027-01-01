@@ -216,6 +216,12 @@ return { reject = true }
 
 入口使用 `effects: [read_only]`，绑定使用 `failure_mode: closed`。可用 `config.read` 读取批准的配置路径。要读取 `ctx.target`，需声明 `request.target.read`，并让 `reads.target` 与授权的 `target_fields` 一致。可投影的字段为 `workspace`、`proxy`、`route` 和 `method`。该入口无法读取请求头、凭据、主体或上游地址，也无法更改路由和保护要求。异常、超时或未获准的动作按 503 结束。
 
+### 从已加载配置映射安装参数
+
+部署方使用 `extensions.parameter_sources` 声明已加载的业务配置数据和它的公开字段。每项由 `id`、`workspace`、`values` 和 `exports` 组成。例如，声明 `id: help-settings`，在 `values` 中提供 `labels.language`，并使用 `exports: { mode: paths, paths: [/labels/language] }` 导出字段。在同一工作区的安装记录加入 `parameter_bindings: [{ source: help-settings, source_path: /labels/language, target_path: /fallback }]`，将来源里的语言映射到该安装的 `/fallback`。路径使用 JSON Pointer。
+
+每个目标字段只有一个安装内写入者。来源字段缺失、超出导出范围、目标路径冲突或值违反制品 Schema 时拒绝候选。网关将合并后的参数与当前执行计划一起发布。入口仍需 `config.read`、`reads.config` 和 `Grant.config_read` 才能读取结果。绑定覆盖仍须经过既有授权。在插件中心的路径解释中，导出的参数使用 `parameter_source` 作为来源标记。
+
 ### 在发布候选前检查生效参数
 
 用隔离 Lua `prepare` 在正式准备阶段检查插件配置。入口声明 `effects: [read_only]` 和 `prepare.check`，绑定使用 `failure_mode: closed`。授予 `config.read` 后，`ctx.config` 提供本入口获准的生效参数。将绑定加入路由的 `plugins.prepare`，共享同一绑定的路由共用这次候选检查。

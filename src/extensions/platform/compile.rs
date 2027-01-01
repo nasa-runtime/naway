@@ -940,6 +940,7 @@ impl<'a> Registry<'a> {
         let deployments = super::processor::Deployments::load(spec, directory)?;
         #[cfg(not(feature = "plugin-processor"))]
         let _ = directory;
+        let parameter_sources = super::parameters::Sources::compile(spec, ownership)?;
         let mut installations = Index::new();
         #[cfg(feature = "native-plugins")]
         let mut images = super::processor::native::Cache::new(directory, &spec.publishers);
@@ -1035,10 +1036,18 @@ impl<'a> Registry<'a> {
                 }
             }
             schema::validate(&package.schema, &item.config, true)?;
+            let sourced = parameter_sources.resolve(item, &package.schema)?;
             let mut effective = package.manifest.config_defaults.clone();
             schema::merge(&mut effective, &item.config);
+            schema::merge(&mut effective, &sourced);
             schema::validate(&package.schema, &effective, false)?;
             let identity = (item.workspace.clone(), item.id.clone());
+            if !item.parameter_bindings.is_empty() {
+                self.catalog
+                    .layers
+                    .parameters
+                    .insert(identity.clone(), sourced);
+            }
             self.catalog
                 .layers
                 .installations
@@ -1493,7 +1502,7 @@ impl<'a> Registry<'a> {
 /// - `workspace`：安装方声明的工作区。
 ///
 /// 返回：平台域或已登记的工作区有效，未知身份直接拒绝。
-fn check_owner(catalog: &OwnershipCatalog, workspace: &str) -> Result<()> {
+pub(super) fn check_owner(catalog: &OwnershipCatalog, workspace: &str) -> Result<()> {
     ensure!(
         workspace == PLATFORM || catalog.binding(workspace).is_some(),
         "unknown plugin workspace"

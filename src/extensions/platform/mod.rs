@@ -15,6 +15,7 @@ mod lifecycle;
 pub mod model;
 #[cfg(feature = "admin-grpc")]
 mod observation;
+mod parameters;
 #[cfg(feature = "plugin-processor")]
 mod processor;
 mod references;

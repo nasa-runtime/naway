@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 pub(super) struct Layers {
     pub(super) defaults: BTreeMap<String, (String, Value)>,
     pub(super) installations: BTreeMap<(String, String), Value>,
+    pub(super) parameters: BTreeMap<(String, String), Value>,
 }
 
 /// 业务作用：限制解释页只列出实际向该入口投影的业务字段，数组作为一个覆盖单元展示。
@@ -87,10 +88,12 @@ impl Layers {
     /// 返回：只读路径、提供层以及可公开的覆盖值，未获权或受限时不返回任何层的值。
     fn describe(&self, entry: &Bound, values: bool) -> Value {
         let defaults = self.defaults.get(&entry.artifact).map(|(_, value)| value);
-        let installation = self.installations.get(&(
+        let key = (
             entry.binding.workspace.clone(),
             entry.binding.installation.clone(),
-        ));
+        );
+        let installation = self.installations.get(&key);
+        let parameters = self.parameters.get(&key);
         let mut leaves = Vec::new();
         collect(&entry.config, "", &mut leaves);
         let truncated = leaves.len() > 256;
@@ -104,6 +107,10 @@ impl Layers {
                     (
                         "installation",
                         installation.and_then(|value| value.pointer(&path)),
+                    ),
+                    (
+                        "parameter_source",
+                        parameters.and_then(|value| value.pointer(&path)),
                     ),
                     ("binding", entry.binding.config.pointer(&path)),
                 ];

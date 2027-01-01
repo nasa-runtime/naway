@@ -14,6 +14,8 @@ pub struct Extensions {
     pub imports: BTreeMap<String, ImportRule>,
     pub artifacts: Vec<Artifact>,
     pub installations: Vec<Installation>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub parameter_sources: Vec<ParameterSource>,
     pub grants: Vec<Grant>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rate_domains: Vec<RateDomain>,
@@ -95,6 +97,8 @@ pub struct Installation {
     pub grants: Vec<String>,
     #[serde(default = "empty_object")]
     pub config: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parameter_bindings: Vec<ParameterBinding>,
     #[serde(default)]
     pub service_ref: Option<String>,
     #[serde(
@@ -105,6 +109,41 @@ pub struct Installation {
     pub native: Option<NativeInstallation>,
     #[serde(default)]
     pub warn_on_err: Option<bool>,
+}
+
+/// 工作区显式提供的只读业务配置，安装只使用批准导出的字段。
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParameterSource {
+    pub id: String,
+    pub workspace: String,
+    pub exports: Projection,
+    pub values: Value,
+}
+
+impl std::fmt::Debug for ParameterSource {
+    /// 业务作用: 在候选诊断中保留来源归属，避免记录尚未投影的业务文档。
+    ///
+    /// 参数说明:
+    /// - `formatter`：接收配置诊断信息的格式化器。
+    ///
+    /// 返回: 只输出来源标识和工作区。
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ParameterSource")
+            .field("id", &self.id)
+            .field("workspace", &self.workspace)
+            .finish_non_exhaustive()
+    }
+}
+
+/// 安装将一个来源字段映射到制品 Schema 中的确定位置。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParameterBinding {
+    pub source: String,
+    pub source_path: String,
+    pub target_path: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
