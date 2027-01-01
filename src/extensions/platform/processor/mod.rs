@@ -4,6 +4,8 @@ pub(in crate::extensions::platform) mod headers;
 pub(super) use headers::Headers;
 mod http_headers;
 mod invoke;
+#[cfg(feature = "redis-runtime")]
+mod lookup;
 #[cfg(feature = "native-plugins")]
 pub(in crate::extensions::platform) mod native;
 mod policy;

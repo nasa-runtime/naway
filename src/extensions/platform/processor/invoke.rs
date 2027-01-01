@@ -217,6 +217,13 @@ fn bearer(headers: &mut HeaderMap) -> Result<Vec<u8>, StatusCode> {
     Ok(token.as_bytes().to_vec())
 }
 
+pub(super) fn valid_subject(value: &str) -> bool {
+    (1..=256).contains(&value.len())
+        && value.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b':' | b'@' | b'~')
+        })
+}
+
 impl Principal {
     /// 业务作用：依据宿主固定的认证要求验证候选身份，调用耗时也计入可使用期限。
     ///
@@ -248,10 +255,7 @@ impl Principal {
             .as_ref()
             .context("missing issuer")?;
         ensure!(
-            proposal.kind == auth.kind
-                && (1..=256).contains(&proposal.subject.len())
-                && proposal.subject.bytes().all(|b| b.is_ascii_alphanumeric()
-                    || matches!(b, b'-' | b'.' | b'_' | b':' | b'@' | b'~')),
+            proposal.kind == auth.kind && valid_subject(&proposal.subject),
             "invalid principal"
         );
         ensure!(
@@ -620,6 +624,37 @@ impl Request<'_> {
         let binding = &step.binding;
         let budget = invocation.started + Duration::from_millis(binding.binding.timeout_ms);
         let deadline = self.deadline.map_or(budget, |limit| limit.min(budget));
+        #[cfg(feature = "redis-runtime")]
+        let (input, lookup, deadline) = if entry.hook.reads.lookup.is_some() {
+            use v1::authenticate_input::Credential;
+            let Input::Authenticate(v1::AuthenticateInput {
+                credential: Some(Credential::Bearer(bytes)),
+            }) = input
+            else {
+                return Err(Fault::Unavailable);
+            };
+            let resource = match client.as_ref() {
+                Client::Grpc(remote) => remote.lookup.as_ref().ok_or(Fault::Unavailable)?,
+                #[cfg(feature = "native-plugins")]
+                _ => return Err(Fault::Unavailable),
+            };
+            let lookup = resource
+                .read(slot, step, entry, bytes, invocation.started)
+                .await?;
+            let deadline = match &lookup.result {
+                Some(v1::lookup_input::Result::Hit(hit)) => {
+                    deadline.min(invocation.started + Duration::from_millis(hit.ttl_ms))
+                }
+                Some(v1::lookup_input::Result::Miss(_)) => deadline,
+                None => return Err(Fault::InvalidReply),
+            };
+            let input = Input::Authenticate(v1::AuthenticateInput {
+                credential: Some(Credential::Lookup(lookup.clone())),
+            });
+            (input, Some(lookup), deadline)
+        } else {
+            (input, None, deadline)
+        };
         let mut call_id = format!("{}-{}-{}", self.generation, self.request_id, position);
         if let Input::SignAttempt(sign) = &input {
             // 同一请求的不同发送尝试不得互相认领签名选择结果。
@@ -672,7 +707,16 @@ impl Request<'_> {
         if reply.call_id != call_id || reply.generation != self.generation {
             return Err(Fault::InvalidReply);
         }
-        Ok((reply.result.ok_or(Fault::InvalidReply)?, logs))
+        let verdict = reply.result.ok_or(Fault::InvalidReply)?;
+        #[cfg(feature = "redis-runtime")]
+        let verdict = match (lookup, verdict) {
+            (Some(input), Verdict::Principal(mut proposal)) => {
+                super::lookup::constrain(&input, &mut proposal).map_err(|_| Fault::InvalidReply)?;
+                Verdict::Principal(proposal)
+            }
+            (_, verdict) => verdict,
+        };
+        Ok((verdict, logs))
     }
 }
 

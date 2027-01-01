@@ -64,6 +64,39 @@ impl Run<'_> {
                 self.terminal = Some("uncovered");
                 continue;
             };
+            let lookup = entry
+                .grant
+                .principal
+                .as_ref()
+                .is_some_and(|g| g.lookup.is_some());
+            if lookup
+                != matches!(
+                    fixture,
+                    Fixture::LookupHit { .. } | Fixture::LookupMiss | Fixture::LookupUnavailable
+                )
+            {
+                self.record(index, step, "fixture_mismatch", "host");
+                self.terminal = Some("uncovered");
+                continue;
+            }
+            if lookup {
+                let result = match fixture {
+                    Fixture::LookupHit {
+                        expires_at_ms,
+                        ..
+                    } if *expires_at_ms <= now => "expired",
+                    Fixture::LookupHit {
+                        ..
+                    } => "hit",
+                    Fixture::LookupMiss => "miss",
+                    _ => "unavailable",
+                };
+                self.record(index, step, "simulated_lookup", "fixture")["result"] = json!(result);
+                if matches!(result, "expired" | "unavailable") {
+                    self.stop(StatusCode::SERVICE_UNAVAILABLE);
+                    continue;
+                }
+            }
             self.simulated_calls += 1;
             let (outcome, stop) = match (spec.phase.as_str(), fixture) {
                 (
@@ -71,7 +104,12 @@ impl Run<'_> {
                     Fixture::Authenticated {
                         subject: alias,
                         claims,
-                        expires_at_ms,
+                        ..
+                    }
+                    | Fixture::LookupHit {
+                        subject: alias,
+                        claims,
+                        ..
                     },
                 ) => {
                     let allowed = rule.authorization.as_ref().is_none_or(|check| {
@@ -79,7 +117,8 @@ impl Run<'_> {
                             check.contains_all.iter().all(|item| values.contains(item))
                         })
                     });
-                    if expires_at_ms.is_some_and(|end| end <= now) {
+                    if matches!(fixture,Fixture::Authenticated{expires_at_ms:Some(end),..} if *end<=now)
+                    {
                         ("expired", Some(StatusCode::UNAUTHORIZED))
                     } else if !allowed {
                         ("required_claim_denied", Some(StatusCode::FORBIDDEN))
@@ -88,7 +127,9 @@ impl Run<'_> {
                         ("authenticated", None)
                     }
                 }
-                ("authenticate", Fixture::Invalid) => ("invalid", Some(StatusCode::UNAUTHORIZED)),
+                ("authenticate", Fixture::Invalid | Fixture::LookupMiss) => {
+                    ("invalid", Some(StatusCode::UNAUTHORIZED))
+                }
                 ("authorize", Fixture::Allowed) => ("allowed", None),
                 ("authorize" | "admit", Fixture::Denied) => ("denied", Some(StatusCode::FORBIDDEN)),
                 (

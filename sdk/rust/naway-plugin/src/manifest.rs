@@ -137,6 +137,9 @@ pub struct Reads {
     pub config: Option<Projection>,
     #[serde(default)]
     pub principal: Option<Projection>,
+    /// 只描述一个逻辑输入，地址、键空间和凭据均由宿主锁定。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookup: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -529,6 +532,19 @@ impl Hook {
         }
         ensure!(!self.effects.is_empty(), "effects must be explicit");
         let has = |cap: &str| self.requires.iter().any(|item| item == cap);
+        ensure!(
+            has("redis.lookup") == self.reads.lookup.is_some(),
+            "lookup capability and input disagree"
+        );
+        if let Some(alias) = &self.reads.lookup {
+            identifier(alias)?;
+            ensure!(
+                phase == "authenticate"
+                    && matches!(&package.runtime, Runtime::Grpc { .. })
+                    && !has("credential.bearer.read"),
+                "managed lookup requires a dedicated authentication input"
+            );
+        }
         ensure!(
             has("config.read") == self.reads.config.is_some(),
             "config projection and capability disagree"

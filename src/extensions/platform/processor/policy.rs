@@ -158,6 +158,7 @@ pub(in crate::extensions::platform) fn check_grant(
             "native.execute" => native && entry.phase == "authorize",
             "config.read" | "request.target.read" | "log.emit" => true,
             "credential.bearer.read" | "principal.propose" => authenticate,
+            "redis.lookup" => authenticate && cfg!(feature = "redis-runtime"),
             "principal.read" =>
                 matches!(entry.phase.as_str(), "authorize" | "admit" | "sign_attempt"),
             "authorization.decide" => entry.phase == "authorize",
@@ -190,7 +191,7 @@ pub(in crate::extensions::platform) fn check_grant(
     }
     if authenticate {
         ensure!(
-            has("credential.bearer.read")
+            (has("credential.bearer.read") ^ has("redis.lookup"))
                 && has("principal.propose")
                 && grant.principal_read.is_none(),
             "authentication requires a dedicated bearer and principal grant"
@@ -199,6 +200,23 @@ pub(in crate::extensions::platform) fn check_grant(
             .principal
             .as_ref()
             .context("principal grant required")?;
+        ensure!(
+            entry.reads.lookup.as_ref() == issuance.lookup.as_ref().map(|g| &g.alias),
+            "lookup input and grant disagree"
+        );
+        if let Some(read) = &issuance.lookup {
+            identifier(&read.resource)?;
+            identifier(&read.revision)?;
+            ensure!(
+                cfg!(feature = "redis-runtime")
+                    && has("redis.lookup")
+                    && issuance.kinds.len() == 1
+                    && grant.audiences.len() == 1
+                    && (1..=65536).contains(&read.max_bytes)
+                    && (1..=grant.limits.timeout_ms).contains(&read.timeout_ms),
+                "invalid managed lookup grant"
+            );
+        }
         identifier(&issuance.issuer)?;
         unique(&issuance.kinds, 16)?;
         for kind in &issuance.kinds {
@@ -302,6 +320,24 @@ impl Decision {
             grant.limits.max_input_bytes >= minimum_input && grant.limits.max_output_bytes >= 64,
             "processor grant cannot carry required fields"
         );
+        #[cfg(feature = "redis-runtime")]
+        if let Some(issuer) = grant.principal.as_ref().filter(|g| g.lookup.is_some()) {
+            let record = match &provider {
+                Provider::Grpc(record) => record,
+                #[cfg(feature = "native-plugins")]
+                _ => anyhow::bail!("lookup requires gRPC"),
+            };
+            let resource = record
+                .lookup
+                .as_ref()
+                .context("managed lookup resource missing")?;
+            let read = issuer.lookup.as_ref().context("missing lookup grant")?;
+            ensure!(
+                resource.accepts(read, issuer, audience.as_deref())
+                    && read.timeout_ms <= binding.timeout_ms,
+                "managed lookup outside grant"
+            );
+        }
         Ok(Self {
             provider,
             entries,

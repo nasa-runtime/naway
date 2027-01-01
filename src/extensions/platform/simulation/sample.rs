@@ -173,6 +173,14 @@ pub(super) enum Fixture {
         #[serde(default)]
         outputs: Vec<Property>,
     },
+    LookupHit {
+        subject: String,
+        #[serde(default)]
+        claims: BTreeMap<String, Vec<String>>,
+        expires_at_ms: u64,
+    },
+    LookupMiss,
+    LookupUnavailable,
     Authenticated {
         subject: String,
         #[serde(default)]
@@ -256,7 +264,12 @@ impl Fixture {
                     );
                 }
             }
-            Self::Authenticated {
+            Self::LookupHit {
+                subject,
+                claims,
+                ..
+            }
+            | Self::Authenticated {
                 subject,
                 claims,
                 ..

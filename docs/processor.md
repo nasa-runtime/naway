@@ -196,3 +196,43 @@ upstreams:
 - `authenticate` 必须唯一。原始 Bearer 与客户端自报的同名身份头都不会进入业务副本。没有单份有效格式的凭据或处理器明确判定无效时返回 401 并发出 Bearer 挑战。签发的主体受类型、字段、受众和剩余寿命约束。权限集合不满足或授权器返回已登记的拒绝原因时返回 403。
 - 处理器调用失败、回复不完整、主体不合规、过期、撤权或调用额度不足时返回 503。处理器已经收到令牌却回答 `missing` 也属于协议错误。入口不允许失败开放。业务上游重试不重新调用认证和授权，每次发送前重新检查主体期限和已使用的裁决授权，最后覆盖 `X-Shop-User`。
 - 绑定可申请 `log.emit` 并单独批准模板，此时服务必须支持 `diagnostics.batch.v1`。单次最多 8 条事件和 8192 字节诊断批次。畸形诊断会丢弃并计数，业务裁决独立核验。管理台按绑定显示已协商的部署、额度、诊断模式和分类计数。升级或回滚需重新指定目标摘要的服务与授权。
+
+## 11 的单节点 Redis 固定预读
+
+同时启用 `plugin-processor` 和 `redis-runtime`。适用于同机受信回环网络、Redis 7 及以上的独立主节点和具名只读 ACL。当前不支持远程明文、TLS Redis、集群重定向、任意命令或交互式续查。认证处理器仍走已锁定的 gRPC TLS 服务。部署方须单独保护本机端口，限制写入者和可访问的键。网关不会替管理员修改 Redis ACL。
+
+以上面的 `verify` 为例，发布方把 `requires` 中的 `credential.bearer.read` 换成 `redis.lookup`，保留原配置和目标字段，在 `reads` 增加 `lookup: login`，重新签包。每个处理器副本须在 Describe 里支持 `redis.lookup.v1`。安装方同步更新制品锁和授权，替换同一能力，并在该授权的 `principal` 内增加下面的内容。只允许一个发行者、类型和受众。
+
+```yaml
+lookup:
+  alias: login
+  resource: sessions
+  revision: r1
+  max_bytes: 4096
+  timeout_ms: 80
+```
+
+在 `naway-processors.json` 的同一工作区和服务记录中增加下面的 `lookup` 字段。示例名称和业务对象可另行约定。密码由节点读取，部署记录仅保存以 `NAWAY_LOOKUP_` 开头的环境变量名。
+
+```json
+{
+  "lookup": {
+    "id": "sessions", "revision": "r1", "issuer": "accounts",
+    "audience": "catalog", "kind": "user", "key_prefix": "catalog",
+    "address": "127.0.0.1:6379", "username": "catalogreader",
+    "password_env": "NAWAY_LOOKUP_CATALOG_R1",
+    "connections": 4, "queue": 16, "max_bytes": 4096, "timeout_ms": 100
+  }
+}
+```
+
+发行方写入带正 TTL 的字符串。键为 `key_prefix + ":" + hex_lower(SHA256(Bearer 的令牌字节))`，不含认证方案和空格。值为 UTF-8 JSON。外层是固定身份合同，`data` 是业务定义的对象。
+
+```json
+{"version":1,"issuer":"accounts","audience":"catalog","kind":"user","subject":"demo-1","data":{"permissions":["read"],"tier":"pro"}}
+```
+
+* 静态预检不取密码或联网。正式准备时每个新资源池认证一条连接，不查客户键。按工作区、资源与修订复用，连接上限 1–16，等待位 0–256。相同修订的存活池拒绝不同资源参数。换密时为新版本安排独立的凭据引用，更新授权和部署修订。允许旧代排空时保留旧凭据到最后一份引用释放。环境变量需预先注入网关进程。
+* 每次认证最多一次固定 `EVAL_RO`，只需允许该命令及 `PTTL`、`STRLEN`、`GET` 访问规定键空间。宿主先验寿命和大小，再取正文，按签名合同的 `proposes.data` 投影并验证 Schema。上限 65536 字节。排队、取连接、查询和校验共享预读预算，耗时也计入绑定预算。撤权、超时和不确定传输中断均不重试。
+* 处理器只看到 `AuthenticateInput.lookup` 的别名和 `miss` 或 `hit`。未命中可答 `Invalid`。命中可答 `Invalid` 或为同一 subject 和投影 JSON 提交主体，不能扩展权限。宿主用认证起点计算寿命，取记录 TTL、授权上限与提案期限的最小值。依赖不可用或数据非法不调用处理器，返回 503。重试业务请求前继续检查主体和许可。
+* Admin 的绑定详情下 `executor.remote.lookup` 回显同一资源池累计逻辑查询、驱动命令提交、TCP 建连和排队拒绝，以及当前使用中与空闲的连接槽。命令提交次数不代表 Redis 已确认次数。合成试跑可提供 `lookup_hit`（主体别名、claims 和 expires_at_ms）、`lookup_miss`、`lookup_unavailable`，分别模拟命中后提交、未命中后拒绝、查询故障。试跑只检查模拟裁决和计划，不访问生产数据或证明线上数据格式正确。

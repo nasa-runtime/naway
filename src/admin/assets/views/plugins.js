@@ -1602,6 +1602,16 @@ export function mount(root, session, openReviews, focus = {}) {
               "subtle",
             ),
           );
+          if (remote.lookup) {
+            const read = remote.lookup;
+            row.append(
+              element(
+                "p",
+                `Redis 固定预读 · ${read.resource} @ ${read.revision} · 资源池累计查询 ${read.queries} · 命令 ${read.commands} · 建连 ${read.connections_opened} · 队满拒绝 ${read.queue_rejected} · 在途 ${read.in_flight} · 空闲 ${read.idle}`,
+                "subtle",
+              ),
+            );
+          }
         }
         if (current.native) {
           const run = current.native;

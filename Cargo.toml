@@ -38,7 +38,7 @@ rate-preallocation = ["redis-runtime"]
 # 通过 nasa 门面启用 Nacos SDK 传输；关闭时保留配置模型，启用运行时发现则拒绝启动。
 nacos-sdk = ["nasa/nacos-sdk"]
 # 启用共享限流、熔断和动态状态需要的 Redis 原语。
-redis-runtime = ["nasa/redis"]
+redis-runtime = ["nasa/redis", "dep:redis"]
 # 通过 nasa 门面启用 Kafka 访问日志出口；HTTP、Elasticsearch、Loki 出口无需此特性。
 log-kafka = ["nasa/kafka"]
 # 封禁通知的独立Kafka出口使用原NASA生产者与TLS能力，不依赖访问日志是否启用。
@@ -175,7 +175,7 @@ opentelemetry-proto = { version = "0.32", optional = true, default-features = fa
 parking_lot = "0.12"                  # 上游 client cache 共享读快路径；短临界区不占 Tokio 异步锁
 percent-encoding = "2"                # OpenAPI path parameter percent-decode；不同于 query，不把 `+` 错当空格
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "stream", "blocking", "http2", "form", "json", "query"] } # 后台 HTTP、受控 callout 与有界表单/响应读取
-# 仅补齐 nasa::redis 底层的 TLS feature，连接、命令与拓扑仍使用 nasa 门面。
+# 共用 NASA 的 Redis 命令。受限只读预读使用同一底层驱动独占本地连接，禁止自动跟随重定向。
 redis = { version = "1.4", optional = true, default-features = false, features = ["tokio-rustls-comp"] }
 quinn = { version = "0.11.11", optional = true, default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] } # QUIC/TLS 1.3 transport；与现有 aws-lc rustls provider 对齐
 prost = { version = "0.14.4", optional = true } # 显式协议制品的选择性 protobuf 消息

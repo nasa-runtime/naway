@@ -920,7 +920,7 @@ impl Granted {
     /// 参数说明: 无。
     ///
     /// 返回：本地授权未失效且原租期未中断时为真。
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         #[cfg(feature = "admin-grpc")]
         if self.epoch.as_ref().is_some_and(|epoch| !epoch.valid()) {
             return false;

@@ -100,12 +100,28 @@ message IdentityView {
   }
 }
 
+// redis.lookup.v1 固定预读。只接收一个别名和结果，依赖故障不触发 Invoke。
+message LookupHit {
+  string subject = 1;
+  uint64 ttl_ms = 2; // 宿主给出的保守上限
+  bytes data_json = 3; // 已投影的对象
+}
+
+message LookupInput {
+  string alias = 1;
+  oneof result {
+    Empty miss = 2;
+    LookupHit hit = 3;
+  }
+}
+
 message AuthenticateInput {
   // 未携带、空值、重复凭据由宿主区分。这里至多出现一种已授权的凭据。
   oneof credential {
     Empty missing = 1;
     bytes bearer = 2;
     Attribute custom = 3; // 按已注册的凭据类型定义投影
+    LookupInput lookup = 4; // 与原始凭据互斥
   }
 }
 

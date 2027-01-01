@@ -177,8 +177,24 @@ pub struct Issuance {
     pub issuer: String,
     pub kinds: Vec<String>,
     pub audience_from_config: String,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub lookup: Option<LookupGrant>,
     pub data: Projection,
     pub max_age_ms: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LookupGrant {
+    pub alias: String,
+    pub resource: String,
+    pub revision: String,
+    pub max_bytes: usize,
+    pub timeout_ms: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

@@ -41,6 +41,13 @@ pub(in crate::extensions::platform) struct Deployment {
     replicas: BTreeMap<String, SocketAddr>,
     pub(super) server_name: String,
     pub(super) ca_pem: String,
+    #[cfg(feature = "redis-runtime")]
+    #[serde(
+        default,
+        deserialize_with = "super::super::model::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(super) lookup: Option<super::lookup::Resource>,
     #[serde(default)]
     pub(super) signing_templates: Vec<super::signing::Template>,
 }
@@ -134,6 +141,10 @@ impl Deployments {
                 "invalid processor deployment identity"
             );
             entry.validate_members()?;
+            #[cfg(feature = "redis-runtime")]
+            if let Some(resource) = &entry.lookup {
+                resource.validate()?;
+            }
             super::signing::prepare(&mut entry.signing_templates, directory)?;
             ensure!(
                 records
@@ -241,6 +252,8 @@ pub(super) enum Member {
 
 pub(in crate::extensions::platform) struct Remote {
     clients: Vec<Member>,
+    #[cfg(feature = "redis-runtime")]
+    pub(super) lookup: Option<super::lookup::Prepared>,
     next: AtomicUsize,
     pub(super) input: usize,
     pub(super) output: usize,
@@ -269,6 +282,10 @@ impl Remote {
             Some(Member::Http(_)) => "https",
             _ => "grpc",
         });
+        #[cfg(feature = "redis-runtime")]
+        if let Some(lookup) = &self.lookup {
+            report["lookup"] = lookup.describe();
+        }
         if !self.replicas.is_empty() {
             report["replicas"] = serde_json::json!(self.replicas);
         }
@@ -313,6 +330,23 @@ impl Remote {
             clients.push(client);
         }
         Ok(Self {
+            #[cfg(feature = "redis-runtime")]
+            lookup: if bound
+                .grant
+                .principal
+                .as_ref()
+                .is_some_and(|g| g.lookup.is_some())
+            {
+                Some(
+                    super::lookup::Prepared::prepare(
+                        &record.workspace,
+                        record.lookup.as_ref().context("managed lookup missing")?,
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            },
             clients,
             next: AtomicUsize::new(0),
             input,
@@ -345,11 +379,18 @@ impl Remote {
             let (input, output) = headers.negotiate(bound, &member, &record.release).await?;
             return Ok((member, input, output));
         }
-        let features = if diagnostics {
-            vec![DIAGNOSTICS.to_owned()]
-        } else {
-            Vec::new()
-        };
+        let mut features = Vec::new();
+        if diagnostics {
+            features.push(DIAGNOSTICS.to_owned());
+        }
+        if bound
+            .grant
+            .principal
+            .as_ref()
+            .is_some_and(|g| g.lookup.is_some())
+        {
+            features.push("redis.lookup.v1".to_owned());
+        }
         let client = Processor::new(
             record
                 .endpoint(address)?
