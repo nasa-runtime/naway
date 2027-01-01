@@ -157,6 +157,7 @@ pub(crate) struct Catalog {
     bindings: Vec<Value>,
     routes: Vec<RouteRecord>,
     listeners: BTreeMap<String, Arc<Plan>>,
+    connections: BTreeMap<String, Arc<Plan>>,
     pub(crate) templates: Vec<Value>,
     pub(crate) template_links: Vec<Value>,
 }

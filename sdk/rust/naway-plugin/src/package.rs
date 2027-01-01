@@ -131,6 +131,8 @@ impl Package {
                     | "response_body"
                     | "request_body_stream"
                     | "response_body_stream"
+                    | "tls_client_hello"
+                    | "tls_established"
                     | "connection_open"
                     | "stream_preread"
                     | "stream_route"

@@ -441,7 +441,9 @@ impl Contract {
         let before_attempt = hook.phase == "before_attempt";
         let event = matches!(
             hook.phase.as_str(),
-            "connection_open"
+            "tls_client_hello"
+                | "tls_established"
+                | "connection_open"
                 | "stream_preread"
                 | "stream_route"
                 | "stream_close"
@@ -714,10 +716,17 @@ impl Contract {
                 && (!has("event.reject")
                     || matches!(
                         hook.phase.as_str(),
-                        "connection_open" | "stream_preread" | "stream_route"
+                        "tls_client_hello"
+                            | "tls_established"
+                            | "connection_open"
+                            | "stream_preread"
+                            | "stream_route"
                     ))
                 && (!has("event.choose")
-                    || matches!(hook.phase.as_str(), "stream_preread" | "stream_route"))
+                    || matches!(
+                        hook.phase.as_str(),
+                        "tls_client_hello" | "stream_preread" | "stream_route"
+                    ))
                 && (!has("stream.prefix.read") || hook.phase == "stream_preread"),
             "invalid event capabilities or phase"
         );

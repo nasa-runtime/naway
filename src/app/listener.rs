@@ -37,6 +37,7 @@ use gateway::config::{
     GatewaySnapshot, ProxyListenTopology, ProxyProtocolRuntimeCfg, ProxyRuntime,
     StreamProtocolRuntime, StreamRuntime,
 };
+use gateway::extensions::platform::ConnectionHooks;
 use gateway::observability::metrics::Metrics;
 use gateway::protocols::proxy_protocol::{strip_proxy_protocol, ConnInfo};
 use gateway::proxy::{DownstreamConnectionLease, GatewayProxy, HttpConnection};
@@ -389,6 +390,7 @@ pub(super) struct DownstreamConnectionConfig {
 
 /// 一条已准入连接交给 Hyper driver 的协议参数与 listener 排空 generation。
 pub(super) struct DownstreamConnectionDispatch {
+    hooks: Option<ConnectionHooks>,
     /// 可按 Snapshot version 共享 Builder 的紧凑连接配置。
     pub(super) config: DownstreamConnectionConfig,
     /// listener 删除后的连接排空兜底；同 id 存在时请求仍使用最新 Snapshot。
@@ -407,6 +409,7 @@ pub(super) struct CachedDownstreamServer {
 /// 把 accept 名额、进程活跃计数和指标绑定成同一个 Drop 边界。普通 HTTP 由 connection task
 /// 持有；Upgrade 时 [`DownstreamConnectionLease`] 的 clone 被移动进 WS tunnel task。
 pub(super) struct ConnectionLifetime {
+    _hooks: Option<Arc<ConnectionHooks>>,
     pub(super) _slot: ConnectionSlot,
     pub(super) active_connections: Arc<AtomicU64>,
     pub(super) metrics: Arc<Metrics>,
@@ -679,21 +682,13 @@ pub(super) fn spawn_downstream_connection<I>(
     I: DownstreamTransport + Send + 'static,
 {
     let DownstreamConnectionDispatch {
+        mut hooks,
         config: DownstreamConnectionConfig {
             server,
             timeouts,
         },
         listener_snapshot,
     } = dispatch;
-    state.active_connections.fetch_add(1, Ordering::Relaxed);
-    state.metrics.inc_active_connection();
-    let connection_lifetime = DownstreamConnectionLease::new(ConnectionLifetime {
-        _slot: slot,
-        active_connections: state.active_connections.clone(),
-        metrics: state.metrics.clone(),
-        #[cfg(feature = "http3")]
-        quic: false,
-    });
     let output = listener_snapshot.scoped_log.output(
         gateway::observability::logging::scoped::Module::Http,
         Some(&proxy_id),
@@ -701,6 +696,38 @@ pub(super) fn spawn_downstream_connection<I>(
     tokio::spawn(gateway::observability::logging::scoped::route(
         output,
         async move {
+            if downstream_proto == "http" {
+                let ip = conn.real_peer.ip();
+                hooks = match ConnectionHooks::downstream(
+                    &listener_snapshot,
+                    &proxy_id,
+                    "HTTP",
+                    ip,
+                    || state.proxy.connection_blocked(ip),
+                ) {
+                    Ok(hooks) => hooks,
+                    Err(_) => return,
+                };
+                if let Some(hook) = &mut hooks {
+                    if hook.open().await.is_err() {
+                        hook.finish(403, 0, 0);
+                        return;
+                    }
+                }
+            }
+            // 物理连接名额和观察租约同时交给 Upgrade，Hyper 交接完成时不提前释放。
+            let hooks = hooks.map(Arc::new);
+            state.active_connections.fetch_add(1, Ordering::Relaxed);
+            state.metrics.inc_active_connection();
+            let connection_lifetime = DownstreamConnectionLease::new(ConnectionLifetime {
+                _hooks: hooks.clone(),
+                _slot: slot,
+                active_connections: state.active_connections.clone(),
+                metrics: state.metrics.clone(),
+                #[cfg(feature = "http3")]
+                quic: false,
+            });
+
             let io = TokioIo::new(DownstreamWriteTimeoutIo::new(
                 stream,
                 timeouts.downstream_write_timeout_ms,
@@ -737,7 +764,18 @@ pub(super) fn spawn_downstream_connection<I>(
             });
             // Builder 按 listener/Snapshot 共享且在 serve 阶段只读。连接 future 借用 `server`，本 task
             // 持有 Arc 直到正常结束或 Upgrade 完成，避免任何自引用或悬空借用。
-            let connection = server.serve_connection_with_upgrades(io, svc);
+            let serving = server.serve_connection_with_upgrades(io, svc);
+            let connection = async {
+                if let Some(hook) = hooks.as_ref() {
+                    tokio::select! {
+                        biased;
+                        _=hook.revoked()=>{hook.finish(403,0,0);Ok(())},
+                        result=serving=>result,
+                    }
+                } else {
+                    serving.await
+                }
+            };
             let result = if timeouts.connection_timeout_ms == 0 {
                 connection.await
             } else {
@@ -749,11 +787,25 @@ pub(super) fn spawn_downstream_connection<I>(
                 {
                     Ok(result) => result,
                     Err(_) => {
+                        if let Some(hook) = &hooks {
+                            hook.finish(504, 0, 0);
+                        }
                         tracing::debug!(%peer, "connection closed by total timeout");
                         return;
                     }
                 }
             };
+            if let Some(hook) = &hooks {
+                hook.finish(
+                    if result.is_ok() {
+                        200
+                    } else {
+                        502
+                    },
+                    0,
+                    0,
+                );
+            }
             if let Err(e) = result {
                 tracing::debug!(error = %e, "connection closed with error");
             }
@@ -816,6 +868,7 @@ pub(super) fn spawn_plain_accept_loop(
                 listener_snapshot,
             } = accepted;
             let downstream = DownstreamConnectionDispatch {
+                hooks: None,
                 config: downstream_connection_config(
                     &mut server_cache,
                     snapshot_version,
@@ -861,6 +914,38 @@ pub(super) fn spawn_plain_accept_loop(
             ));
         }
     });
+}
+
+/// 对已授权的 HTTPS 连接分段握手；客户端提供且宿主启用的 ALPN 才能成为选择候选。
+async fn accept_with_hooks(
+    stream: tokio::net::TcpStream,
+    config: Arc<tokio_rustls::rustls::ServerConfig>,
+    hooks: &mut ConnectionHooks,
+) -> anyhow::Result<tokio_rustls::server::TlsStream<tokio::net::TcpStream>> {
+    use tokio_rustls::{rustls::server::Acceptor, LazyConfigAcceptor};
+    let start = LazyConfigAcceptor::new(Acceptor::default(), stream).await?;
+    let hello = start.client_hello();
+    let mut candidates = vec!["listener"];
+    for (name, wire) in [("h2", b"h2".as_slice()), ("http1", b"http/1.1".as_slice())] {
+        if config.alpn_protocols.iter().any(|v| v == wire)
+            && hello
+                .alpn()
+                .is_some_and(|mut list| list.any(|item| item == wire))
+        {
+            candidates.push(name);
+        }
+    }
+    let choice = hooks
+        .hello(hello.server_name(), &candidates)
+        .await
+        .inspect_err(|_| hooks.finish(403, 0, 0))?;
+    let mut config = config;
+    match choice.as_deref() {
+        Some("http1") => Arc::make_mut(&mut config).alpn_protocols = vec![b"http/1.1".to_vec()],
+        Some("h2") => Arc::make_mut(&mut config).alpn_protocols = vec![b"h2".to_vec()],
+        _ => {}
+    }
+    Ok(start.into_stream(config).await?)
 }
 
 /// 业务作用：驱动 TLS 监听器接入，在握手预算、证书和入口身份成立后交给统一数据面。
@@ -915,6 +1000,7 @@ pub(super) fn spawn_tls_accept_loop(
                 listener_snapshot,
             } = accepted;
             let downstream = DownstreamConnectionDispatch {
+                hooks: None,
                 config: downstream_connection_config(
                     &mut server_cache,
                     snapshot_version,
@@ -924,7 +1010,7 @@ pub(super) fn spawn_tls_accept_loop(
                 listener_snapshot,
             };
             // 从 ArcSwap 取得当前证书配置，建连只克隆 Arc，避免磁盘读取和证书解析放大连接开销。
-            let acceptor = TlsAcceptor::from(tls_config.load_full());
+            let tls_config = tls_config.load_full();
             let state = state.clone();
             let proxy_id = proxy_id.clone();
             let client_auth = client_auth.clone();
@@ -936,44 +1022,117 @@ pub(super) fn spawn_tls_accept_loop(
                 output,
                 async move {
                     match strip_proxy_protocol(stream, peer, &proxy_protocol).await {
-                        Ok((stream, mut conn)) => match acceptor.accept(stream).await {
-                            Ok(tls_stream) => {
-                                if let Err(error) = gateway::tls::verify_client_certificate_spiffe(
-                                    tls_stream.get_ref().1.peer_certificates(),
-                                    client_auth.as_ref(),
-                                ) {
-                                    warn!(peer = %peer, %error, "client SPIFFE identity rejected");
+                        Ok((stream, mut conn)) => {
+                            let mut downstream = downstream;
+                            let ip = conn.real_peer.ip();
+                            downstream.hooks = match ConnectionHooks::downstream(
+                                &downstream.listener_snapshot,
+                                &proxy_id,
+                                "HTTPS",
+                                ip,
+                                || state.proxy.connection_blocked(ip),
+                            ) {
+                                Ok(hooks) => hooks,
+                                Err(_) => return,
+                            };
+                            let result = if let Some(hooks) = &mut downstream.hooks {
+                                if hooks.open().await.is_err() {
+                                    hooks.finish(403, 0, 0);
                                     return;
                                 }
-                                // 在线吊销证据必须在业务协议读取前完成；否则被吊销身份可能先发送一条请求。
-                                if let Err(error) = gateway::tls::verify_client_certificate_ocsp(
-                                    tls_stream.get_ref().1.peer_certificates(),
-                                    client_auth.as_ref(),
+                                match tokio::time::timeout(
+                                    Duration::from_secs(10),
+                                    accept_with_hooks(stream, tls_config, hooks),
                                 )
                                 .await
                                 {
-                                    warn!(peer = %peer, %error, "client certificate OCSP check failed");
-                                    return;
+                                    Ok(result) => result,
+                                    Err(_) => {
+                                        hooks.finish(408, 0, 0);
+                                        return;
+                                    }
                                 }
-                                // mTLS:握手成功且出示了客户端证书(已被 verifier 校验通过)→ 标记 verified,
-                                // 供数据面注入 X-Client-Cert-Verified。require 模式下无证书握手会在上面 accept 失败。
-                                conn.client_cert_verified = tls_stream
-                                    .get_ref()
-                                    .1
-                                    .peer_certificates()
-                                    .is_some_and(|certs| !certs.is_empty());
-                                // SNI 是 TLS 连接级权威证据；请求 Host 不能覆盖它。共享 HTTPS
-                                // socket 后续据此拒绝跨 Gateway listener 的 H2 连接合并。
-                                conn.tls_server_name =
-                                    tls_stream.get_ref().1.server_name().map(|name| {
-                                        Arc::from(name.trim_end_matches('.').to_ascii_lowercase())
-                                    });
-                                spawn_downstream_connection(
-                                    tls_stream, conn, proxy_id, "https", state, downstream, slot,
-                                )
+                            } else {
+                                TlsAcceptor::from(tls_config)
+                                    .accept(stream)
+                                    .await
+                                    .map_err(anyhow::Error::from)
+                            };
+                            match result {
+                                Ok(tls_stream) => {
+                                    if let Err(error) =
+                                        gateway::tls::verify_client_certificate_spiffe(
+                                            tls_stream.get_ref().1.peer_certificates(),
+                                            client_auth.as_ref(),
+                                        )
+                                    {
+                                        if let Some(hooks) = &downstream.hooks {
+                                            hooks.finish(403, 0, 0);
+                                        }
+                                        warn!(peer = %peer, %error, "client SPIFFE identity rejected");
+                                        return;
+                                    }
+                                    // 在线吊销证据必须在业务协议读取前完成；否则被吊销身份可能先发送一条请求。
+                                    if let Err(error) =
+                                        gateway::tls::verify_client_certificate_ocsp(
+                                            tls_stream.get_ref().1.peer_certificates(),
+                                            client_auth.as_ref(),
+                                        )
+                                        .await
+                                    {
+                                        if let Some(hooks) = &downstream.hooks {
+                                            hooks.finish(403, 0, 0);
+                                        }
+                                        warn!(peer = %peer, %error, "client certificate OCSP check failed");
+                                        return;
+                                    }
+                                    // mTLS:握手成功且出示了客户端证书(已被 verifier 校验通过)→ 标记 verified,
+                                    // 供数据面注入 X-Client-Cert-Verified。require 模式下无证书握手会在上面 accept 失败。
+                                    conn.client_cert_verified = tls_stream
+                                        .get_ref()
+                                        .1
+                                        .peer_certificates()
+                                        .is_some_and(|certs| !certs.is_empty());
+                                    // SNI 是 TLS 连接级权威证据；请求 Host 不能覆盖它。共享 HTTPS
+                                    // socket 后续据此拒绝跨 Gateway listener 的 H2 连接合并。
+                                    conn.tls_server_name =
+                                        tls_stream.get_ref().1.server_name().map(|name| {
+                                            Arc::from(
+                                                name.trim_end_matches('.').to_ascii_lowercase(),
+                                            )
+                                        });
+                                    if let Some(hooks) = &mut downstream.hooks {
+                                        let alpn = tls_stream
+                                            .get_ref()
+                                            .1
+                                            .alpn_protocol()
+                                            .and_then(|a| std::str::from_utf8(a).ok());
+                                        if hooks
+                                            .established(
+                                                conn.tls_server_name.as_deref(),
+                                                alpn,
+                                                conn.client_cert_verified,
+                                            )
+                                            .await
+                                            .is_err()
+                                        {
+                                            hooks.finish(403, 0, 0);
+                                            return;
+                                        }
+                                    }
+                                    spawn_downstream_connection(
+                                        tls_stream, conn, proxy_id, "https", state, downstream,
+                                        slot,
+                                    )
+                                }
+                                Err(e) => {
+                                    if let Some(hooks) = &downstream.hooks {
+                                        hooks.finish(400, 0, 0);
+                                    }
+                                    warn!(peer = %peer, error = %e, "tls handshake failed");
+                                }
                             }
-                            Err(e) => warn!(peer = %peer, error = %e, "tls handshake failed"),
-                        },
+                        }
                         Err(e) => {
                             warn!(peer = %peer, error = %e, "proxy protocol rejected tls connection")
                         }
@@ -1102,18 +1261,15 @@ pub(super) fn spawn_http3_accept_loop(
                 gateway::observability::logging::scoped::Module::Http,
                 Some(&proxy_id),
             );
-            drop(snapshot);
-
-            let connecting = match incoming.accept() {
-                Ok(connecting) => connecting,
-                Err(error) => {
-                    state.metrics.inc_quic_handshake_error();
-                    state.record_listener(&proxy_id, || {
-                        tracing::debug!(%peer, %error, "HTTP/3 QUIC Initial rejected");
-                    });
-                    continue;
-                }
+            let Ok(mut hooks) =
+                ConnectionHooks::downstream(&snapshot, &proxy_id, "QUIC", peer.ip(), || {
+                    state.proxy.connection_blocked(peer.ip())
+                })
+            else {
+                incoming.refuse();
+                continue;
             };
+            drop(snapshot);
             let proxy = state.proxy.clone();
             let proxy_id = proxy_id.clone();
             let active_connections = state.active_connections.clone();
@@ -1125,6 +1281,27 @@ pub(super) fn spawn_http3_accept_loop(
                 async move {
                     // 从 Initial 到 connection task 完整结束都计入来源预算，握手失败/取消也由 RAII 归还。
                     let _peer_slot = peer_slot;
+                    if let Some(hook) = &mut hooks {
+                        if hook.open().await.is_err() {
+                            hook.finish(403, 0, 0);
+                            incoming.refuse();
+                            return;
+                        }
+                    }
+                    let connecting = match incoming.accept() {
+                        Ok(connecting) => connecting,
+                        Err(error) => {
+                            metrics.inc_quic_handshake_error();
+                            if let Some(hook) = &hooks {
+                                hook.finish(400, 0, 0);
+                            }
+                            {
+                                tracing::debug!(%peer, %error, "HTTP/3 QUIC Initial rejected");
+                            }
+                            return;
+                        }
+                    };
+
                     // 只有 listener 与 route 共同启用 early data 时才允许 H3 在握手确认前读取 stream；
                     // 每条流仍由 Quinn 真值标记和统一代理门禁裁决，不能因提早调度绕过鉴权或 anti-replay。
                     let early_attempt = if connection_runtime.zero_rtt {
@@ -1142,7 +1319,7 @@ pub(super) fn spawn_http3_accept_loop(
                                     Ok(connection) => connection,
                                     Err(error) => {
                                         metrics.inc_quic_handshake_error();
-                                        tracing::debug!(%peer, %error, "HTTP/3 QUIC handshake failed");
+                                        if let Some(hook)=&hooks {hook.finish(400,0,0);}tracing::debug!(%peer, %error, "HTTP/3 QUIC handshake failed");
                                         return;
                                     }
                                 },
@@ -1172,11 +1349,28 @@ pub(super) fn spawn_http3_accept_loop(
                         metrics.inc_quic_handshake_success();
                     }
                     let _lifetime = ConnectionLifetime {
+                        _hooks: None,
                         _slot: slot,
                         active_connections,
                         metrics: metrics.clone(),
                         quic: true,
                     };
+                    if let Some(hook) = &mut hooks {
+                        let facts = connection.handshake_data().and_then(|data| {
+                            data.downcast::<quinn::crypto::rustls::HandshakeData>().ok()
+                        });
+                        let sni = facts.as_ref().and_then(|info| info.server_name.as_deref());
+                        let alpn = facts
+                            .as_ref()
+                            .and_then(|info| info.protocol.as_deref())
+                            .and_then(|a| std::str::from_utf8(a).ok());
+                        let verified = connection.peer_identity().is_some();
+                        if hook.established(sni, alpn, verified).await.is_err() {
+                            hook.finish(403, 0, 0);
+                            connection.close(0u32.into(), b"");
+                            return;
+                        }
+                    }
                     let serving = gateway::protocols::http3::serve_connection(
                         connection,
                         proxy,
@@ -1186,6 +1380,17 @@ pub(super) fn spawn_http3_accept_loop(
                         metrics,
                         connection_shutdown,
                     );
+                    let serving = async {
+                        if let Some(hook) = &hooks {
+                            tokio::select! {
+                                biased;
+                                _=hook.revoked()=>{hook.finish(403,0,0);Ok(())},
+                                result=serving=>result,
+                            }
+                        } else {
+                            serving.await
+                        }
+                    };
                     let result = if connection_timeout_ms == 0 {
                         serving.await
                     } else {
@@ -1197,11 +1402,25 @@ pub(super) fn spawn_http3_accept_loop(
                         {
                             Ok(result) => result,
                             Err(_) => {
+                                if let Some(hook) = &hooks {
+                                    hook.finish(504, 0, 0);
+                                }
                                 tracing::debug!(%peer, "HTTP/3 connection closed by total timeout");
                                 return;
                             }
                         }
                     };
+                    if let Some(hook) = &hooks {
+                        hook.finish(
+                            if result.is_ok() {
+                                200
+                            } else {
+                                502
+                            },
+                            0,
+                            0,
+                        );
+                    }
                     if let Err(error) = result {
                         tracing::debug!(%peer, %error, "HTTP/3 connection closed with error");
                     }

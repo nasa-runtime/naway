@@ -306,7 +306,9 @@ impl Hook {
         let phase = self.phase.as_str();
         let event = matches!(
             phase,
-            "connection_open"
+            "tls_client_hello"
+                | "tls_established"
+                | "connection_open"
                 | "stream_preread"
                 | "stream_route"
                 | "stream_close"
@@ -387,6 +389,12 @@ impl Hook {
                 && self.protocols
                     == [if grpc {
                         "grpc"
+                    } else if matches!(phase, "tls_client_hello" | "tls_established") {
+                        "tls"
+                    } else if matches!(phase, "connection_open" | "connection_close")
+                        && self.protocols == ["quic"]
+                    {
+                        "quic"
                     } else if event {
                         "tcp"
                     } else if udp {

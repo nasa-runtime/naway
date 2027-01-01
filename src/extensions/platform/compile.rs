@@ -110,6 +110,10 @@ pub(crate) fn compile(
         ensure!(
             cfg.extensions.is_none()
                 && cfg
+                    .proxies
+                    .iter()
+                    .all(|proxy| proxy.connection_plugins.is_none())
+                && cfg
                     .stream
                     .listeners
                     .iter()
@@ -228,6 +232,7 @@ pub(crate) fn compile(
         }
     }
     registry.listeners(&cfg.stream.listeners, ownership)?;
+    registry.connections(&cfg.proxies, ownership)?;
     ensure!(
         registry.requirements.is_empty(),
         "protected plugin route missing from candidate"
@@ -479,7 +484,11 @@ impl<'a> Registry<'a> {
             check_grant(grant, package, entry)
                 .with_context(|| format!("invalid grant {}", grant.id))?;
             for route in &grant.scope.routes {
-                let workspace = if listener::phase(&grant.phase) {
+                let workspace = if listener::CONNECTION.contains(&grant.phase.as_str())
+                    && grant.scope.proxy == "listener"
+                {
+                    listener::proxy_owner(ownership, route)?
+                } else if listener::phase(&grant.phase) {
                     // 监听器和 HTTP 路由可能同名，必须按被批准动作选择真实归属目录。
                     ensure!(grant.scope.proxy == "stream", "invalid stream grant scope");
                     listener::owner(ownership, route)?
@@ -969,6 +978,16 @@ fn check_grant(grant: &Grant, package: &Package, entry: &Hook) -> Result<()> {
         "invalid plugin grant deadline"
     );
     identifier(&grant.scope.proxy)?;
+    if matches!(entry.phase.as_str(), "connection_open" | "connection_close") {
+        ensure!(
+            grant
+                .scope
+                .methods
+                .iter()
+                .all(|method| (method == "QUIC") == (entry.protocols == ["quic"])),
+            "connection transport outside manifest"
+        );
+    }
     unique(&grant.scope.routes, 1024)?;
     ensure!(!grant.scope.routes.is_empty(), "empty grant scope");
     for route in &grant.scope.routes {
@@ -1164,6 +1183,8 @@ fn bind(
                 | "response_body_stream"
                 | "handle"
                 | "select_upstream"
+                | "tls_client_hello"
+                | "tls_established"
                 | "connection_open"
                 | "stream_preread"
                 | "stream_route"

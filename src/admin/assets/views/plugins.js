@@ -24,6 +24,8 @@ const phases = {
   cache_store: "写入公共缓存前",
   response_trailers: "响应尾部",
   response_body_stream: "流式响应正文",
+  tls_client_hello: "TLS 握手选择",
+  tls_established: "TLS 握手确认",
   connection_open: "连接准入",
   stream_preread: "TCP 预读",
   stream_route: "TCP 选路",

@@ -119,3 +119,5 @@ naway-plugin native run catalog.nwp --namespace team --public-key "$PUBLIC_KEY" 
 ### 监听器事件
 
 TCP 的 `connection_open`、`stream_preread`、`stream_route`、`stream_close`、`connection_close` 使用 Lua、`protocols: [tcp]` 和 `effects: [read_only]`。必需 `event.read`，从 `ctx.event` 读取 `phase`、`protocol` 和 `ipv6`。允许拒绝的阶段另授 `event.reject` 后可返回 `{reject=true}`。预读另授 `event.choose` 后可返回 `{choice="blue"}`，选路可读取 `ctx.event.label` 并用同一能力返回 `{choice="u0"}`。选择值是最长 128 字节的 ASCII 字母、数字、点、下划线或连字符组成的标识。不能返回地址。关闭事件只做观察。各阶段额外字段见产品插件文档。
+
+HTTP 入口的连接事件按 `ctx.event.protocol` 区分 HTTP、HTTPS 和 QUIC，QUIC 连接事件需独立声明 `protocols: [quic]`。两个握手阶段使用 `protocols: [tls]`。HTTPS 的 `tls_client_hello` 提供 `sni` 和 `candidates`，只能通过 `event.choose` 在本次候选中选择。HTTPS 与 QUIC 的 `tls_established` 提供 `sni`、`alpn` 和 `client_verified`，不提供证书原文。

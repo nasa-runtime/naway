@@ -36,6 +36,65 @@ impl ConnectionHooks {
         )
     }
 
+    /// 按代理和实际传输过滤入口。未绑定协议不参与准入或结算。
+    pub fn downstream(
+        snapshot: &GatewaySnapshot,
+        proxy: &str,
+        protocol: &'static str,
+        peer: std::net::IpAddr,
+        banned: impl FnOnce() -> bool,
+    ) -> Result<Option<Self>> {
+        let Some(plan) = snapshot
+            .plugins
+            .connections
+            .get(proxy)
+            .filter(|p| p.steps.iter().any(|s| s.binding.methods.contains(protocol)))
+        else {
+            return Ok(None);
+        };
+        ensure!(
+            !banned() && snapshot.ip_policy.is_allowed(peer),
+            "downstream source rejected"
+        );
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self::bind(
+            Some(plan),
+            snapshot.version,
+            protocol,
+            peer.is_ipv6(),
+            &format!("connection-{id:016x}"),
+        )
+    }
+
+    /// 只允许从客户端和监听器都支持的协议中收窄 ALPN，绝不替换证书验证策略。
+    pub async fn hello(
+        &mut self,
+        sni: Option<&str>,
+        candidates: &[&str],
+    ) -> Result<Option<String>> {
+        self.decide(
+            "tls_client_hello",
+            json!({"sni":sni,"candidates":candidates}),
+        )
+        .await
+    }
+
+    /// 校验已协商的握手事实，证书内容和密钥均不进入投影。
+    pub async fn established(
+        &mut self,
+        sni: Option<&str>,
+        alpn: Option<&str>,
+        verified: bool,
+    ) -> Result<()> {
+        self.decide(
+            "tls_established",
+            json!({"sni":sni,"alpn":alpn,"client_verified":verified}),
+        )
+        .await
+        .map(|_| ())
+    }
+
     /// 根据入口类型选择专属计划，禁止使用请求路由或其它协议的绑定。
     fn bind(
         plan: Option<&Arc<Plan>>,
@@ -53,11 +112,9 @@ impl ConnectionHooks {
         let call = Box::new(create(plan.generation.acquire(plan, &method)?));
         let mut observers = Vec::new();
         for phase in ["stream_close", "connection_close"] {
-            if plan
-                .steps
-                .iter()
-                .any(|step| step.binding.binding.phase == phase)
-            {
+            if plan.steps.iter().any(|step| {
+                step.binding.binding.phase == phase && step.binding.methods.contains(protocol)
+            }) {
                 if let Ok(lease) = plan.generation.acquire_for(plan, &method, Some(phase)) {
                     observers.push((phase, create(lease)));
                 }

@@ -27,6 +27,12 @@ pub struct ServerCfg {
 /// 一个数据面入口:独立监听地址、可选 TLS、PROXY protocol、路由表和资源预算。
 #[derive(Debug, Deserialize, Clone)]
 pub struct ProxyCfg {
+    /// 按物理入口与传输协议授权，和路由引用分别编译。
+    #[serde(
+        default,
+        deserialize_with = "crate::extensions::platform::model::present"
+    )]
+    pub connection_plugins: Option<crate::extensions::platform::model::References>,
     /// 在统一插件配置中拒绝未识别的代理级声明，防止把路由引用写错层级。
     #[serde(flatten)]
     pub(crate) unrecognized: std::collections::BTreeMap<String, serde_json::Value>,

@@ -598,3 +598,11 @@ Lua 入口使用独立工作进程，准备时检查脚本工厂，调用时重�
 | `stream_close`、`connection_close` | 依次提供 `reason`、已结算的 `sent`、`received`。原因包括 normal、rejected、timeout、failed、cancelled。未取得完整拷贝统计时字节数为零。观察队列有界，过载或撤权可丢弃 |
 
 预读和选路各只允许一个启用 `event.choose` 的绑定。前者可返回本连接的短标签，后者可返回当前候选 ID。省略选择保留宿主策略，越界选择直接终止连接。UDP 与 TCP 的授权、数据面和关闭事件相互隔离。
+
+### HTTP 物理连接和 TLS
+
+在 `proxies[].connection_plugins` 逐阶段列出引用。授权 `scope.proxy: listener`，`routes` 填实际 proxy ID，`methods` 从已启用的 `HTTP`、`HTTPS`、`QUIC` 中明确选择。HTTP 和 HTTPS 的连接回调用 `protocols: [tcp]`，QUIC 独立用 `[quic]`。握手阶段用 `[tls]`。各阶段需要 `event.read`，除释放观察外可授 `event.reject`，失败策略与 TCP 相同。
+
+* `connection_open` 在连接预算及可信来源检查后执行。HTTP 长连接只准入一次。升级成功后释放租约随隧道转移，最终释放才通知 `connection_close`。握手失败也释放。HTTP 不在关闭事件统计双向正文。
+* `tls_client_hello` 仅可绑定 HTTPS。读取 SNI、可选的 `listener` 原配置以及双方都支持的 `http1`、`h2`。授权 `event.choose` 后可收窄 ALPN，不能更换证书、信任根或关闭客户端验证。启用 HTTPS 连接插件时握手限时 10 秒。
+* `tls_established` 在 HTTPS 完成证书检查或 QUIC 完成握手后、业务分派前投递已协商事实。QUIC 不暴露握手前的证书选择，配置连接策略时禁止 0-RTT。L4 TLS 透传只走 TCP 预读。

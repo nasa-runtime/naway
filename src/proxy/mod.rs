@@ -856,6 +856,11 @@ impl LlmForwardOutcome {
 }
 
 impl GatewayProxy {
+    /// 监听器插件投递前先检查可信连接来源；请求级转发来源仍独立复核。
+    pub fn connection_blocked(&self, ip: IpAddr) -> bool {
+        self.blacklist.is_blocked(ip)
+    }
+
     /// 业务作用：在任何 L4 握手、解析或上游外呼前，预留与 HTTP 共用的归属预算。
     ///
     /// 参数说明：

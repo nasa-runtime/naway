@@ -45,6 +45,26 @@ pub(super) fn owner<'a>(ownership: &'a OwnershipCatalog, listener: &str) -> Resu
         .workspace)
 }
 
+pub(super) const CONNECTION: [&str; 4] = [
+    "connection_open",
+    "tls_client_hello",
+    "tls_established",
+    "connection_close",
+];
+
+/// HTTP 物理入口只接受代理所有者授权，禁止按同名业务路由取权。
+pub(super) fn proxy_owner<'a>(ownership: &'a OwnershipCatalog, id: &str) -> Result<&'a str> {
+    if !ownership.enabled() {
+        return Ok(PLATFORM);
+    }
+    Ok(&ownership
+        .object_owner(&format!("proxy:{id}"))
+        .context("missing proxy owner")?
+        .workspace)
+}
+
+type ListenerSteps = (Vec<Step>, Vec<serde_json::Value>, Vec<(String, bool)>);
+
 impl Registry<'_> {
     /// 业务作用: 在发布前核对每个监听器的协议、动作、授权和执行顺序，并登记同代运行状态。
     ///
@@ -91,54 +111,17 @@ impl Registry<'_> {
                         .all(|name| phases.contains(&name.as_str())),
                 "invalid listener hooks"
             );
-            let mut used = BTreeSet::new();
-            let mut steps = Vec::new();
-            let mut records = Vec::new();
-            let mut identities = Vec::new();
-            for &name in phases {
-                let Some(selections) = references.get(name) else {
-                    continue;
-                };
-                let mut active = Vec::new();
-                for selection in selections {
-                    ensure!(
-                        used.insert(&selection.binding) && used.len() <= MAX_REFERENCES,
-                        "duplicate or excessive listener binding"
-                    );
-                    let bound = self
-                        .bindings
-                        .get(&(workspace.to_owned(), selection.binding.clone()))
-                        .context("listener binding not found")?;
-                    ensure!(
-                        bound.binding.phase == name
-                            && bound.grant.scope.proxy == "stream"
-                            && bound.grant.scope.routes.contains(id)
-                            && bound.methods.len() == 1
-                            && bound.methods.contains(method),
-                        "binding outside approved listener, protocol or phase"
-                    );
-                    records.push(json!({"binding": selection.binding, "enabled": selection.enabled, "phase": name}));
-                    identities.push((&bound.identity, selection.enabled));
-                    if selection.enabled {
-                        active.push(bound.clone());
-                    }
-                }
-                ensure!(
-                    active.iter().filter(|b| b.contract.event_choice).count() <= 1,
-                    "multiple listener selectors"
-                );
-                active.sort_by_key(|bound| (bound.binding.order, bound.binding.id.clone()));
-                for binding in active {
-                    steps.push(Step {
-                        binding,
-                        reservations: Arc::default(),
-                        inputs: Default::default(),
-                        explicit_requirement: false,
-                        can_require: false,
-                        metrics: Stats::default(),
-                    });
-                }
-            }
+            let (steps, records, identities) =
+                self.listener_steps(workspace, "stream", id, references, phases, &[method])?;
+            ensure!(
+                !references.contains_key("stream_route")
+                    || listener
+                        .routes
+                        .iter()
+                        .all(|r| r.weighted_upstreams.len() <= 64
+                            && r.weighted_upstreams.iter().all(|t| t.weight > 0)),
+                "invalid stream route candidates"
+            );
             let pre = &listener.preread;
             ensure!(
                 steps.iter().any(|s| s.binding.contract.prefix) == (pre.prefix_bytes > 0),
@@ -184,26 +167,179 @@ impl Registry<'_> {
                 listener.udp.max_sessions,
                 identities,
             ))?);
-            let mut plan = Plan::empty(self.catalog.generation.clone(), digest);
-            plan.references = records;
-            plan.steps = steps;
-            let plan = Arc::new(plan);
-            self.catalog.inventory.record(
-                super::super::Kind::Route,
+            self.publish_listener(workspace, "stream", id, digest, steps, records)?;
+        }
+        Ok(())
+    }
+
+    /// 冻结监听器按阶段排序的引用、授权摘要和执行槽。停用条目也必须合法。
+    fn listener_steps(
+        &self,
+        workspace: &str,
+        scope: &str,
+        id: &str,
+        references: &super::References,
+        phases: &[&str],
+        methods: &[&str],
+    ) -> Result<ListenerSteps> {
+        let mut used = BTreeSet::new();
+        let mut steps = Vec::new();
+        let mut records = Vec::new();
+        let mut identities = Vec::new();
+        for &name in phases {
+            let Some(selections) = references.get(name) else {
+                continue;
+            };
+            let mut active = Vec::new();
+            for selection in selections {
+                ensure!(
+                    used.insert(&selection.binding) && used.len() <= MAX_REFERENCES,
+                    "duplicate or excessive listener binding"
+                );
+                let bound = self
+                    .bindings
+                    .get(&(workspace.to_owned(), selection.binding.clone()))
+                    .context("listener binding not found")?;
+                ensure!(
+                    bound.binding.phase == name
+                        && bound.grant.scope.proxy == scope
+                        && bound.grant.scope.routes.iter().any(|target| target == id)
+                        && !bound.methods.is_empty()
+                        && bound
+                            .methods
+                            .iter()
+                            .all(|method| methods.contains(&method.as_str())
+                                && match name {
+                                    "tls_client_hello" => method == "HTTPS",
+                                    "tls_established" => method != "HTTP",
+                                    _ => true,
+                                }),
+                    "binding outside approved listener, protocol or phase"
+                );
+                records.push(json!({"binding": selection.binding, "enabled": selection.enabled, "phase": name}));
+                identities.push((bound.identity.clone(), selection.enabled));
+                if selection.enabled {
+                    active.push(bound.clone());
+                }
+            }
+            ensure!(
+                active.iter().filter(|b| b.contract.event_choice).count() <= 1,
+                "multiple listener selectors"
+            );
+            active.sort_by_key(|bound| (bound.binding.order, bound.binding.id.clone()));
+            for binding in active {
+                steps.push(Step {
+                    binding,
+                    reservations: Arc::default(),
+                    inputs: Default::default(),
+                    explicit_requirement: false,
+                    can_require: false,
+                    metrics: Stats::default(),
+                });
+            }
+        }
+
+        Ok((steps, records, identities))
+    }
+
+    /// 管理视图和物理入口引用同一计划，保证同代计数和排空。
+    fn publish_listener(
+        &mut self,
+        workspace: &str,
+        scope: &str,
+        id: &str,
+        digest: String,
+        steps: Vec<Step>,
+        records: Vec<serde_json::Value>,
+    ) -> Result<()> {
+        let mut plan = Plan::empty(self.catalog.generation.clone(), digest);
+        plan.references = records;
+        plan.steps = steps;
+        let plan = Arc::new(plan);
+        self.catalog.inventory.record(
+            super::super::Kind::Route,
+            workspace,
+            scope,
+            id,
+            &plan.digest,
+        )?;
+        // 运行入口只查监听器索引，管理记录复用同一计划以共享撤权、排空和观察计数。
+        let index = if scope == "stream" {
+            &mut self.catalog.listeners
+        } else {
+            &mut self.catalog.connections
+        };
+        index.insert(id.to_owned(), plan.clone());
+        self.catalog.routes.push(RouteRecord {
+            proxy: scope.to_owned(),
+            route: id.to_owned(),
+            workspace: workspace.to_owned(),
+            principal_traffic: false,
+            plan,
+        });
+
+        Ok(())
+    }
+
+    /// 仅为已启用的监听协议编译准入、握手及释放回调。
+    pub(super) fn connections(
+        &mut self,
+        proxies: &[crate::config::model::ProxyCfg],
+        ownership: &OwnershipCatalog,
+    ) -> Result<()> {
+        for proxy in proxies {
+            let Some(references) = &proxy.connection_plugins else {
+                continue;
+            };
+            let id = &proxy.id;
+            let workspace = proxy_owner(ownership, id)?;
+            ensure!(
+                !references.is_empty()
+                    && references
+                        .keys()
+                        .all(|name| CONNECTION.contains(&name.as_str()))
+                    && self.catalog.routes.len() < 4096
+                    && !self
+                        .catalog
+                        .routes
+                        .iter()
+                        .any(|r| r.proxy == "listener" && r.route == *id)
+                    && !self
+                        .catalog
+                        .unbound
+                        .keys()
+                        .any(|(_, scope, route)| scope == "listener" && route == id),
+                "invalid connection hooks or conflicting listener"
+            );
+            let mut methods = Vec::new();
+            if proxy.plain_enabled {
+                methods.push("HTTP");
+            }
+            if proxy.tls.is_some() {
+                methods.push("HTTPS");
+            }
+            if proxy.http3.enabled {
+                methods.push("QUIC");
+            }
+            let (steps, records, identities) =
+                self.listener_steps(workspace, "listener", id, references, &CONNECTION, &methods)?;
+            ensure!(
+                !proxy.http3.zero_rtt
+                    || !steps
+                        .iter()
+                        .any(|step| step.binding.methods.contains("QUIC")),
+                "QUIC connection policies require completed handshake"
+            );
+            let digest = digest(&serde_json::to_vec(&(
                 workspace,
-                "stream",
+                "listener",
                 id,
-                &plan.digest,
-            )?;
-            // 运行入口只查监听器索引，管理记录复用同一计划以共享撤权、排空和观察计数。
-            self.catalog.listeners.insert(id.clone(), plan.clone());
-            self.catalog.routes.push(RouteRecord {
-                proxy: "stream".to_owned(),
-                route: id.clone(),
-                workspace: workspace.to_owned(),
-                principal_traffic: false,
-                plan,
-            });
+                &proxy.listen,
+                proxy.tls.as_ref().map(|tls| &tls.listen),
+                methods,
+                identities,
+            ))?);
+            self.publish_listener(workspace, "listener", id, digest, steps, records)?;
         }
         Ok(())
     }
