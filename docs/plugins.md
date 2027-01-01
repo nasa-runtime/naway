@@ -760,7 +760,7 @@ flow:
 在插件中心的“路由执行链”展开“按依赖排序的插件链与本机支持范围”，或读取 `GET /api/plugins/capabilities` 的 `capabilities.stages`。编号由 [SDK 阶段表](../sdk/rust/naway-plugin/src/stages.rs) 固定。按生命周期和触发事件识别分支，同阶段先满足数据依赖，再按 `order` 和绑定名排序。只有显式启用、通过预检且实际到达的步骤会运行。
 
 * `compiled` 表示本机编译了相应模块，具体协议、制品、权限与路由组合仍需预检。`not_compiled` 表示本机缺少必要的构建特性。
-* `planned` 仅说明预留的执行位置，不能装配。当前 68–73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
+* `planned` 仅说明预留的执行位置，不能装配。当前 69–73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
 * 普通 HTTP 每次回源在 23 之后、24 之前同步移交。重试重入 21。连接、会话、每次依赖调用及后台事件按各自触发条件执行，不能按表循环调用。
 
 <details>
@@ -835,7 +835,7 @@ flow:
 | 49 | `udp_datagram` | 监听器 | `datagram` | Lua |
 | 50 | `udp_session_close` | 监听器 | `udp_end` | Lua |
 | 67 | `dependency_admit` | 宿主操作 | `before_client_acquire` | 内置外部 OPA 依赖准入 |
-| 68 | `body_work_admit` | 宿主操作 | `before_body_work` | 预留 |
+| 68 | `body_work_admit` | 宿主操作 | `before_body_work` | 内置请求解码准入 |
 | 69 | `tunnel_stream_admit` | 会话 | `before_tunnel` | 预留 |
 | 72 | `protocol_operation_admit` | 会话 | `operation_decoded` | 预留 |
 | 65 | `session_revalidate` | 会话 | `renewal` | 内置 WebSocket 会话复验 |
@@ -937,6 +937,12 @@ fallback:
 为固定 GET 路由上的外部 `opa_authorization` 使用 `builtin: {id: naway.dependency, api: 1}`、`phase: dependency_admit`、`entry: admit` 和 `failure_mode: closed`。通过 `plugins.dependency_admit` 启用，并以 `extensions.route_requirements.dependency_policy` 与精确 GET 资源声明保留独立保护。`extensions.dependency_policies` 中指定 `id`、`workspace`、`proxy`、`route`、`binding`、固定的 `uri` 和 `path` 及 `timeout_ms`。可用 `deny: true` 关闭真实外呼。
 
 本地决策缓存命中时无需取得依赖许可。实际外呼在选定用途与受众后核对许可，期限采用 OPA 原限制与依赖配置的较小值，共同限制连接、响应头和正文。传输就绪后复验同代授权，受影响的拒绝返回 503。只有同一有效许可的完整决定可进入业务授权或缓存。受管路由使用固定 HTTP(S) 直连的外部 OPA、关闭 `fail_open`、共享决策缓存和请求正文投影。
+
+#### 请求正文解码准入
+
+在精确匹配 POST 的固定 HTTP(S) 路由上配置 `request_decompression`，通过 `plugins.body_work_admit` 启用 `builtin: {id: naway.body, api: 1}`、`entry: admit` 和 `failure_mode: closed`。使用 `extensions.route_requirements.body_work_policy` 和精确 POST 资源保留独立保护。对应的 `extensions.body_work_policies` 条目声明 `id`、`workspace`、`proxy`、`route`、`binding`、`max_encoded_bytes`、`max_decoded_bytes` 和 `timeout_ms`。 `deny: true` 关闭受管解码工作。
+
+识别受支持的单层编码后，在申请解码容量和读取正文之前执行一次准入。解码器使用原路线的上限和独立批准中更小的字节及时间预算。已知过大实体在读取前返回 413，未知长度以及展开后字节按累计量约束。失权停止后续解码。没有内容编码的请求无需单独申请解码许可。
 
 #### 普通 HTTP 插件的逐次回源复验
 

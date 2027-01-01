@@ -2,6 +2,7 @@
 
 pub(in crate::extensions::platform) mod headers;
 pub(super) use headers::Headers;
+pub(in crate::extensions::platform) mod body_work;
 pub(in crate::extensions::platform) mod circuit;
 pub(in crate::extensions::platform) mod claims;
 pub(in crate::extensions::platform) mod dependencies;

@@ -166,7 +166,7 @@ pub const STAGES: &[Stage] = &[
         68,
         "body_work_admit",
         Operation,
-        Planned,
+        Builtin,
         "before_body_work",
     ),
     stage(69, "tunnel_stream_admit", Session, Planned, "before_tunnel"),

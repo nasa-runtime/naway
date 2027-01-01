@@ -307,6 +307,8 @@ struct Active {
 
 pub(super) struct Decoded {
     active: Option<Active>,
+    #[cfg(feature = "plugin-processor")]
+    admission: Option<crate::extensions::platform::BodyWorkPermit>,
     policy: Policy,
     state: Arc<State>,
     deadline: Pin<Box<tokio::time::Sleep>>,
@@ -324,14 +326,22 @@ impl Decoded {
     /// - `coding`：已验证的单层算法。
     /// - `policy`：请求冻结的资源边界。
     /// - `state`：错误传播对象。
+    /// - `admission`：本次受管正文解码的连续授权。
     ///
-    /// 返回：可流式读取的正文；容量不足返回本地拒绝。
+    /// 返回：可流式读取的正文；容量或原授权不足返回本地拒绝。
     pub(super) fn new(
         body: BoxBody,
         coding: ContentCoding,
         policy: Policy,
         state: Arc<State>,
+        #[cfg(feature = "plugin-processor")] admission: Option<
+            crate::extensions::platform::BodyWorkPermit,
+        >,
     ) -> Result<Self, Rejected> {
+        #[cfg(feature = "plugin-processor")]
+        if admission.as_ref().is_some_and(|permit| !permit.valid()) {
+            return Err(Rejected::Capacity);
+        }
         let permit = Permit::acquire(coding)?;
         let input = Input::new(body, coding, policy.encoded, state.clone());
         let codec = match coding {
@@ -343,6 +353,8 @@ impl Decoded {
             ContentCoding::Brotli => Codec::Brotli(Box::new(BrotliDecoder::new(input))),
         };
         Ok(Self {
+            #[cfg(feature = "plugin-processor")]
+            admission,
             active: Some(Active {
                 codec,
                 _permit: permit,
@@ -389,6 +401,15 @@ impl Body for Decoded {
         let this = self.get_mut();
         if this.active.is_none() {
             return Poll::Ready(None);
+        }
+        #[cfg(feature = "plugin-processor")]
+        if this
+            .admission
+            .as_ref()
+            .is_some_and(|permit| !permit.valid())
+        {
+            // 撤权或换代后停止解码和后续交付，立即归还原工作集。
+            return this.reject(Rejected::Capacity);
         }
         // 先检查绝对期限，再消费任何输入；等待上传与背压均不能为攻击者续期。
         if this.deadline.as_mut().poll(cx).is_ready() {

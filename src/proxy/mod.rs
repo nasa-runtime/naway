@@ -2055,6 +2055,8 @@ impl GatewayProxy {
                     &mut parts,
                     &mut forward_body,
                     &mut request_decompression,
+                    #[cfg(feature = "plugin-processor")]
+                    route.plugin_plan.as_ref(),
                 )
             }) {
                 break 'dispatch ErrorScope::classified(resp, ErrorKind::InvalidBody);

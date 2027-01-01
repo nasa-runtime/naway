@@ -146,6 +146,7 @@ impl State {
 /// - `parts`：认证后请求头，成功时就地移除旧实体元数据。
 /// - `body`：待消费的正文所有权。
 /// - `state`：供主响应管线观察本次解码失败的槽。
+/// - `plan`：启用时提供独立正文工作预算和连续授权。
 ///
 /// 返回：无拒绝时正文按需解码；格式、协议或资源门失败时返回本地响应。
 pub(crate) fn install(
@@ -153,6 +154,7 @@ pub(crate) fn install(
     parts: &mut Parts,
     body: &mut Option<BoxBody>,
     state: &mut Option<Arc<State>>,
+    #[cfg(feature = "plugin-processor")] plan: Option<&Arc<crate::extensions::platform::Plan>>,
 ) -> Option<Response<BoxBody>> {
     let coding = match coding(&parts.headers, policy) {
         Ok(None) => return None,
@@ -183,24 +185,67 @@ pub(crate) fn install(
     {
         return Some(rejection(Rejected::Unsupported, policy));
     }
-    if parts
+    let length = parts
         .headers
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
-        .and_then(|raw| raw.parse::<u64>().ok())
-        .is_some_and(|length| length > policy.encoded)
-    {
+        .and_then(|raw| raw.parse::<u64>().ok());
+    if length.is_some_and(|length| length > policy.encoded) {
         return Some(rejection(Rejected::Limit, policy));
     }
     let trailers = match trailer_declaration(&parts.headers) {
         Ok(value) => value,
         Err(error) => return Some(rejection(error, policy)),
     };
+    #[cfg(feature = "plugin-processor")]
+    let permit = if let Some(plan) = plan {
+        use crate::extensions::platform::{admit_body_work, BodyWorkRejection};
+        use naway_plugin::body_work_admit::{Budget, Encoding};
+        let encoding = match coding {
+            ContentCoding::Gzip => Encoding::Gzip,
+            ContentCoding::Brotli => Encoding::Brotli,
+        };
+        let limits = Budget {
+            encoded_bytes: policy.encoded,
+            decoded_bytes: policy.decoded,
+            timeout_ms: policy.timeout_ms,
+        };
+        // 在取输入所有权、占解码容量或构造算法状态之前，独立复核本次工作。
+        match admit_body_work(plan, parts, encoding, length, limits) {
+            Ok(permit) => permit,
+            Err(BodyWorkRejection::Limit) => return Some(rejection(Rejected::Limit, policy)),
+            Err(BodyWorkRejection::Unavailable) => {
+                return Some(rejection(Rejected::Capacity, policy))
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(feature = "plugin-processor")]
+    let managed = permit.as_ref().map(|permit| {
+        let mut limited = policy.clone();
+        limited.encoded = limited.encoded.min(permit.budget.encoded_bytes);
+        limited.decoded = limited.decoded.min(permit.budget.decoded_bytes);
+        limited.timeout_ms = limited.timeout_ms.min(permit.budget.timeout_ms);
+        limited.chunk = limited
+            .chunk
+            .min(usize::try_from(limited.decoded).unwrap_or(usize::MAX));
+        limited
+    });
+    #[cfg(feature = "plugin-processor")]
+    let policy = managed.as_ref().unwrap_or(policy);
     let input = body
         .take()
         .unwrap_or_else(|| crate::full_body(bytes::Bytes::new()));
     let marker = Arc::new(State::default());
-    match body::Decoded::new(input, coding, policy.clone(), marker.clone()) {
+    match body::Decoded::new(
+        input,
+        coding,
+        policy.clone(),
+        marker.clone(),
+        #[cfg(feature = "plugin-processor")]
+        permit,
+    ) {
         Ok(decoded) => {
             // 原摘要与 framing 属于编码实体；保留会导致截断、验签歧义或错误完整性承诺。
             strip_representation(&mut parts.headers);

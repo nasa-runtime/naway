@@ -73,6 +73,8 @@ struct Registry<'a> {
     pre_auth: super::processor::pre_auth::Rules,
     #[cfg(feature = "plugin-processor")]
     dependencies: super::processor::dependencies::Rules,
+    #[cfg(feature = "plugin-processor")]
+    body_work: super::processor::body_work::Rules,
     packages: BTreeMap<String, Package>,
     grants: Index<Arc<Grant>>,
     revoked: BTreeSet<Key>,
@@ -274,6 +276,13 @@ pub(crate) fn compile(
     for policy in &spec.dependency_policies {
         check_owner(ownership, &policy.workspace)?;
     }
+    ensure!(
+        spec.body_work_policies.is_empty() || cfg!(feature = "plugin-processor"),
+        "body work policies require plugin-processor"
+    );
+    for policy in &spec.body_work_policies {
+        check_owner(ownership, &policy.workspace)?;
+    }
     let mut registry = Registry {
         #[cfg(feature = "plugin-processor")]
         rates: super::processor::rate::Rules::new(spec, sentinel)?,
@@ -291,6 +300,8 @@ pub(crate) fn compile(
         pre_auth: super::processor::pre_auth::Rules::new(spec)?,
         #[cfg(feature = "plugin-processor")]
         dependencies: super::processor::dependencies::Rules::new(spec)?,
+        #[cfg(feature = "plugin-processor")]
+        body_work: super::processor::body_work::Rules::new(spec)?,
         packages: BTreeMap::new(),
         grants: BTreeMap::new(),
         revoked: BTreeSet::new(),
@@ -366,6 +377,8 @@ pub(crate) fn compile(
     registry.pre_auth.finish()?;
     #[cfg(feature = "plugin-processor")]
     registry.dependencies.finish()?;
+    #[cfg(feature = "plugin-processor")]
+    registry.body_work.finish()?;
     registry.listeners(&cfg.stream.listeners, ownership)?;
     registry.connections(&cfg.proxies, ownership)?;
     registry.ingress(&cfg.proxies, ownership)?;
@@ -737,6 +750,9 @@ impl<'a> Registry<'a> {
             if let Some(policy) = &rule.dependency_policy {
                 identifier(policy)?;
             }
+            if let Some(policy) = &rule.body_work_policy {
+                identifier(policy)?;
+            }
             let managed = !rule.required_rates.is_empty()
                 || !rule.required_queues.is_empty()
                 || !rule.required_concurrency.is_empty()
@@ -747,7 +763,8 @@ impl<'a> Registry<'a> {
                 || rule.usage_settlement.is_some()
                 || rule.session_policy.is_some()
                 || rule.pre_auth_policy.is_some()
-                || rule.dependency_policy.is_some();
+                || rule.dependency_policy.is_some()
+                || rule.body_work_policy.is_some();
             ensure!(
                 !managed || (cfg!(feature = "plugin-processor") && rule.resource.is_some()),
                 "managed policy needs an independent resource requirement"
@@ -966,6 +983,8 @@ impl<'a> Registry<'a> {
                     } else if binding.phase == "dependency_admit" {
                         self.dependencies
                             .builtin(binding, &self.catalog, ownership)?
+                    } else if binding.phase == "body_work_admit" {
+                        self.body_work.builtin(binding, &self.catalog, ownership)?
                     } else {
                         self.rates.builtin(
                             binding,
@@ -1126,6 +1145,8 @@ impl<'a> Registry<'a> {
             self.pre_auth.link(route, required, &mut plan)?;
             #[cfg(feature = "plugin-processor")]
             self.dependencies.link(route, required, &mut plan)?;
+            #[cfg(feature = "plugin-processor")]
+            self.body_work.link(route, required, &mut plan)?;
             if plan.decides_retry() {
                 let service = route
                     .uri
@@ -2374,6 +2395,8 @@ fn plan(
         pre_auth: None,
         #[cfg(feature = "plugin-processor")]
         dependencies: None,
+        #[cfg(feature = "plugin-processor")]
+        body_work: None,
         on_error,
         complete,
         request_entity,

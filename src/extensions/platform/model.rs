@@ -31,6 +31,8 @@ pub struct Extensions {
     pub pre_auth_policies: Vec<PreAuthPolicy>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dependency_policies: Vec<DependencyPolicy>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub body_work_policies: Vec<BodyWorkPolicy>,
     pub bindings: Vec<Binding>,
     pub route_requirements: Vec<RouteRequirement>,
     pub revocations: Vec<Revocation>,
@@ -444,6 +446,22 @@ pub struct DependencyPolicy {
     pub deny: bool,
 }
 
+/// 请求实体解码的独立工作预算。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BodyWorkPolicy {
+    pub id: String,
+    pub workspace: String,
+    pub proxy: String,
+    pub route: String,
+    pub binding: String,
+    pub max_encoded_bytes: u64,
+    pub max_decoded_bytes: u64,
+    pub timeout_ms: u64,
+    #[serde(default)]
+    pub deny: bool,
+}
+
 /// 路由保护由独立记录持有，删除路由上的引用不能静默释放保护要求。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -475,6 +493,8 @@ pub struct RouteRequirement {
     pub pre_auth_policy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dependency_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_work_policy: Option<String>,
     #[serde(default)]
     pub resource: Option<Resource>,
     #[serde(default)]

@@ -12,5 +12,8 @@ pub use route_pre_auth::PRE_AUTH;
 mod dependency_admit;
 pub use dependency_admit::DEPENDENCY;
 
+mod body_work_admit;
+pub use body_work_admit::BODY_WORK;
+
 mod session_revalidate;
 pub use session_revalidate::SESSION;
