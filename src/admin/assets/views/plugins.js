@@ -143,6 +143,67 @@ function choose(rows) {
 }
 
 /**
+ * 创建和分叉使用相同的选择条件。分叉默认原样继承，避免覆盖复合状态表达式。
+ */
+function headerCondition(parent, phase, previous) {
+  const request = phase === "request_headers";
+  if (!request && phase !== "response_headers") return () => ({});
+  const fork = previous !== undefined;
+  const all = request ? "全部路径" : "全部响应";
+  const mode = field(
+    parent,
+    request ? "请求条件" : "响应条件",
+    choose([
+      ...(fork ? [["keep", "保留原条件"]] : []),
+      ...(!fork || previous ? [["all", all]] : []),
+      ...(request
+        ? [["eq", "精确路径"], ["segment_prefix", "路径段前缀"]]
+        : [["eq", "仅指定状态码"], ["range", "状态码范围（含两端）"]]),
+    ]),
+  );
+  const start = field(parent, request ? "路径字面量" : "响应状态码或下限", element("input"));
+  const end = request ? null : field(parent, "响应状态码上限", element("input"));
+  if (request) {
+    start.placeholder = "/public";
+  } else {
+    for (const input of [start, end]) {
+      input.type = "number";
+      input.min = "100";
+      input.max = "599";
+      input.step = "1";
+    }
+    start.value = "200";
+    end.value = "299";
+  }
+  const update = () => {
+    start.disabled = ["keep", "all"].includes(mode.value);
+    if (end) end.disabled = mode.value !== "range";
+  };
+  update();
+  mode.addEventListener("change", update);
+  return () => {
+    if (mode.value === "keep") return {};
+    if (mode.value === "all") return fork && previous ? { clear_when: true } : {};
+    if (request) {
+      const path = start.value;
+      if (!/^\/[A-Za-z0-9/_.~-]*$/.test(path) || path.includes("//")
+          || path.split("/").some((segment) => segment === "." || segment === "..")
+          || (mode.value === "segment_prefix" && path !== "/" && path.endsWith("/"))) {
+        throw new Error("请输入规范的绝对路径。路径段前缀除根路径外不能以 / 结尾。");
+      }
+      return { when: { [mode.value]: ["request.path", path] } };
+    }
+    const numbers = (mode.value === "range" ? [start, end] : [start])
+      .map((input) => Number(input.value));
+    if (numbers.some((n) => !Number.isInteger(n) || n < 100 || n > 599)
+        || (numbers.length === 2 && numbers[0] > numbers[1])) {
+      throw new Error("状态码必须是 100 到 599 之间的整数，下限不能大于上限。");
+    }
+    return { when: { [mode.value]: ["response.status", ...numbers] } };
+  };
+}
+
+/**
  * 业务作用：将已验证的封闭参数约束递归映射为平台自己的控件，不加载发布方脚本。
  * 参数说明:
  * - `parent`：当前参数所属表单。
@@ -1165,6 +1226,7 @@ export function mount(root, session, openReviews, focus = {}) {
         );
         inputs.push([name, () => sources[Number(choice.value)]]);
       }
+      const condition = headerCondition(container, grant.phase);
       const collect = parameters(
         container,
         artifact.schema,
@@ -1178,6 +1240,7 @@ export function mount(root, session, openReviews, focus = {}) {
           phase: grant.phase,
           order: Number(order.value),
           timeout_ms: Number(timeout.value),
+          ...condition(),
           failure_mode: failure.value,
           config: collect(),
           inputs: Object.fromEntries(
@@ -1254,41 +1317,11 @@ export function mount(root, session, openReviews, focus = {}) {
             );
             const id = field(parent, "新绑定 ID", element("input"));
             const inherit = inheritance(parent, definition);
-            const mode =
-              definition?.phase === "response_headers"
-                ? field(
-                    parent,
-                    "响应条件",
-                    choose([
-                      ["keep", "保留原条件"],
-                      ["eq", "仅指定状态码"],
-                      ["all", "全部响应"],
-                    ]),
-                  )
-                : null;
-            const pathMode = definition?.phase === "request_headers"
-              ? field(parent, "请求条件", choose([["keep", "保留原条件"], ["eq", "精确路径"], ["segment_prefix", "路径段前缀"], ...(definition.when ? [["all", "全部路径"]] : [])]))
-              : null;
-            const literal = pathMode ? field(parent, "路径字面量", element("input")) : null;
-            if (literal) {
-              literal.disabled = true;
-              pathMode.addEventListener("change", () => {
-                literal.disabled = !["eq", "segment_prefix"].includes(pathMode.value);
-              });
-            }
-            const status = mode
-              ? field(parent, "响应状态码", element("input"))
-              : null;
-            if (status) {
-              status.type = "number";
-              status.min = "100";
-              status.max = "599";
-              status.value = "200";
-              status.disabled = true;
-              mode.addEventListener("change", () => {
-                status.disabled = mode.value !== "eq";
-              });
-            }
+            const condition = headerCondition(
+              parent,
+              definition?.phase,
+              definition?.when ?? null,
+            );
             const collect =
               grant?.overridable_paths?.length && artifact
                 ? parameters(parent, artifact.schema, grant.overridable_paths)
@@ -1307,11 +1340,7 @@ export function mount(root, session, openReviews, focus = {}) {
                 target,
                 config: collect(),
                 inherit: inherit(),
-                ...(mode?.value === "eq"
-                  ? { when: { eq: ["response.status", Number(status.value)] } }
-                  : {}),
-                ...(literal && !literal.disabled ? { when: { [pathMode.value]: ["request.path", literal.value] } } : {}),
-                ...(mode?.value === "all" || pathMode?.value === "all" ? { clear_when: true } : {}),
+                ...condition(),
               };
             };
           }),
@@ -2289,7 +2318,7 @@ export function mount(root, session, openReviews, focus = {}) {
     if (tab === "routes" && report.capabilities.stages?.length) {
       const stages = element("details");
       stages.append(
-        element("summary", "扩展点顺序与本机支持范围"),
+        element("summary", "按依赖排序的插件链与本机支持范围"),
         element("p", "只运行显式绑定且本次到达的步骤。阶段内先满足依赖，再按顺序值和名称排序。编译支持仍需按协议和授权预检。", "subtle"),
       );
       const availability = {
