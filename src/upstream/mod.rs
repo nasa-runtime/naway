@@ -11,6 +11,7 @@ pub mod hash;
 pub mod health;
 pub mod load;
 mod locality;
+pub(crate) mod managed_discovery;
 pub(crate) mod observation;
 pub mod passive;
 mod semantic;
@@ -26,7 +27,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 
 use crate::config::model::{
-    DiscoveryCfg, StaticInstanceCfg, StaticServiceCfg, UpstreamPrewarmCfg, UpstreamsCfg,
+    DiscoveryCfg, RegistryServiceRef, StaticInstanceCfg, StaticServiceCfg, UpstreamPrewarmCfg,
+    UpstreamsCfg,
 };
 use crate::tls::{build_upstream_tls_profile, UpstreamTlsProfile};
 
@@ -180,6 +182,7 @@ impl UpstreamDirectory {
             );
             let source = ServiceSource::parse(svc.source.as_deref().unwrap_or("static"))
                 .with_context(|| format!("service `{name}` source"))?;
+            let managed_source = managed_discovery::bind_service(name, svc, source, discovery)?;
             match source {
                 ServiceSource::Static => {}
                 ServiceSource::Nacos => anyhow::ensure!(
@@ -220,7 +223,7 @@ impl UpstreamDirectory {
                 }
                 // xDS transport 是否启用、bootstrap/owner 是否安全由配置层统一门禁；目录层只
                 // 负责把该服务固定为动态 EDS 事实源，避免和任一本地 registry worker 双写。
-                ServiceSource::Xds => {}
+                ServiceSource::Xds | ServiceSource::Registry => {}
             }
             if source != ServiceSource::Static {
                 anyhow::ensure!(
@@ -368,6 +371,7 @@ impl UpstreamDirectory {
                     tls_profile,
                     nacos_service: svc.nacos_service.clone().unwrap_or_else(|| name.clone()),
                     registry_service: svc.registry_service.clone().unwrap_or_else(|| name.clone()),
+                    managed_source,
                     registry_service_import: svc.registry_service_import,
                     registry_namespace: svc.registry_namespace.clone(),
                     registry_port: svc.registry_port,
@@ -381,7 +385,8 @@ impl UpstreamDirectory {
                         .max()
                         .unwrap_or(0),
                     discovery_stale_ttl_ms: match source {
-                        ServiceSource::Static => 0,
+                        // 具名发现使用该份证据的绝对有效期，不重新起算本地 TTL。
+                        ServiceSource::Static | ServiceSource::Registry => 0,
                         ServiceSource::Nacos => discovery.nacos.stale_ttl_ms,
                         ServiceSource::Consul => discovery.consul.stale_ttl_ms,
                         ServiceSource::Eureka => discovery.eureka.stale_ttl_ms,
@@ -1029,6 +1034,7 @@ impl UpstreamDirectory {
                     ServiceSource::Dns => "dns",
                     ServiceSource::Kubernetes => "kubernetes",
                     ServiceSource::Xds => "xds",
+                    ServiceSource::Registry => "registry",
                 };
                 let current_instances = self.instances_for(name, svc);
                 let instances: Vec<serde_json::Value> = current_instances
@@ -1146,7 +1152,10 @@ impl UpstreamDirectory {
                     ServiceSource::Eureka => RegistryKind::Eureka,
                     ServiceSource::Dns => RegistryKind::Dns,
                     ServiceSource::Kubernetes => RegistryKind::Kubernetes,
-                    ServiceSource::Static | ServiceSource::Nacos | ServiceSource::Xds => {
+                    ServiceSource::Static
+                    | ServiceSource::Nacos
+                    | ServiceSource::Xds
+                    | ServiceSource::Registry => {
                         return None;
                     }
                 };
@@ -1188,6 +1197,25 @@ impl UpstreamDirectory {
                 tls_profile: svc.tls_profile.clone(),
             })
             .collect()
+    }
+
+    /// 业务作用: 遍历具名连接批准的监听目标，向宿主提供完整的转换规格。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 每条服务仅使用自身冻结的中心和别名，静态与旧发现来源另行管理。
+    fn managed_watch_specs(&self) -> impl Iterator<Item = managed_discovery::WatchSpec> + '_ {
+        self.services.iter().filter_map(|(name, service)| {
+            let target = service.managed_source.clone()?;
+            Some(managed_discovery::WatchSpec {
+                logical_service: name.clone(),
+                target,
+                protocol: service.protocol,
+                scheme: service.scheme.clone(),
+                tls_profile: service.tls_profile.clone(),
+                slow_start_ms: service.slow_start_ms,
+            })
+        })
     }
 
     /// 业务作用：枚举配置了主动健康探测的服务及其当前实例，并传递实例的
@@ -1243,6 +1271,7 @@ impl UpstreamDirectory {
             | ServiceSource::Eureka
             | ServiceSource::Dns
             | ServiceSource::Kubernetes
+            | ServiceSource::Registry
             | ServiceSource::Xds => self
                 .dynamic
                 .current_instances(service, svc.discovery_identity, svc.discovery_stale_ttl_ms)
@@ -1336,6 +1365,8 @@ pub struct ServiceSnapshot {
     pub nacos_service: String,
     /// Consul/Eureka/K8s 物理 service 名或 DNS host。
     pub registry_service: String,
+    /// 已验证的精确具名连接和连接内服务。
+    managed_source: Option<RegistryServiceRef>,
     /// 是否使用 MCS ServiceImport 的 EndpointSlice label，且不回退 legacy Endpoints。
     pub registry_service_import: bool,
     /// K8s namespace 覆盖。
@@ -1418,6 +1449,8 @@ pub enum ServiceSource {
     Dns,
     /// Kubernetes Endpoints 实例。
     Kubernetes,
+    /// 显式绑定 NASA 具名中心和服务别名。
+    Registry,
     /// xDS v3 EDS ClusterLoadAssignment 实例。
     Xds,
 }
@@ -1437,9 +1470,10 @@ impl ServiceSource {
             "eureka" => Ok(Self::Eureka),
             "dns" => Ok(Self::Dns),
             "k8s" | "kubernetes" => Ok(Self::Kubernetes),
+            "registry" => Ok(Self::Registry),
             "xds" => Ok(Self::Xds),
             other => anyhow::bail!(
-                "unsupported upstream source `{other}` (static|nacos|consul|eureka|dns|kubernetes|xds)"
+                "unsupported upstream source `{other}` (static|nacos|consul|eureka|dns|kubernetes|registry|xds)"
             ),
         }
     }
@@ -3244,7 +3278,34 @@ pub fn registry_instances_to_upstreams(
     spec: &RegistryWatchSpec,
     discovered: Vec<RegistryInstance>,
 ) -> Result<Vec<UpstreamInstance>> {
-    let mut instances = Vec::with_capacity(discovered.len());
+    convert_registry_instances(
+        &spec.scheme,
+        spec.protocol,
+        spec.slow_start_ms,
+        &spec.tls_profile,
+        discovered,
+    )
+}
+
+/// 业务作用: 用同一份传输与地址校验规则转换受管和现有中心的实例事实。
+///
+/// 参数说明:
+/// - `scheme`：本逻辑服务批准使用的 URI 协议。
+/// - `protocol`：实际转发的协议模式。
+/// - `slow_start_ms`：新实例进入该服务的权重恢复时间。
+/// - `tls_profile`：原逻辑服务的 HTTPS 信任和身份。
+/// - `discovered`：当前来源确认的端点集合。
+///
+/// 返回: 同一范围内地址合法且去重后的端点；非法地址拒绝整份转换。
+fn convert_registry_instances(
+    scheme: &str,
+    protocol: UpstreamProtocol,
+    slow_start_ms: u64,
+    tls_profile: &Option<UpstreamTlsProfile>,
+    discovered: impl IntoIterator<Item = RegistryInstance>,
+) -> Result<Vec<UpstreamInstance>> {
+    let discovered = discovered.into_iter();
+    let mut instances = Vec::with_capacity(discovered.size_hint().0);
     for instance in discovered {
         anyhow::ensure!(instance.port > 0, "registry instance port cannot be zero");
         let host = instance.host.trim();
@@ -3254,16 +3315,16 @@ pub fn registry_instances_to_upstreams(
         } else {
             format!("{host}:{}", instance.port)
         };
-        let uri = format!("{}://{authority}", spec.scheme);
+        let uri = format!("{scheme}://{authority}");
         instances.push(UpstreamInstance::try_dynamic(
             uri,
             instance.weight.max(1),
             instance.down,
             instance.backup,
-            spec.slow_start_ms,
-            spec.protocol,
+            slow_start_ms,
+            protocol,
             0,
-            spec.tls_profile.clone(),
+            tls_profile.clone(),
             instance.metadata,
         )?);
     }

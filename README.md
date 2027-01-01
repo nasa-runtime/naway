@@ -3446,6 +3446,51 @@ Nacos 配置订阅也绑定进程启动时的声明。启用、停用，或更�
 即使稍后回切到原配置也不能恢复旧写权。EDS 以完整受管服务集合发布，任一服务失权时拒绝整批；
 资源实际发布成功后才确认该响应，相同绑定转交已有事实不会延长其原始有效期。
 
+### 具名注册中心
+
+使用 `schema_version: 5` 时，`discovery.connections` 可以为 Nacos、Consul 或 Kubernetes
+声明独立连接。下面两条逻辑服务分别选择东、西中心中的 `orders` 别名。路由使用
+`lb://orders-east` 或 `lb://orders-west`。
+
+```yaml
+discovery:
+  enabled: true
+  connections:
+    east:
+      provider: nacos
+      credential_ref: env://NACOS_EAST_PASSWORD
+      nacos:
+        server_addr: https://nacos-east.example.net:8848/nacos/
+        namespace: production-east
+        username: gateway-east
+        services:
+          orders: { name: order-service }
+    west:
+      provider: nacos
+      credential_ref: env://NACOS_WEST_PASSWORD
+      nacos:
+        server_addr: https://nacos-west.example.net:8848/nacos/
+        namespace: production-west
+        username: gateway-west
+        services:
+          orders: { name: order-service }
+upstreams:
+  services:
+    orders-east:
+      source: registry
+      sources: [{ qualifier: east, service: orders }]
+      retry_scope: same_source
+    orders-west:
+      source: registry
+      sources: [{ qualifier: west, service: orders }]
+      retry_scope: same_source
+```
+
+每个逻辑服务显式绑定一个中心内的服务别名。端点需有该中心的有效观察证据才能参与选址，
+重试保留原来源。已声明中心之间的服务重绑可以热更，连接端点、凭据、观察策略或中心内服务表
+变更需要重启。中心默认参与启动检查，可选中心可设 `startup_required: false`。
+Consul 的 `credential_ref` 提供 ACL token。Kubernetes 的认证由连接的 `kubernetes.auth` 声明。
+
 ## 外部配置来源
 
 `config-providers` 是独立、默认关闭的控制面能力。HTTPS、Redis、Consul KV、etcd 和 ZooKeeper 中的完整声明先转成同一中间模型，

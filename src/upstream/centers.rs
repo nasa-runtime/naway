@@ -385,7 +385,7 @@ impl UpstreamDirectory {
                 ServiceSource::Eureka => 2,
                 ServiceSource::Dns => 3,
                 ServiceSource::Kubernetes => 4,
-                ServiceSource::Static | ServiceSource::Xds => continue,
+                ServiceSource::Static | ServiceSource::Xds | ServiceSource::Registry => continue,
             };
             if centers[index].enabled {
                 let query = current

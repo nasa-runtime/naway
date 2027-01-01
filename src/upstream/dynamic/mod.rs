@@ -168,6 +168,8 @@ impl DynamicUpstreamStore {
 pub(super) struct DynamicServiceState {
     pub(super) instances: Arc<[Arc<UpstreamInstance>]>,
     pub(super) updated_at: Instant,
+    /// 受管中心给出的绝对证据截止，后台调度延迟不能延长路由资格。
+    pub(super) valid_until: Option<Instant>,
     pub(super) binding: BindingIdentity,
     pub(super) confirmed: bool,
     pub(super) last_query: Arc<Mutex<Option<super::centers::Query>>>,
@@ -202,8 +204,10 @@ impl DynamicServiceState {
             // 旧来源和未确认空槽没有当前读权，不能暴露旧数量或把缺证据说成健康。
             return Availability::Missing;
         }
-        if stale_ttl_ms != 0
-            && now.saturating_duration_since(self.updated_at).as_millis() > u128::from(stale_ttl_ms)
+        if self.valid_until.is_some_and(|deadline| now >= deadline)
+            || (stale_ttl_ms != 0
+                && now.saturating_duration_since(self.updated_at).as_millis()
+                    > u128::from(stale_ttl_ms))
         {
             return Availability::Stale;
         }
@@ -240,6 +244,7 @@ fn install_owner(
         DynamicServiceState {
             instances: Arc::from([]),
             updated_at: Instant::now(),
+            valid_until: None,
             binding,
             confirmed: false,
             last_query: Arc::new(Mutex::new(None)),

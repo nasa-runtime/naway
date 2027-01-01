@@ -181,6 +181,7 @@ pub(crate) fn capture(
                 ServiceSource::Eureka => "eureka",
                 ServiceSource::Dns => "dns",
                 ServiceSource::Kubernetes => "kubernetes",
+                ServiceSource::Registry => "registry",
                 ServiceSource::Xds => "xds",
             }
             .into(),

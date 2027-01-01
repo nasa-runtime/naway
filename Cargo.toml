@@ -224,7 +224,7 @@ wtransport = { version = "0.7.1", optional = true, default-features = false, fea
 
 # —— 复用 nasa-runtime-rust 生态（YAML 直接使用 naml，日志走 nasa::log）——
 # Nacos、日志、缓存和 Web 通过同一公开门面版本接入；HMAC/JWT 验签复用 nasa::crypto。
-nasa = { version = "2.0.8", features = ["log", "base", "nacos", "crypto", "cache", "web"] }
+nasa = { version = "2.0.8", features = ["log", "base", "nacos", "crypto", "cache", "web", "discovery-nacos", "discovery-consul", "discovery-kubernetes"] }
 
 [build-dependencies]
 nagrpc-build = { version = "2.0.1", optional = true }
@@ -255,6 +255,9 @@ nabudget = { path = "../nasa-runtime-rust/nabudget" }
 nacache-macro = { path = "../nasa-runtime-rust/nacache-macro" }
 nadis = { path = "../nasa-runtime-rust/nadis" }
 nadisc = { path = "../nasa-runtime-rust/nadisc" }
+nadisc-consul = { path = "../nasa-runtime-rust/nadisc-consul" }
+nadisc-kubernetes = { path = "../nasa-runtime-rust/nadisc-kubernetes" }
+nadisc-runtime = { path = "../nasa-runtime-rust/nadisc-runtime" }
 nafka = { path = "../nasa-runtime-rust/nafka" }
 nafka-macro = { path = "../nasa-runtime-rust/nafka-macro" }
 nagrpc = { path = "../nasa-runtime-rust/nagrpc" }

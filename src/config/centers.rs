@@ -26,6 +26,8 @@ pub(super) fn apply(cfg: &mut GatewayConfig) -> anyhow::Result<()> {
         cfg.providers.sources.clear();
     }
     if !cfg.discovery.enabled {
+        // 总开关同样撤销具名连接，避免启动阶段读取凭据或建立另一种中心连接。
+        cfg.discovery.connections.clear();
         cfg.discovery.nacos.enabled = false;
         cfg.discovery.nacos.self_register.enabled = false;
         cfg.discovery.consul.enabled = false;
@@ -71,6 +73,13 @@ pub(crate) fn restart_field(
 ) -> Option<&'static str> {
     if current.discovery.enabled != candidate.discovery.enabled {
         return Some("discovery.enabled");
+    }
+    if !crate::upstream::managed_discovery::same_connections(
+        &current.discovery,
+        &candidate.discovery,
+    ) {
+        // 连接的启停、身份和服务别名随 owner 签发，热更只允许重绑已冻结的连接目录。
+        return Some("discovery.connections");
     }
     if current.config_source.enabled != candidate.config_source.enabled {
         return Some("config_source.enabled");

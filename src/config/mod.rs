@@ -1331,6 +1331,10 @@ fn build_snapshot_from_config(
         "gateway.yml",
         SUPPORTED_GATEWAY_SCHEMA_VERSION,
     )?;
+    anyhow::ensure!(
+        schema_version >= 5 || cfg.discovery.connections.is_empty(),
+        "discovery.connections requires schema_version: 5"
+    );
     // 通知会向外部系统交付安全操作事实，旧制品必须拒绝不能执行的目的地与签名合同。
     anyhow::ensure!(
         schema_version >= 4 || cfg.runtime_state.blacklist.notifications.is_none(),
@@ -1722,6 +1726,7 @@ fn build_snapshot_from_config(
         .context("build stream listeners")?;
     let stream_traffic =
         crate::observability::stream_traffic::Catalog::build(&stream_listeners, &ownership);
+    crate::upstream::managed_discovery::validate(&mut cfg.discovery, config_dir)?;
     let upstreams = UpstreamDirectory::build_with_dynamic_at_discovery(
         &cfg.upstreams,
         dynamic_upstreams,

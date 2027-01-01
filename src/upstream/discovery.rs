@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{bail, Context};
@@ -24,6 +24,7 @@ use crate::config::GatewaySnapshot;
 use crate::observability::logging::scoped::{Module, ModuleLog};
 use crate::observability::metrics::{Metrics, RegistryBackendMetric, RegistryPollMetric};
 use crate::upstream::dynamic::ServicePublisher;
+use crate::upstream::managed_discovery;
 use crate::upstream::{
     discovery_instances_to_upstreams, registry_instances_to_upstreams, DynamicUpstreamStore,
     NacosWatchSpec, RegistryInstance, RegistryKind, RegistryWatchSpec,
@@ -35,6 +36,8 @@ pub struct NacosDiscoveryManager {
     metrics: Arc<Metrics>,
     tasks: Mutex<HashMap<String, WatchTask>>,
     registry_tasks: Mutex<HashMap<String, RegistryTask>>,
+    managed_owner: OnceLock<nasa::discovery::runtime::DiscoveryOwner>,
+    managed_tasks: Mutex<HashMap<String, ManagedWatchTask>>,
     log: ModuleLog,
 }
 
@@ -696,8 +699,45 @@ impl NacosDiscoveryManager {
             metrics,
             tasks: Mutex::new(HashMap::new()),
             registry_tasks: Mutex::new(HashMap::new()),
+            managed_owner: OnceLock::new(),
+            managed_tasks: Mutex::new(HashMap::new()),
             log: ModuleLog::default(),
         })
+    }
+
+    /// 业务作用: 在网关首次接流前冻结具名中心的访问权，热更可复用这一共享运行态。
+    ///
+    /// 参数说明:
+    /// - `cfg`：启动快照中已编译的发现配置。
+    ///
+    /// 返回: 具名中心均按各自的启动条件准备完毕，否则拒绝启动。
+    pub async fn prepare_managed(&self, cfg: &DiscoveryCfg) -> anyhow::Result<()> {
+        if let Some(owner) = managed_discovery::prepare(cfg).await? {
+            if let Err(duplicate) = self.managed_owner.set(owner) {
+                let _ = duplicate
+                    .begin_close(tokio::time::Instant::now() + Duration::from_secs(3))
+                    .wait()
+                    .await;
+                bail!("managed discovery owner is already active");
+            }
+        }
+        Ok(())
+    }
+
+    /// 业务作用: 数据面排空后归还具名发现的连接、观察和后台任务。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 在固定停机时限内等待发现 owner 完成关闭；错误记入独立上游日志。
+    pub async fn close_managed(&self) {
+        let Some(owner) = self.managed_owner.get() else {
+            return;
+        };
+        let close = owner.begin_close(tokio::time::Instant::now() + Duration::from_secs(5));
+        if let Err(error) = close.wait().await {
+            self.log
+                .record(|| tracing::warn!(%error, "managed discovery shutdown incomplete"));
+        }
     }
 
     /// 业务作用：按当前不可变策略快照调整 Nacos watch 任务集合。
@@ -711,6 +751,7 @@ impl NacosDiscoveryManager {
         self.log.update(&snap.scoped_log, Module::Upstream);
         // 配置已提交后先推进同绑定凭据权限；保留订阅不能延续旧 lease，也不能伪造一次发现确认。
         self.dynamic.reconcile_credentials(&snap.upstreams);
+        self.reconcile_managed(snap);
         let cfg = snap.discovery.nacos.clone();
         let cfg_key = NacosTaskKey::from(&cfg);
         let mut desired = if cfg.enabled {
@@ -779,6 +820,54 @@ impl NacosDiscoveryManager {
         }
         drop(tasks);
         self.reconcile_polling_registries(snap);
+    }
+
+    /// 业务作用: 将活动逻辑服务与唯一的具名中心观察对账，防止旧订阅跨配置覆盖新来源。
+    ///
+    /// 参数说明:
+    /// - `snap`：已发布的业务配置和具名来源绑定。
+    ///
+    /// 返回: 先撤销不再匹配的发布者，再为新增绑定创建有限观察任务。
+    fn reconcile_managed(&self, snap: &GatewaySnapshot) {
+        let Some(owner) = self.managed_owner.get() else {
+            return;
+        };
+        let mut tasks = self
+            .managed_tasks
+            .lock()
+            .expect("managed discovery mutex poisoned");
+        tasks.retain(|logical_service, task| {
+            let keeps_binding = task
+                .publisher
+                .is_current_for(snap.upstreams.discovery_binding(logical_service));
+            if !keeps_binding {
+                // 必须先收回同步发布权，网络回包可能已经越过任务取消点。
+                task.publisher.revoke();
+                task.handle.abort();
+            }
+            keeps_binding
+        });
+        for spec in snap.upstreams.managed_watch_specs() {
+            if tasks.contains_key(&spec.logical_service) {
+                continue;
+            }
+            let Some(binding) = snap.upstreams.discovery_binding(&spec.logical_service) else {
+                continue;
+            };
+            let Ok(client) = owner.client(Some(&spec.target.qualifier)) else {
+                continue;
+            };
+            let service = spec.logical_service.clone();
+            let publisher = self.dynamic.claim_service(&service, binding);
+            let handle = tokio::spawn(managed_discovery::watch(client, spec, publisher.clone()));
+            tasks.insert(
+                service,
+                ManagedWatchTask {
+                    publisher,
+                    handle,
+                },
+            );
+        }
     }
 
     /// 业务作用：对账活动服务的轮询任务，停止不再需要的来源并创建缺少的订阅。
@@ -855,6 +944,11 @@ impl NacosDiscoveryManager {
 struct WatchTask {
     spec: NacosWatchSpec,
     cfg_key: NacosTaskKey,
+    publisher: ServicePublisher,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+struct ManagedWatchTask {
     publisher: ServicePublisher,
     handle: tokio::task::JoinHandle<()>,
 }

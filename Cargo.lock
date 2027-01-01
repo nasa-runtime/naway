@@ -3807,7 +3807,54 @@ version = "2.0.4"
 dependencies = [
  "anyhow",
  "async-trait",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "nadisc-consul"
+version = "1.0.1"
+dependencies = [
+ "async-trait",
+ "base64",
+ "nadisc",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "nadisc-kubernetes"
+version = "1.0.1"
+dependencies = [
+ "async-trait",
+ "base64",
+ "libc",
+ "nadisc",
+ "naml",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "nadisc-runtime"
+version = "1.0.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "futures-util",
+ "nadisc",
+ "nadisc-consul",
+ "nadisc-kubernetes",
+ "nanacos",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "uuid",
 ]
 
 [[package]]
@@ -3844,10 +3891,14 @@ name = "nagrpc"
 version = "2.0.5"
 dependencies = [
  "bytes",
+ "futures-util",
  "http-body",
+ "http-body-util",
  "hyper",
  "hyper-util",
  "nabudget",
+ "nadisc",
+ "nadisc-runtime",
  "prost",
  "prost-types",
  "rustls",
@@ -3860,6 +3911,7 @@ dependencies = [
  "tonic-health",
  "tonic-prost",
  "tonic-reflection",
+ "tower-service",
  "tracing",
  "x509-parser",
  "zeroize",
@@ -3980,6 +4032,8 @@ dependencies = [
  "async-trait",
  "nadisc",
  "nanacos-sdk",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]
@@ -4085,6 +4139,8 @@ dependencies = [
  "naauthz",
  "nabudget",
  "nadis",
+ "nadisc",
+ "nadisc-runtime",
  "nafka",
  "nagrpc",
  "naidempotency",
@@ -4134,6 +4190,7 @@ dependencies = [
  "nacache-macro",
  "nadis",
  "nadisc",
+ "nadisc-runtime",
  "nafka",
  "nagrpc",
  "naidempotency",

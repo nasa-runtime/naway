@@ -1,6 +1,69 @@
 //! 注册中心、Kubernetes 与网关成员发现声明。
 
 use super::*;
+use std::collections::BTreeMap;
+
+#[derive(Clone)]
+pub struct ManagedRegistryConnection {
+    /// 从本节点的 SecretSource 解析注册中心访问凭据。
+    pub(crate) credential_ref: Option<String>,
+    /// 公共发现组件负责完整验证后端类型、作用域与预算。
+    pub(crate) connection: nasa::discovery::runtime::assembly::ConnectionConfig,
+}
+
+impl<'de> Deserialize<'de> for ManagedRegistryConnection {
+    /// 业务作用: 接入宿主凭据引用时仍封闭 NASA 的配置字段，避免无效声明被静默应用。
+    ///
+    /// 参数说明:
+    /// - `deserializer`：保留原输入映射和重复字段检查的候选解析器。
+    ///
+    /// 返回: 宿主字段和后端连接均能完整解释时接受，剩余字段拒绝候选。
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            credential_ref: Option<String>,
+            #[serde(flatten)]
+            connection: nasa::discovery::runtime::assembly::ConnectionConfig,
+            #[serde(flatten)]
+            unknown: BTreeMap<String, serde::de::IgnoredAny>,
+        }
+
+        let wire = Wire::deserialize(deserializer)?;
+        if let Some(field) = wire.unknown.keys().next() {
+            return Err(serde::de::Error::custom(format!(
+                "unknown managed registry connection field `{field}`"
+            )));
+        }
+        Ok(Self {
+            credential_ref: wire.credential_ref,
+            connection: wire.connection,
+        })
+    }
+}
+
+impl std::fmt::Debug for ManagedRegistryConnection {
+    /// 业务作用: 输出后端和启动要求，避免排查配置时泄露中心凭据。
+    ///
+    /// 参数说明:
+    /// - `formatter`：配置诊断的输出目标。
+    ///
+    /// 返回: 只写入非敏感连接属性。
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ManagedRegistryConnection")
+            .field("provider", &self.connection.provider)
+            .field("startup_required", &self.connection.startup_required)
+            .finish_non_exhaustive()
+    }
+}
+
+/// 逻辑服务显式选择一个连接内登记的别名。
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryServiceRef {
+    pub qualifier: String,
+    pub service: String,
+}
 
 /// 所有服务发现后端的进程级配置。
 #[derive(Debug, Deserialize, Clone)]
@@ -10,6 +73,9 @@ pub struct DiscoveryCfg {
     /// 缺省 true 仅允许后端各自的开关生效；所有后端仍默认关闭。切换总开关需要重启。
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// 按名称隔离中心地址、服务别名、认证与观察预算。
+    #[serde(default)]
+    pub connections: BTreeMap<String, ManagedRegistryConnection>,
     /// Nacos watch 后端。
     #[serde(default)]
     pub nacos: NacosDiscoveryCfg,
@@ -36,6 +102,7 @@ impl Default for DiscoveryCfg {
     fn default() -> Self {
         Self {
             enabled: true,
+            connections: BTreeMap::new(),
             nacos: NacosDiscoveryCfg::default(),
             consul: ConsulDiscoveryCfg::default(),
             eureka: EurekaDiscoveryCfg::default(),

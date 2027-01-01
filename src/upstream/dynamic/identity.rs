@@ -32,6 +32,7 @@ impl BindingIdentity {
             tls_profile,
             nacos_service,
             registry_service,
+            managed_source,
             registry_service_import,
             registry_namespace,
             registry_port,
@@ -86,6 +87,10 @@ impl BindingIdentity {
         )
             .hash(&mut sink);
         match source {
+            ServiceSource::Registry => {
+                // 某个中心里的别名与其他中心同名服务不共享发布权或已确认端点。
+                managed_source.hash(&mut sink);
+            }
             ServiceSource::Nacos => {
                 (nacos_service, clusters).hash(&mut sink);
                 hash_nacos(&discovery.nacos, &mut sink);

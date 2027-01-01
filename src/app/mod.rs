@@ -192,6 +192,10 @@ pub(super) async fn run() -> Result<()> {
     telemetry.bind_log(&snapshot.scoped_log);
     // reload channel 容量和去抖窗口属 bootstrap 执行参数；worker 建立后不在热更时自重建。
     let reload_cfg = snapshot.reload.clone();
+    if run_mode.runs_data() {
+        // 具名中心的必需连接先取得准备资格，再允许请求使用其逻辑服务。
+        discovery.prepare_managed(&snapshot.discovery).await?;
+    }
     discovery.reconcile(&snapshot);
     // 管理面监听(与数据面端口隔离);同为 bootstrap 层,启动期绑定一次、热更不重绑。
     let admin_listen: SocketAddr = snapshot
@@ -788,6 +792,7 @@ pub(super) async fn run() -> Result<()> {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
+    discovery.close_managed().await;
 
     #[cfg(feature = "rate-preallocation")]
     {

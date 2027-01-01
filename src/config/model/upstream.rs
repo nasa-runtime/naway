@@ -35,9 +35,15 @@ pub struct StaticServiceCfg {
     /// 绑定到本逻辑服务连接池身份的命名 TLS client credential 引用。
     #[serde(default)]
     pub upstream_credentials: Vec<String>,
-    /// 上游实例来源：`static`(默认)、`nacos`、`consul`、`eureka`、`dns`、`kubernetes` 或 `xds`。
+    /// 上游实例来源：`static`(默认)、`nacos`、`consul`、`eureka`、`dns`、`kubernetes`、`registry` 或 `xds`。
     #[serde(default)]
     pub source: Option<String>,
+    /// `source: registry` 明确引用具名连接与连接内的服务别名。
+    #[serde(default)]
+    pub sources: Vec<RegistryServiceRef>,
+    /// 具名发现重试约束；`same_source` 将所有尝试留在批准的原连接内。
+    #[serde(default)]
+    pub retry_scope: Option<String>,
     /// Nacos 中的服务名;缺省使用 `services` map 的 key。
     #[serde(default)]
     pub nacos_service: Option<String>,

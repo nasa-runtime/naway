@@ -51,6 +51,23 @@ impl ServicePublisher {
     ///
     /// 返回：持有同步发布权时原子替换并返回真；已被撤销或接管时无副作用返回假。
     pub(crate) fn publish(&self, instances: Vec<UpstreamInstance>) -> bool {
+        self.publish_observed(instances, Instant::now(), None)
+    }
+
+    /// 业务作用: 以注册中心确认时刻和绝对有效期发布端点，防止重复读取延长资格。
+    ///
+    /// 参数说明:
+    /// - `instances`：通过当前服务转换策略的完整端点。
+    /// - `observed_at`：中心证据被确认的单调时刻。
+    /// - `valid_until`：供应方为证据声明的最晚可用时刻。
+    ///
+    /// 返回: 当前 owner 仍有发布权时原子更新；失权时无副作用。
+    pub(crate) fn publish_observed(
+        &self,
+        instances: Vec<UpstreamInstance>,
+        observed_at: Instant,
+        valid_until: Option<Instant>,
+    ) -> bool {
         let _write = self
             .store
             .write_lock
@@ -70,7 +87,8 @@ impl ServicePublisher {
             self.service.to_string(),
             DynamicServiceState {
                 instances,
-                updated_at: Instant::now(),
+                updated_at: observed_at,
+                valid_until,
                 binding: self.binding,
                 confirmed: true,
                 last_query: previous.last_query.clone(),
@@ -78,6 +96,36 @@ impl ServicePublisher {
                 owner: self.owner.clone(),
             },
         );
+        self.store.services.store(Arc::new(next));
+        true
+    }
+
+    /// 业务作用: 当前中心失去有效证据时立即禁止读取，同时保留该订阅的恢复权。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 当前 owner 有效时标记端点未知，已退休写者无法影响新目录。
+    pub(crate) fn withdraw_observation(&self) -> bool {
+        let _write = self
+            .store
+            .write_lock
+            .lock()
+            .expect("dynamic upstream write lock poisoned");
+        let current = self.store.services.load();
+        let Some(previous) = current
+            .get(self.service.as_ref())
+            .filter(|state| self.owns(state))
+        else {
+            return false;
+        };
+        if !previous.confirmed {
+            return true;
+        }
+        // 未确认的快照不参与选址，但保留原端点代际供下一份合法观察继续承接。
+        let mut next = current.as_ref().clone();
+        next.get_mut(self.service.as_ref())
+            .expect("owned service was present")
+            .confirmed = false;
         self.store.services.store(Arc::new(next));
         true
     }
@@ -222,6 +270,7 @@ impl XdsPublisher {
                 DynamicServiceState {
                     instances,
                     updated_at: Instant::now(),
+                    valid_until: None,
                     binding: *binding,
                     confirmed: true,
                     last_query: previous.last_query.clone(),
