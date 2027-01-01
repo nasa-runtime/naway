@@ -552,27 +552,14 @@ pub(in crate::extensions::platform) fn prepare(catalog: &Catalog, start: bool) -
             (bound.decision.is_some()
                 || bound.remote_headers.is_some()
                 || bound.rate.is_some()
-                || bound.claim
-                || bound.response_seal)
+                || bound.binding.builtin.is_some())
                 && !bound.blocked()
                 && seen.insert((bound.binding.workspace.clone(), bound.binding.id.clone()))
         })
         .collect();
     let mut external = Vec::new();
     for bound in pending {
-        if bound.claim
-            || bound.response_seal
-            || matches!(
-                &bound.rate,
-                Some(
-                    super::rate::Binding::Builtin(_)
-                        | super::rate::Binding::Queue(_)
-                        | super::rate::Binding::Concurrency(_)
-                        | super::rate::Binding::Circuit(_)
-                        | super::rate::Binding::Fallback(_)
-                )
-            )
-        {
+        if bound.binding.builtin.is_some() {
             if start {
                 // 随发行版注册的策略只登记本机执行槽，无需对外建立处理器会话。
                 catalog.generation.register(&bound, Executor::Builtin)?;

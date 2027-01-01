@@ -21,6 +21,8 @@ pub struct Extensions {
     pub operation_domains: Vec<OperationDomain>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub response_seals: Vec<ResponseSeal>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub subrequest_policies: Vec<SubrequestPolicy>,
     pub bindings: Vec<Binding>,
     pub route_requirements: Vec<RouteRequirement>,
     pub revocations: Vec<Revocation>,
@@ -352,6 +354,29 @@ pub struct PluginCatalog {
 
 pub type References = BTreeMap<String, Vec<Reference>>;
 
+/// 部署方对同一路由的独立只读出口批准。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubrequestPolicy {
+    pub id: String,
+    pub workspace: String,
+    pub proxy: String,
+    pub route: String,
+    pub binding: String,
+    pub targets: Vec<SubrequestTarget>,
+}
+
+/// 由目标身份绑定的固定原点和最小字段集合。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubrequestTarget {
+    pub id: String,
+    pub uri: String,
+    pub path: String,
+    #[serde(default)]
+    pub headers: Vec<String>,
+}
+
 /// 路由保护由独立记录持有，删除路由上的引用不能静默释放保护要求。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -373,6 +398,8 @@ pub struct RouteRequirement {
     pub operation_claim: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_seal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subrequest_policy: Option<String>,
     #[serde(default)]
     pub resource: Option<Resource>,
     #[serde(default)]

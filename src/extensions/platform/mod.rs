@@ -75,6 +75,10 @@ pub(crate) use processor::rate::Rejection as RateRejection;
 #[cfg(feature = "plugin-processor")]
 pub(crate) use processor::seals::{strip as strip_response_seal, Permit as ResponseSealPermit};
 #[cfg(feature = "plugin-processor")]
+pub(crate) use processor::subrequests::{
+    ContextPermit as SubrequestPermit, Receipt as SubrequestReceipt,
+};
+#[cfg(feature = "plugin-processor")]
 pub(crate) use processor::{signing_dependencies, Attempt, SendGuard};
 use selection::{Condition, PathLimits, Selection};
 use serde_json::{json, Value};
@@ -233,6 +237,8 @@ pub(crate) struct Plan {
     claim: Option<processor::claims::Operation>,
     #[cfg(feature = "plugin-processor")]
     response_seal: Option<processor::seals::Operation>,
+    #[cfg(feature = "plugin-processor")]
+    subrequests: Option<processor::subrequests::Operation>,
     on_error: bool,
     complete: bool,
     request_entity: bool,
@@ -363,6 +369,8 @@ impl Plan {
             claim: None,
             #[cfg(feature = "plugin-processor")]
             response_seal: None,
+            #[cfg(feature = "plugin-processor")]
+            subrequests: None,
             on_error: false,
             complete: false,
             request_entity: false,
@@ -416,6 +424,16 @@ impl Plan {
     #[cfg(feature = "plugin-processor")]
     pub(crate) fn seals_response(&self) -> bool {
         self.response_seal.is_some()
+    }
+
+    /// 业务作用: 标识所有子请求都必须独立取得发送许可的聚合计划。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 当前计划声明已核验的子请求授权时返回真。
+    #[cfg(feature = "plugin-processor")]
+    pub(crate) fn authorizes_subrequests(&self) -> bool {
+        self.subrequests.is_some()
     }
 
     /// 业务作用: 仅为实际包含排队的路由准备实体预算与原始等待期限。
@@ -893,6 +911,16 @@ impl Catalog {
         })];
         #[cfg(not(feature = "plugin-processor"))]
         let builtin_response_seals = Vec::<Value>::new();
+        #[cfg(feature = "plugin-processor")]
+        let builtin_subrequests = {
+            let descriptor = &naway_builtin_boundary_policy::SUBREQUEST;
+            vec![
+                json!({"id":descriptor.id,"api":descriptor.api,"entry":descriptor.entry,
+                "phase":"authorize_subrequest","artifact":naway_plugin::digest(descriptor.implementation)}),
+            ]
+        };
+        #[cfg(not(feature = "plugin-processor"))]
+        let builtin_subrequests = Vec::<Value>::new();
         json!({
             "generation":generation,
             "scope":"local",
@@ -911,6 +939,7 @@ impl Catalog {
                 "builtin_fallbacks":builtin_fallbacks,
                 "builtin_claims":builtin_claims,
                 "builtin_response_seals":builtin_response_seals,
+                "builtin_subrequests":builtin_subrequests,
                 "grpc_protocols":if cfg!(feature="plugin-processor") {json!({
                     "naway.sentinel.v1.RatePolicy":{"phases":["rate_limit"],"features":naway_plugin::RATE_FEATURES,
                     "mode":"managed","scope":"local","key":"route"},

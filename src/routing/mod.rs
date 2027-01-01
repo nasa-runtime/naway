@@ -2011,17 +2011,25 @@ impl Router {
                     || c.script_plugins.is_empty()
                         && http_cache.is_none()
                         && c.plugin_plan.as_ref().is_some_and(|plan| plan.edge());
+                #[cfg(feature = "plugin-processor")]
+                let bff_compatible = bff_aggregation.is_none()
+                    || c.script_plugins.is_empty()
+                        && c.plugin_plan
+                            .as_ref()
+                            .is_some_and(|plan| plan.authorizes_subrequests());
+                #[cfg(not(feature = "plugin-processor"))]
+                let bff_compatible = bff_aggregation.is_none();
                 anyhow::ensure!(!branch && c.layer.is_none() && !internal && !x_accel_redirect
                     && (error_pages.is_empty() || fixed_error_pages_only)
                     && c.cgi.is_none() && c.media.is_none() && c.webdav.is_none() && static_serve.is_none()
                     && gateway_redirect.is_none() && mock_response.is_none() && direct_response.is_none()
                     && conditional_returns.is_empty() && llm.is_none() && agent.is_none() && edge_compatible
-                    && grpc_transcoding.is_none() && dubbo.is_none() && bff_aggregation.is_none()
+                    && grpc_transcoding.is_none() && dubbo.is_none() && bff_compatible
                     && forward_proxy.is_none() && webtransport.is_none() && early_data.is_none()
                     && mirrors.is_empty() && hedge.is_none() && cache_compatible && cache_invalidations.is_empty()
                     && c.inference_pool.is_none() && ext_proc.is_none() && external_plugins.is_none()
                     && degraphql.is_none() && pass_request_body && pass_request_headers,
-                    "plugins require compatible public HTTP forwarding or a matching Edge action without layered terminals, incompatible cache, alternate execution or external processors");
+                    "plugins require compatible public HTTP forwarding, an authorized BFF, or a matching Edge action without layered terminals, incompatible cache, alternate execution or external processors");
                 // 每个方向只允许一个运行时拥有实体；头部扩展可跨语言串联，数量与工作集仍共享硬门。
                 let request_script_body = c.script_plugins.iter().any(|p| {
                     matches!(
@@ -3770,7 +3778,7 @@ impl BffAggregationPolicy {
     /// - `cfg`：候选声明的固定子请求目标、共享期限和响应预算。
     ///
     /// 返回：全部目标可表示为合法 HTTP 请求且预算有效时生成不可变计划；否则拒绝候选，不发起子请求。
-    fn build(cfg: &BffAggregationCfg) -> Result<Self> {
+    pub(crate) fn build(cfg: &BffAggregationCfg) -> Result<Self> {
         anyhow::ensure!(
             (1..=16).contains(&cfg.targets.len()),
             "targets must contain 1..=16 entries"

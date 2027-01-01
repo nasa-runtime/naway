@@ -1032,7 +1032,9 @@ impl Lease {
         let guard = self.validate(used)?;
         #[cfg(feature = "plugin-processor")]
         ensure!(
-            (self.plan.circuit.is_none() && self.plan.claim.is_none())
+            (self.plan.circuit.is_none()
+                && self.plan.claim.is_none()
+                && self.plan.subrequests.is_none())
                 || !self.plan.generation.retired.load(Ordering::Acquire),
             "retired operation writer"
         );

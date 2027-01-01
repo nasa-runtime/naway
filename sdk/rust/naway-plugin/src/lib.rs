@@ -14,6 +14,7 @@ pub mod rate;
 pub mod response_seal;
 pub mod schema;
 pub mod stages;
+pub mod subrequest;
 
 pub use manifest::*;
 pub use package::*;

@@ -99,8 +99,8 @@ pub(crate) struct Call {
 #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
 #[derive(Clone)]
 pub(crate) struct HeaderPermit {
-    lease: Arc<Lease>,
-    send: Arc<[bool]>,
+    pub(super) lease: Arc<Lease>,
+    pub(super) send: Arc<[bool]>,
 }
 
 #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
@@ -177,6 +177,16 @@ impl Call {
     #[cfg(feature = "plugin-processor")]
     pub(crate) fn response_seal_permit(&self) -> Option<super::ResponseSealPermit> {
         super::processor::seals::Permit::capture(&self.lease, &self.used, &self.trace)
+    }
+
+    /// 业务作用: 把父请求已使用的权限交给同一代子请求授权入口。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 路由启用子目标保护时返回复验上下文，否则为空。
+    #[cfg(feature = "plugin-processor")]
+    pub(crate) fn subrequest_permit(&self) -> Option<super::SubrequestPermit> {
+        super::processor::subrequests::ContextPermit::capture(&self.lease, &self.used, &self.trace)
     }
 
     /// 业务作用: 以已取得的同代许可初始化一次请求或会话，隔离每次调用的输出、状态和执行痕迹。

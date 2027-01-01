@@ -533,7 +533,7 @@ pub(super) const fn default_external_plugin_max_local_response_body_bytes() -> u
 }
 
 /// 一条 BFF 聚合 route 的资源预算与子请求列表。
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, serde::Serialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct BffAggregationCfg {
     /// 有序子请求列表；每个 target id 对应聚合 JSON 的一个键。
@@ -547,7 +547,7 @@ pub struct BffAggregationCfg {
 }
 
 /// BFF 中一个只读 HTTP 子请求。
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, serde::Serialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct BffTargetCfg {
     /// 合并结果中的稳定 key。

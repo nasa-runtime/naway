@@ -17,6 +17,7 @@ pub(in crate::extensions::platform) mod rate;
 mod remote;
 pub(in crate::extensions::platform) mod seals;
 mod signing;
+pub(in crate::extensions::platform) mod subrequests;
 
 use super::model::{Binding, Extensions, FailureMode, Grant, Installation, RouteRequirement};
 use super::{Bound, Catalog, Plan, Step};

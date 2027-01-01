@@ -28,6 +28,12 @@ fn availability(stage: &Stage) -> &'static str {
     }
 }
 
+/// 业务作用: 拒绝未编译的阶段，操作阶段仅允许关联宿主已支持的路由资源。
+///
+/// 参数说明:
+/// - `name`：配置声明的稳定阶段名。
+///
+/// 返回: 可用的路由阶段或具备路由装配入口的操作阶段通过，具体资源仍需独立核验。
 pub(super) fn require_route(name: &str) -> Result<()> {
     let stage = find(name).with_context(|| format!("unsupported phase {name}"))?;
     let state = availability(stage);
@@ -37,7 +43,7 @@ pub(super) fn require_route(name: &str) -> Result<()> {
         stage.id
     );
     ensure!(
-        stage.scope == Scope::Route,
+        stage.scope == Scope::Route || name == "authorize_subrequest",
         "phase {name} cannot be bound on routes"
     );
     Ok(())

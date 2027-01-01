@@ -765,6 +765,8 @@ struct LlmForwardRequest<'a> {
 
 /// BFF fan-out 只借用当前不可变快照和请求 head；原下游 body 不进入子请求，也不会被聚合。
 struct BffForwardRequest<'a> {
+    #[cfg(feature = "plugin-processor")]
+    subrequests: Option<crate::extensions::platform::SubrequestPermit>,
     snap: &'a GatewaySnapshot,
     proxy: &'a crate::config::ProxyRuntime,
     route: &'a Route,
@@ -779,6 +781,8 @@ struct BffForwardRequest<'a> {
 
 #[derive(Clone, Copy)]
 enum BffTargetFailure {
+    #[cfg(feature = "plugin-processor")]
+    Denied,
     Timeout,
     Unavailable,
     Status,
@@ -788,8 +792,14 @@ enum BffTargetFailure {
 
 impl BffTargetFailure {
     /// 业务作用：为 BFF 目标失败提供固定分类，不把依赖错误原文作为公开状态。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 用于可选分支的固定公开错误值。
     const fn code(self) -> &'static str {
         match self {
+            #[cfg(feature = "plugin-processor")]
+            Self::Denied => "denied",
             Self::Timeout => "timeout",
             Self::Unavailable => "unavailable",
             Self::Status => "status",
@@ -799,8 +809,14 @@ impl BffTargetFailure {
     }
 
     /// 业务作用：将 BFF 失败类别映射为合适的 HTTP 拒绝状态，区分输入与依赖故障。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 必需分支的授权拒绝对应 403，依赖故障映射为 502 或 504。
     const fn response_status(self) -> StatusCode {
         match self {
+            #[cfg(feature = "plugin-processor")]
+            Self::Denied => StatusCode::FORBIDDEN,
             Self::Timeout => StatusCode::GATEWAY_TIMEOUT,
             Self::Unavailable | Self::Status | Self::TooLarge | Self::InvalidJson => {
                 StatusCode::BAD_GATEWAY
@@ -2765,6 +2781,10 @@ impl GatewayProxy {
                 .await
             } else if route.bff_aggregation.is_some() {
                 self.forward_bff(BffForwardRequest {
+                    #[cfg(feature = "plugin-processor")]
+                    subrequests: plugin_call
+                        .as_deref()
+                        .and_then(|call| call.subrequest_permit()),
                     snap,
                     proxy: proxy_runtime,
                     route: &route,
@@ -4038,8 +4058,42 @@ impl GatewayProxy {
             .bff_aggregation
             .as_ref()
             .expect("forward_bff is called only for a BFF route");
+        #[cfg(feature = "plugin-processor")]
+        if ctx.subrequests.is_none()
+            && ctx
+                .route
+                .plugin_plan
+                .as_ref()
+                .is_some_and(|plan| plan.authorizes_subrequests())
+        {
+            // 受保护聚合缺少本次请求的权限时关闭全部出口。
+            self.metrics.inc_bff_request("error");
+            return text_status(403, "BFF subrequest authorization unavailable");
+        }
         let mut futures = FuturesUnordered::new();
+        #[cfg(feature = "plugin-processor")]
+        let mut required_denied = false;
         for target in policy.targets.iter() {
+            #[cfg(feature = "plugin-processor")]
+            let selection = ctx
+                .subrequests
+                .as_ref()
+                .map(|permit| permit.authorize(target));
+            #[cfg(feature = "plugin-processor")]
+            let denied = selection.as_ref().is_some_and(Result::is_err);
+            #[cfg(not(feature = "plugin-processor"))]
+            let denied = false;
+            #[cfg(feature = "plugin-processor")]
+            if denied && target.required {
+                self.metrics.inc_bff_target(false);
+                required_denied = true;
+            }
+            #[cfg(feature = "plugin-processor")]
+            let selection = selection.and_then(Result::ok);
+            #[cfg(feature = "plugin-processor")]
+            let guarded = selection.is_some();
+            #[cfg(not(feature = "plugin-processor"))]
+            let guarded = false;
             // 从空 Parts 开始，只复制显式 allowlist header。直接 clone 下游 Parts 再 clear 会先
             // clone 整份 HeaderMap（包括敏感大 header），违背 BFF 的最小披露与少拷贝目标。
             let (mut child_parts, _) = Request::new(()).into_parts();
@@ -4049,12 +4103,29 @@ impl GatewayProxy {
                 .path
                 .parse()
                 .expect("BFF path validated during snapshot build");
-            for name in target.forward_headers.iter() {
-                for value in ctx.parts.headers.get_all(name).iter() {
-                    child_parts.headers.append(name.clone(), value.clone());
+            if !denied {
+                let headers = target.forward_headers.as_ref();
+                #[cfg(feature = "plugin-processor")]
+                let headers = if let Some(selection) = selection {
+                    child_parts
+                        .extensions
+                        .insert(selection.receipt.permit.clone());
+                    child_parts.extensions.insert(selection.receipt);
+                    selection.headers
+                } else {
+                    headers
+                };
+                for name in headers {
+                    for value in ctx.parts.headers.get_all(name).iter() {
+                        child_parts.headers.append(name.clone(), value.clone());
+                    }
                 }
             }
             let future = async move {
+                #[cfg(feature = "plugin-processor")]
+                if denied {
+                    return (target, Err(BffTargetFailure::Denied));
+                }
                 let attempt = self
                     .forward(forward::ForwardRequest {
                         snap: ctx.snap,
@@ -4067,8 +4138,8 @@ impl GatewayProxy {
                         inference_endpoints: None,
                         client_ip: ctx.client_ip,
                         client_ip_header: None,
-                        trusted_inbound: ctx.trusted_inbound,
-                        client_cert_verified: ctx.client_cert_verified,
+                        trusted_inbound: ctx.trusted_inbound && !guarded,
+                        client_cert_verified: ctx.client_cert_verified && !guarded,
                         downstream_proto: ctx.downstream_proto,
                         request_id: ctx.request_id,
                         consumer: None,
@@ -4076,7 +4147,7 @@ impl GatewayProxy {
                         limit_conn_guards: Vec::new(),
                         websocket_max_lifetime_ms: None,
                         websocket_frame_limits: None,
-                        trace: Some(ctx.trace),
+                        trace: (!guarded).then_some(ctx.trace),
                     })
                     .await
                     .map_err(|_| BffTargetFailure::Unavailable);
@@ -4094,6 +4165,13 @@ impl GatewayProxy {
                     Err(_) => (target, Err(BffTargetFailure::Timeout)),
                 }
             });
+        }
+
+        #[cfg(feature = "plugin-processor")]
+        if required_denied {
+            // 所有目标已完成独立授权，聚合任务尚未被轮询，因而没有分支已开始发送。
+            self.metrics.inc_bff_request("error");
+            return text_status(403, "BFF required subrequest denied");
         }
 
         let aggregate = async {

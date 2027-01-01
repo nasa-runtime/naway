@@ -2282,6 +2282,31 @@ impl super::GatewayProxy {
         _forward_deadline: Option<TokioInstant>,
     ) -> Result<Response<BoxBody>, ForwardError> {
         #[cfg(feature = "plugin-processor")]
+        if let Some(plan) = ctx
+            .route
+            .plugin_plan
+            .as_ref()
+            .filter(|p| p.authorizes_subrequests())
+        {
+            // 任何回源都必须带原路由批准的子目标资格，替换目标和协议升级不能进入选址。
+            if ctx.downstream_upgrade.is_some()
+                || !ctx
+                    .parts
+                    .extensions
+                    .get::<crate::extensions::platform::SubrequestReceipt>()
+                    .is_some_and(|receipt| {
+                        receipt.matches(
+                            plan,
+                            &ctx.parts.method,
+                            ctx.upstream_override,
+                            ctx.path_override,
+                        )
+                    })
+            {
+                return Err(ForwardError::PluginDecision);
+            }
+        }
+        #[cfg(feature = "plugin-processor")]
         if let Some(plan) = ctx.route.plugin_plan.as_ref().filter(|p| p.claims_writes()) {
             // 写入必须使用原身份、原目标及同一份持久资格，禁止通过动态改派或提前发送绕过。
             use crate::extensions::platform::{OperationReceipt, SendGuard};
@@ -3290,7 +3315,11 @@ impl super::GatewayProxy {
             .extensions
             .remove::<crate::extensions::platform::HeaderPermit>();
         #[cfg(feature = "plugin-processor")]
-        if headers.as_ref().is_some_and(|p| p.rate_limited())
+        if (headers.as_ref().is_some_and(|p| p.rate_limited())
+            || parts
+                .extensions
+                .get::<crate::extensions::platform::SubrequestReceipt>()
+                .is_some())
             && (reservation.protocol.is_cgi() || reservation.protocol == UpstreamProtocol::H3)
         {
             return Err(ForwardError::PluginDecision);
@@ -9210,6 +9239,15 @@ fn inject_forward_headers(
     downstream_proto: &'static str,
     request_id: &str,
 ) -> Result<(), ForwardError> {
+    #[cfg(feature = "plugin-processor")]
+    if parts
+        .extensions
+        .get::<crate::extensions::platform::SubrequestReceipt>()
+        .is_some()
+    {
+        // 子目标只接收独立批准的业务字段及 HTTP 所需的协议字段，父请求的代理身份不得重新注入。
+        return Ok(());
+    }
     if parts
         .extensions
         .get::<crate::security::ip_policy::CanonicalSourceHeaders>()

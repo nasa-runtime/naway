@@ -136,6 +136,11 @@ pub(super) async fn dispatch(
     if receipt.is_some() && operation.is_some() {
         return Err(Box::new(Closed));
     }
+    #[cfg(feature = "plugin-processor")]
+    let child = request
+        .extensions_mut()
+        .remove::<crate::extensions::platform::SubrequestReceipt>()
+        .map(|receipt| (receipt, request.uri().clone()));
     let sender = tokio::select! {
         biased;
         _ = attempt.closed() => return Err(Box::new(Closed)),
@@ -152,6 +157,9 @@ pub(super) async fn dispatch(
         #[cfg(feature = "plugin-processor")]
         if receipt.as_ref().is_some_and(|r| !r.submit())
             || operation.as_ref().is_some_and(|permit| !permit.submit())
+            || child
+                .as_ref()
+                .is_some_and(|(permit, uri)| !permit.submit(uri))
         {
             return Err(Closed);
         }
