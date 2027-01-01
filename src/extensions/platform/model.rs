@@ -198,6 +198,9 @@ pub struct Grant {
         skip_serializing_if = "Option::is_none"
     )]
     pub registry_source: Option<crate::config::model::RegistryServiceRef>,
+    /// 两阶段选址入口在当前业务服务中获准查看和提议的来源。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub registry_sources: Vec<crate::config::model::RegistryServiceRef>,
     #[serde(default)]
     pub prepare: Option<Preparation>,
     #[serde(

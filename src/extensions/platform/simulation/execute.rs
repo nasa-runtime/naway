@@ -571,6 +571,13 @@ impl Run<'_> {
                 }
             }
             let mut candidates = Vec::new();
+            if entry.contract.selects_source() {
+                // 逐次节点样本无法证明来源资格，隔离运行不能用宿主默认来源填补缺失的选源证据。
+                self.record(index, step, "fixture_missing", "host")["input"] =
+                    json!("registry_sources");
+                self.terminal = Some("uncovered");
+                continue;
+            }
             if entry.contract.select_upstream {
                 // 隔离运行只消费逐次合成集合。缺席和已确认空集必须分别报告，不接触线上目录。
                 let ordinal = self.attempt.ok_or("invalid_sample")?;

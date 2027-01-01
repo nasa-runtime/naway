@@ -346,33 +346,51 @@ pub(in crate::extensions::platform) fn validate_targets(
                 .services
                 .get(&policy.service)
                 .context("selection service missing")?;
-            let source_approval = route
+            let selector = route
                 .plan
                 .steps
                 .iter()
-                .find(|step| step.binding.contract.select_upstream)
-                .and_then(|step| step.binding.grant.registry_source.as_ref());
-            // 动态来源必须单独批准当前默认映射。普通节点权限不能因快照改用另一中心而扩张。
-            let scoped = match (service.source.as_deref(), source_approval) {
-                (Some("registry"), Some(approved)) => {
+                .find(|step| step.binding.contract.select_upstream);
+            let source_approval =
+                selector.and_then(|step| step.binding.grant.registry_source.as_ref());
+            let source_choices = selector.map_or(&[][..], |step| {
+                step.binding.grant.registry_sources.as_slice()
+            });
+            let matches_target = |approved: &crate::config::model::RegistryServiceRef| {
+                service.sources.iter().any(|target| {
+                    target.resolved_alias() == approved.resolved_alias()
+                        && target.qualifier == approved.qualifier
+                        && target.service == approved.service
+                })
+            };
+            // 动态来源必须单独批准对应映射，普通节点权限不能因配置切换而扩张。
+            let scoped = if service.source.as_deref() == Some("registry") {
+                let sources_proven = if let Some(approved) = source_approval {
                     let default = service.default_source.as_deref().or_else(|| {
                         let [target] = service.sources.as_slice() else {
                             return None;
                         };
                         Some(target.resolved_alias())
                     });
-                    !route.plan.decides_retry()
-                        && policy.requirement.signing.is_none()
-                        && service.instances.is_empty()
-                        && default == Some(approved.resolved_alias())
-                        && service.sources.iter().any(|target| {
-                            target.resolved_alias() == approved.resolved_alias()
-                                && target.qualifier == approved.qualifier
-                                && target.service == approved.service
-                        })
-                }
-                (None | Some("static"), None) => (1..=32).contains(&service.instances.len()),
-                _ => false,
+                    default == Some(approved.resolved_alias()) && matches_target(approved)
+                } else {
+                    // 当前主动探测和窗口摘除以宿主默认来源对账，其他来源尚不能共享这些事实。
+                    service.sources.len() > 1
+                        && !source_choices.is_empty()
+                        && source_choices.iter().all(matches_target)
+                        && service.health_check.is_none()
+                        && service.outlier.is_none()
+                        && service.load_feedback.is_none()
+                };
+                !route.plan.decides_retry()
+                    && policy.requirement.signing.is_none()
+                    && service.instances.is_empty()
+                    && sources_proven
+            } else {
+                source_approval.is_none()
+                    && source_choices.is_empty()
+                    && matches!(service.source.as_deref(), None | Some("static"))
+                    && (1..=32).contains(&service.instances.len())
             };
             ensure!(
                 scoped

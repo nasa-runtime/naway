@@ -3,7 +3,8 @@
 use super::{AttemptFacts, Call, Lease};
 use anyhow::{ensure, Result};
 use http::HeaderMap;
-use std::sync::Arc;
+use naway_plugin::headers::{Candidate, SourceChoice, UpstreamSelection};
+use std::sync::{Arc, OnceLock};
 
 mod result;
 
@@ -11,6 +12,7 @@ mod result;
 pub(in crate::extensions::platform) struct AttemptHooks {
     call: Arc<Call>,
     results: Option<Arc<Lease>>,
+    source: Option<Arc<OnceLock<String>>>,
 }
 
 impl AttemptHooks {
@@ -19,7 +21,7 @@ impl AttemptHooks {
     /// 参数说明:
     /// - `call`：已完成请求级字段和主体裁决的运行上下文。
     ///
-    /// 返回: 不含可变尝试状态的执行依据。
+    /// 返回: 冻结的执行依据和可选的请求级来源槽，逐次节点句柄仍各自独立。
     pub(in crate::extensions::platform) fn new(call: &Call) -> Self {
         let results = call
             .plan
@@ -32,10 +34,105 @@ impl AttemptHooks {
             })
             .flatten()
             .map(Arc::new);
+        let source = call
+            .plan
+            .steps
+            .iter()
+            .any(|step| step.binding.contract.selects_source())
+            .then(|| Arc::new(OnceLock::new()));
         Self {
             call: Arc::new(call.clone()),
             results,
+            source,
         }
+    }
+
+    /// 业务作用: 读取来源选择批准和本请求已确定的来源，给两个选择步骤分配共同预算。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 只有已声明两阶段选择的入口才能获得允许列表、原来源及本阶段总超时。
+    pub(in crate::extensions::platform) fn source_scope(
+        &self,
+    ) -> Option<(
+        &[crate::config::model::RegistryServiceRef],
+        Option<&str>,
+        u64,
+    )> {
+        let source = self.source.as_ref()?;
+        let entry = self
+            .call
+            .plan
+            .steps
+            .iter()
+            .find(|step| step.binding.contract.selects_source())?;
+        Some((
+            &entry.binding.grant.registry_sources,
+            source.get().map(String::as_str),
+            entry.binding.binding.timeout_ms,
+        ))
+    }
+
+    /// 业务作用: 在首次尝试向插件投影来源句柄，后续重试锁定原来源并更新本次的关联句柄。
+    ///
+    /// 参数说明:
+    /// - `ordinal`：本次业务尝试序号。
+    /// - `aliases`：宿主证明仍有可选节点、且属于实际批准范围的来源。
+    ///
+    /// 返回: 本请求第一次确定的来源对应的新鲜句柄。未知句柄、失权或冲突不能进入节点阶段。
+    pub(in crate::extensions::platform) async fn choose_source(
+        &self,
+        ordinal: usize,
+        aliases: &[&str],
+    ) -> Result<SourceChoice> {
+        use anyhow::Context;
+        let pin = self
+            .source
+            .as_ref()
+            .context("source selection unavailable")?;
+        if let Some(alias) = pin.get() {
+            return source_choice(alias);
+        }
+        ensure!(
+            (1..=16).contains(&aliases.len()),
+            "invalid source choice count"
+        );
+        let mut call = self.call.as_ref().clone();
+        let choices;
+        {
+            // 不得把来源清单交给已失权的执行器，也不持许可等执行进程返回。
+            let _gate = call.lease.validate(&call.used)?;
+            choices = aliases
+                .iter()
+                .map(|alias| source_choice(alias))
+                .collect::<Result<Vec<_>>>()?;
+            call.candidates = choices
+                .iter()
+                .map(|source| Candidate {
+                    handle: source.handle.clone(),
+                    zone: None,
+                })
+                .collect();
+            call.event = Some(selection_event(UpstreamSelection::Sources {
+                choices: choices.clone(),
+            })?);
+        }
+        call.attempt = Some(AttemptFacts {
+            ordinal: u32::try_from(ordinal)?,
+            trace: None,
+        });
+        call.phase("select_upstream", None, &mut HeaderMap::new())
+            .await?;
+        let _gate = call.lease.validate(&call.used)?;
+        let selected = choices
+            .get(call.selected.context("no source selected")?)
+            .context("unknown source selection")?;
+        // 原来源一旦确定便供整个请求使用，绝不因后续健康结果或另一回包而切换。
+        ensure!(
+            pin.get_or_init(|| selected.alias.clone()) == &selected.alias,
+            "request already pinned another source",
+        );
+        Ok(selected.clone())
     }
 
     /// 业务作用: 在固定来源的可用层内投影一次性句柄，由同一次调用将返回值解析回宿主实例。
@@ -43,12 +140,14 @@ impl AttemptHooks {
     /// 参数说明:
     /// - `ordinal`：从一开始的本次业务尝试序号。
     /// - `nodes`：宿主排除历史、失效和越界目标后冻结的有序候选。
+    /// - `source`：两阶段选择在本次调用确定的来源。宿主直接选源时保持隐式。
     ///
     /// 返回: 本次获准的唯一实例。失权、无候选或句柄不匹配时不分派。
     pub(in crate::extensions::platform) async fn choose(
         &self,
         ordinal: usize,
         nodes: &[Arc<crate::upstream::UpstreamInstance>],
+        source: Option<&SourceChoice>,
     ) -> Result<Arc<crate::upstream::UpstreamInstance>> {
         use anyhow::Context;
         let mut call = self.call.as_ref().clone();
@@ -63,17 +162,19 @@ impl AttemptHooks {
             // 不向失权执行器投影服务拓扑，等待异步结果期间不持有许可锁。
             let _gate = call.lease.validate(&call.used)?;
             for node in nodes {
-                let mut nonce = [0u8; 16];
-                getrandom::getrandom(&mut nonce)
-                    .map_err(|_| anyhow::anyhow!("candidate nonce unavailable"))?;
-                call.candidates.push(naway_plugin::headers::Candidate {
-                    handle: format!("{:032x}", u128::from_be_bytes(nonce)),
+                call.candidates.push(Candidate {
+                    handle: selection_handle()?,
                     zone: if entry.binding.contract.read_zone {
                         node.zone.as_deref().map(str::to_owned)
                     } else {
                         None
                     },
                 });
+            }
+            if let Some(source) = source {
+                call.event = Some(selection_event(UpstreamSelection::Nodes {
+                    source: source.clone(),
+                })?);
             }
         }
         call.attempt = Some(AttemptFacts {
@@ -124,4 +225,41 @@ impl AttemptHooks {
         call.phase("before_attempt", None, headers).await?;
         Ok(call.used)
     }
+}
+
+/// 业务作用: 生成只在本次来源或节点候选表内有效的宿主句柄。
+///
+/// 参数说明: 无。
+///
+/// 返回: 取得独立随机值时返回定长标识，系统随机源不可用时阻断选址。
+fn selection_handle() -> Result<String> {
+    let mut nonce = [0u8; 16];
+    getrandom::getrandom(&mut nonce).map_err(|_| anyhow::anyhow!("candidate nonce unavailable"))?;
+    Ok(format!("{:032x}", u128::from_be_bytes(nonce)))
+}
+
+/// 业务作用: 为已证实可用的来源构造当次执行可见的关联值。
+///
+/// 参数说明:
+/// - `alias`：当前业务服务获准投影的来源别名。
+///
+/// 返回: 保留别名和短期句柄，不复制连接、地址或注册配置。
+fn source_choice(alias: &str) -> Result<SourceChoice> {
+    Ok(SourceChoice {
+        alias: alias.to_owned(),
+        handle: selection_handle()?,
+    })
+}
+
+/// 业务作用: 在已有选址入口内标识当前步骤，保持旧单源入口的视图不变。
+///
+/// 参数说明:
+/// - `selection`：本步骤已完成授权过滤的来源数据。
+///
+/// 返回: 与现有事件投影逻辑兼容的选址事实。
+fn selection_event(selection: UpstreamSelection) -> Result<serde_json::Value> {
+    Ok(serde_json::json!({
+        "phase": "select_upstream",
+        "selection": serde_json::to_value(selection)?,
+    }))
 }

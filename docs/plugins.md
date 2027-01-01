@@ -422,6 +422,42 @@ end
 内层空数组表示没有合格节点，缺少对应轮次则标为未覆盖。模拟结果展示候选总数和从 1 开始的
 选择位置。
 
+#### 由插件先选择来源再选择节点
+
+需要同时决定来源和节点时，Lua 入口在原有 `upstream.select` 之外声明
+`upstream.source.select`，Grant 使用 `registry_sources` 列出本逻辑服务获准使用的来源。
+每项固定服务内别名、连接及其服务别名。宿主的普通路由仍以服务的 `default_source` 选择来源。
+
+```yaml
+registry_sources:
+  - { alias: primary, qualifier: east, service: orders }
+  - { alias: standby, qualifier: west, service: orders }
+```
+
+首次选择时，`ctx.event.selection.step` 为 `sources`，`choices` 仅包含当前有合格节点的已批准来源，
+字段为 `alias` 和 `handle`。返回 `selected_upstream` 指定来源句柄。随后的 `nodes` 步骤通过
+`ctx.event.selection.source` 回显选定来源，`ctx.candidates` 只包含该来源的合格节点。
+此时 `selected_upstream` 必须是同一次节点调用交付的节点句柄。
+
+```lua
+return function(ctx)
+  local selection = ctx.event.selection
+  if selection.step == "sources" then
+    for _, source in ipairs(selection.choices) do
+      if source.alias == "primary" then
+        return {selected_upstream = source.handle}
+      end
+    end
+    error("preferred source unavailable")
+  end
+  return {selected_upstream = ctx.candidates[1].handle}
+end
+```
+
+首次选源和选点共用绑定超时。重试只在首次确定的来源刷新候选，以新的节点句柄再次调用，
+所选来源失效时停止分派。两阶段入口与主动健康探测、窗口摘除和负载反馈策略互斥。
+隔离试跑中的普通节点样本只能覆盖单阶段选择，缺少来源样本时报告未覆盖。
+
 ### 在每次业务尝试上设置普通头
 
 已启用插件身份保护的普通 HTTP 路由可绑定位于隔离 Lua 的 `before_attempt`。网关选定本次业务实例后，入口只修改该尝试的普通头副本。使用 `attempt.index.read` 可读取从 1 开始的 `ctx.attempt`。

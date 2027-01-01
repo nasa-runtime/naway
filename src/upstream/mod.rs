@@ -1330,12 +1330,14 @@ impl UpstreamDirectory {
     ///
     /// 参数说明:
     /// - `service`：当前路由已批准的逻辑服务。
+    /// - `source`：经独立批准且在本次操作固定的来源别名，省略时使用宿主默认来源。
     /// - `excluded`：请求历史及当前健康策略排除的地址或端点身份。
     ///
     /// 返回: 主备与地域层筛选后的节点。来源失效、候选超限或缺少有效层时返回空集。
     pub(crate) fn business_candidates(
         &self,
         service: &str,
+        source: Option<&str>,
         excluded: impl Fn(&str) -> bool,
     ) -> Vec<Arc<UpstreamInstance>> {
         let Some(policy) = self.services.get(service) else {
@@ -1347,7 +1349,17 @@ impl UpstreamDirectory {
         ) {
             return Vec::new();
         }
-        let current = self.instances_for(service, policy);
+        let current = if let Some(alias) = source {
+            // 显式选源失败不能退回默认，原请求的重试也必须留在此来源。
+            let Some(candidate) = policy.registry_source(Some(alias)) else {
+                return Vec::new();
+            };
+            self.dynamic
+                .current_instances(&candidate.slot, Some(candidate.binding), 0)
+                .map_or(UpstreamInstances::Empty, UpstreamInstances::Dynamic)
+        } else {
+            self.instances_for(service, policy)
+        };
         let instances = current.as_slice();
         // 超限时不能返回部分候选。具名来源的实例需要当前发布者和时效证据。
         if instances.len() > 32 {
@@ -1368,6 +1380,7 @@ impl UpstreamDirectory {
     ///
     /// 参数说明:
     /// - `service`：当前快照已经锁定的逻辑服务。
+    /// - `source`：已批准的来源，省略时沿用宿主默认绑定。
     /// - `node`：通过当前同源候选层复验的端点。
     ///
     /// 返回: 仍由同一来源确认的节点提交凭据。静态服务无须此凭据，由调用方直接保留原路径。
@@ -1375,14 +1388,10 @@ impl UpstreamDirectory {
     pub(crate) fn registry_endpoint_permit(
         &self,
         service: &str,
+        source: Option<&str>,
         node: &Arc<UpstreamInstance>,
     ) -> Option<dynamic::EndpointPermit> {
-        let source = self
-            .services
-            .get(service)?
-            .managed_sources
-            .as_ref()?
-            .default();
+        let source = self.services.get(service)?.registry_source(source)?;
         self.dynamic
             .endpoint_permit(&source.slot, source.binding, node)
     }
@@ -2973,6 +2982,23 @@ impl ServiceSnapshot {
         self.managed_sources
             .as_ref()
             .map_or(name, |sources| sources.default().slot.as_str())
+    }
+
+    /// 业务作用: 在同一逻辑服务内解析已经由宿主批准的来源别名。
+    ///
+    /// 参数说明:
+    /// - `alias`：本次显式选择的来源。省略时沿用本代宿主默认来源。
+    ///
+    /// 返回: 当前快照中的精确发布映射。指定别名缺失时不返回默认来源。
+    fn registry_source(&self, alias: Option<&str>) -> Option<&managed_discovery::Candidate> {
+        let sources = self.managed_sources.as_ref()?;
+        match alias {
+            Some(alias) => sources
+                .candidates
+                .iter()
+                .find(|candidate| candidate.alias == alias),
+            None => Some(sources.default()),
+        }
     }
 
     /// 业务作用：将同代服务拥有的所有发布槽位提供给凭据复验，候选和默认使用同一授权期限。

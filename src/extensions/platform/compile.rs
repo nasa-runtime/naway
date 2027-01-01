@@ -809,6 +809,9 @@ impl<'a> Registry<'a> {
             if let Some(source) = &grant.registry_source {
                 view["registry_source"] = serde_json::to_value(source)?;
             }
+            if !grant.registry_sources.is_empty() {
+                view["registry_sources"] = serde_json::to_value(&grant.registry_sources)?;
+            }
             self.catalog.grants.push(view);
         }
         let mut ids = BTreeSet::new();
@@ -1580,11 +1583,30 @@ fn check_grant(grant: &Grant, package: &Package, entry: &Hook) -> Result<()> {
             && grant.max_retry_delay_ms.is_none_or(|ms| ms <= 60000),
         "retry decision requires an explicit delay limit"
     );
-    if let Some(source) = &grant.registry_source {
-        // 具名实例列表只交给声明该职责且指向唯一业务服务的入口。
+    let selects_source = entry
+        .requires
+        .iter()
+        .any(|item| item == "upstream.source.select");
+    ensure!(
+        if selects_source {
+            matches!(package.manifest.runtime, Runtime::Lua { .. })
+                && grant.registry_source.is_none()
+                && (1..=16).contains(&grant.registry_sources.len())
+        } else {
+            grant.registry_sources.is_empty()
+        },
+        "source selection requires its own bounded Lua approval"
+    );
+    let mut aliases = BTreeSet::new();
+    let mut targets = BTreeSet::new();
+    for source in grant.registry_source.iter().chain(&grant.registry_sources) {
+        // 来源列表只能交给明确声明选址且绑定到唯一业务服务的入口。
         ensure!(
-            entry.phase == "select_upstream" && grant.services.len() == 1,
-            "registry source approval requires selection for one service"
+            entry.phase == "select_upstream"
+                && grant.services.len() == 1
+                && aliases.insert(source.resolved_alias())
+                && targets.insert((&source.qualifier, &source.service)),
+            "registry source approval requires distinct bindings for one service"
         );
         for name in [source.resolved_alias(), &source.qualifier, &source.service] {
             ensure!(

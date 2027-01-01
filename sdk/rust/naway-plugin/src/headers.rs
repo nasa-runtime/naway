@@ -119,6 +119,26 @@ pub struct Candidate {
     pub zone: Option<String>,
 }
 
+/// 业务服务内获准的来源，别名和短期句柄不包含注册连接信息。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceChoice {
+    pub alias: String,
+    pub handle: String,
+}
+
+/// 两次选择共享同一次业务尝试。只有来源确定后才交付该来源的节点句柄。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "step", rename_all = "snake_case", deny_unknown_fields)]
+pub enum UpstreamSelection {
+    Sources {
+        choices: Vec<SourceChoice>,
+    },
+    Nodes {
+        source: SourceChoice,
+    },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct View {
@@ -454,6 +474,68 @@ pub fn rpc_method(path: &str) -> bool {
     path.len() <= 512 && valid(method) && service.split('.').all(valid)
 }
 
+/// 业务作用: 验证两阶段来源和节点句柄来自不同作用域，防止混用或追加未经批准的字段。
+///
+/// 参数说明:
+/// - `view`：宿主提供的完整当前阶段视图。
+///
+/// 返回: 来源候选与当前句柄表配对且无额外信息时成功，节点阶段还须关联一个已选来源。
+fn validate_source_selection(view: &View) -> Result<()> {
+    let event = view
+        .event
+        .as_ref()
+        .and_then(Value::as_object)
+        .context("missing source view")?;
+    ensure!(event.len() == 2, "unexpected source view fields");
+    let selection = serde_json::from_value::<UpstreamSelection>(
+        event
+            .get("selection")
+            .context("missing source selection step")?
+            .clone(),
+    )?;
+    let valid_source = |source: &SourceChoice| {
+        (1..=128).contains(&source.alias.len())
+            && source
+                .alias
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+            && source.handle.len() == 32
+            && source.handle.bytes().all(|byte| byte.is_ascii_hexdigit())
+    };
+    match selection {
+        UpstreamSelection::Sources {
+            choices,
+        } => {
+            let mut aliases = BTreeSet::new();
+            ensure!(
+                (1..=16).contains(&choices.len())
+                    && choices.len() == view.candidates.len()
+                    && choices
+                        .iter()
+                        .zip(&view.candidates)
+                        .all(|(source, handle)| {
+                            valid_source(source)
+                                && aliases.insert(&source.alias)
+                                && source.handle == handle.handle
+                                && handle.zone.is_none()
+                        }),
+                "invalid source choices"
+            );
+        }
+        UpstreamSelection::Nodes {
+            source,
+        } => ensure!(
+            valid_source(&source)
+                && view
+                    .candidates
+                    .iter()
+                    .all(|node| node.handle != source.handle),
+            "invalid selected source or mixed handle"
+        ),
+    }
+    Ok(())
+}
+
 impl Contract {
     /// 业务作用：从已核验清单选出一个入口的读写约束，排除未批准的状态、头名和主动诊断。
     ///
@@ -624,6 +706,7 @@ impl Contract {
                         | "frame.read"
                         | "response.local"
                         | "upstream.select"
+                        | "upstream.source.select"
                         | "upstream.zone.read"
                         | "cache.skip"
                         | "cache.partition"
@@ -690,7 +773,8 @@ impl Contract {
         );
         ensure!(
             has("upstream.select") == select_upstream
-                && (!has("upstream.zone.read") || select_upstream),
+                && (!(has("upstream.zone.read") || has("upstream.source.select"))
+                    || select_upstream),
             "upstream capability outside selection"
         );
         if select_upstream {
@@ -1002,7 +1086,7 @@ impl Contract {
             grpc_start,
             grpc_end,
             ws_protocols: hook.ws_protocols.iter().cloned().collect(),
-            event: event.then(|| hook.phase.clone()),
+            event: (event || has("upstream.source.select")).then(|| hook.phase.clone()),
             event_choice: has("event.choose"),
             prefix: has("stream.prefix.read"),
             udp_open,
@@ -1039,6 +1123,15 @@ impl Contract {
         })
     }
 
+    /// 业务作用: 判断当前入口是否有权在选择节点前取得独立来源句柄。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 制品声明了逐次来源选择时为真。仅有节点选择权时不会提供来源视图。
+    pub fn selects_source(&self) -> bool {
+        self.select_upstream && self.event.as_deref() == Some("select_upstream")
+    }
+
     /// 业务作用：投递前检查头部和尾部的独立可见范围与必需输入，缺失状态与未知枚举均不可猜测。
     ///
     /// 参数说明:
@@ -1064,6 +1157,9 @@ impl Contract {
             },
             "invalid event projection"
         );
+        if self.selects_source() {
+            validate_source_selection(view)?;
+        }
         let udp_valid = match view.udp {
             Some(UdpView::Open {
                 ..

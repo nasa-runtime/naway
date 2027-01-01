@@ -82,17 +82,68 @@ impl SendGuard {
         self.lease.covers_rates(plan, &self.used)
     }
 
+    /// 业务作用: 向业务代理提供已批准的来源范围和同一次选址的总截止点。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 两阶段入口的来源范围、可能已选的来源和总截止点。单阶段入口沿用原调用合同。
+    pub(crate) fn source_scope(
+        &self,
+    ) -> Option<(
+        &[crate::config::model::RegistryServiceRef],
+        Option<&str>,
+        Instant,
+    )> {
+        let (sources, pinned, timeout) = self.attempt_hooks.as_ref()?.source_scope()?;
+        Some((
+            sources,
+            pinned,
+            self.expires
+                .min(Instant::now() + Duration::from_millis(timeout)),
+        ))
+    }
+
+    /// 业务作用: 用受保护的主体许可运行本次来源选择，并复验返回的来源仍归本请求使用。
+    ///
+    /// 参数说明:
+    /// - `ordinal`：包含重试在内的业务尝试序号。
+    /// - `aliases`：宿主交付的本次合格来源别名集合。
+    ///
+    /// 返回: 授权前后有效时获得本次来源句柄。失权或未知句柄时禁止后续选点。
+    pub(crate) async fn select_source(
+        &self,
+        ordinal: usize,
+        aliases: &[&str],
+    ) -> anyhow::Result<naway_plugin::headers::SourceChoice> {
+        anyhow::ensure!(
+            self.principal_key().is_some(),
+            "selection authority unavailable"
+        );
+        let hooks = self
+            .attempt_hooks
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("selection hooks missing"))?;
+        let selected = hooks.choose_source(ordinal, aliases).await?;
+        anyhow::ensure!(
+            self.principal_key().is_some(),
+            "selection authority expired"
+        );
+        Ok(selected)
+    }
+
     /// 业务作用: 以受保护的本次业务身份发起选址，不向插件交付主体或实例地址。
     ///
     /// 参数说明:
     /// - `ordinal`：包含重试在内的业务尝试序号。
     /// - `nodes`：当前获准的单源候选实例。
+    /// - `source`：两阶段入口先行确定的来源句柄，宿主默认来源沿用隐式绑定。
     ///
     /// 返回: 仅在选址前后身份和完整许可仍有效时给出实例，否则停止发送。
     pub(crate) async fn select_upstream(
         &self,
         ordinal: usize,
         nodes: &[Arc<crate::upstream::UpstreamInstance>],
+        source: Option<&naway_plugin::headers::SourceChoice>,
     ) -> anyhow::Result<Arc<crate::upstream::UpstreamInstance>> {
         // 退避和执行器排队都可能跨越身份期限，两侧分别复核。
         anyhow::ensure!(
@@ -103,7 +154,7 @@ impl SendGuard {
             .attempt_hooks
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("selection hooks missing"))?;
-        let node = hooks.choose(ordinal, nodes).await?;
+        let node = hooks.choose(ordinal, nodes, source).await?;
         anyhow::ensure!(
             self.principal_key().is_some(),
             "selection authority expired"
