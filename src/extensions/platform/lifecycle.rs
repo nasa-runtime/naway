@@ -1041,21 +1041,21 @@ impl Lease {
         Ok(guard)
     }
 
-    /// 业务作用: 会话继续交付之前复验同代策略，旧配置只能结束原会话。
+    /// 业务作用: 在当前策略仍可签发新动作时复验连续授权。
     ///
     /// 参数说明:
-    /// - `used`：握手和消息依赖的许可位置。
+    /// - `used`：本次动作所依赖的许可位置。
     ///
-    /// 返回: 策略仍活跃时返回同步读门。换代或撤权阻止新的消息授权。
+    /// 返回: 策略仍活跃时返回同步读门，换代或撤权后不再放行新的动作。
     #[cfg(feature = "plugin-processor")]
-    pub(super) fn validate_session(
+    pub(super) fn validate_active(
         &self,
         used: &[bool],
     ) -> Result<parking_lot::RwLockReadGuard<'_, ()>> {
         let gate = self.validate(used)?;
         ensure!(
             !self.plan.generation.retired.load(Ordering::Acquire),
-            "session policy retired"
+            "plugin policy retired"
         );
         Ok(gate)
     }

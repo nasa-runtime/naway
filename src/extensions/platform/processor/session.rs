@@ -225,8 +225,7 @@ impl Check {
             .session_revalidation
             .as_ref()
             .expect("compiled session check");
-        self.started.elapsed() < operation.max_age
-            && self.lease.validate_session(&self.used).is_ok()
+        self.started.elapsed() < operation.max_age && self.lease.validate_active(&self.used).is_ok()
     }
 
     /// 业务作用: 空闲期也按固定周期执行一次复验；同一会话保持单飞且不可延长绝对期限。
@@ -252,7 +251,7 @@ impl Check {
             let elapsed = self.started.elapsed();
             let next = {
                 // 拒绝使用旧许可批准新的会话周期。复验发生在原会话持有的授权提交门内。
-                let gate = self.lease.validate_session(&self.used);
+                let gate = self.lease.validate_active(&self.used);
                 let capacity = self.lease.slots[op.position]
                     .as_ref()
                     .and_then(|slot| slot.permit().ok());

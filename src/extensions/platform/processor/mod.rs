@@ -13,6 +13,7 @@ mod lookup;
 #[cfg(feature = "native-plugins")]
 pub(in crate::extensions::platform) mod native;
 mod policy;
+pub(in crate::extensions::platform) mod pre_auth;
 mod quota;
 pub(in crate::extensions::platform) mod rate;
 mod remote;

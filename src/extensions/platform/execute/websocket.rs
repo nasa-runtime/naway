@@ -122,7 +122,7 @@ impl WebSocketOffer {
         #[cfg(feature = "plugin-processor")]
         if self.call.plan.session_revalidation.is_some() {
             // 两侧升级必须在原会话计划仍活动时成立，迟到握手不能开启新的受管会话。
-            return self.call.lease.validate_session(&self.call.used).is_ok();
+            return self.call.lease.validate_active(&self.call.used).is_ok();
         }
         self.call.lease.validate(&self.call.used).is_ok()
     }

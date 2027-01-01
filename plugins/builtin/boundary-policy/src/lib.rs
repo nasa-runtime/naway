@@ -6,5 +6,8 @@ pub use subrequest::SUBREQUEST;
 mod usage_settle;
 pub use usage_settle::USAGE;
 
+mod route_pre_auth;
+pub use route_pre_auth::PRE_AUTH;
+
 mod session_revalidate;
 pub use session_revalidate::SESSION;

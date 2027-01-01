@@ -67,7 +67,7 @@ pub const STAGES: &[Stage] = &[
     stage(7, "tls_established", Listener, Lua, "handshake"),
     stage(8, "ingress", Ingress, Lua, "ingress"),
     stage(9, "before_route", Ingress, Lua, "before_match"),
-    stage(66, "route_pre_auth", Route, Planned, "matched_layer"),
+    stage(66, "route_pre_auth", Route, Builtin, "matched_layer"),
     stage(
         74,
         "challenge_select",

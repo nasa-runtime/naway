@@ -1921,6 +1921,42 @@ impl GatewayProxy {
             if !route.permits_method(&parts) {
                 break 'dispatch text_status(405, "method not allowed");
             }
+            #[cfg(feature = "plugin-processor")]
+            if let Some(plan) = route.plugin_plan.as_ref() {
+                use crate::extensions::platform::{check_route_pre_auth, PreAuthRejection};
+                let length = forward_body
+                    .as_ref()
+                    .map_or(Some(0), |body| body.size_hint().exact());
+                if let Err(rejection) =
+                    check_route_pre_auth(plan, &parts, length, conn.client_cert_verified)
+                {
+                    // 早期拒绝在认证、风险依赖和实体读取之前结束，不消耗业务调用预算。
+                    let (mut response, kind) = match rejection {
+                        PreAuthRejection::Forbidden => (
+                            text_status(403, "route pre-auth denied"),
+                            ErrorKind::AccessDenied,
+                        ),
+                        PreAuthRejection::BodyLimit => (
+                            text_status(413, "route pre-auth body limit"),
+                            ErrorKind::InvalidBody,
+                        ),
+                        PreAuthRejection::Challenge(header) => {
+                            let mut response = text_status(401, "verified edge required");
+                            response.headers_mut().insert(WWW_AUTHENTICATE, header);
+                            (response, ErrorKind::AuthenticationRequired)
+                        }
+                        PreAuthRejection::Unavailable => (
+                            text_status(503, "route pre-auth unavailable"),
+                            ErrorKind::PolicyUnavailable,
+                        ),
+                    };
+                    response.headers_mut().insert(
+                        http::header::CACHE_CONTROL,
+                        HeaderValue::from_static("no-store"),
+                    );
+                    break 'dispatch ErrorScope::classified(response, kind);
+                }
+            }
             if let Some(resp) = enforce_waf_head(&route, &parts, self.metrics.as_ref()) {
                 // 原生WAF拒绝分支才有计数资格，普通上游403不提供自动封禁证据。
                 self.maybe_auto_ban(&parts, snap.version, client_ip, auto_ban::Signal::Waf)

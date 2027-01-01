@@ -27,6 +27,8 @@ pub struct Extensions {
     pub usage_settlements: Vec<UsageSettlement>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub session_policies: Vec<SessionPolicy>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pre_auth_policies: Vec<PreAuthPolicy>,
     pub bindings: Vec<Binding>,
     pub route_requirements: Vec<RouteRequirement>,
     pub revocations: Vec<Revocation>,
@@ -406,6 +408,24 @@ pub struct SessionPolicy {
     pub max_age_ms: u64,
 }
 
+/// 公开路由在读取正文和认证之前执行的独立保护。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreAuthPolicy {
+    pub id: String,
+    pub workspace: String,
+    pub proxy: String,
+    pub route: String,
+    pub binding: String,
+    pub methods: Vec<String>,
+    #[serde(default)]
+    pub deny: bool,
+    #[serde(default)]
+    pub max_body_bytes: Option<u64>,
+    #[serde(default)]
+    pub challenge_realm: Option<String>,
+}
+
 /// 路由保护由独立记录持有，删除路由上的引用不能静默释放保护要求。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -433,6 +453,8 @@ pub struct RouteRequirement {
     pub usage_settlement: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_auth_policy: Option<String>,
     #[serde(default)]
     pub resource: Option<Resource>,
     #[serde(default)]

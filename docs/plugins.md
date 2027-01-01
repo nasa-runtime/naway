@@ -760,7 +760,7 @@ flow:
 在插件中心的“路由执行链”展开“按依赖排序的插件链与本机支持范围”，或读取 `GET /api/plugins/capabilities` 的 `capabilities.stages`。编号由 [SDK 阶段表](../sdk/rust/naway-plugin/src/stages.rs) 固定。按生命周期和触发事件识别分支，同阶段先满足数据依赖，再按 `order` 和绑定名排序。只有显式启用、通过预检且实际到达的步骤会运行。
 
 * `compiled` 表示本机编译了相应模块，具体协议、制品、权限与路由组合仍需预检。`not_compiled` 表示本机缺少必要的构建特性。
-* `planned` 仅说明预留的执行位置，不能装配。当前 66–73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
+* `planned` 仅说明预留的执行位置，不能装配。当前 67–73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
 * 普通 HTTP 每次回源在 23 之后、24 之前同步移交。重试重入 21。连接、会话、每次依赖调用及后台事件按各自触发条件执行，不能按表循环调用。
 
 <details>
@@ -777,7 +777,7 @@ flow:
 | 07 | `tls_established` | 监听器 | `handshake` | Lua |
 | 08 | `ingress` | 入口 | `ingress` | Lua |
 | 09 | `before_route` | 入口 | `before_match` | Lua |
-| 66 | `route_pre_auth` | 路由 | `matched_layer` | 预留 |
+| 66 | `route_pre_auth` | 路由 | `matched_layer` | 内置早期路由准入 |
 | 74 | `challenge_select` | 路由 | `matched_layer` | 66 的动作 |
 | 10 | `route_matched` | 路由 | `route` | Lua |
 | 11 | `authenticate` | 路由 | `route` | 裁决处理器 |
@@ -925,6 +925,12 @@ fallback:
 在已有 `ws_upgrade` 子协议保护和 `ws_frame` 预算的固定 HTTP(S) 直连 WebSocket 路由上，绑定 `builtin: {id: naway.session, api: 1}`、`phase: session_revalidate`、`entry: revalidate` 和 `failure_mode: closed`。需要 `plugin-processor` 与 `lua-scripts`。在路由 `plugins.session_revalidate` 启用，并以 `extensions.route_requirements.session_policy` 保留独立保护。策略位于 `extensions.session_policies`，需声明 `id`、`workspace`、`proxy`、`route`、`binding`、`interval_ms` 和 `max_age_ms`。接入资源是精确匹配 GET 的一个入口路径。
 
 两端都升级后才开始计时。网关按单调时间定时检查原会话授权，空闲连接也参加复验。消息开始处理及插件返回后均检查寿命和许可。活动计划更新、权限撤回或绝对寿命耗尽会中止业务传输，并在协议边界允许时发送 WebSocket 1008。定时复验不可扩大授权或延长绝对寿命。权限来源是网关已确认的原子协议及消息授权。
+
+#### 认证前的路由准入与边缘挑战
+
+普通固定 HTTP(S) 路由可在入口 ACL 和方法校验之后、认证和正文读取之前执行 `route_pre_auth`。使用 `builtin: {id: naway.ingress, api: 1}`、`entry: pre_auth` 和 `failure_mode: closed`，由路由 `plugins.route_pre_auth` 启用。 `extensions.route_requirements.pre_auth_policy` 与精确路径和方法共同保留独立保护。`extensions.pre_auth_policies` 中声明 `id`、`workspace`、`proxy`、`route`、`binding`、`methods`，以及可选的 `deny`、`max_body_bytes` 或 `challenge_realm`。路由明确允许 GET 或 POST。设置字节上限后，以协议提供的原始实体长度作准，长度未知或超限返回 413。固定拒绝返回 403，必要权限无法核对时返回 503。
+
+`challenge_select` 是 `route_pre_auth` 的一个动作。仅精确 GET 可设置 `challenge_realm`。代理使用禁用明文端口和 HTTP/3 的专用 TLS listener，且在 `tls.client_auth` 为该入口声明 `mode: optional` 和信任的边缘 CA。已由传输层确认边缘证书的请求继续通过同样的应用认证；缺少证明时返回 401、固定 `WWW-Authenticate: NawayEdge realm="<名称>"` 和 `Cache-Control: no-store`。客户端声明的证书结果或代理头不构成证明。挑战直接交给客户端，无需读取实体或调用认证服务。
 
 #### 普通 HTTP 插件的逐次回源复验
 

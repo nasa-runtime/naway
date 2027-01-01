@@ -12,6 +12,7 @@ pub mod operation_claim;
 mod package;
 pub mod rate;
 pub mod response_seal;
+pub mod route_pre_auth;
 pub mod schema;
 pub mod session_revalidate;
 pub mod stages;
