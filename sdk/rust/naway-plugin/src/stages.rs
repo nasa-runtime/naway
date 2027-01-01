@@ -179,7 +179,7 @@ pub const STAGES: &[Stage] = &[
     ),
     stage(65, "session_revalidate", Session, Builtin, "renewal"),
     stage(71, "delivery_grant", Session, Builtin, "before_delivery"),
-    stage(73, "pressure_policy", Background, Planned, "window_closed"),
+    stage(73, "pressure_policy", Background, Builtin, "window_closed"),
     stage(51, "connection_close", Listener, Lua, "connection_end"),
     stage(52, "drain", Route, Lua, "retired"),
     stage(53, "dispose", Route, Lua, "last_lease_released"),

@@ -64,6 +64,7 @@ pub(super) fn require_route(name: &str) -> Result<()> {
                     | "tunnel_stream_admit"
                     | "fanout_admit"
                     | "delivery_grant"
+                    | "pressure_policy"
             ),
         "phase {name} cannot be bound on routes"
     );

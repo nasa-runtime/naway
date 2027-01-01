@@ -27,5 +27,8 @@ pub use delivery_grant::DELIVERY;
 mod protocol_operation_admit;
 pub use protocol_operation_admit::PROTOCOL;
 
+mod pressure_policy;
+pub use pressure_policy::PRESSURE;
+
 mod session_revalidate;
 pub use session_revalidate::SESSION;

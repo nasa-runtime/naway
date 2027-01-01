@@ -84,6 +84,8 @@ pub(crate) use processor::fanouts::{prepare as prepare_fanout, Permit as FanoutP
 pub(crate) use processor::pre_auth::{
     check as check_route_pre_auth, Rejection as PreAuthRejection,
 };
+#[cfg(feature = "plugin-processor")]
+pub(crate) use processor::pressure::pauses_new as pressure_pauses_new;
 #[cfg(all(feature = "plugin-processor", feature = "mqtt-governance"))]
 pub use processor::protocol_operations::MqttOperationPermit;
 #[cfg(feature = "plugin-processor")]
@@ -275,6 +277,8 @@ pub(crate) struct Plan {
     fanout: Option<processor::fanouts::Operation>,
     #[cfg(feature = "plugin-processor")]
     delivery: Option<processor::delivery::Operation>,
+    #[cfg(feature = "plugin-processor")]
+    pressure: Option<processor::pressure::Operation>,
     on_error: bool,
     complete: bool,
     request_entity: bool,
@@ -423,6 +427,8 @@ impl Plan {
             fanout: None,
             #[cfg(feature = "plugin-processor")]
             delivery: None,
+            #[cfg(feature = "plugin-processor")]
+            pressure: None,
             on_error: false,
             complete: false,
             request_entity: false,

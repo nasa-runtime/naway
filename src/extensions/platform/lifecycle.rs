@@ -271,6 +271,16 @@ impl std::ops::Deref for Granted {
 }
 
 impl Generation {
+    /// 业务作用: 允许后台建议限制新增流量的时间最多延续到当前代退役。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 同一代仍在接流时为真。
+    #[cfg(feature = "plugin-processor")]
+    pub(super) fn accepts_advice(&self) -> bool {
+        !self.retired.load(Ordering::Acquire)
+    }
+
     #[cfg(feature = "plugin-processor")]
     /// 业务作用: 用活动代账本检查候选可否承接当前速率状态。
     ///
@@ -800,6 +810,7 @@ impl Generation {
                             | "dispose"
                             | "complete"
                             | "attempt_result"
+                            | "pressure_policy"
                             | "grpc_end"
                             | "stream_end"
                             | "stream_close"

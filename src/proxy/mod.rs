@@ -1961,6 +1961,20 @@ impl GatewayProxy {
                     break 'dispatch ErrorScope::classified(response, kind);
                 }
             }
+            #[cfg(feature = "plugin-processor")]
+            if !websocket_upgrade
+                && !webtransport_request
+                && !grpc_request
+                && !sse_request
+                && !early_data_request
+                && route
+                    .plugin_plan
+                    .as_ref()
+                    .is_some_and(crate::extensions::platform::pressure_pauses_new)
+            {
+                // 下一窗口的有限建议只限制新增业务，拒绝路径不访问认证依赖或上游。
+                break 'dispatch protected_policy_unavailable("route pressure limit");
+            }
             if let Some(resp) = enforce_waf_head(&route, &parts, self.metrics.as_ref()) {
                 // 原生WAF拒绝分支才有计数资格，普通上游403不提供自动封禁证据。
                 self.maybe_auto_ban(&parts, snap.version, client_ip, auto_ban::Signal::Waf)
@@ -3291,7 +3305,11 @@ impl GatewayProxy {
         let managed_denial = matched_route
             .as_ref()
             .and_then(|r| r.plugin_plan.as_ref())
-            .filter(|p| p.rate_limited() || p.claims_writes())
+            .filter(|p| {
+                p.rate_limited()
+                    || p.claims_writes()
+                    || resp.extensions().get::<ProtectedPolicyDenial>().is_some()
+            })
             .and_then(|_| match resp.extensions().get::<ErrorKind>().copied() {
                 Some(
                     kind @ (ErrorKind::RateLimited
@@ -10173,6 +10191,29 @@ async fn lookup_route_cache(
             None
         }
     }
+}
+
+/// 保护拒绝可替换错误表示，但必须保留状态和禁止缓存语义。
+#[cfg(feature = "plugin-processor")]
+#[derive(Clone)]
+struct ProtectedPolicyDenial;
+
+/// 业务作用: 终止当前受保护的工作，并将拒绝状态保留到最终响应交付。
+///
+/// 参数说明:
+/// - `message`：对应当前保护入口的固定公开原因。
+///
+/// 返回: 可安全提交的固定 503，后置映射和错误页无权开放业务。
+#[cfg(feature = "plugin-processor")]
+fn protected_policy_unavailable(message: &'static str) -> Response<BoxBody> {
+    let mut response =
+        ErrorScope::classified(text_status(503, message), ErrorKind::PolicyUnavailable);
+    response.extensions_mut().insert(ProtectedPolicyDenial);
+    response.headers_mut().insert(
+        http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    response
 }
 
 /// 业务作用：用 `limit_rate` 策略包裹响应 body。

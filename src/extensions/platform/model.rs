@@ -40,6 +40,8 @@ pub struct Extensions {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub delivery_policies: Vec<DeliveryPolicy>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pressure_policies: Vec<PressurePolicy>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub protocol_operation_policies: Vec<ProtocolOperationPolicy>,
     pub bindings: Vec<Binding>,
     pub route_requirements: Vec<RouteRequirement>,
@@ -513,6 +515,18 @@ pub struct ProtocolOperationPolicy {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct PressurePolicy {
+    pub id: String,
+    pub workspace: String,
+    pub proxy: String,
+    pub route: String,
+    pub binding: String,
+    pub window_ms: u64,
+    pub threshold: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeliveryPolicy {
     pub id: String,
     pub workspace: String,
@@ -563,6 +577,8 @@ pub struct RouteRequirement {
     pub fanout_policy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_policy: Option<String>,
     #[serde(default)]
     pub resource: Option<Resource>,
     #[serde(default)]
