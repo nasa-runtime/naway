@@ -647,11 +647,97 @@ Lua 入口使用独立工作进程，准备时检查脚本工厂，调用时重�
 
 #### 扩展点顺序与本机支持范围
 
-在插件中心的“路由执行链”展开“扩展点顺序与本机支持范围”，或读取 `GET /api/plugins/capabilities` 的 `capabilities.stages`。编号由 [SDK 阶段表](../sdk/rust/naway-plugin/src/stages.rs) 固定。按生命周期和触发事件识别分支，同阶段先满足数据依赖，再按 `order` 和绑定名排序。只有显式启用、通过预检且实际到达的步骤会运行。
+在插件中心的“路由执行链”展开“按依赖排序的插件链与本机支持范围”，或读取 `GET /api/plugins/capabilities` 的 `capabilities.stages`。编号由 [SDK 阶段表](../sdk/rust/naway-plugin/src/stages.rs) 固定。按生命周期和触发事件识别分支，同阶段先满足数据依赖，再按 `order` 和绑定名排序。只有显式启用、通过预检且实际到达的步骤会运行。
 
 * `compiled` 表示本机编译了相应模块，具体协议、制品、权限与路由组合仍需预检。`not_compiled` 表示本机缺少必要的构建特性。
 * `planned` 仅说明预留的执行位置，不能装配。当前 54–73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
 * 普通 HTTP 每次回源在 23 之后、24 之前同步移交。重试重入 21。连接、会话、每次依赖调用及后台事件按各自触发条件执行，不能按表循环调用。
+
+<details>
+<summary>展开 75 项插件链，按依赖和触发事件排列</summary>
+
+| 编号 | 阶段 | 作用域 | 触发条件 | 节点支持 |
+|---:|---|---|---|---|
+| 01 | `discover` | 目录 | `catalog_refresh` | Lua |
+| 02 | `validate_config` | 目录 | `candidate` | Lua |
+| 03 | `prepare` | 路由 | `prepare` | Lua |
+| 04 | `activate` | 路由 | `published` | Lua |
+| 05 | `connection_open` | 监听器 | `connection` | Lua |
+| 06 | `tls_client_hello` | 监听器 | `client_hello` | Lua |
+| 07 | `tls_established` | 监听器 | `handshake` | Lua |
+| 08 | `ingress` | 入口 | `ingress` | Lua |
+| 09 | `before_route` | 入口 | `before_match` | Lua |
+| 66 | `route_pre_auth` | 路由 | `matched_layer` | 预留 |
+| 74 | `challenge_select` | 路由 | `matched_layer` | 66 的动作 |
+| 10 | `route_matched` | 路由 | `route` | Lua |
+| 11 | `authenticate` | 路由 | `route` | 裁决处理器 |
+| 12 | `select_route` | 路由 | `branch` | Lua |
+| 13 | `authorize` | 路由 | `route` | 裁决处理器 |
+| 14 | `admit` | 路由 | `route` | 裁决处理器 |
+| 54 | `rate_limit` | 路由 | `logical_request` | 预留 |
+| 55 | `queue_schedule` | 路由 | `logical_request` | 预留 |
+| 15 | `request_headers` | 路由 | `request` | Lua 或头部处理器 |
+| 36 | `ws_upgrade` | 路由 | `upgrade` | Lua |
+| 32 | `grpc_start` | 路由 | `rpc` | Lua |
+| 33 | `grpc_message_in` | 路由 | `request_message` | Lua |
+| 16 | `request_body` | 路由 | `buffered_request` | Lua |
+| 17 | `request_body_stream` | 路由 | `request_frame` | Lua |
+| 18 | `request_trailers` | 路由 | `request_trailers` | Lua |
+| 60 | `operation_claim` | 路由 | `request_frozen` | 预留 |
+| 56 | `concurrency_acquire` | 路由 | `logical_request` | 预留 |
+| 42 | `edge_subscribe` | 路由 | `subscribe` | Lua 与 Edge |
+| 43 | `edge_publish` | 路由 | `publish` | Lua 与 Edge |
+| 44 | `edge_push` | 路由 | `push` | Lua 与 Edge |
+| 70 | `fanout_admit` | 宿主操作 | `audience_frozen` | 预留 |
+| 19 | `cache_lookup` | 路由 | `cache_read` | Lua |
+| 20 | `handle` | 路由 | `local_terminal` | Lua |
+| 63 | `authorize_subrequest` | 宿主操作 | `subrequest` | 预留 |
+| 75 | `cache_miss_admit` | 路由 | `origin_fill` | 预留 |
+| 57 | `circuit_acquire` | 路由 | `before_first_attempt` | 预留 |
+| 21 | `select_upstream` | 路由 | `attempt` | Lua 与裁决处理器 |
+| 22 | `before_attempt` | 路由 | `attempt` | Lua 与裁决处理器 |
+| 23 | `sign_attempt` | 路由 | `attempt` | 裁决处理器 |
+| — | **宿主实际发送到选定的业务节点** | 每次尝试 | 传输就绪并复验通过 | 首发、重试分别计数 |
+| 24 | `attempt_result` | 路由 | `attempt_end` | Lua 与裁决处理器 |
+| 61 | `retry_decide` | 路由 | `retry_eligible` | 预留 |
+| 58 | `circuit_record` | 路由 | `final_attempt_end` | 预留 |
+| 59 | `fallback_select` | 路由 | `open_or_failure` | 预留 |
+| 25 | `cache_store` | 路由 | `cache_fill` | Lua |
+| 30 | `on_error` | 路由 | `mappable_failure` | Lua |
+| 26 | `response_headers` | 路由 | `final_response` | Lua 或头部处理器 |
+| 27 | `response_body` | 路由 | `buffered_response` | Lua |
+| 62 | `seal_response` | 路由 | `representation_frozen` | 预留 |
+| 28 | `response_body_stream` | 路由 | `response_frame` | Lua |
+| 34 | `grpc_message_out` | 路由 | `response_message` | Lua |
+| 40 | `sse_event` | 路由 | `event` | Lua |
+| 29 | `response_trailers` | 路由 | `response_trailers` | Lua |
+| 35 | `grpc_end` | 路由 | `rpc_end` | Lua |
+| 41 | `stream_end` | 路由 | `event_stream_end` | Lua |
+| 64 | `usage_settle` | 宿主操作 | `reservation_end` | 预留 |
+| 31 | `complete` | 路由 | `request_end` | Lua |
+| 37 | `ws_message_in` | 路由 | `ws_in` | Lua |
+| 38 | `ws_message_out` | 路由 | `ws_out` | Lua |
+| 39 | `ws_close` | 路由 | `ws_end` | Lua |
+| 45 | `stream_preread` | 监听器 | `tcp_preread` | Lua |
+| 46 | `stream_route` | 监听器 | `tcp_route` | Lua |
+| 47 | `stream_close` | 监听器 | `tcp_end` | Lua |
+| 48 | `udp_session_open` | 监听器 | `udp_open` | Lua |
+| 49 | `udp_datagram` | 监听器 | `datagram` | Lua |
+| 50 | `udp_session_close` | 监听器 | `udp_end` | Lua |
+| 67 | `dependency_admit` | 宿主操作 | `before_client_acquire` | 预留 |
+| 68 | `body_work_admit` | 宿主操作 | `before_body_work` | 预留 |
+| 69 | `tunnel_stream_admit` | 会话 | `before_tunnel` | 预留 |
+| 72 | `protocol_operation_admit` | 会话 | `operation_decoded` | 预留 |
+| 65 | `session_revalidate` | 会话 | `renewal` | 预留 |
+| 71 | `delivery_grant` | 会话 | `before_delivery` | 预留 |
+| 73 | `pressure_policy` | 后台 | `window_closed` | 预留 |
+| 51 | `connection_close` | 监听器 | `connection_end` | Lua |
+| 52 | `drain` | 路由 | `retired` | Lua |
+| 53 | `dispose` | 路由 | `last_lease_released` | Lua |
+
+认证内部的[单节点 Redis 预读](processor.md#11-的单节点-redis-固定预读)属于 11。它和后续 21 选择的业务服务独立，重试业务请求不重做预读。表中 67、68 在每次取得依赖客户端或开始正文工作前触发，69、72、65、71 分别随建流、操作、续权和交付触发，73 属于后台窗口。它们不在 UDP 会话结束时集中调用。
+
+</details>
 
 #### 普通 HTTP 插件的逐次回源复验
 
