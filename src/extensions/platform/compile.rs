@@ -65,6 +65,8 @@ struct Registry<'a> {
     seals: super::processor::seals::Rules,
     #[cfg(feature = "plugin-processor")]
     subrequests: super::processor::subrequests::Rules,
+    #[cfg(feature = "plugin-processor")]
+    settlements: super::processor::settlements::Rules,
     packages: BTreeMap<String, Package>,
     grants: Index<Arc<Grant>>,
     revoked: BTreeSet<Key>,
@@ -237,6 +239,13 @@ pub(crate) fn compile(
     for policy in &spec.subrequest_policies {
         check_owner(ownership, &policy.workspace)?;
     }
+    ensure!(
+        spec.usage_settlements.is_empty() || cfg!(feature = "plugin-processor"),
+        "usage settlements require plugin-processor"
+    );
+    for policy in &spec.usage_settlements {
+        check_owner(ownership, &policy.workspace)?;
+    }
     let mut registry = Registry {
         #[cfg(feature = "plugin-processor")]
         rates: super::processor::rate::Rules::new(spec, sentinel)?,
@@ -246,6 +255,8 @@ pub(crate) fn compile(
         seals: super::processor::seals::Rules::new(spec, directory)?,
         #[cfg(feature = "plugin-processor")]
         subrequests: super::processor::subrequests::Rules::new(spec)?,
+        #[cfg(feature = "plugin-processor")]
+        settlements: super::processor::settlements::Rules::new(spec)?,
         packages: BTreeMap::new(),
         grants: BTreeMap::new(),
         revoked: BTreeSet::new(),
@@ -313,6 +324,8 @@ pub(crate) fn compile(
     registry.seals.finish()?;
     #[cfg(feature = "plugin-processor")]
     registry.subrequests.finish()?;
+    #[cfg(feature = "plugin-processor")]
+    registry.settlements.finish()?;
     registry.listeners(&cfg.stream.listeners, ownership)?;
     registry.connections(&cfg.proxies, ownership)?;
     registry.ingress(&cfg.proxies, ownership)?;
@@ -672,13 +685,17 @@ impl<'a> Registry<'a> {
             if let Some(policy) = &rule.subrequest_policy {
                 identifier(policy)?;
             }
+            if let Some(policy) = &rule.usage_settlement {
+                identifier(policy)?;
+            }
             let managed = !rule.required_rates.is_empty()
                 || !rule.required_queues.is_empty()
                 || !rule.required_concurrency.is_empty()
                 || !rule.required_circuits.is_empty()
                 || rule.operation_claim.is_some()
                 || rule.response_seal.is_some()
-                || rule.subrequest_policy.is_some();
+                || rule.subrequest_policy.is_some()
+                || rule.usage_settlement.is_some();
             ensure!(
                 !managed || (cfg!(feature = "plugin-processor") && rule.resource.is_some()),
                 "managed policy needs an independent resource requirement"
@@ -886,6 +903,9 @@ impl<'a> Registry<'a> {
                     } else if binding.phase == "authorize_subrequest" {
                         self.subrequests
                             .builtin(binding, _cfg, &self.catalog, ownership)?
+                    } else if binding.phase == "usage_settle" {
+                        self.settlements
+                            .builtin(binding, &self.catalog, ownership)?
                     } else {
                         self.rates.builtin(
                             binding,
@@ -1038,6 +1058,8 @@ impl<'a> Registry<'a> {
             self.seals.link(route, required, &mut plan)?;
             #[cfg(feature = "plugin-processor")]
             self.subrequests.link(route, required, &mut plan)?;
+            #[cfg(feature = "plugin-processor")]
+            self.settlements.link(route, required, &mut plan)?;
             if plan.decides_retry() {
                 let service = route
                     .uri
@@ -2277,6 +2299,8 @@ fn plan(
         response_seal: None,
         #[cfg(feature = "plugin-processor")]
         subrequests: None,
+        #[cfg(feature = "plugin-processor")]
+        usage_settlement: None,
         on_error,
         complete,
         request_entity,

@@ -23,6 +23,8 @@ pub struct Extensions {
     pub response_seals: Vec<ResponseSeal>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub subrequest_policies: Vec<SubrequestPolicy>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub usage_settlements: Vec<UsageSettlement>,
     pub bindings: Vec<Binding>,
     pub route_requirements: Vec<RouteRequirement>,
     pub revocations: Vec<Revocation>,
@@ -377,6 +379,18 @@ pub struct SubrequestTarget {
     pub headers: Vec<String>,
 }
 
+/// 绑定本地响应字节预留的结算口径。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageSettlement {
+    pub id: String,
+    pub workspace: String,
+    pub proxy: String,
+    pub route: String,
+    pub binding: String,
+    pub surcharge_units: u64,
+}
+
 /// 路由保护由独立记录持有，删除路由上的引用不能静默释放保护要求。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -400,6 +414,8 @@ pub struct RouteRequirement {
     pub response_seal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subrequest_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_settlement: Option<String>,
     #[serde(default)]
     pub resource: Option<Resource>,
     #[serde(default)]

@@ -23,6 +23,8 @@ pub(super) struct AdmissionContext<'a> {
 /// 从准入移交响应的账本事实，独立于可被上游和插件改写的 HTTP 头。
 #[derive(Default)]
 pub(super) struct ResponseState {
+    #[cfg(feature = "plugin-processor")]
+    pub(super) usage_permit: Option<crate::extensions::platform::UsageSettlementPermit>,
     pub(super) usage: Option<crate::runtime::traffic_limit::usage::Facts>,
     #[cfg(feature = "redis-runtime")]
     remote_shaper: Option<crate::runtime::traffic_limit::redis::bandwidth::Shaper>,
@@ -83,6 +85,16 @@ impl ResponseState {
         }
         if let Some(mut settlement) = self.settlement.take() {
             settlement.validate_response_headers(response.headers());
+            #[cfg(feature = "plugin-processor")]
+            if !settlement.fits(response.body().size_hint().lower()) {
+                // 完整实体明显超出预留时不发布上游头或业务帧，终态仅结算已移交字节。
+                settlement.finish();
+                let response = text_status(502, "response exceeds usage reservation");
+                return match self.event_request.take() {
+                    Some(request) => request.wrap(response),
+                    None => response,
+                };
+            }
             if self.usage.as_ref().is_some_and(|facts| facts.known()) {
                 // 已解析的完整 provider/头部成本先于响应头发布，背压不能延迟已知补扣。
                 settlement.finish();
@@ -482,6 +494,14 @@ impl GatewayProxy {
                         reservation,
                         response.usage.clone(),
                     );
+                    #[cfg(feature = "plugin-processor")]
+                    if let Some(permit) = response.usage_permit.take() {
+                        let Some(settlement) = &mut response.settlement else {
+                            return Some(text_status(503, "usage settlement reservation missing"));
+                        };
+                        // 仅在账本确已扣减并返回凭据之后，将结算资格交给唯一终态守卫。
+                        settlement.managed = Some(permit);
+                    }
                     if let Some(events) = &response.events {
                         if let Some(settlement) = &mut response.settlement {
                             settlement.events = Some((events.clone(), events.lease()));
@@ -508,6 +528,11 @@ impl GatewayProxy {
                 parts.extensions.insert(pacing);
                 *forward_body = Some(shaped.boxed());
             }
+        }
+        #[cfg(feature = "plugin-processor")]
+        if response.usage_permit.is_some() {
+            // 缺少实际预留不能继续传输业务实体。
+            return Some(text_status(503, "usage settlement reservation missing"));
         }
         response.shaper = response_shaper;
         None
@@ -688,6 +713,8 @@ struct TrafficSettlement {
     observation: TrafficObservation,
     /// 响应协议与成本来源一致时为 true；不一致时只保留准入预留。
     trustworthy_response: bool,
+    #[cfg(feature = "plugin-processor")]
+    managed: Option<crate::extensions::platform::UsageSettlementPermit>,
     /// 原账本完成后才允许结束事件发布最终成本。
     events: Option<(
         crate::observability::meter::traffic::Facts,
@@ -734,6 +761,8 @@ impl TrafficSettlement {
             reservation: Some(reservation),
             observation,
             trustworthy_response: true,
+            #[cfg(feature = "plugin-processor")]
+            managed: None,
             events: None,
         })
     }
@@ -771,6 +800,25 @@ impl TrafficSettlement {
         }
     }
 
+    /// 业务作用: 保证下一次实体移交仍由本次实际预留覆盖。
+    ///
+    /// 参数说明:
+    /// - `next`：拟发送的额外实体字节数。
+    ///
+    /// 返回: 未启用结算保护或累计实体仍可由原预留支付时返回真。
+    #[cfg(feature = "plugin-processor")]
+    fn fits(&self, next: u64) -> bool {
+        let Some(permit) = &self.managed else {
+            return true;
+        };
+        match self.observation {
+            TrafficObservation::ResponseBytes(delivered) => delivered
+                .checked_add(next)
+                .is_some_and(|total| total <= permit.max_bytes()),
+            _ => false,
+        }
+    }
+
     /// 业务作用：以已观测事实完成一次且仅一次账本结算。
     ///
     /// 参数说明: 无。
@@ -780,6 +828,25 @@ impl TrafficSettlement {
         let Some(reservation) = self.reservation.take() else {
             return;
         };
+        #[cfg(feature = "plugin-processor")]
+        if let Some(permit) = self.managed.take() {
+            let delivered = match self.observation {
+                TrafficObservation::ResponseBytes(bytes) => Some(bytes),
+                _ => None,
+            };
+            permit.settle(
+                delivered.unwrap_or_default(),
+                delivered.is_some(),
+                |cost, known| {
+                    self.state.settle(&self.policy, reservation, cost);
+                    if let Some((events, _lease)) = self.events.take() {
+                        events.cost(cost, known);
+                        events.settled(known);
+                    }
+                },
+            );
+            return;
+        }
         let observed = match &self.observation {
             TrafficObservation::TrustedUsage(facts) => {
                 facts.cost(self.source.admission_cost(None).expect("usage reserve"))
@@ -883,6 +950,15 @@ impl Body for SettledTrafficBody {
             Poll::Ready(Some(Ok(frame))) => {
                 if let (Some(settlement), Some(data)) = (self.settlement.as_mut(), frame.data_ref())
                 {
+                    #[cfg(feature = "plugin-processor")]
+                    if !settlement.fits(data.len() as u64) {
+                        // 保留已经移交的帧事实。越界帧停止发送，已经发送头的流直接终止。
+                        settlement.finish();
+                        self.inner = Box::pin(full_body(Bytes::new()));
+                        return Poll::Ready(Some(Err(Box::new(
+                            crate::runtime::traffic_limit::resources::Rejected,
+                        ))));
+                    }
                     settlement.observe(data);
                 }
                 Poll::Ready(Some(Ok(frame)))

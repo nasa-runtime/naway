@@ -189,6 +189,16 @@ impl Call {
         super::processor::subrequests::ContextPermit::capture(&self.lease, &self.used, &self.trace)
     }
 
+    /// 业务作用: 将原请求的许可交给额度预留的终态生命周期。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 当前和受管结算绑定均满足时返回凭据，否则为空。
+    #[cfg(feature = "plugin-processor")]
+    pub(crate) fn usage_settlement_permit(&self) -> Option<super::UsageSettlementPermit> {
+        super::processor::settlements::Permit::capture(&self.lease, &self.used, &self.trace)
+    }
+
     /// 业务作用: 以已取得的同代许可初始化一次请求或会话，隔离每次调用的输出、状态和执行痕迹。
     ///
     /// 参数说明:

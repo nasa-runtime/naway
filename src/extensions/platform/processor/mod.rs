@@ -5,6 +5,7 @@ pub(super) use headers::Headers;
 pub(in crate::extensions::platform) mod circuit;
 pub(in crate::extensions::platform) mod claims;
 pub(in crate::extensions::platform) mod fallback;
+mod host_builtin;
 mod http_headers;
 mod invoke;
 #[cfg(feature = "redis-runtime")]
@@ -16,6 +17,7 @@ mod quota;
 pub(in crate::extensions::platform) mod rate;
 mod remote;
 pub(in crate::extensions::platform) mod seals;
+pub(in crate::extensions::platform) mod settlements;
 mod signing;
 pub(in crate::extensions::platform) mod subrequests;
 

@@ -143,7 +143,7 @@ pub const STAGES: &[Stage] = &[
     stage(29, "response_trailers", Route, Lua, "response_trailers"),
     stage(35, "grpc_end", Route, Lua, "rpc_end"),
     stage(41, "stream_end", Route, Lua, "event_stream_end"),
-    stage(64, "usage_settle", Operation, Planned, "reservation_end"),
+    stage(64, "usage_settle", Operation, Builtin, "reservation_end"),
     stage(31, "complete", Route, Lua, "request_end"),
     stage(37, "ws_message_in", Route, Lua, "ws_in"),
     stage(38, "ws_message_out", Route, Lua, "ws_out"),

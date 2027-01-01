@@ -2462,6 +2462,36 @@ impl GatewayProxy {
             if let Some(policy) = route.traffic_limit.as_deref() {
                 // 在首次等待前交给请求持有，准入拒绝、提前取消也必须由同一账本收尾。
                 let state = traffic_response.insert(Box::<traffic::ResponseState>::default());
+                #[cfg(feature = "plugin-processor")]
+                if route
+                    .plugin_plan
+                    .as_ref()
+                    .is_some_and(|plan| plan.settles_usage())
+                {
+                    // 只允许普通 HTTP 进入响应预留，升级后发出的字节无法由这份实体守卫计量。
+                    if websocket_upgrade
+                        || connect_request
+                        || grpc_request
+                        || sse_request
+                        || webtransport_request
+                        || early_data_request
+                    {
+                        break 'dispatch text_status(
+                            400,
+                            "usage settlement requires ordinary HTTP",
+                        );
+                    }
+                    let Some(permit) = plugin_call
+                        .as_deref()
+                        .and_then(|call| call.usage_settlement_permit())
+                    else {
+                        break 'dispatch text_status(
+                            503,
+                            "usage settlement authorization unavailable",
+                        );
+                    };
+                    state.usage_permit = Some(permit);
+                }
                 if let Some(resp) = self
                     .enforce_traffic_limit(
                         &mut parts,

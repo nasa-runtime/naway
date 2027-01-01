@@ -412,7 +412,8 @@ pub(in crate::extensions::platform) fn check_resources<'a>(
                 || !rule.required_rates.is_empty()
                 || !rule.required_queues.is_empty()
                 || !rule.required_concurrency.is_empty()
-                || rule.subrequest_policy.is_some())
+                || rule.subrequest_policy.is_some()
+                || rule.usage_settlement.is_some())
     }) {
         let Some(resource) = rule.resource.as_ref() else {
             anyhow::bail!("identity protection requires a resource range");

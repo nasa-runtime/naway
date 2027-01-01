@@ -75,6 +75,8 @@ pub(crate) use processor::rate::Rejection as RateRejection;
 #[cfg(feature = "plugin-processor")]
 pub(crate) use processor::seals::{strip as strip_response_seal, Permit as ResponseSealPermit};
 #[cfg(feature = "plugin-processor")]
+pub(crate) use processor::settlements::Permit as UsageSettlementPermit;
+#[cfg(feature = "plugin-processor")]
 pub(crate) use processor::subrequests::{
     ContextPermit as SubrequestPermit, Receipt as SubrequestReceipt,
 };
@@ -239,6 +241,8 @@ pub(crate) struct Plan {
     response_seal: Option<processor::seals::Operation>,
     #[cfg(feature = "plugin-processor")]
     subrequests: Option<processor::subrequests::Operation>,
+    #[cfg(feature = "plugin-processor")]
+    usage_settlement: Option<processor::settlements::Operation>,
     on_error: bool,
     complete: bool,
     request_entity: bool,
@@ -371,6 +375,8 @@ impl Plan {
             response_seal: None,
             #[cfg(feature = "plugin-processor")]
             subrequests: None,
+            #[cfg(feature = "plugin-processor")]
+            usage_settlement: None,
             on_error: false,
             complete: false,
             request_entity: false,
@@ -434,6 +440,16 @@ impl Plan {
     #[cfg(feature = "plugin-processor")]
     pub(crate) fn authorizes_subrequests(&self) -> bool {
         self.subrequests.is_some()
+    }
+
+    /// 业务作用: 标识必须先取得响应字节预留并附加唯一终态结算的路由。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 当前计划关联独立的用量结算规则时返回真。
+    #[cfg(feature = "plugin-processor")]
+    pub(crate) fn settles_usage(&self) -> bool {
+        self.usage_settlement.is_some()
     }
 
     /// 业务作用: 仅为实际包含排队的路由准备实体预算与原始等待期限。
@@ -921,6 +937,16 @@ impl Catalog {
         };
         #[cfg(not(feature = "plugin-processor"))]
         let builtin_subrequests = Vec::<Value>::new();
+        #[cfg(feature = "plugin-processor")]
+        let builtin_usage_settlements = {
+            let descriptor = &naway_builtin_boundary_policy::USAGE;
+            vec![
+                json!({"id":descriptor.id,"api":descriptor.api,"entry":descriptor.entry,
+                "phase":"usage_settle","artifact":naway_plugin::digest(descriptor.implementation)}),
+            ]
+        };
+        #[cfg(not(feature = "plugin-processor"))]
+        let builtin_usage_settlements = Vec::<Value>::new();
         json!({
             "generation":generation,
             "scope":"local",
@@ -940,6 +966,7 @@ impl Catalog {
                 "builtin_claims":builtin_claims,
                 "builtin_response_seals":builtin_response_seals,
                 "builtin_subrequests":builtin_subrequests,
+                "builtin_usage_settlements":builtin_usage_settlements,
                 "grpc_protocols":if cfg!(feature="plugin-processor") {json!({
                     "naway.sentinel.v1.RatePolicy":{"phases":["rate_limit"],"features":naway_plugin::RATE_FEATURES,
                     "mode":"managed","scope":"local","key":"route"},

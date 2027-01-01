@@ -760,7 +760,7 @@ flow:
 在插件中心的“路由执行链”展开“按依赖排序的插件链与本机支持范围”，或读取 `GET /api/plugins/capabilities` 的 `capabilities.stages`。编号由 [SDK 阶段表](../sdk/rust/naway-plugin/src/stages.rs) 固定。按生命周期和触发事件识别分支，同阶段先满足数据依赖，再按 `order` 和绑定名排序。只有显式启用、通过预检且实际到达的步骤会运行。
 
 * `compiled` 表示本机编译了相应模块，具体协议、制品、权限与路由组合仍需预检。`not_compiled` 表示本机缺少必要的构建特性。
-* `planned` 仅说明预留的执行位置，不能装配。当前 64–73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
+* `planned` 仅说明预留的执行位置，不能装配。当前 65–73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
 * 普通 HTTP 每次回源在 23 之后、24 之前同步移交。重试重入 21。连接、会话、每次依赖调用及后台事件按各自触发条件执行，不能按表循环调用。
 
 <details>
@@ -823,7 +823,7 @@ flow:
 | 29 | `response_trailers` | 路由 | `response_trailers` | Lua |
 | 35 | `grpc_end` | 路由 | `rpc_end` | Lua |
 | 41 | `stream_end` | 路由 | `event_stream_end` | Lua |
-| 64 | `usage_settle` | 宿主操作 | `reservation_end` | 预留 |
+| 64 | `usage_settle` | 宿主操作 | `reservation_end` | 内置本地用量结算 |
 | 31 | `complete` | 路由 | `request_end` | Lua |
 | 37 | `ws_message_in` | 路由 | `ws_in` | Lua |
 | 38 | `ws_message_out` | 路由 | `ws_out` | Lua |
@@ -913,6 +913,12 @@ fallback:
 在精确匹配 GET 的固定 `bff_aggregation` 路由上，使用 `builtin: {id: naway.subrequest, api: 1}`、`phase: authorize_subrequest`、`entry: authorize` 和 `failure_mode: closed`。通过路由 `plugins.authorize_subrequest` 挂载绑定，并在 `extensions.route_requirements` 用 `subrequest_policy` 和精确 GET 资源保留独立保护。策略位于 `extensions.subrequest_policies`。每条包含 `id`、`workspace`、`proxy`、`route`、`binding`，以及按受众分别批准的 `targets`。每个获批目标包含固定 `id`、`uri` 和 `path`，可选的 `headers` 必须是该 BFF 目标现有 `forward_headers` 的子集。未声明 `headers` 时不转发业务字段。
 
 目标使用不含路径前缀或查询的 HTTP(S) 直连地址。网关在发起任何分支前核对全部目标，固定子请求的路径和字段投影。任一必需目标没有许可时返回 403，所有分支均不派发。可选目标没有许可时，对应键为 `null`，`_errors` 记录 `denied`。子请求不继承父请求的凭据、转发地址链、客户端证书结果或链路关联头。实际传输就绪时复验同一代权限，只允许向批准地址移交一次。镜像、动态服务选址、请求头改写和协议升级属于独立的出口能力。
+
+#### 本地响应字节用量结算
+
+在固定 HTTP(S) 直连、精确匹配 GET 的路由上配置 `traffic_limit`，使用 `backend: local`、`scope: route`、`fail_mode: fail_closed` 和 `quota.cost_source: response_bytes`。额度窗按 `quota.windows` 声明，超额动作设为 `reject`。绑定使用 `builtin: {id: naway.usage, api: 1}`、`phase: usage_settle`、`entry: settle` 和 `failure_mode: closed`。通过 `plugins.usage_settle` 挂载，并在 `extensions.route_requirements` 用 `usage_settlement` 及精确 GET 资源保留独立要求。对应的 `extensions.usage_settlements` 条目包含 `id`、`workspace`、`proxy`、`route`、`binding` 和 `surcharge_units`。
+
+网关在回源前预留 `quota.reserve` 个单位。固定成本必须小于预留，每 `quota.bytes_per_unit` 个最终实体字节向上取整为一个单位。固定成本和实际移交字节组成终态用量。已知实体超出预留覆盖时，在交付上游响应头前返回 502。未知长度按实际数据帧受限，越界帧在交付前阻断。提前取消只计已移交的帧。原授权无法复核或结算提议无效时保留全部预留，结算步骤记为失败，并在启用 `traffic_limit.events` 时登记未知终态。账本和退款由同一个预留凭据持有，生命周期结束时最多结算一次。
 
 #### 普通 HTTP 插件的逐次回源复验
 
