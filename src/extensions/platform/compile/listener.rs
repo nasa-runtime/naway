@@ -195,7 +195,13 @@ impl Registry<'_> {
         let mut steps = Vec::new();
         let mut records = Vec::new();
         let mut identities = Vec::new();
-        for &name in phases {
+        ensure!(
+            references.keys().all(|name| phases.contains(&name.as_str())
+                && naway_plugin::stages::find(name).is_some()),
+            "unsupported listener stage"
+        );
+        for stage in naway_plugin::stages::STAGES {
+            let name = stage.name;
             let Some(selections) = references.get(name) else {
                 continue;
             };

@@ -304,6 +304,14 @@ impl Hook {
     /// 返回：入口可由对应协议表达时成功；字段、阶段或权限缺失则拒绝登记。
     fn validate(&self, package: &Manifest) -> Result<()> {
         let phase = self.phase.as_str();
+        let stage = crate::stages::find(phase).context("unknown plugin phase")?;
+        match stage.support {
+            crate::stages::Support::Planned => anyhow::bail!("phase {phase} has no executor"),
+            crate::stages::Support::IncludedIn(parent) => {
+                anyhow::bail!("phase {phase} is an action of stage {parent}")
+            }
+            _ => {}
+        }
         let event = matches!(
             phase,
             "discover"

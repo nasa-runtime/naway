@@ -61,6 +61,28 @@ const phases = {
   authorize: "访问授权",
   admit: "准入",
   sign_attempt: "发送签名",
+  rate_limit: "速率限制",
+  queue_schedule: "排队调度",
+  concurrency_acquire: "并发许可",
+  circuit_acquire: "熔断准入",
+  circuit_record: "最终尝试结算",
+  fallback_select: "选择降级方案",
+  operation_claim: "取得操作执行权",
+  retry_decide: "重试裁决",
+  seal_response: "响应封存",
+  authorize_subrequest: "子请求授权",
+  usage_settle: "用量结算",
+  session_revalidate: "会话续权",
+  route_pre_auth: "路由认证前准入",
+  dependency_admit: "依赖调用准入",
+  body_work_admit: "正文处理准入",
+  tunnel_stream_admit: "隧道和子流准入",
+  fanout_admit: "批量投递准入",
+  delivery_grant: "分段交付许可",
+  protocol_operation_admit: "协议操作准入",
+  pressure_policy: "压力窗口策略",
+  challenge_select: "挑战选择",
+  cache_miss_admit: "缓存回源准入",
 };
 const reasons = {
   skip_method: "请求方法不匹配，跳过",
@@ -2237,6 +2259,27 @@ export function mount(root, session, openReviews, focus = {}) {
         button,
       });
       return;
+    }
+    if (tab === "routes" && report.capabilities.stages?.length) {
+      const stages = element("details");
+      stages.append(
+        element("summary", "扩展点顺序与本机支持范围"),
+        element("p", "只运行显式绑定且本次到达的步骤。阶段内先满足依赖，再按顺序值和名称排序。编译支持仍需按协议和授权预检。", "subtle"),
+      );
+      const availability = {
+        compiled: "已编译",
+        not_compiled: "未编译",
+        planned: "规划中，不能绑定",
+        included: "并入 66 的动作，不单独调用",
+      };
+      const scopes = { catalog: "目录", listener: "监听器", ingress: "入口", route: "路由", operation: "按操作触发", session: "会话", background: "后台" };
+      for (const stage of report.capabilities.stages) {
+        stages.append(element("p", `${stage.id} · ${phases[stage.name] ?? stage.name} (${stage.name}) · ${scopes[stage.scope]} · ${availability[stage.availability]}`));
+        if (stage.name === "sign_attempt") {
+          stages.append(element("p", "普通回源在此复验许可并交给传输，随后记录本次结果。", "subtle"));
+        }
+      }
+      list.append(stages);
     }
     const matching = rows(tab).filter((item) => {
       const names = [

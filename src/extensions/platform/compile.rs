@@ -1408,54 +1408,7 @@ fn plan(
     let mut records = Vec::new();
     let mut identities = Vec::new();
     for (phase, selections) in references {
-        ensure!(
-            matches!(
-                phase.as_str(),
-                "select_route"
-                    | "prepare"
-                    | "activate"
-                    | "drain"
-                    | "dispose"
-                    | "route_matched"
-                    | "request_headers"
-                    | "request_body"
-                    | "request_body_stream"
-                    | "response_headers"
-                    | "response_body"
-                    | "response_body_stream"
-                    | "handle"
-                    | "edge_subscribe"
-                    | "edge_publish"
-                    | "edge_push"
-                    | "sse_event"
-                    | "stream_end"
-                    | "ws_upgrade"
-                    | "ws_message_in"
-                    | "ws_message_out"
-                    | "ws_close"
-                    | "grpc_start"
-                    | "grpc_message_in"
-                    | "grpc_message_out"
-                    | "grpc_end"
-                    | "cache_lookup"
-                    | "cache_store"
-                    | "request_trailers"
-                    | "response_trailers"
-                    | "on_error"
-                    | "complete"
-            ) || cfg!(feature = "plugin-processor")
-                && matches!(
-                    phase.as_str(),
-                    "authenticate"
-                        | "authorize"
-                        | "admit"
-                        | "select_upstream"
-                        | "before_attempt"
-                        | "sign_attempt"
-                        | "attempt_result"
-                ),
-            "unsupported phase {phase}"
-        );
+        super::stages::require_route(phase)?;
         for selection in selections {
             ensure!(
                 used.insert(&selection.binding) && used.len() <= MAX_REFERENCES,
@@ -1620,47 +1573,11 @@ fn plan(
     }
     let mut steps = Vec::new();
     let mut scheduled = BTreeMap::new();
-    for phase in [
-        "prepare",
-        "activate",
-        "route_matched",
-        "authenticate",
-        "select_route",
-        "authorize",
-        "admit",
-        "request_headers",
-        "ws_upgrade",
-        "grpc_start",
-        "grpc_message_in",
-        "request_body",
-        "request_body_stream",
-        "request_trailers",
-        "edge_subscribe",
-        "edge_publish",
-        "edge_push",
-        "cache_lookup",
-        "handle",
-        "select_upstream",
-        "before_attempt",
-        "sign_attempt",
-        "attempt_result",
-        "cache_store",
-        "on_error",
-        "response_headers",
-        "response_body",
-        "response_body_stream",
-        "response_trailers",
-        "grpc_message_out",
-        "grpc_end",
-        "sse_event",
-        "stream_end",
-        "complete",
-        "ws_message_in",
-        "ws_message_out",
-        "ws_close",
-        "drain",
-        "dispose",
-    ] {
+    for stage in naway_plugin::stages::STAGES {
+        let phase = stage.name;
+        if !references.contains_key(phase) {
+            continue;
+        }
         let count = active
             .values()
             .filter(|entry| entry.binding.phase == phase)
@@ -1694,6 +1611,7 @@ fn plan(
             });
         }
     }
+    ensure!(steps.len() == active.len(), "incomplete plugin schedule");
     if active.values().any(|entry| entry.contract.edge) {
         use crate::config::model::GrpcEdgeActionCfg as Action;
         // 必须在已有宿主身份与精确方法边界内收紧范围。桥接订阅和原生订阅不能有未授权的方向。

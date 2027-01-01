@@ -20,6 +20,7 @@ mod processor;
 mod references;
 pub(crate) mod revocation;
 pub(crate) mod simulation;
+mod stages;
 pub(crate) mod storage;
 mod supervision;
 pub(crate) mod templates;
@@ -649,7 +650,7 @@ impl Catalog {
             "scope":"local",
             "draining":self.generation.draining(),
             "unified":self.unified,
-            "capabilities":{"lua":cfg!(feature="lua-scripts"),"grpc":cfg!(feature="plugin-processor"),
+            "capabilities":{"stages":stages::describe(),"lua":cfg!(feature="lua-scripts"),"grpc":cfg!(feature="plugin-processor"),
                 "native":native,"native_compiled":cfg!(feature="native-plugins")},
             "artifacts":self.artifacts,
             "installations":self.installations,

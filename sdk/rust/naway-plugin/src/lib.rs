@@ -8,6 +8,7 @@ mod manifest;
 pub mod native;
 mod package;
 pub mod schema;
+pub mod stages;
 
 pub use manifest::*;
 pub use package::*;
