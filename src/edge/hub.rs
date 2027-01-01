@@ -927,15 +927,67 @@ impl EdgeHub {
         frame: Bytes,
         reassembled: u64,
     ) -> Result<LocalFanoutOutcome, EdgePublishError> {
+        self.publish_group_scoped(
+            limits,
+            tenant,
+            group,
+            frame,
+            reassembled,
+            #[cfg(feature = "plugin-processor")]
+            None,
+        )
+        .await
+    }
+
+    /// 业务作用: 在枚举本地组成员后、进入队列前取得整批扇出许可。
+    ///
+    /// 参数说明:
+    /// - `limits`：节点硬预算。
+    /// - `tenant`：宿主已经验证的租户范围。
+    /// - `group`：当前授权的组。
+    /// - `frame`：未向任何成员投递的完整业务帧。
+    /// - `reassembled`：真实重组字节数。
+    /// - `admission`：独立预算及原业务权限。
+    ///
+    /// 返回: 本地投递结果。权限或整批预算失败时停止入队。
+    pub(crate) async fn publish_group_scoped(
+        self: &Arc<Self>,
+        limits: &crate::edge::config::GrpcEdgeLimitsPlan,
+        tenant: Arc<str>,
+        group: Arc<str>,
+        frame: Bytes,
+        reassembled: u64,
+        #[cfg(feature = "plugin-processor")] admission: Option<
+            &crate::extensions::platform::FanoutPermit,
+        >,
+    ) -> Result<LocalFanoutOutcome, EdgePublishError> {
+        let scan_limit = usize::MAX;
+        #[cfg(feature = "plugin-processor")]
+        let scan_limit = admission.map_or(scan_limit, |permit| permit.scan_limit());
         let rings: Vec<Arc<EdgeRing>> = match self.groups.get(&EdgeGroupKey {
             tenant,
             group,
         }) {
             // 读锁内只 clone Arc( 锁纪律);订阅天然竞态,空组不是错误。
-            Some(bucket) => bucket.members.read().values().cloned().collect(),
+            Some(bucket) => bucket
+                .members
+                .read()
+                .values()
+                .take(scan_limit)
+                .cloned()
+                .collect(),
             None => Vec::new(),
         };
-        self.fanout(limits, rings, frame, reassembled, true).await
+        self.fanout(
+            limits,
+            rings,
+            frame,
+            reassembled,
+            true,
+            #[cfg(feature = "plugin-processor")]
+            admission,
+        )
+        .await
     }
 
     /// 业务作用：定向单播本地投递:该 user 全部在线 session 各收一份(multi_session)。
@@ -947,6 +999,43 @@ impl EdgeHub {
         frame: Bytes,
         reassembled: u64,
     ) -> Result<LocalFanoutOutcome, EdgePublishError> {
+        self.push_user_scoped(
+            limits,
+            tenant,
+            user,
+            frame,
+            reassembled,
+            #[cfg(feature = "plugin-processor")]
+            None,
+        )
+        .await
+    }
+
+    /// 业务作用: 冻结并核对已授权用户的本地会话集合，再开始投递。
+    ///
+    /// 参数说明:
+    /// - `limits`：节点硬预算。
+    /// - `tenant`：已验证的租户。
+    /// - `user`：原业务许可批准的用户。
+    /// - `frame`：未投递的完整业务帧。
+    /// - `reassembled`：本次实际重组字节数。
+    /// - `admission`：本次独立扇出保护。
+    ///
+    /// 返回: 独立预算通过时的本地入队结果。失权或整批超额时拒绝。
+    pub(crate) async fn push_user_scoped(
+        self: &Arc<Self>,
+        limits: &crate::edge::config::GrpcEdgeLimitsPlan,
+        tenant: Arc<str>,
+        user: Arc<str>,
+        frame: Bytes,
+        reassembled: u64,
+        #[cfg(feature = "plugin-processor")] admission: Option<
+            &crate::extensions::platform::FanoutPermit,
+        >,
+    ) -> Result<LocalFanoutOutcome, EdgePublishError> {
+        let scan_limit = usize::MAX;
+        #[cfg(feature = "plugin-processor")]
+        let scan_limit = admission.map_or(scan_limit, |permit| permit.scan_limit());
         let rings: Vec<Arc<EdgeRing>> = match self.users.get(&EdgeUserKey {
             tenant,
             user,
@@ -954,15 +1043,35 @@ impl EdgeHub {
             Some(sessions) => sessions
                 .lock()
                 .iter()
+                .take(scan_limit)
                 .map(|session| session.ring.clone())
                 .collect(),
             None => Vec::new(),
         };
         // sessions_per_user ≤ 64,无需 chunk 让出。
-        self.fanout(limits, rings, frame, reassembled, false).await
+        self.fanout(
+            limits,
+            rings,
+            frame,
+            reassembled,
+            false,
+            #[cfg(feature = "plugin-processor")]
+            admission,
+        )
+        .await
     }
 
-    /// 业务作用：共享散出内核:预算(fanout_jobs/payload/queue_refs)→ 逐环非阻塞 try-push。
+    /// 业务作用: 对冻结集合先整体计量，再逐成员进行非阻塞入队。
+    ///
+    /// 参数说明:
+    /// - `limits`：节点固定资源预算。
+    /// - `rings`：有界枚举冻结的接收队列。
+    /// - `frame`：完整业务帧。
+    /// - `reassembled`：实际重组的字节数。
+    /// - `chunked`：大组是否允许让出调度。
+    /// - `admission`：独立扇出上限及连续业务权限。
+    ///
+    /// 返回: 原地提交的逐成员结果。未达到整批下限时没有入队；失权时保留已提交事实。
     async fn fanout(
         self: &Arc<Self>,
         limits: &crate::edge::config::GrpcEdgeLimitsPlan,
@@ -970,11 +1079,20 @@ impl EdgeHub {
         frame: Bytes,
         reassembled: u64,
         chunked: bool,
+        #[cfg(feature = "plugin-processor")] admission: Option<
+            &crate::extensions::platform::FanoutPermit,
+        >,
     ) -> Result<LocalFanoutOutcome, EdgePublishError> {
         const FANOUT_CHUNK: usize = 256;
         self.publish_total.fetch_add(1, Ordering::Relaxed);
         self.reassembly_bytes_total
             .fetch_add(reassembled, Ordering::Relaxed);
+        #[cfg(feature = "plugin-processor")]
+        if admission.is_some_and(|permit| !permit.authorize(rings.len(), frame.len())) {
+            // 整批超限才拒绝本次扇出，不能先给部分成员入队再生成失败回执。
+            self.publish_rejected_total.fetch_add(1, Ordering::Relaxed);
+            return Err(EdgePublishError::PolicyBudget);
+        }
         // 在途 fanout 任务门。
         if !try_reserve(&self.fanout_jobs, 1, limits.max_fanout_jobs) {
             self.publish_rejected_total.fetch_add(1, Ordering::Relaxed);
@@ -1005,18 +1123,33 @@ impl EdgeHub {
                 tokio::task::yield_now().await;
             }
             // 全局引用预算:满则本次投递按丢弃计,不中断其余成员。
-            let Some(queue_ref) = QueueRefGuard::try_new(self.clone(), limits.max_queue_refs)
-            else {
+            let enqueue = || {
+                let queue_ref = QueueRefGuard::try_new(self.clone(), limits.max_queue_refs)?;
+                Some(ring.push(QueuedFrame {
+                    bytes: frame.clone(),
+                    key: coalesce_key.clone(),
+                    _lease: lease.clone(),
+                    _queue_ref: queue_ref,
+                }))
+            };
+            #[cfg(feature = "plugin-processor")]
+            let status = if let Some(permit) = admission {
+                let Some(status) = permit.enqueue(enqueue) else {
+                    // 旧票不再取得新入队资格。以前缀真实接受数为准，未派发成员不会自动补发。
+                    outcome.dropped_budget += (rings.len() - index) as u32;
+                    break;
+                };
+                status
+            } else {
+                enqueue()
+            };
+            #[cfg(not(feature = "plugin-processor"))]
+            let status = enqueue();
+            let Some(status) = status else {
                 outcome.dropped_budget += 1;
                 continue;
             };
-            let queued = QueuedFrame {
-                bytes: frame.clone(),
-                key: coalesce_key.clone(),
-                _lease: lease.clone(),
-                _queue_ref: queue_ref,
-            };
-            match ring.push(queued) {
+            match status {
                 RingPush::Enqueued => outcome.accepted += 1,
                 RingPush::DroppedOldest(n) => {
                     outcome.accepted += 1;
@@ -1424,6 +1557,8 @@ pub enum EdgePublishError {
     PayloadBudget,
     /// 并发 fanout 任务门耗尽。
     FanoutJobs,
+    #[cfg(feature = "plugin-processor")]
+    PolicyBudget,
 }
 
 impl EdgePublishError {
@@ -1432,6 +1567,8 @@ impl EdgePublishError {
         match self {
             Self::PayloadBudget => "max_payload_bytes",
             Self::FanoutJobs => "max_fanout_jobs",
+            #[cfg(feature = "plugin-processor")]
+            Self::PolicyBudget => "fanout_admission_denied",
         }
     }
 }

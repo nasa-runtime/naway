@@ -100,7 +100,7 @@ pub const STAGES: &[Stage] = &[
     stage(42, "edge_subscribe", Route, LuaWithEdge, "subscribe"),
     stage(43, "edge_publish", Route, LuaWithEdge, "publish"),
     stage(44, "edge_push", Route, LuaWithEdge, "push"),
-    stage(70, "fanout_admit", Operation, Planned, "audience_frozen"),
+    stage(70, "fanout_admit", Operation, Builtin, "audience_frozen"),
     stage(19, "cache_lookup", Route, Lua, "cache_read"),
     stage(20, "handle", Route, Lua, "local_terminal"),
     stage(63, "authorize_subrequest", Operation, Builtin, "subrequest"),

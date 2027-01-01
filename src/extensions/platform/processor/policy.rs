@@ -418,7 +418,8 @@ pub(in crate::extensions::platform) fn check_resources<'a>(
                 || rule.pre_auth_policy.is_some()
                 || rule.dependency_policy.is_some()
                 || rule.body_work_policy.is_some()
-                || rule.tunnel_policy.is_some())
+                || rule.tunnel_policy.is_some()
+                || rule.fanout_policy.is_some())
     }) {
         let Some(resource) = rule.resource.as_ref() else {
             anyhow::bail!("identity protection requires a resource range");

@@ -4,6 +4,7 @@ pub mod body_work_admit;
 pub mod circuit;
 pub mod dependency_admit;
 pub mod fallback;
+pub mod fanout_admit;
 pub mod headers;
 #[cfg(feature = "lua")]
 pub mod lua;

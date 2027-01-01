@@ -19,6 +19,9 @@ fn availability(stage: &Stage) -> &'static str {
         Support::Builtin if stage.name == "tunnel_stream_admit" => {
             processor && cfg!(feature = "http3")
         }
+        Support::Builtin if stage.name == "fanout_admit" => {
+            processor && lua && cfg!(feature = "grpc-edge")
+        }
         Support::Processor | Support::Builtin => processor,
         Support::LuaOrHeaderProcessor => lua || processor,
         Support::LuaWithProcessor => lua && processor,
@@ -56,6 +59,7 @@ pub(super) fn require_route(name: &str) -> Result<()> {
                     | "dependency_admit"
                     | "body_work_admit"
                     | "tunnel_stream_admit"
+                    | "fanout_admit"
             ),
         "phase {name} cannot be bound on routes"
     );

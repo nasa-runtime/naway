@@ -64,6 +64,18 @@ impl EdgePermit {
         self.0.lease.validate(&self.0.used).is_ok()
     }
 
+    /// 业务作用: 将已通过的原发布授权传给只可收紧本地扇出的宿主阶段。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 原会话许可和已运行的业务步骤集合，派发时与独立扇出许可一起复验。
+    #[cfg(feature = "plugin-processor")]
+    pub(in crate::extensions::platform) fn fanout_permissions(
+        &self,
+    ) -> (std::sync::Arc<super::super::lifecycle::Lease>, Vec<bool>) {
+        (self.0.lease.clone(), self.0.used.clone())
+    }
+
     /// 业务作用: 持有订阅许可期间响应紧急撤权，避免无新消息时继续保留过期会话。
     /// 参数说明: 无。
     /// 返回: 任一参与授权被撤销时完成，旧代正常排空不会主动切断会话。

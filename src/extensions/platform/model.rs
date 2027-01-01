@@ -35,6 +35,8 @@ pub struct Extensions {
     pub body_work_policies: Vec<BodyWorkPolicy>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tunnel_policies: Vec<TunnelPolicy>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fanout_policies: Vec<FanoutPolicy>,
     pub bindings: Vec<Binding>,
     pub route_requirements: Vec<RouteRequirement>,
     pub revocations: Vec<Revocation>,
@@ -480,6 +482,20 @@ pub struct TunnelPolicy {
     pub max_lifetime_ms: u64,
 }
 
+/// 同一节点内冻结的接收方数量与负载放大预算。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FanoutPolicy {
+    pub id: String,
+    pub workspace: String,
+    pub proxy: String,
+    pub route: String,
+    pub binding: String,
+    pub max_members: usize,
+    pub max_payload_bytes: usize,
+    pub max_delivery_bytes: usize,
+}
+
 /// 路由保护由独立记录持有，删除路由上的引用不能静默释放保护要求。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -515,6 +531,8 @@ pub struct RouteRequirement {
     pub body_work_policy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fanout_policy: Option<String>,
     #[serde(default)]
     pub resource: Option<Resource>,
     #[serde(default)]

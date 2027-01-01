@@ -7,6 +7,8 @@ pub(in crate::extensions::platform) mod circuit;
 pub(in crate::extensions::platform) mod claims;
 pub(in crate::extensions::platform) mod dependencies;
 pub(in crate::extensions::platform) mod fallback;
+#[cfg(feature = "grpc-edge")]
+pub(in crate::extensions::platform) mod fanouts;
 mod host_builtin;
 mod http_headers;
 mod invoke;

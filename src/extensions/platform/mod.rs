@@ -76,6 +76,8 @@ pub(crate) use processor::claims::{Receipt as OperationReceipt, Rejected as Oper
 pub(crate) use processor::dependencies::{admit as admit_dependency, Permit as DependencyPermit};
 #[cfg(feature = "plugin-processor")]
 pub(crate) use processor::fallback::Delivery as FallbackDelivery;
+#[cfg(all(feature = "plugin-processor", feature = "grpc-edge"))]
+pub(crate) use processor::fanouts::{prepare as prepare_fanout, Permit as FanoutPermit};
 #[cfg(feature = "plugin-processor")]
 pub(crate) use processor::pre_auth::{
     check as check_route_pre_auth, Rejection as PreAuthRejection,
@@ -265,6 +267,8 @@ pub(crate) struct Plan {
     body_work: Option<processor::body_work::Operation>,
     #[cfg(all(feature = "plugin-processor", feature = "http3"))]
     tunnels: Option<processor::tunnels::Operation>,
+    #[cfg(all(feature = "plugin-processor", feature = "grpc-edge"))]
+    fanout: Option<processor::fanouts::Operation>,
     on_error: bool,
     complete: bool,
     request_entity: bool,
@@ -409,6 +413,8 @@ impl Plan {
             body_work: None,
             #[cfg(all(feature = "plugin-processor", feature = "http3"))]
             tunnels: None,
+            #[cfg(all(feature = "plugin-processor", feature = "grpc-edge"))]
+            fanout: None,
             on_error: false,
             complete: false,
             request_entity: false,
@@ -1039,6 +1045,16 @@ impl Catalog {
         };
         #[cfg(not(all(feature = "plugin-processor", feature = "http3")))]
         let builtin_tunnel_policies = Vec::<Value>::new();
+        #[cfg(all(feature = "plugin-processor", feature = "grpc-edge"))]
+        let builtin_fanout_policies = {
+            let descriptor = &naway_builtin_boundary_policy::FANOUT;
+            vec![
+                json!({"id":descriptor.id,"api":descriptor.api,"entry":descriptor.entry,
+                "phase":"fanout_admit","artifact":naway_plugin::digest(descriptor.implementation)}),
+            ]
+        };
+        #[cfg(not(all(feature = "plugin-processor", feature = "grpc-edge")))]
+        let builtin_fanout_policies = Vec::<Value>::new();
         json!({
             "generation":generation,
             "scope":"local",
@@ -1064,6 +1080,7 @@ impl Catalog {
                 "builtin_dependency_policies":builtin_dependency_policies,
                 "builtin_body_work_policies":builtin_body_work_policies,
                 "builtin_tunnel_policies":builtin_tunnel_policies,
+                "builtin_fanout_policies":builtin_fanout_policies,
                 "grpc_protocols":if cfg!(feature="plugin-processor") {json!({
                     "naway.sentinel.v1.RatePolicy":{"phases":["rate_limit"],"features":naway_plugin::RATE_FEATURES,
                     "mode":"managed","scope":"local","key":"route"},

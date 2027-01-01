@@ -77,6 +77,8 @@ struct Registry<'a> {
     body_work: super::processor::body_work::Rules,
     #[cfg(all(feature = "plugin-processor", feature = "http3"))]
     tunnels: super::processor::tunnels::Rules,
+    #[cfg(all(feature = "plugin-processor", feature = "grpc-edge"))]
+    fanout: super::processor::fanouts::Rules,
     packages: BTreeMap<String, Package>,
     grants: Index<Arc<Grant>>,
     revoked: BTreeSet<Key>,
@@ -293,6 +295,18 @@ pub(crate) fn compile(
     for policy in &spec.tunnel_policies {
         check_owner(ownership, &policy.workspace)?;
     }
+    ensure!(
+        spec.fanout_policies.is_empty()
+            || cfg!(all(
+                feature = "plugin-processor",
+                feature = "grpc-edge",
+                feature = "lua-scripts"
+            )),
+        "fanout policies require plugin-processor, grpc-edge and lua-scripts"
+    );
+    for policy in &spec.fanout_policies {
+        check_owner(ownership, &policy.workspace)?;
+    }
     let mut registry = Registry {
         #[cfg(feature = "plugin-processor")]
         rates: super::processor::rate::Rules::new(spec, sentinel)?,
@@ -314,6 +328,8 @@ pub(crate) fn compile(
         body_work: super::processor::body_work::Rules::new(spec)?,
         #[cfg(all(feature = "plugin-processor", feature = "http3"))]
         tunnels: super::processor::tunnels::Rules::new(spec)?,
+        #[cfg(all(feature = "plugin-processor", feature = "grpc-edge"))]
+        fanout: super::processor::fanouts::Rules::new(spec)?,
         packages: BTreeMap::new(),
         grants: BTreeMap::new(),
         revoked: BTreeSet::new(),
@@ -393,6 +409,8 @@ pub(crate) fn compile(
     registry.body_work.finish()?;
     #[cfg(all(feature = "plugin-processor", feature = "http3"))]
     registry.tunnels.finish()?;
+    #[cfg(all(feature = "plugin-processor", feature = "grpc-edge"))]
+    registry.fanout.finish()?;
     registry.listeners(&cfg.stream.listeners, ownership)?;
     registry.connections(&cfg.proxies, ownership)?;
     registry.ingress(&cfg.proxies, ownership)?;
@@ -774,6 +792,17 @@ impl<'a> Registry<'a> {
                     "tunnel policy unavailable"
                 );
             }
+            if let Some(policy) = &rule.fanout_policy {
+                identifier(policy)?;
+                ensure!(
+                    cfg!(all(
+                        feature = "plugin-processor",
+                        feature = "grpc-edge",
+                        feature = "lua-scripts"
+                    )),
+                    "fanout policy unavailable"
+                );
+            }
             let managed = !rule.required_rates.is_empty()
                 || !rule.required_queues.is_empty()
                 || !rule.required_concurrency.is_empty()
@@ -786,7 +815,8 @@ impl<'a> Registry<'a> {
                 || rule.pre_auth_policy.is_some()
                 || rule.dependency_policy.is_some()
                 || rule.body_work_policy.is_some()
-                || rule.tunnel_policy.is_some();
+                || rule.tunnel_policy.is_some()
+                || rule.fanout_policy.is_some();
             ensure!(
                 !managed || (cfg!(feature = "plugin-processor") && rule.resource.is_some()),
                 "managed policy needs an independent resource requirement"
@@ -1014,6 +1044,14 @@ impl<'a> Registry<'a> {
                         }
                         #[cfg(not(feature = "http3"))]
                         anyhow::bail!("tunnel admission requires http3");
+                    } else if binding.phase == "fanout_admit" {
+                        #[cfg(feature = "grpc-edge")]
+                        {
+                            self.fanout
+                                .builtin(binding, _cfg, &self.catalog, ownership)?
+                        }
+                        #[cfg(not(feature = "grpc-edge"))]
+                        anyhow::bail!("fanout admission requires grpc-edge");
                     } else {
                         self.rates.builtin(
                             binding,
@@ -1178,6 +1216,8 @@ impl<'a> Registry<'a> {
             self.body_work.link(route, required, &mut plan)?;
             #[cfg(all(feature = "plugin-processor", feature = "http3"))]
             self.tunnels.link(route, required, &mut plan)?;
+            #[cfg(all(feature = "plugin-processor", feature = "grpc-edge"))]
+            self.fanout.link(route, required, &mut plan)?;
             if plan.decides_retry() {
                 let service = route
                     .uri
@@ -2105,6 +2145,10 @@ fn plan(
                         "edge_subscribe" => Action::Subscribe,
                         "edge_publish" => Action::Publish,
                         "edge_push" => Action::Push,
+                        "fanout_admit" => {
+                            return entry.binding.builtin.is_some()
+                                && entry.methods.contains("POST")
+                        }
                         "prepare" | "activate" | "drain" | "dispose" | "route_matched"
                         | "complete" => return true,
                         _ => return false,
@@ -2430,6 +2474,8 @@ fn plan(
         body_work: None,
         #[cfg(all(feature = "plugin-processor", feature = "http3"))]
         tunnels: None,
+        #[cfg(all(feature = "plugin-processor", feature = "grpc-edge"))]
+        fanout: None,
         on_error,
         complete,
         request_entity,

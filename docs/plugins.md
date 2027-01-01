@@ -760,7 +760,7 @@ flow:
 在插件中心的“路由执行链”展开“按依赖排序的插件链与本机支持范围”，或读取 `GET /api/plugins/capabilities` 的 `capabilities.stages`。编号由 [SDK 阶段表](../sdk/rust/naway-plugin/src/stages.rs) 固定。按生命周期和触发事件识别分支，同阶段先满足数据依赖，再按 `order` 和绑定名排序。只有显式启用、通过预检且实际到达的步骤会运行。
 
 * `compiled` 表示本机编译了相应模块，具体协议、制品、权限与路由组合仍需预检。`not_compiled` 表示本机缺少必要的构建特性。
-* `planned` 仅说明预留的执行位置，不能装配。当前 70–73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
+* `planned` 仅说明预留的执行位置，不能装配。当前 71–73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
 * 普通 HTTP 每次回源在 23 之后、24 之前同步移交。重试重入 21。连接、会话、每次依赖调用及后台事件按各自触发条件执行，不能按表循环调用。
 
 <details>
@@ -798,7 +798,7 @@ flow:
 | 42 | `edge_subscribe` | 路由 | `subscribe` | Lua 与 Edge |
 | 43 | `edge_publish` | 路由 | `publish` | Lua 与 Edge |
 | 44 | `edge_push` | 路由 | `push` | Lua 与 Edge |
-| 70 | `fanout_admit` | 宿主操作 | `audience_frozen` | 预留 |
+| 70 | `fanout_admit` | 宿主操作 | `audience_frozen` | 内置 Edge 本地扇出准入 |
 | 19 | `cache_lookup` | 路由 | `cache_read` | Lua |
 | 20 | `handle` | 路由 | `local_terminal` | Lua |
 | 63 | `authorize_subrequest` | 宿主操作 | `subrequest` | 内置 BFF 子目标授权 |
@@ -949,6 +949,12 @@ fallback:
 在精确匹配 CONNECT 的 WebTransport 路由上启用 `plugins.tunnel_stream_admit`。绑定使用 `builtin: {id: naway.tunnel, api: 1}`、`entry: admit` 和 `failure_mode: closed`，需要 `plugin-processor` 和 `http3`。使用 `extensions.route_requirements.tunnel_policy` 保留独立的精确 CONNECT 资源保护。 `extensions.tunnel_policies` 声明 `id`、`workspace`、`proxy`、`route`、`binding`，以及与 `webtransport.upstream` 一致的 `upstream` 和 `max_lifetime_ms`。通过 `allow_session`、`allow_uni` 和 `allow_upstream` 分别批准会话、单向应用流和上游主动创建的应用流。
 
 入口身份和 Origin 核验通过后，网关必须先取得会话许可才能拨号。现有协议与并发门通过后，每个新应用子流在创建对端任务前取得独立许可。拒绝时释放本次容量并复位该子流。已建立的其它子流仍按自己的许可运行。会话寿命使用原传输与独立策略中更短的非零值。DATAGRAM 按现有会话与字节预算治理。
+
+#### Edge 本地扇出准入
+
+在只启用本地投递、精确匹配一个 unary Publish 或 Push 的 gRPC Edge 路由上启用 `plugins.fanout_admit`。保留对应的 `edge_publish` 或 `edge_push` 授权绑定。扇出入口用 `builtin: {id: naway.fanout, api: 1}`、`entry: admit` 和 `failure_mode: closed`，需要 `plugin-processor`、`grpc-edge` 和 `lua-scripts`。在 `extensions.route_requirements.fanout_policy` 保留独立的精确 POST 资源保护。 `extensions.fanout_policies` 声明 `id`、`workspace`、`proxy`、`route`、`binding`、`max_members`、`max_payload_bytes` 和 `max_delivery_bytes`。
+
+网关先核对发布方和组或用户作用域，再有界枚举本地队列。扇出准入分别核对受众数量、唯一帧大小、总交付字节。完整帧包含 gRPC 长度前缀。整批超限返回 `RESOURCE_EXHAUSTED`，入队数为零。入队时连续复验原发布许可与扇出许可。中途失权后清点已入队的份数并停止其余投递，已经入队的份数保留在原回执中。
 
 #### 普通 HTTP 插件的逐次回源复验
 

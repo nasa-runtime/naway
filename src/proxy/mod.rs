@@ -8098,6 +8098,16 @@ impl GatewayProxy {
                 Ok(permit) => permit,
                 Err(status) => return edge_policy_failure(status, 0, 0),
             };
+            #[cfg(feature = "plugin-processor")]
+            let fanout = if let Some(plan) = route.plugin_plan.as_ref() {
+                // 在业务授权已成功时捕获原权限。冻结本地受众后才进行独立扇出裁决。
+                match crate::extensions::platform::prepare_fanout(plan, parts, permit.as_ref()) {
+                    Ok(admission) => admission,
+                    Err(_) => return grpc_edge_status("14", "fanout-admission-unavailable"),
+                }
+            } else {
+                None
+            };
             match action {
                 GrpcEdgeAction::Subscribe => {
                     // SubReq payload 对网关 opaque;v1 订阅语义全在 metadata,
@@ -8166,7 +8176,35 @@ impl GatewayProxy {
                     // 空组不是错误(订阅天然竞态),诚实回 accepted=0。集群模式再向全部
                     // peers 中继同一份 payload(引用计数,零复制),固定 deadline 聚合回执。
                     let group: Arc<str> = Arc::from(scope);
-                    let (outcome, peers) = if let Some(result) = self
+                    #[cfg(feature = "plugin-processor")]
+                    let local = if let Some(admission) = &fanout {
+                        Some(
+                            self.edge_hub
+                                .publish_group_scoped(
+                                    &plan.limits,
+                                    tenant.clone(),
+                                    group.clone(),
+                                    frame.clone(),
+                                    reassembled,
+                                    Some(admission),
+                                )
+                                .await,
+                        )
+                    } else {
+                        None
+                    };
+                    #[cfg(not(feature = "plugin-processor"))]
+                    let local: Option<
+                        Result<edge_hub::LocalFanoutOutcome, edge_hub::EdgePublishError>,
+                    > = None;
+                    let (outcome, peers) = if let Some(result) = local {
+                        match result {
+                            Ok(outcome) => {
+                                (outcome, crate::edge::relay::PeerBroadcastSummary::default())
+                            }
+                            Err(error) => return grpc_edge_status("8", error.reason()),
+                        }
+                    } else if let Some(result) = self
                         .publish_edge_group_owned(
                             &plan.limits,
                             tenant.clone(),
@@ -8221,16 +8259,47 @@ impl GatewayProxy {
                 GrpcEdgeAction::Push => {
                     // 目标用户的每条在线订阅各收一份。每个 peer 只查本地索引，不再 relay。
                     let user: Arc<str> = Arc::from(scope);
-                    let peers = self
-                        .push_across_cluster(tenant.clone(), user.clone(), frame.clone())
-                        .await;
-                    let outcome = match self
-                        .edge_hub
-                        .push_user(&plan.limits, tenant, user, frame, reassembled)
-                        .await
-                    {
-                        Ok(outcome) => outcome,
-                        Err(err) => return grpc_edge_status("8", err.reason()),
+                    #[cfg(feature = "plugin-processor")]
+                    let local = if let Some(admission) = &fanout {
+                        Some(
+                            self.edge_hub
+                                .push_user_scoped(
+                                    &plan.limits,
+                                    tenant.clone(),
+                                    user.clone(),
+                                    frame.clone(),
+                                    reassembled,
+                                    Some(admission),
+                                )
+                                .await,
+                        )
+                    } else {
+                        None
+                    };
+                    #[cfg(not(feature = "plugin-processor"))]
+                    let local: Option<
+                        Result<edge_hub::LocalFanoutOutcome, edge_hub::EdgePublishError>,
+                    > = None;
+                    let (outcome, peers) = if let Some(result) = local {
+                        match result {
+                            Ok(outcome) => {
+                                (outcome, crate::edge::relay::PeerBroadcastSummary::default())
+                            }
+                            Err(error) => return grpc_edge_status("8", error.reason()),
+                        }
+                    } else {
+                        let peers = self
+                            .push_across_cluster(tenant.clone(), user.clone(), frame.clone())
+                            .await;
+                        let outcome = match self
+                            .edge_hub
+                            .push_user(&plan.limits, tenant, user, frame, reassembled)
+                            .await
+                        {
+                            Ok(outcome) => outcome,
+                            Err(err) => return grpc_edge_status("8", err.reason()),
+                        };
+                        (outcome, peers)
                     };
                     // broadcast-probe 全体未命中:目标不在线不是错误,但必须
                     // 全部本地与 peer 均未命中必须计数，避免业务无响应却没有可观测证据。
