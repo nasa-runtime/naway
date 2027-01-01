@@ -135,7 +135,7 @@ pub(crate) struct Catalog {
     layers: explanation::Layers,
     unbound: BTreeMap<(String, String, String), String>,
     #[cfg(feature = "lua-scripts")]
-    trial_sources: BTreeMap<String, Arc<[u8]>>,
+    trial_sources: BTreeMap<(String, String), Arc<[u8]>>,
     traces: std::sync::OnceLock<Arc<trace::Book>>,
     #[cfg(feature = "lua-scripts")]
     activated: std::sync::atomic::AtomicBool,
@@ -259,6 +259,11 @@ struct Bound {
 }
 
 impl Bound {
+    #[cfg(feature = "lua-scripts")]
+    fn script_key(&self) -> (String, String) {
+        (self.artifact.clone(), self.binding.entry.clone())
+    }
+
     /// 业务作用：配置停用与独立撤权分别生效，任何一项都不能由另一份旧快照解除。
     ///
     /// 参数说明: 无。
@@ -666,6 +671,8 @@ impl Catalog {
             "draining":self.generation.draining(),
             "unified":self.unified,
             "capabilities":{"stages":stages::describe(),"lua":cfg!(feature="lua-scripts"),"grpc":cfg!(feature="plugin-processor"),
+                "lua_protocols":if cfg!(feature="lua-scripts") {json!({"naway.lua/v1":{"max_entries":1},
+                    "naway.lua/v2":{"max_entries":32,"phases":["request_headers","response_headers"]}})} else {json!({})},
                 "native":native,"native_compiled":cfg!(feature="native-plugins")},
             "artifacts":self.artifacts,
             "installations":self.installations,

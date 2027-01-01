@@ -31,6 +31,28 @@ naway-plugin publish label.nwp --namespace team --public-key "$PUBLIC_KEY" --reg
 
 `test` 使用 `samples.json` 逐项执行入口，核对 `expected` 中的动作。`run` 输出所选样本的实际动作与诊断。`naway-plugin diff label candidate` 使用左侧工程的同一批输入分别执行两个版本，`changed` 列出实际动作有差异的样本 ID。每个样本可以通过同级的 `config` 模拟安装参数，`input` 只放入口可见的状态、请求或响应头以及具名输入。单入口试跑不模拟线上路由、服务发现和上游重试。
 
+### 多入口 Lua
+
+[`naway.lua/v2` 清单](../../../docs/plugins.md#同一安装提供多个-lua-入口)支持 1 至 32 个普通 HTTP 头部入口。每项都需要独立的 `.lua` 源文件，每个文件最多 256 KiB。不要混用 v1 的 `runtime.file` 和 v2 的 `runtime.entries`。将要交付的脚本放在独立工程里。工具会核对文件表、链接、路径、合同、源码格式及语法，拒绝未声明的可执行文件。打包和检查不运行脚本。
+
+```sh
+naway-plugin check ./paired
+naway-plugin explain ./paired --entry forward
+naway-plugin run ./paired --sample display-default
+naway-plugin test ./paired
+```
+
+多入口工程的 `samples.json` 逐项指定 `entry`。下面的样本适用于让两个脚本分别返回对应的 `set_headers` 动作。试跑固定同一份源码和参数合同，`diff` 两侧按相同入口名取件，不按声明顺序猜测。
+
+```json
+[
+  {"id":"forward-default","entry":"forward","input":{},"expected":{"set_headers":{"x-request-label":"a"}}},
+  {"id":"display-default","entry":"display","input":{},"expected":{"set_headers":{"x-response-label":"b"}}}
+]
+```
+
+### 其他入口的样本
+
 `route_matched` 的 Lua 样本在 `input.target` 提供 `reads.target` 声明的全部字段，业务入口通过 `ctx.target` 读取。具有 `route.reject` 的入口可以返回 `{ reject = true }`，并在样本的 `expected` 中核对该动作。路由匹配入口不能改写头、选择其它路由或放宽原保护。
 
 `prepare` 是候选准备时使用的只读 Lua 检查。授予 `prepare.check` 后，入口从 `ctx.config` 读取明确授权的参数。返回空动作表示检查通过，执行错误使该候选无法发布。

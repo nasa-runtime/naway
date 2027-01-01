@@ -12,7 +12,7 @@ use std::{
 #[derive(Default)]
 pub(super) struct Deferred {
     #[cfg(feature = "lua-scripts")]
-    scripts: BTreeMap<String, Arc<[u8]>>,
+    scripts: BTreeMap<(String, String), Arc<[u8]>>,
     retry: Option<Instant>,
 }
 
@@ -34,15 +34,11 @@ impl Catalog {
             #[cfg(feature = "lua-scripts")]
             {
                 let package = &_packages[&bound.artifact];
-                if let naway_plugin::Runtime::Lua {
-                    file,
-                    ..
-                } = &package.manifest.runtime
-                {
-                    // 只冻结计划引用的脚本，管理通道恢复时不得重新读取可能已发生替换的路径。
-                    if !scripts.contains_key(&bound.artifact) {
-                        scripts.insert(bound.artifact.clone(), Arc::from(package.file(file)?));
-                    }
+                if matches!(package.manifest.runtime, naway_plugin::Runtime::Lua { .. }) {
+                    let source = package.lua_source(&bound.binding.entry)?;
+                    scripts
+                        .entry(bound.script_key())
+                        .or_insert_with(|| Arc::from(source));
                 }
             }
             self.generation.register(bound, Executor::Waiting)?;
@@ -116,7 +112,7 @@ impl Deferred {
                 {
                     continue;
                 }
-                let Some(script) = self.scripts.get(&bound.artifact) else {
+                let Some(script) = self.scripts.get(&bound.script_key()) else {
                     continue;
                 };
                 // 每批进程创建前重新核实原凭据，不能借后一次重新接流延长旧准备任务。

@@ -79,6 +79,45 @@ proxies:
 
 上游成功返回 200 时客户端会收到 `x-content-label: guide`。改为 `enabled: false` 后引用仍被检查，但不会再调用。可先移除路由引用，再移除绑定、安装和不再使用的授权。发布新版时登记新的内容锁和对应授权，可给个别路由新建安装与绑定，其余路由维持原版本。回滚同样需要可用制品和当前有效授权。
 
+## 同一安装提供多个 Lua 入口
+
+使用 `lua-scripts` 构建的节点通过 `GET /api/plugins/capabilities` 的 `lua_protocols` 报告能力。`naway.lua/v1` 仍使用一个 `file` 和一个 hook。需要在同一安装中同时发布普通请求头与响应头入口时，使用 `naway.lua/v2`。以下是完整的最小清单。
+
+```yaml
+apiVersion: naway.extensions/v1
+kind: Plugin
+metadata: {name: paired-headers, version: 1.0.0}
+runtime:
+  kind: lua
+  protocol: naway.lua/v2
+  entries:
+    - {entry: forward, file: forward.lua}
+    - {entry: display, file: display.lua}
+hooks:
+  - entry: forward
+    phase: request_headers
+    protocols: [http]
+    effects: [request_mutation]
+    requires: [request.header.write]
+    writes: {headers: [x-request-label]}
+  - entry: display
+    phase: response_headers
+    protocols: [http]
+    effects: [response_mutation]
+    requires: [response.header.write]
+    writes: {headers: [x-response-label]}
+```
+
+每个文件返回自己的函数。入口名对应 `hooks[].entry`，与文件表的位置无关。发布流程参见 [SDK 说明](../sdk/rust/naway-plugin/README.md#多入口-lua)。在 Admin 导入一次签名包，针对同一制品分别批准 `forward` 与 `display`，并在一个安装中选择这两份 Grant。为每份 Grant 新建独立绑定，例如 `send` 与 `show`。在路由上显式选择它们。
+
+```yaml
+plugins:
+  request_headers: [{binding: send, enabled: true}]
+  response_headers: [{binding: show, enabled: true}]
+```
+
+停用本路由的 `show` 不改变其他引用。撤销它的 Grant 会阻断仍需该 Grant 的请求。撤销制品会封闭使用它的全部入口。正式准备、延迟预热和试跑都从已验证的内存包按制品摘要与入口取件。每个绑定的进程、授权、参数及并发上限独立，跨入口数据仍需显式声明属性和输入。换版以整份安装为单位，所有受影响入口必须重新核对。未绑定脚本只做静态检查，不在网关主进程执行。
+
 ## 参数、阶段和共享数据
 
 ### 在认证前收窄已匹配路由

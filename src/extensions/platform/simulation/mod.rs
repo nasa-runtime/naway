@@ -221,7 +221,7 @@ impl Catalog {
                 .zip(&eligible)
                 .map(|(step, needed)| {
                     if *needed {
-                        self.trial_sources.get(&step.binding.artifact).cloned()
+                        self.trial_sources.get(&step.binding.script_key()).cloned()
                     } else {
                         None
                     }

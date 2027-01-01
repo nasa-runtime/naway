@@ -39,7 +39,18 @@ pub struct Metadata {
 pub enum Runtime {
     Lua {
         protocol: String,
-        file: String,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        file: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        entries: Option<Vec<LuaEntry>>,
     },
     Grpc {
         protocol: String,
@@ -56,6 +67,19 @@ pub enum Runtime {
         release: String,
         targets: Vec<NativeTarget>,
     },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LuaEntry {
+    pub entry: String,
+    pub file: String,
+}
+
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -223,13 +247,53 @@ impl Manifest {
             Runtime::Lua {
                 protocol,
                 file,
-            } => {
-                ensure!(
-                    protocol == "naway.lua/v1" && self.hooks.len() == 1 && file.ends_with(".lua"),
-                    "Lua requires one function"
-                );
-                add(file, "lua")?;
-            }
+                entries: sources,
+            } => match (protocol.as_str(), file, sources) {
+                ("naway.lua/v1", Some(file), None) => {
+                    ensure!(
+                        self.hooks.len() == 1 && file.ends_with(".lua"),
+                        "Lua v1 requires one function"
+                    );
+                    add(file, "lua")?;
+                }
+                ("naway.lua/v2", None, Some(sources)) => {
+                    ensure!(
+                        sources.len() == self.hooks.len()
+                            && self.hooks.iter().all(|hook| matches!(
+                                hook.phase.as_str(),
+                                "request_headers" | "response_headers"
+                            )),
+                        "Lua v2 requires one source per ordinary header entry"
+                    );
+                    // 标识和路径均为 ASCII。在大小写不敏感的文件系统上也必须一一对应。
+                    let mut names = BTreeSet::new();
+                    let mut paths = BTreeSet::from(["plugin.yaml".to_owned()]);
+                    if let Some(schema) = &self.config_schema {
+                        paths.insert(schema.to_ascii_lowercase());
+                    }
+                    for source in sources {
+                        ensure!(
+                            entries.remove(&source.entry)
+                                && names.insert(source.entry.to_ascii_lowercase()),
+                            "missing, duplicate or unknown Lua entry"
+                        );
+                        ensure!(
+                            source.file.ends_with(".lua")
+                                && paths.insert(source.file.to_ascii_lowercase()),
+                            "invalid or duplicate Lua source path"
+                        );
+                        add(&source.file, "lua")?;
+                    }
+                    for path in &paths {
+                        ensure!(
+                            path.match_indices('/')
+                                .all(|(n, _)| !paths.contains(&path[..n])),
+                            "file cannot be a package directory"
+                        );
+                    }
+                }
+                _ => bail!("invalid Lua protocol or source mapping"),
+            },
             Runtime::Grpc {
                 protocol,
                 release,

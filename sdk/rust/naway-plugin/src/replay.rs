@@ -3,7 +3,7 @@
 use anyhow::{ensure, Context, Result};
 use naway_plugin::headers::{Action, Contract, Reply, View};
 use naway_plugin::lua::{read_frame, write_frame, Outcome, Program, FRAME_LIMIT, PREPARE_LIMIT};
-use naway_plugin::{document, empty_object, identifier, schema, Runtime};
+use naway_plugin::{document, empty_object, identifier, schema, Hook, Package};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -15,6 +15,7 @@ use std::time::Duration;
 #[serde(deny_unknown_fields)]
 struct Sample {
     id: String,
+    entry: Option<String>,
     input: View,
     expected: Action,
     #[serde(default = "empty_object")]
@@ -24,20 +25,26 @@ struct Sample {
 /// 业务作用：选择可在本机独立试跑的 Lua 入口，其他运行方式不允许被当作 Lua 执行。
 ///
 /// 参数说明:
-/// - `directory`：包含单入口清单的业务项目。
+/// - `package`：已固定清单和源码的项目。
+/// - `selected`：多入口时必须指定的名称。
 /// - `config`：模拟安装方提供的完整或部分参数。
 ///
 /// 返回：已校验的程序和可见配置，未声明读取权的入口仅获得空对象。
-fn program(directory: &Path, config: &Value) -> Result<(Program, Value)> {
-    let package = super::load(directory, "local")?;
-    let Runtime::Lua {
-        file,
-        ..
-    } = &package.manifest.runtime
-    else {
-        anyhow::bail!("local header replay requires a Lua package");
+fn program<'a>(
+    package: &'a Package,
+    selected: Option<&str>,
+    config: &Value,
+) -> Result<(Program, Value, &'a Hook)> {
+    let entry = match selected {
+        Some(name) => package
+            .manifest
+            .hooks
+            .iter()
+            .find(|hook| hook.entry == name)
+            .context("unknown Lua entry")?,
+        None if package.manifest.hooks.len() == 1 => &package.manifest.hooks[0],
+        None => anyhow::bail!("select one Lua entry for a multi-entry package"),
     };
-    let entry = &package.manifest.hooks[0];
     let mut effective = package.manifest.config_defaults.clone();
     schema::validate(&package.schema, config, true)?;
     schema::merge(&mut effective, config);
@@ -54,7 +61,7 @@ fn program(directory: &Path, config: &Value) -> Result<(Program, Value)> {
     let contract = Contract::compile(&package.manifest, entry, &templates)?;
     Ok((
         Program {
-            source: std::str::from_utf8(package.file(file)?)?.to_owned(),
+            source: std::str::from_utf8(package.lua_source(&entry.entry)?)?.to_owned(),
             contract,
             max_memory_bytes: 2 * 1024 * 1024,
             max_instructions: 100_000,
@@ -62,6 +69,7 @@ fn program(directory: &Path, config: &Value) -> Result<(Program, Value)> {
             startup_input: None,
         },
         view,
+        entry,
     ))
 }
 
@@ -71,13 +79,13 @@ fn program(directory: &Path, config: &Value) -> Result<(Program, Value)> {
 /// - `directory`：本地业务项目根。
 ///
 /// 返回：包含入口、默认参数与声明读写范围的描述；缺少必要配置时拒绝试跑。
-pub(super) fn explain(directory: &Path) -> Result<Value> {
+pub(super) fn explain(directory: &Path, selected: Option<&str>) -> Result<Value> {
     let package = super::load(directory, "local")?;
-    let (program, visible) = program(directory, &empty_object())?;
+    let (program, visible, entry) = program(&package, selected, &empty_object())?;
     Ok(json!({
         "plugin":package.manifest.plugin(),
-        "entry":package.manifest.hooks[0].entry,
-        "phase":package.manifest.hooks[0].phase,
+        "entry":entry.entry,
+        "phase":entry.phase,
         "source":"config_defaults",
         "config":visible,
         "contract":program.contract,
@@ -133,16 +141,16 @@ fn invoke(program: Program, view: View) -> Result<Reply> {
 /// 业务作用：固定同一份样本输入与安装参数，对两个独立项目执行相同入口检查。
 ///
 /// 参数说明:
-/// - `directory`：本次选择的项目版本。
+/// - `package`：本次选择的项目版本。
 /// - `sample`：基线工程固定的调用视图和模拟安装配置。
 ///
 /// 返回：通过输入和动作校验的单次结果。
-fn evaluate(directory: &Path, sample: &Sample) -> Result<Reply> {
+fn evaluate(package: &Package, sample: &Sample) -> Result<Reply> {
     ensure!(
         sample.input.config == empty_object(),
         "put simulated config on sample, not input"
     );
-    let (program, visible) = program(directory, &sample.config)?;
+    let (program, visible, _) = program(package, sample.entry.as_deref(), &sample.config)?;
     let mut view = sample.input.clone();
     view.config = visible;
     invoke(program, view)
@@ -169,6 +177,10 @@ pub(super) fn samples(
     );
     let cases: Vec<Sample> = serde_json::from_value(raw)?;
     ensure!((1..=128).contains(&cases.len()), "invalid sample count");
+    let baseline = super::load(directory, "local")?;
+    let candidate_package = candidate
+        .map(|path| super::load(path, "local"))
+        .transpose()?;
     let mut ids = BTreeSet::new();
     let mut details = Vec::new();
     let mut changed = Vec::new();
@@ -179,10 +191,13 @@ pub(super) fn samples(
             continue;
         }
         let current =
-            evaluate(directory, sample).with_context(|| format!("sample {}", sample.id))?;
+            evaluate(&baseline, sample).with_context(|| format!("sample {}", sample.id))?;
         let mut row = json!({"id":sample.id,"result":current});
-        if let Some(path) = candidate {
-            let next = evaluate(path, sample)
+        if let Some(entry) = &sample.entry {
+            row["entry"] = json!(entry);
+        }
+        if let Some(next_version) = &candidate_package {
+            let next = evaluate(next_version, sample)
                 .with_context(|| format!("candidate sample {}", sample.id))?;
             if next.action != current.action {
                 changed.push(&sample.id);

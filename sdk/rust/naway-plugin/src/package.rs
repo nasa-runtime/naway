@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 
 /// 单个签名包原文上限，包含 Base64 包装、签名和内容索引。
 pub const MAX_PACKAGE: usize = 32 * 1024 * 1024;
+const MAX_FILES: usize = 32 + 2; // 每入口一份脚本，另有清单与可选参数合同。
 pub const MAX_CONTENT: usize = 24 * 1024 * 1024 - 128 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -73,6 +74,31 @@ pub fn public_key(text: &str) -> Result<VerifyingKey> {
 }
 
 impl Package {
+    /// 使用签名清单的入口名解析源码。即使只启用一个入口也不退回第一份脚本。
+    pub fn lua_source(&self, entry: &str) -> Result<&[u8]> {
+        let path = match &self.manifest.runtime {
+            Runtime::Lua {
+                file: Some(file),
+                entries: None,
+                ..
+            } if self.manifest.hooks.len() == 1 && self.manifest.hooks[0].entry == entry => {
+                file.as_str()
+            }
+            Runtime::Lua {
+                file: None,
+                entries: Some(entries),
+                ..
+            } => entries
+                .iter()
+                .find(|row| row.entry == entry)
+                .context("unknown Lua entry")?
+                .file
+                .as_str(),
+            _ => anyhow::bail!("expected a declared Lua entry"),
+        };
+        self.file(path)
+    }
+
     /// 业务作用：按清单重新建立内容索引，静态校验参数、入口声明与全部交付文件。
     ///
     /// 参数说明:
@@ -83,7 +109,7 @@ impl Package {
     pub fn from_files(namespace: &str, files: BTreeMap<String, Vec<u8>>) -> Result<Self> {
         identifier(namespace)?;
         ensure!(
-            files.len() <= 18 && files.values().map(Vec::len).sum::<usize>() <= MAX_CONTENT,
+            files.len() <= MAX_FILES && files.values().map(Vec::len).sum::<usize>() <= MAX_CONTENT,
             "plugin contents exceed limit"
         );
         let manifest: Manifest = serde_json::from_value(document(
@@ -269,12 +295,11 @@ impl Package {
                 )?;
             }
         }
-        if let Runtime::Lua {
-            file,
-            ..
-        } = &manifest.runtime
-        {
-            let script = &files[file];
+        for (path, role) in &roles {
+            if role != "lua" {
+                continue;
+            }
+            let script = &files[path];
             ensure!(
                 (1..=256 * 1024).contains(&script.len())
                     && std::str::from_utf8(script).is_ok()
@@ -372,7 +397,7 @@ impl Package {
         // 只接受发布工具的唯一编码，避免不同解析器对重复键、顺序和签名覆盖范围作出不同解释。
         ensure!(
             envelope.index.namespace == namespace
-                && envelope.index.files.len() <= 18
+                && envelope.index.files.len() <= MAX_FILES
                 && envelope.index.files.keys().eq(envelope.files.keys())
                 && serde_json::to_vec(&envelope)? == encoded,
             "noncanonical package or wrong namespace"

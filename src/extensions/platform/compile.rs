@@ -988,18 +988,11 @@ impl<'a> Registry<'a> {
                 capacity += bound.grant.limits.max_in_flight;
                 ensure!(capacity <= 128, "Lua process capacity exceeded");
                 let package = &self.packages[&bound.artifact];
-                let Runtime::Lua {
-                    file,
-                    ..
-                } = &package.manifest.runtime
-                else {
-                    anyhow::bail!("unavailable plugin runtime");
-                };
-                let script = package.file(file)?;
-                // 试跑只用本次验签的入口字节，同一制品只保留一份，禁止按可变路径重新读取。
+                let script = package.lua_source(&bound.binding.entry)?;
+                // 正式池与隔离试跑都锁定签名制品和入口，不能借用同包另一个入口的字节。
                 self.catalog
                     .trial_sources
-                    .entry(bound.artifact.clone())
+                    .entry(bound.script_key())
                     .or_insert_with(|| Arc::from(script));
                 if !start {
                     continue;

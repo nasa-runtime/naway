@@ -54,6 +54,8 @@ enum Command {
     /// 展示一个入口的可见字段、有效参数来源与输出合同。
     Explain {
         directory: PathBuf,
+        #[arg(long)]
+        entry: Option<String>,
     },
     /// 使用原工程样本对照两个工程版本的实际入口输出。
     Diff {
@@ -152,7 +154,8 @@ fn run(command: Command) -> Result<Value> {
         } => replay::samples(&directory, Some(&sample), None),
         Command::Explain {
             directory,
-        } => replay::explain(&directory),
+            entry,
+        } => replay::explain(&directory, entry.as_deref()),
         Command::Diff {
             directory,
             candidate,
@@ -278,7 +281,18 @@ fn load(directory: &Path, namespace: &str) -> Result<Package> {
     let manifest: Manifest = serde_json::from_value(document(&raw)?)?;
     let mut remaining = MAX_CONTENT - raw.len();
     let mut files = BTreeMap::from([("plugin.yaml".to_owned(), raw)]);
-    for (path, role) in manifest.files()? {
+    let roles = manifest.files()?;
+    let multi = matches!(
+        manifest.runtime,
+        naway_plugin::Runtime::Lua {
+            entries: Some(_),
+            ..
+        }
+    );
+    if multi {
+        check_sources(directory, &roles)?;
+    }
+    for (path, role) in roles {
         if role == "manifest" {
             continue;
         }
@@ -290,11 +304,76 @@ fn load(directory: &Path, namespace: &str) -> Result<Package> {
                 "symbolic links are not package files"
             );
         }
+        #[cfg(unix)]
+        if multi {
+            use std::os::unix::fs::MetadataExt;
+            ensure!(
+                candidate.symlink_metadata()?.nlink() == 1,
+                "linked Lua package file"
+            );
+        }
         let data = read(&candidate, remaining)?;
+        if multi && role == "lua" {
+            // 仅发布工具执行静态语法检查。禁止执行入口顶层代码。
+            let lua = mlua::Lua::new();
+            lua.set_memory_limit(8 * 1024 * 1024)?;
+            lua.load(&data)
+                .set_mode(mlua::chunk::ChunkMode::Text)
+                .into_function()
+                .context("invalid Lua source")?;
+        }
         remaining -= data.len();
         files.insert(path, data);
     }
     Package::from_files(namespace, files)
+}
+
+/// 只扫描给打包工具的独立 v2 工程。构建输出、依赖目录和链接不能引进未列入清单的脚本。
+fn check_sources(root: &Path, roles: &BTreeMap<String, String>) -> Result<()> {
+    let mut pending = vec![root.to_owned()];
+    let mut remaining = 4096usize;
+    while let Some(parent) = pending.pop() {
+        for file in fs::read_dir(parent)? {
+            let file = file?;
+            let path = file.path();
+            let relative = path.strip_prefix(root)?;
+            if relative == Path::new(".git") {
+                continue;
+            }
+            remaining = remaining
+                .checked_sub(1)
+                .context("Lua source tree exceeds inspection budget")?;
+            let kind = file.file_type()?;
+            ensure!(
+                kind.is_dir() || kind.is_file(),
+                "unsupported Lua project file"
+            );
+            if kind.is_dir() {
+                ensure!(
+                    relative.components().count() < 8,
+                    "Lua source tree too deep"
+                );
+                pending.push(path);
+                continue;
+            }
+            if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+                if matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "lua" | "luac" | "so" | "dll" | "dylib" | "wasm"
+                ) {
+                    let key = relative
+                        .to_str()
+                        .context("invalid Lua source path")?
+                        .replace('\\', "/");
+                    ensure!(
+                        roles.get(&key).is_some_and(|role| role == "lua"),
+                        "undeclared executable file"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 业务作用：同时约束打开前的文件类型与实际读取的字节数，避免增长中的文件突破内存预算。

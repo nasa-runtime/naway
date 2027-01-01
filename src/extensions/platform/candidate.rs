@@ -201,14 +201,8 @@ impl Catalog {
                 ensure!(!bound.blocked(), "catalog grant unavailable");
                 let opening = bound.access.preparing()?;
                 let package = &packages[&bound.artifact];
-                let naway_plugin::Runtime::Lua {
-                    file,
-                    ..
-                } = &package.manifest.runtime
-                else {
-                    anyhow::bail!("invalid catalog worker")
-                };
-                let mut worker = super::worker::prepare(bound, package.file(file)?)?;
+                let script = package.lua_source(&bound.binding.entry)?;
+                let mut worker = super::worker::prepare(bound, script)?;
                 // 修订零只安装来源并校验配置。首次正式刷新必须使用正修订。
                 if phase == "discover" && source.revision == 0 {
                     allowed.clear();
