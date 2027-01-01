@@ -143,10 +143,15 @@ impl Call {
     ///
     /// 参数说明:
     /// - `parts`：稍后交给普通 HTTP 传输的原请求。
+    /// - `refresh`：是否为独立的旧表示刷新动作。
     ///
     /// 返回: 未配置或同代回填许可已绑定到真实发送时为真，拒绝时不得保留回填领导权。
     #[cfg(feature = "plugin-processor")]
-    pub(crate) fn admit_cache_miss(&mut self, parts: &mut http::request::Parts) -> bool {
+    pub(crate) fn admit_cache_miss(
+        &mut self,
+        parts: &mut http::request::Parts,
+        refresh: bool,
+    ) -> bool {
         use std::sync::atomic::Ordering;
 
         let Some(op) = &self.plan.cache_miss else {
@@ -165,7 +170,7 @@ impl Call {
                 .and_then(|slot| slot.permit().ok());
             if gate.is_ok() && capacity.is_some() {
                 span.dispatched();
-                op.reserve()
+                op.reserve(refresh)
             } else {
                 None
             }
@@ -183,6 +188,55 @@ impl Call {
             span.finish("denied");
             false
         }
+    }
+
+    /// 业务作用: 派生使用独立同代授权的公开刷新，避免复用触发请求的身份、输出和发送资格。
+    ///
+    /// 参数说明:
+    /// - `source`：本次命中的公开表示选择字段来源。
+    /// - `request_id`：宿主分配给刷新工作的新关联标识。
+    ///
+    /// 返回: 有效计划可产生独立 GET 头部和受保护的调用，换代或失权时丢弃本次刷新。
+    #[cfg(feature = "plugin-processor")]
+    pub(crate) fn cache_refresh(
+        &self,
+        source: &http::request::Parts,
+        request_id: &str,
+    ) -> Option<(http::request::Parts, Box<Self>)> {
+        // 查询参数没有公开字段声明，不能作为独立任务的重放材料。
+        if source.uri.query().is_some() {
+            return None;
+        }
+        let mut request = http::Request::new(());
+        *request.uri_mut() = source.uri.clone();
+        for name in [
+            http::header::HOST,
+            http::header::ACCEPT,
+            http::header::ACCEPT_LANGUAGE,
+        ] {
+            for value in source.headers.get_all(&name) {
+                request
+                    .headers_mut()
+                    .try_append(name.clone(), value.clone())
+                    .ok()?;
+            }
+        }
+        let (parts, ()) = request.into_parts();
+        // 触发请求的快照仍可交付旧值，但只有活动代可以开始一条新的发送链。
+        let lease = self
+            .plan
+            .generation
+            .acquire_selected(&self.plan, &parts.method, Some(parts.uri.path()), None)
+            .ok()?;
+        let call = Self::with_lease(
+            &self.plan,
+            parts.method.clone(),
+            request_id,
+            self.generation,
+            lease,
+            super::super::trace::Trace::default(),
+        );
+        Some((parts, Box::new(call)))
     }
 
     /// 业务作用: 在原生请求资格成立后调用查询入口，将签名计划和可选有限分区统一加入存储摘要。

@@ -1309,6 +1309,18 @@ impl HttpCachePolicy {
         !self.stale_while_revalidate.is_zero()
     }
 
+    /// 业务作用: 限制独立缓存刷新可复制的表示协商字段，避免后台使用原客户端的私有请求信息。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 只按公开媒体类型和语言区分表示时为真。
+    #[cfg(feature = "plugin-processor")]
+    pub(crate) fn public_refresh_vary(&self) -> bool {
+        self.vary_headers
+            .iter()
+            .all(|name| matches!(name.as_str(), "accept" | "accept-language"))
+    }
+
     /// 业务作用：配置的 Vary key 是否包含给定请求头；路由构建期用来拒绝动态 CORS 等泄漏组合。
     pub(crate) fn covers_vary(&self, name: &HeaderName) -> bool {
         self.vary_headers.iter().any(|item| item == name)

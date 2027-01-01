@@ -537,6 +537,15 @@ pub struct CacheMissPolicy {
     pub binding: String,
     pub approved: bool,
     pub max_in_flight: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale: Option<StaleCacheFill>,
+}
+
+/// 旧表示的交付和独立刷新分别使用当前缓存与回填权威。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StaleCacheFill {
+    pub refresh_approved: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

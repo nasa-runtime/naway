@@ -770,7 +770,7 @@ pub(super) fn direct_route_with_cache(route: &RouteCfg) -> Result<()> {
 /// - `route`：附加受管保护的候选目标。
 ///
 /// 返回: 排除会改变交付方式或并行发送的路由形态。
-fn check_direct_target(route: &RouteCfg) -> Result<()> {
+pub(super) fn check_direct_target(route: &RouteCfg) -> Result<()> {
     ensure!(
         route.layer.is_none()
             && route.serve.is_none()

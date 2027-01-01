@@ -977,9 +977,11 @@ MQTT 3.1.1 和 5.0 的订阅解析、ACL、报文标识符及在途预算先于�
 
 #### 公共缓存回填准入
 
-普通固定 GET 路由使用一个只保留新鲜表示的本机 `proxy_cache` 时，可以启用 `plugins.cache_miss_admit`。绑定使用 `builtin: {id: naway.cache, api: 1}`、`entry: admit_miss` 和 `failure_mode: closed`，需要 `plugin-processor`。 `extensions.route_requirements.cache_miss_policy` 指向独立批准的精确 GET 资源。 `extensions.cache_miss_policies` 通过 `id`、`workspace`、`proxy`、`route` 和 `binding` 确定范围，并声明 `approved` 与最多 128 的 `max_in_flight`。
+普通固定 GET 路由使用本机 `proxy_cache` 时，可以启用 `plugins.cache_miss_admit`。绑定使用 `builtin: {id: naway.cache, api: 1}`、`entry: admit_miss` 和 `failure_mode: closed`，需要 `plugin-processor`。 `extensions.route_requirements.cache_miss_policy` 指向独立批准的精确 GET 资源。 `extensions.cache_miss_policies` 通过 `id`、`workspace`、`proxy`、`route` 和 `binding` 确定范围，并声明 `approved` 与最多 128 的 `max_in_flight`。
 
-前台请求在本机查找及同键有限等待结束后，只为确实需要回源的未命中申请一次批准和并发名额。新鲜命中及等待后命中直接使用已发布的表示。回填被拒绝时返回禁止缓存的 503，并释放同键等待者。获准后沿用普通回源保护；真正发送及新表示开放读权限前复验原代授权。原生缓存判定不适用的请求仍按普通路径的回源保护处理。共享缓存、后台刷新及旧值回送使用各自的宿主路径，无法绑定此入口。
+前台请求在本机查找及同键有限等待结束后，只为确实需要回源的未命中申请一次批准和并发名额。新鲜命中及等待后命中直接使用已发布的表示。回填被拒绝时返回禁止缓存的 503，并释放同键等待者。获准后沿用普通回源保护，在实际发送及开放新表示前复验原代授权。原生缓存判定不适用的请求沿用普通回源保护。共享缓存无法绑定此入口。
+
+要使用本机陈旧窗口，在 `proxy_cache` 配置 `stale_ms`，并在批准记录中加入 `stale: { refresh_approved: true }`。`refresh_approved: false` 允许在有效陈旧窗口内交付已有表示，同时拒绝后台回源。前台命中不占回填名额。后台刷新以独立请求身份申请准入，与前台未命中共用 `max_in_flight`；同键只保留一个刷新领导者。后台只重放无查询参数的固定 GET 和公开的主机、媒体类型及语言字段。`vary` 只支持 `Accept` 和 `Accept-Language`。刷新最多运行 10 秒，路由配置了较短 `request_timeout_ms` 时沿用该期限。失权、超时或响应中断时丢弃刷新的内容。
 
 #### 普通 HTTP 插件的逐次回源复验
 

@@ -6108,9 +6108,9 @@ impl GatewayProxy {
         snap: Arc<GatewaySnapshot>,
         proxy_id: Arc<str>,
         route: Arc<Route>,
-        mut parts: Parts,
+        parts: Parts,
         miss: CacheMiss,
-        mut plugin_call: Option<Box<Call>>,
+        plugin_call: Option<Box<Call>>,
         client_ip: IpAddr,
         trusted_inbound: bool,
         client_cert_verified: bool,
@@ -6132,8 +6132,64 @@ impl GatewayProxy {
         let Some(policy) = route.http_cache.clone() else {
             return;
         };
+        #[cfg(feature = "plugin-processor")]
+        let (
+            parts,
+            plugin_call,
+            client_ip,
+            trusted_inbound,
+            client_cert_verified,
+            request_id,
+            request_origin,
+        ) = if let Some(call) = plugin_call
+            .as_deref()
+            .filter(|call| call.has_cache_miss_policy())
+        {
+            let id = self.next_request_id();
+            // 后台发送必须使用新身份和确定的公开表示字段，不继承触发请求的凭据或传输许可。
+            let Some((parts, call)) = call.cache_refresh(&parts, id.as_str()) else {
+                self.metrics.inc_http_cache_revalidation_skipped();
+                return;
+            };
+            (
+                parts,
+                Some(call),
+                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                false,
+                false,
+                id.as_str().to_owned(),
+                None,
+            )
+        } else {
+            (
+                parts,
+                plugin_call,
+                client_ip,
+                trusted_inbound,
+                client_cert_verified,
+                request_id,
+                request_origin,
+            )
+        };
+        let mut parts = parts;
+        let mut plugin_call = plugin_call;
+        #[cfg(feature = "plugin-processor")]
+        let budget = plugin_call
+            .as_deref()
+            .filter(|call| call.has_cache_miss_policy())
+            .map(|_| {
+                let milliseconds = route
+                    .request_timeout_ms
+                    .filter(|milliseconds| *milliseconds > 0)
+                    .unwrap_or(10_000)
+                    .min(10_000);
+                tokio::time::Instant::now() + Duration::from_millis(milliseconds)
+            });
+        #[cfg(not(feature = "plugin-processor"))]
+        let budget: Option<tokio::time::Instant> = None;
+        let metrics = self.metrics.clone();
         let gateway = self.clone();
-        crate::observability::logging::scoped::spawn(async move {
+        let refresh = async move {
             let Some(miss) = policy
                 .prepare_revalidation(
                     miss,
@@ -6155,6 +6211,15 @@ impl GatewayProxy {
                 .as_deref()
                 .is_some_and(|call| !call.cache_valid())
             {
+                gateway.metrics.inc_http_cache_revalidation_skipped();
+                return;
+            }
+            #[cfg(feature = "plugin-processor")]
+            if plugin_call
+                .as_deref_mut()
+                .is_some_and(|call| !call.admit_cache_miss(&mut parts, true))
+            {
+                // 拒绝独立刷新立即归还同键领导权，已交付的旧表示无须承担刷新结果。
                 gateway.metrics.inc_http_cache_revalidation_skipped();
                 return;
             }
@@ -6272,6 +6337,18 @@ impl GatewayProxy {
                 gateway.metrics.inc_http_cache_revalidation_ok();
             } else {
                 gateway.metrics.inc_http_cache_revalidation_skipped();
+            }
+        };
+        crate::observability::logging::scoped::spawn(async move {
+            if let Some(deadline) = budget {
+                // 到期先取消刷新，释放仍在等待的回源和写入资格，避免旧表示长期占着同键名额。
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(deadline) => metrics.inc_http_cache_revalidation_error(),
+                    _ = refresh => {}
+                }
+            } else {
+                refresh.await;
             }
         });
     }
@@ -10203,7 +10280,7 @@ async fn lookup_route_cache(
         CacheLookup::Miss(key) => {
             metrics.inc_http_cache_miss();
             #[cfg(feature = "plugin-processor")]
-            if plugin_call.is_some_and(|call| !call.admit_cache_miss(parts)) {
+            if plugin_call.is_some_and(|call| !call.admit_cache_miss(parts, false)) {
                 // 终止本次前台回填会立即释放同键领导权，等待方继续使用原缓存等待和裁决规则。
                 drop(key);
                 return Some(protected_policy_unavailable("cache fill unavailable"));

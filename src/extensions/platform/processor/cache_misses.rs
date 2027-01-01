@@ -1,4 +1,4 @@
-//! 新鲜公共缓存只有在实际未命中且本次发送获准时才能发起回填。
+//! 公共缓存的真实未命中和独立刷新分别取得回源授权。
 
 use super::{
     super::{model, Bound, Catalog, Plan},
@@ -18,6 +18,7 @@ pub(in crate::extensions::platform) struct Rules(
 pub(in crate::extensions::platform) struct Operation {
     pub(in crate::extensions::platform) position: usize,
     approved: bool,
+    refresh_approved: bool,
     capacity: Arc<Semaphore>,
 }
 
@@ -80,7 +81,7 @@ impl Rules {
         .issue(binding, rule, catalog, ownership)
     }
 
-    /// 业务作用: 将回填裁决限制在已批准的前台 GET 和单一本机新鲜缓存。
+    /// 业务作用: 将回填限制在已批准的前台 GET 与本机公共缓存，旧表示须有独立声明。
     ///
     /// 参数说明:
     /// - `route`：提供该公共表示的普通入口。
@@ -118,7 +119,16 @@ impl Rules {
             .find_map(|item| item.strip_prefix("PathExact="))
             .context("cache miss admission requires an exact path")?;
         let origin: http::Uri = route.uri.parse()?;
-        super::policy::direct_route_with_cache(route)?;
+        super::policy::check_direct_target(route)?;
+        let [filter] = route.filters.as_slice() else {
+            anyhow::bail!("cache miss admission requires one fixed public cache filter");
+        };
+        ensure!(
+            filter.split_ascii_whitespace().next() == Some("proxy_cache"),
+            "cache miss admission requires one fixed public cache filter"
+        );
+        let cache = crate::routing::parse_proxy_cache(filter)?
+            .context("cache miss admission requires one fixed public cache filter")?;
         ensure!(
             binding.builtin.is_some()
                 && expected == Some(rule.id.as_str())
@@ -136,7 +146,9 @@ impl Rules {
                 && !route.uri.contains(['$', '{', '}'])
                 && route.entry_group.is_none()
                 && route.early_data.is_none()
-                && route.filters.len() == 1
+                && !cache.l2_enabled()
+                && cache.stale_enabled() == rule.stale.is_some()
+                && (!cache.stale_enabled() || cache.public_refresh_vary())
                 && plan.steps.iter().all(|step| matches!(
                     step.binding.binding.phase.as_str(),
                     "cache_miss_admit"
@@ -147,12 +159,13 @@ impl Rules {
                         | "circuit_record"
                         | "fallback_select"
                 )),
-            "cache miss admission requires a fixed GET with one fresh local cache"
+            "cache miss admission requires a fixed GET with one approved public local cache"
         );
         plan.digest = digest(&serde_json::to_vec(&(&plan.digest, &rule, &route.uri))?);
         plan.cache_miss = Some(Operation {
             position,
             approved: rule.approved,
+            refresh_approved: rule.stale.is_some_and(|stale| stale.refresh_approved),
             capacity: Arc::new(Semaphore::new(rule.max_in_flight)),
         });
         Ok(())
@@ -170,14 +183,23 @@ impl Rules {
 }
 
 impl Operation {
-    /// 业务作用: 在真实回源前按批准范围预留一个本机并发填充名额。
+    /// 业务作用: 分开裁决前台请求和独立刷新，在真实回源前共享本机并发上限。
     ///
-    /// 参数说明: 无。
+    /// 参数说明:
+    /// - `refresh`：本次动作是否由旧表示派生的独立刷新。
     ///
     /// 返回: 获准且有余量时分配持续到填充终态的守卫，否则立即拒绝本次填充。
-    pub(in crate::extensions::platform) fn reserve(&self) -> Option<OwnedSemaphorePermit> {
+    pub(in crate::extensions::platform) fn reserve(
+        &self,
+        refresh: bool,
+    ) -> Option<OwnedSemaphorePermit> {
+        let approved = if refresh {
+            self.refresh_approved
+        } else {
+            self.approved
+        };
         if !(CACHE_MISS.admit)(Miss {
-            approved: self.approved,
+            approved,
         }) {
             return None;
         }
