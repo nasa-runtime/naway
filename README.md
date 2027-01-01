@@ -3491,9 +3491,9 @@ upstreams:
 变更需要重启。中心默认参与启动检查，可选中心可设 `startup_required: false`。
 Consul 的 `credential_ref` 提供 ACL token。Kubernetes 的认证由连接的 `kubernetes.auth` 声明。
 
-#### 向具名 Nacos 发布网关节点
+#### 向具名中心发布网关节点
 
-启用 `managed-registration` 后，可在同一进程为多个 Nacos 分别声明注册目标。用于发布的连接
+启用 `managed-registration` 后，可在同一进程为多个 Nacos 或 Consul 分别声明注册目标。用于发布的连接
 必须有 `registration_identity`。为同一物理中心配置的所有地址和别名须使用相同的身份，并共享一份
 专用 PostgreSQL 写权表。部署时先在有事务持久性的数据库执行
 [注册写权表 SQL](src/upstream/managed_registration/registration_authority.sql)，再通过
@@ -3523,6 +3523,13 @@ discovery:
 `credential_ref`。管理查询核对实际记录的所有权和健康，只有流量查询权限的账号不能用于注册。
 通告地址与端口默认取 `listener_ref` 对应的固定监听。通配监听须显式
 填写通告 `ip`，经负载均衡或容器端口映射部署时可填写对外可达的 `ip` 和 `port`。
+
+使用 Consul 时，连接声明 `consul.api_addr`、固定的 `consul.agent_addr`、`consul.datacenter`
+以及服务别名，例如 `consul.services: { gateway: naway }`。注册目标声明
+`consul.check: { mode: ttl, ttl_ms: 10000, report_interval_ms: 2000 }`。TTL 必须覆盖报告间隔和请求期限。
+Naway 每次报告都复验本地接流资格，只有目标服务检查与所在节点的检查都通过才确认健康。
+启用 ACL 时，连接凭据须有该服务的注册、检查更新和读取权限，并可查询固定 agent 的身份。
+同一 Consul 数据中心的多个 agent 使用同一 `registration_identity`，共享该服务通告端点的写权。
 
 网关先绑定监听并持久登记真实注册键的独占写权，随后启动各中心的确认与续约。必需启动目标
 未确认时网关启动失败。标记为 `readiness_critical` 的目标只有持有有效的健康证据时才贡献

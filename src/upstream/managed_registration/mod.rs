@@ -2,10 +2,14 @@
 
 #[cfg(feature = "managed-registration")]
 pub(crate) mod authority;
+mod consul;
 
 use crate::config::{model::DiscoveryCfg, GatewaySnapshot, ProxyRuntime, StreamRuntime};
 use anyhow::{bail, ensure, Context, Result};
-use nasa::discovery::runtime::{assembly::ListenerEndpoint, Eligibility, RegistrationSpec};
+use nasa::discovery::runtime::{
+    assembly::{ConnectionConfig, ListenerEndpoint, RegistrationConfig},
+    Eligibility, RegistrationSpec,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::{IpAddr, SocketAddr},
@@ -212,44 +216,11 @@ fn resolve(
             .connections
             .get(&target.connection_ref)
             .with_context(|| format!("registration {name} refers to an unknown connection"))?;
-        ensure!(
-            connection.connection.provider == "nacos",
-            "registration {name} requires the Nacos provider"
-        );
         let scope = connection
             .registration_identity
             .as_deref()
             .context("registration connection requires a physical registration_identity")?;
         naway_plugin::identifier(scope).context("invalid physical registration identity")?;
-        let provider = connection
-            .connection
-            .nacos
-            .as_ref()
-            .context("registration requires a Nacos provider configuration")?;
-        let address = provider
-            .get("server_addr")
-            .and_then(serde_json::Value::as_str)
-            .context("registration requires an explicit Nacos server address")?;
-        let address =
-            reqwest::Url::parse(address).context("invalid Nacos registration server URL")?;
-        let host = address
-            .host_str()
-            .context("Nacos registration server host is missing")?;
-        let port = address
-            .port_or_known_default()
-            .context("Nacos registration server port is missing")?;
-        if let Some(previous) = scopes.insert((host.to_owned(), port), scope) {
-            ensure!(
-                previous == scope,
-                "same Nacos endpoint has different registration identities"
-            );
-        }
-        let physical_service = provider
-            .get("services")
-            .and_then(|services| services.get(&target.service_name))
-            .and_then(|service| service.get("name"))
-            .and_then(serde_json::Value::as_str)
-            .context("registration requires a configured Nacos service name")?;
         let listener = target
             .listener_ref
             .as_ref()
@@ -275,22 +246,28 @@ fn resolve(
                 && !target.metadata.contains_key("gateway.registration.writer"),
             "registration {name} uses an invalid address, weight or reserved metadata"
         );
-        let namespace = provider
-            .get("namespace")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        let namespace = if namespace.is_empty() {
-            "public"
-        } else {
-            namespace
+        let provider = connection.connection.provider.as_str();
+        let (address, key) = match provider {
+            "nacos" => nacos_scope(&connection.connection, target, scope, ip, port)?,
+            "consul" => {
+                consul::registration_scope(&connection.connection, target, scope, ip, port)?
+            }
+            _ => bail!("registration {name} requires the Nacos or Consul provider"),
         };
-        let group = provider
-            .get("group")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("DEFAULT_GROUP");
-        // 远端写入身份不使用配置别名、集群或凭据版本，否则同一实例可能被两份计划覆盖。
-        let key =
-            serde_json::to_string(&("nacos", scope, namespace, group, physical_service, ip, port))?;
+        let address = reqwest::Url::parse(&address).context("invalid registration server URL")?;
+        let host = address
+            .host_str()
+            .context("registration server host is missing")?;
+        let service_port = address
+            .port_or_known_default()
+            .context("registration server port is missing")?;
+        // 同一写入地址不允许借配置别名取得不同的物理注册身份。
+        if let Some(previous) = scopes.insert((provider, host.to_owned(), service_port), scope) {
+            ensure!(
+                previous == scope,
+                "same registry endpoint has different registration identities"
+            );
+        }
         ensure!(
             key.len() <= 1024 && identities.insert(key.clone()),
             "duplicate or oversized managed registration key"
@@ -303,4 +280,48 @@ fn resolve(
         .resolve(&listeners, &eligibility_by_listener)
         .context("resolve named registration plans")?;
     Ok((specs, keys))
+}
+
+/// 业务作用: 将 Nacos 注册定位到实际命名空间、分组和服务，禁止用集群别名扩展写权。
+///
+/// 参数说明:
+/// - `connection`：获准访问物理中心的连接配置。
+/// - `target`：引用真实服务的注册目标。
+/// - `scope`：部署方批准的物理中心身份。
+/// - `ip`：通告给服务消费者的确定地址。
+/// - `port`：通告给服务消费者的确定端口。
+///
+/// 返回: 返回注册地址和规范写权键；服务或地址不可确定时拒绝。
+fn nacos_scope(
+    connection: &ConnectionConfig,
+    target: &RegistrationConfig,
+    scope: &str,
+    ip: IpAddr,
+    port: u16,
+) -> Result<(String, String)> {
+    let provider = connection
+        .nacos
+        .as_ref()
+        .context("registration requires a Nacos provider configuration")?;
+    let address = provider
+        .get("server_addr")
+        .and_then(serde_json::Value::as_str)
+        .context("registration requires an explicit Nacos server address")?;
+    let service = provider
+        .get("services")
+        .and_then(|services| services.get(&target.service_name))
+        .and_then(|service| service.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .context("registration requires a configured Nacos service name")?;
+    let namespace = provider
+        .get("namespace")
+        .and_then(serde_json::Value::as_str)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("public");
+    let group = provider
+        .get("group")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("DEFAULT_GROUP");
+    let key = serde_json::to_string(&("nacos", scope, namespace, group, service, ip, port))?;
+    Ok((address.to_owned(), key))
 }
