@@ -1,11 +1,13 @@
 //! 安装参数从已声明的配置导出读取，入口仍按自身授权获得只读投影。
 
+mod document;
+
 use super::model::{Extensions, Installation};
 use crate::control::ownership::OwnershipCatalog;
 use anyhow::{ensure, Context, Result};
-use naway_plugin::{identifier, schema};
+use naway_plugin::{identifier, schema, Projection};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
 pub(super) struct Sources(BTreeMap<(String, String), Value>);
 
@@ -15,30 +17,65 @@ impl Sources {
     /// 参数说明:
     /// - `spec`：安装及参数来源的独立声明。
     /// - `ownership`：候选版本的归属目录。
+    /// - `directory`：批准的只读参数文档使用的配置目录。
     ///
     /// 返回: 读取边界、对象大小及所有者均有效时返回只读导出目录。
-    pub(super) fn compile(spec: &Extensions, ownership: &OwnershipCatalog) -> Result<Self> {
+    pub(super) fn compile(
+        spec: &Extensions,
+        ownership: &OwnershipCatalog,
+        directory: &Path,
+    ) -> Result<Self> {
         ensure!(
-            spec.parameter_sources.len() <= 128,
+            spec.parameter_sources
+                .len()
+                .saturating_add(spec.parameter_documents.len())
+                <= 128,
             "too many plugin parameter sources"
         );
-        let mut sources = BTreeMap::new();
+        let mut sources = Self(BTreeMap::new());
         for item in &spec.parameter_sources {
             identifier(&item.id)?;
             super::compile::check_owner(ownership, &item.workspace)?;
-            ensure!(
-                serde_json::to_vec(&item.values)?.len() <= 65_536,
-                "plugin parameter source exceeds its byte allowance"
-            );
-            let exported = item.exports.project(&item.values)?;
-            ensure!(
-                sources
-                    .insert((item.workspace.clone(), item.id.clone()), exported)
-                    .is_none(),
-                "duplicate plugin parameter source"
-            );
+            sources.insert(&item.id, &item.workspace, &item.exports, &item.values)?;
         }
-        Ok(Self(sources))
+        for item in &spec.parameter_documents {
+            identifier(&item.id)?;
+            // 先核对来源归属再打开原文，避免未知工作区借候选构建读取文件。
+            super::compile::check_owner(ownership, &item.workspace)?;
+            let values = document::load(directory, &item.document)?;
+            sources.insert(&item.id, &item.workspace, &item.exports, &values)?;
+        }
+        Ok(sources)
+    }
+
+    /// 业务作用: 将批准的导出结果登记到唯一的工作区来源地址。
+    ///
+    /// 参数说明:
+    /// - `id`：已检查的工作区内来源标识。
+    /// - `workspace`：来源固定的归属工作区。
+    /// - `exports`：部署方批准的读取范围。
+    /// - `values`：已加载的原文数据。
+    ///
+    /// 返回: 导出值在预算内且没有同名来源时完成登记。
+    fn insert(
+        &mut self,
+        id: &str,
+        workspace: &str,
+        exports: &Projection,
+        values: &Value,
+    ) -> Result<()> {
+        ensure!(
+            serde_json::to_vec(values)?.len() <= 65_536,
+            "plugin parameter source exceeds its byte allowance"
+        );
+        let exported = exports.project(values)?;
+        ensure!(
+            self.0
+                .insert((workspace.to_owned(), id.to_owned()), exported)
+                .is_none(),
+            "duplicate plugin parameter source"
+        );
+        Ok(())
     }
 
     /// 业务作用: 把独立批准的来源字段放入安装合同，拒绝跨工作区引用和同一字段的多写者。

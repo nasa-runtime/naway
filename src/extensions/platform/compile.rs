@@ -938,9 +938,7 @@ impl<'a> Registry<'a> {
     ) -> Result<()> {
         #[cfg(feature = "plugin-processor")]
         let deployments = super::processor::Deployments::load(spec, directory)?;
-        #[cfg(not(feature = "plugin-processor"))]
-        let _ = directory;
-        let parameter_sources = super::parameters::Sources::compile(spec, ownership)?;
+        let parameter_sources = super::parameters::Sources::compile(spec, ownership, directory)?;
         let mut installations = Index::new();
         #[cfg(feature = "native-plugins")]
         let mut images = super::processor::native::Cache::new(directory, &spec.publishers);

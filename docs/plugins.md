@@ -222,6 +222,8 @@ return { reject = true }
 
 每个目标字段只有一个安装内写入者。来源字段缺失、超出导出范围、目标路径冲突或值违反制品 Schema 时拒绝候选。网关将合并后的参数与当前执行计划一起发布。入口仍需 `config.read`、`reads.config` 和 `Grant.config_read` 才能读取结果。绑定覆盖仍须经过既有授权。在插件中心的路径解释中，导出的参数使用 `parameter_source` 作为来源标记。
 
+对于已独立审阅的业务 YAML，可在 `extensions.parameter_documents` 中声明 `id`、`workspace`、`exports`，以及 `document.file` 和 `document.sha256`。文件必须在网关配置目录内，摘要填入审阅原文的 64 字符小写十六进制 SHA-256。宿主核验完整字节后按数据解析 YAML，占位符保留为原文。文件变化后，更新到相符摘要的候选才可生效。内联来源和文件来源共用同一个工作区来源目录及安装绑定格式。
+
 ### 在发布候选前检查生效参数
 
 用隔离 Lua `prepare` 在正式准备阶段检查插件配置。入口声明 `effects: [read_only]` 和 `prepare.check`，绑定使用 `failure_mode: closed`。授予 `config.read` 后，`ctx.config` 提供本入口获准的生效参数。将绑定加入路由的 `plugins.prepare`，共享同一绑定的路由共用这次候选检查。

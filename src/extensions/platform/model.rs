@@ -16,6 +16,8 @@ pub struct Extensions {
     pub installations: Vec<Installation>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub parameter_sources: Vec<ParameterSource>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub parameter_documents: Vec<DocumentParameterSource>,
     pub grants: Vec<Grant>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rate_domains: Vec<RateDomain>,
@@ -144,6 +146,24 @@ pub struct ParameterBinding {
     pub source: String,
     pub source_path: String,
     pub target_path: String,
+}
+
+/// 由部署方审阅原文摘要的工作区配置文件。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DocumentParameterSource {
+    pub id: String,
+    pub workspace: String,
+    pub exports: Projection,
+    pub document: ParameterDocument,
+}
+
+/// 原文位置和经部署方批准的精确字节摘要。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParameterDocument {
+    pub file: String,
+    pub sha256: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
