@@ -84,6 +84,9 @@ pub(crate) struct EarlyDataRequestBody;
 #[derive(Clone)]
 #[cfg(feature = "http3")]
 pub(crate) struct WebTransportPlan {
+    /// 仅受管会话需要在创建对端子流前重新核对独立批准。
+    #[cfg(feature = "plugin-processor")]
+    pub(crate) admission: Option<crate::extensions::platform::TunnelPermit>,
     /// 贯穿 session 的工作区名额；握手响应结束不归还在途容量。
     pub(crate) _workspace_permit: Option<crate::control::ownership::admission::Permit>,
     /// 命中的 route，用于低敏运行日志与连接治理。

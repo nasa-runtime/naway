@@ -24,6 +24,8 @@ pub(in crate::extensions::platform) mod session;
 pub(in crate::extensions::platform) mod settlements;
 mod signing;
 pub(in crate::extensions::platform) mod subrequests;
+#[cfg(feature = "http3")]
+pub(in crate::extensions::platform) mod tunnels;
 
 use super::model::{Binding, Extensions, FailureMode, Grant, Installation, RouteRequirement};
 use super::{Bound, Catalog, Plan, Step};

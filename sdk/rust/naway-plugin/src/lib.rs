@@ -19,6 +19,7 @@ pub mod schema;
 pub mod session_revalidate;
 pub mod stages;
 pub mod subrequest;
+pub mod tunnel_stream_admit;
 pub mod usage_settle;
 
 pub use manifest::*;

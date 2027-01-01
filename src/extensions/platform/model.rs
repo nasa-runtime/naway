@@ -33,6 +33,8 @@ pub struct Extensions {
     pub dependency_policies: Vec<DependencyPolicy>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub body_work_policies: Vec<BodyWorkPolicy>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tunnel_policies: Vec<TunnelPolicy>,
     pub bindings: Vec<Binding>,
     pub route_requirements: Vec<RouteRequirement>,
     pub revocations: Vec<Revocation>,
@@ -462,6 +464,22 @@ pub struct BodyWorkPolicy {
     pub deny: bool,
 }
 
+/// WebTransport 会话及应用子流的独立出口下限。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TunnelPolicy {
+    pub id: String,
+    pub workspace: String,
+    pub proxy: String,
+    pub route: String,
+    pub binding: String,
+    pub upstream: String,
+    pub allow_session: bool,
+    pub allow_uni: bool,
+    pub allow_upstream: bool,
+    pub max_lifetime_ms: u64,
+}
+
 /// 路由保护由独立记录持有，删除路由上的引用不能静默释放保护要求。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -495,6 +513,8 @@ pub struct RouteRequirement {
     pub dependency_policy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_work_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_policy: Option<String>,
     #[serde(default)]
     pub resource: Option<Resource>,
     #[serde(default)]

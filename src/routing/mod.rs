@@ -2019,17 +2019,25 @@ impl Router {
                             .is_some_and(|plan| plan.authorizes_subrequests());
                 #[cfg(not(feature = "plugin-processor"))]
                 let bff_compatible = bff_aggregation.is_none();
+                #[cfg(all(feature = "http3", feature = "plugin-processor"))]
+                let tunnel_compatible = webtransport.is_none()
+                    || c.script_plugins.is_empty()
+                        && c.plugin_plan
+                            .as_ref()
+                            .is_some_and(|plan| plan.admits_tunnels());
+                #[cfg(not(all(feature = "http3", feature = "plugin-processor")))]
+                let tunnel_compatible = webtransport.is_none();
                 anyhow::ensure!(!branch && c.layer.is_none() && !internal && !x_accel_redirect
                     && (error_pages.is_empty() || fixed_error_pages_only)
                     && c.cgi.is_none() && c.media.is_none() && c.webdav.is_none() && static_serve.is_none()
                     && gateway_redirect.is_none() && mock_response.is_none() && direct_response.is_none()
                     && conditional_returns.is_empty() && llm.is_none() && agent.is_none() && edge_compatible
                     && grpc_transcoding.is_none() && dubbo.is_none() && bff_compatible
-                    && forward_proxy.is_none() && webtransport.is_none() && early_data.is_none()
+                    && forward_proxy.is_none() && tunnel_compatible && early_data.is_none()
                     && mirrors.is_empty() && hedge.is_none() && cache_compatible && cache_invalidations.is_empty()
                     && c.inference_pool.is_none() && ext_proc.is_none() && external_plugins.is_none()
                     && degraphql.is_none() && pass_request_body && pass_request_headers,
-                    "plugins require compatible public HTTP forwarding, an authorized BFF, or a matching Edge action without layered terminals, incompatible cache, alternate execution or external processors");
+                    "plugins require compatible HTTP forwarding, authorized BFF or WebTransport, or a matching Edge action");
                 // 每个方向只允许一个运行时拥有实体；头部扩展可跨语言串联，数量与工作集仍共享硬门。
                 let request_script_body = c.script_plugins.iter().any(|p| {
                     matches!(

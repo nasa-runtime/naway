@@ -9760,7 +9760,19 @@ impl GatewayProxy {
                 return text_status(403, "WebTransport Origin not allowed");
             }
         };
+        #[cfg(feature = "plugin-processor")]
+        let admission = if let Some(plan) = route.plugin_plan.as_ref() {
+            // 真实 Origin 及入口鉴权已通过，只有独立隧道授权才能继续建立对端会话。
+            match crate::extensions::platform::admit_tunnel(plan, parts) {
+                Ok(permit) => permit,
+                Err(_) => return text_status(403, "WebTransport tunnel admission denied"),
+            }
+        } else {
+            None
+        };
         let plan = crate::protocols::masque::WebTransportPlan {
+            #[cfg(feature = "plugin-processor")]
+            admission,
             _workspace_permit: parts
                 .extensions
                 .get::<crate::control::ownership::admission::Permit>()

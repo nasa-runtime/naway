@@ -661,9 +661,30 @@ async fn serve_webtransport(
 
     // 上游必须先完成 TLS、SETTINGS 与 session 2xx，之后才能向下游确认成功；反过来会留下
     // “客户端已成功、网关却没有后端”的半完成长连接。
-    let upstream = match connect_webtransport_upstream(plan.policy.as_ref(), plan.origin.as_ref())
-        .await
-    {
+    let connecting = connect_webtransport_upstream(plan.policy.as_ref(), plan.origin.as_ref());
+    #[cfg(feature = "plugin-processor")]
+    let connecting = async {
+        if let Some(admission) = &plan.admission {
+            // 在实际拨号及上游应答之后复验资格。撤权时取消正在建立的连接。
+            anyhow::ensure!(
+                admission.valid(),
+                "WebTransport admission expired before dialing"
+            );
+            let upstream = tokio::select! {
+                biased;
+                _ = admission.closed() => anyhow::bail!("WebTransport admission withdrawn"),
+                result = connecting => result?,
+            };
+            anyhow::ensure!(
+                admission.valid(),
+                "WebTransport admission expired before delivery"
+            );
+            Ok(upstream)
+        } else {
+            connecting.await
+        }
+    };
+    let upstream = match connecting.await {
         Ok(upstream) => upstream,
         Err(error) => {
             tracing::debug!(route = %plan.route_id, %error, "WebTransport upstream unavailable");
@@ -730,6 +751,41 @@ async fn serve_webtransport(
         .connection
         .close(quinn::VarInt::from_u32(0), b"WebTransport session closed");
     result
+}
+
+/// 业务作用: 协议容量允许后单独决定当前应用子流能否派发。
+///
+/// 参数说明:
+/// - `plan`：原会话的出口及其独立准入许可。
+/// - `state`：当前会话的流计数权威。
+/// - `budget`：宿主固定的协议预算。
+/// - `stream`：本次真实应用子流的方向和类型。
+///
+/// 返回: 容量与批准均通过时保留一个流名额。拒绝时归还名额，调用方在创建对端任务前复位输入流。
+fn admit_webtransport_stream(
+    plan: &crate::protocols::masque::WebTransportPlan,
+    state: &crate::protocols::masque::WebTransportSession,
+    budget: &crate::protocols::masque::WebTransportBudget,
+    stream: naway_plugin::tunnel_stream_admit::Stream,
+) -> bool {
+    use naway_plugin::tunnel_stream_admit::Stream;
+    #[cfg(not(feature = "plugin-processor"))]
+    let _ = plan;
+    let bidi = matches!(stream, Stream::DownstreamBidi | Stream::UpstreamBidi);
+    if state.open_stream(budget, bidi) != crate::protocols::masque::SessionAdmission::Accepted {
+        return false;
+    }
+    #[cfg(feature = "plugin-processor")]
+    if plan
+        .admission
+        .as_ref()
+        .is_some_and(|permit| !permit.authorize(stream))
+    {
+        // 拒绝票只撤销这次容量申请，已接纳的兄弟流继续持有各自的名额。
+        state.close_stream(bidi);
+        return false;
+    }
+    true
 }
 
 /// 业务作用：使用构建期冻结的 HTTPS URL 与信任根建立真实上游 WebTransport session。
@@ -822,6 +878,12 @@ async fn relay_webtransport(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let budget = plan.policy.budget;
+    let max_lifetime_ms = plan.policy.max_lifetime_ms;
+    #[cfg(feature = "plugin-processor")]
+    let max_lifetime_ms = plan
+        .admission
+        .as_ref()
+        .map_or(max_lifetime_ms, |permit| permit.lifetime(max_lifetime_ms));
     let metrics = extensions.dispatcher.metrics.clone();
     let state = Arc::new(crate::protocols::masque::WebTransportSession::default());
     state.freeze_identity(initial_peer.ip().to_string());
@@ -834,10 +896,17 @@ async fn relay_webtransport(
             last_activity.load(Ordering::Acquire),
             started_ms,
             budget.idle_timeout_ms,
-            plan.policy.max_lifetime_ms,
+            max_lifetime_ms,
         );
         tokio::select! {
             _ = plan.guard.closed() => break Ok(()),
+            _ = async {
+                #[cfg(feature = "plugin-processor")]
+                if let Some(admission) = &plan.admission {
+                    return admission.closed().await;
+                }
+                std::future::pending::<()>().await
+            } => break Ok(()),
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     break Ok(());
@@ -848,8 +917,7 @@ async fn relay_webtransport(
                 let idle = now.saturating_sub(last_activity.load(Ordering::Acquire));
                 let lifetime = now.saturating_sub(started_ms);
                 if idle >= budget.idle_timeout_ms
-                    || (plan.policy.max_lifetime_ms > 0
-                        && lifetime >= plan.policy.max_lifetime_ms)
+                    || (max_lifetime_ms > 0 && lifetime >= max_lifetime_ms)
                 {
                     break Ok(());
                 }
@@ -865,8 +933,9 @@ async fn relay_webtransport(
                 match accepted {
                     Some(h3_webtransport::server::AcceptedBi::BidiStream(id, mut stream)) => {
                         if id != session_id
-                            || state.open_stream(&budget, true)
-                                != crate::protocols::masque::SessionAdmission::Accepted
+                            || !admit_webtransport_stream(
+                                &plan, &state, &budget, naway_plugin::tunnel_stream_admit::Stream::DownstreamBidi,
+                            )
                         {
                             // 已被 transport 接受的流必须显式 RESET/STOP；只 Drop 会让对端无法
                             // 区分容量拒绝与调度延迟，并可能继续发送直至 flow-control 耗尽。
@@ -886,11 +955,18 @@ async fn relay_webtransport(
                         let upstream = upstream.clone();
                         let state = state.clone();
                         let activity = last_activity.clone();
+                        #[cfg(feature = "plugin-processor")]
+                        let admission = plan.admission.clone();
                         tasks.spawn(async move {
                             let _lease = WebTransportStreamLease {
                                 state: state.clone(),
                                 bidirectional: true,
                             };
+                            #[cfg(feature = "plugin-processor")]
+                            if admission.as_ref().is_some_and(|permit| !permit.valid()) {
+                                // 排队任务开始时复验授权，旧代任务不能补开对端流。
+                                return Ok(());
+                            }
                             let opening = upstream.open_bi().await.context("open upstream bidi stream")?;
                             let peer = wtransport::stream::BiStream::join(
                                 opening.await.context("initialize upstream bidi stream")?,
@@ -951,8 +1027,9 @@ async fn relay_webtransport(
                     break Ok(());
                 };
                 if id != session_id
-                    || state.open_stream(&budget, false)
-                        != crate::protocols::masque::SessionAdmission::Accepted
+                    || !admit_webtransport_stream(
+                        &plan, &state, &budget, naway_plugin::tunnel_stream_admit::Stream::DownstreamUni,
+                    )
                 {
                     h3::quic::RecvStream::stop_sending(
                         &mut stream,
@@ -966,11 +1043,18 @@ async fn relay_webtransport(
                 let upstream = upstream.clone();
                 let state = state.clone();
                 let activity = last_activity.clone();
+                #[cfg(feature = "plugin-processor")]
+                let admission = plan.admission.clone();
                 tasks.spawn(async move {
                     let _lease = WebTransportStreamLease {
                         state: state.clone(),
                         bidirectional: false,
                     };
+                    #[cfg(feature = "plugin-processor")]
+                    if admission.as_ref().is_some_and(|permit| !permit.valid()) {
+                        // 排队期间失权时停止创建对端资源。
+                        return Ok(());
+                    }
                     let opening = upstream.open_uni().await.context("open upstream uni stream")?;
                     let peer = opening.await.context("initialize upstream uni stream")?;
                     copy_webtransport_direction(stream, peer, state, budget, activity).await
@@ -982,8 +1066,9 @@ async fn relay_webtransport(
                     Err(error) if webtransport_upstream_closed_normally(&error) => break Ok(()),
                     Err(error) => return Err(error).context("accept upstream bidi stream"),
                 };
-                if state.open_stream(&budget, true)
-                    != crate::protocols::masque::SessionAdmission::Accepted
+                if !admit_webtransport_stream(
+                    &plan, &state, &budget, naway_plugin::tunnel_stream_admit::Stream::UpstreamBidi,
+                )
                 {
                     let _ = peer_send.reset(wtransport::VarInt::from_u32(0));
                     peer_recv.stop(wtransport::VarInt::from_u32(0));
@@ -996,11 +1081,17 @@ async fn relay_webtransport(
                 let downstream = downstream.clone();
                 let state = state.clone();
                 let activity = last_activity.clone();
+                #[cfg(feature = "plugin-processor")]
+                let admission = plan.admission.clone();
                 tasks.spawn(async move {
                     let _lease = WebTransportStreamLease {
                         state: state.clone(),
                         bidirectional: true,
                     };
+                    #[cfg(feature = "plugin-processor")]
+                    if admission.as_ref().is_some_and(|permit| !permit.valid()) {
+                        return Ok(());
+                    }
                     let stream = downstream
                         .open_bi(downstream.session_id())
                         .await
@@ -1014,8 +1105,9 @@ async fn relay_webtransport(
                     Err(error) if webtransport_upstream_closed_normally(&error) => break Ok(()),
                     Err(error) => return Err(error).context("accept upstream uni stream"),
                 };
-                if state.open_stream(&budget, false)
-                    != crate::protocols::masque::SessionAdmission::Accepted
+                if !admit_webtransport_stream(
+                    &plan, &state, &budget, naway_plugin::tunnel_stream_admit::Stream::UpstreamUni,
+                )
                 {
                     peer.stop(wtransport::VarInt::from_u32(0));
                     metrics.inc_webtransport_stream_rejected(false);
@@ -1026,11 +1118,17 @@ async fn relay_webtransport(
                 let downstream = downstream.clone();
                 let state = state.clone();
                 let activity = last_activity.clone();
+                #[cfg(feature = "plugin-processor")]
+                let admission = plan.admission.clone();
                 tasks.spawn(async move {
                     let _lease = WebTransportStreamLease {
                         state: state.clone(),
                         bidirectional: false,
                     };
+                    #[cfg(feature = "plugin-processor")]
+                    if admission.as_ref().is_some_and(|permit| !permit.valid()) {
+                        return Ok(());
+                    }
                     let stream = downstream
                         .open_uni(downstream.session_id())
                         .await

@@ -16,6 +16,9 @@ fn availability(stage: &Stage) -> &'static str {
         Support::Planned => return "planned",
         Support::IncludedIn(_) => return "included",
         Support::Builtin if stage.name == "session_revalidate" => lua && processor,
+        Support::Builtin if stage.name == "tunnel_stream_admit" => {
+            processor && cfg!(feature = "http3")
+        }
         Support::Processor | Support::Builtin => processor,
         Support::LuaOrHeaderProcessor => lua || processor,
         Support::LuaWithProcessor => lua && processor,
@@ -52,6 +55,7 @@ pub(super) fn require_route(name: &str) -> Result<()> {
                     | "session_revalidate"
                     | "dependency_admit"
                     | "body_work_admit"
+                    | "tunnel_stream_admit"
             ),
         "phase {name} cannot be bound on routes"
     );

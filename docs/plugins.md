@@ -760,7 +760,7 @@ flow:
 在插件中心的“路由执行链”展开“按依赖排序的插件链与本机支持范围”，或读取 `GET /api/plugins/capabilities` 的 `capabilities.stages`。编号由 [SDK 阶段表](../sdk/rust/naway-plugin/src/stages.rs) 固定。按生命周期和触发事件识别分支，同阶段先满足数据依赖，再按 `order` 和绑定名排序。只有显式启用、通过预检且实际到达的步骤会运行。
 
 * `compiled` 表示本机编译了相应模块，具体协议、制品、权限与路由组合仍需预检。`not_compiled` 表示本机缺少必要的构建特性。
-* `planned` 仅说明预留的执行位置，不能装配。当前 69–73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
+* `planned` 仅说明预留的执行位置，不能装配。当前 70–73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
 * 普通 HTTP 每次回源在 23 之后、24 之前同步移交。重试重入 21。连接、会话、每次依赖调用及后台事件按各自触发条件执行，不能按表循环调用。
 
 <details>
@@ -836,7 +836,7 @@ flow:
 | 50 | `udp_session_close` | 监听器 | `udp_end` | Lua |
 | 67 | `dependency_admit` | 宿主操作 | `before_client_acquire` | 内置外部 OPA 依赖准入 |
 | 68 | `body_work_admit` | 宿主操作 | `before_body_work` | 内置请求解码准入 |
-| 69 | `tunnel_stream_admit` | 会话 | `before_tunnel` | 预留 |
+| 69 | `tunnel_stream_admit` | 会话 | `before_tunnel` | 内置 WebTransport 会话及子流准入 |
 | 72 | `protocol_operation_admit` | 会话 | `operation_decoded` | 预留 |
 | 65 | `session_revalidate` | 会话 | `renewal` | 内置 WebSocket 会话复验 |
 | 71 | `delivery_grant` | 会话 | `before_delivery` | 预留 |
@@ -943,6 +943,12 @@ fallback:
 在精确匹配 POST 的固定 HTTP(S) 路由上配置 `request_decompression`，通过 `plugins.body_work_admit` 启用 `builtin: {id: naway.body, api: 1}`、`entry: admit` 和 `failure_mode: closed`。使用 `extensions.route_requirements.body_work_policy` 和精确 POST 资源保留独立保护。对应的 `extensions.body_work_policies` 条目声明 `id`、`workspace`、`proxy`、`route`、`binding`、`max_encoded_bytes`、`max_decoded_bytes` 和 `timeout_ms`。 `deny: true` 关闭受管解码工作。
 
 识别受支持的单层编码后，在申请解码容量和读取正文之前执行一次准入。解码器使用原路线的上限和独立批准中更小的字节及时间预算。已知过大实体在读取前返回 413，未知长度以及展开后字节按累计量约束。失权停止后续解码。没有内容编码的请求无需单独申请解码许可。
+
+#### WebTransport 隧道与应用子流准入
+
+在精确匹配 CONNECT 的 WebTransport 路由上启用 `plugins.tunnel_stream_admit`。绑定使用 `builtin: {id: naway.tunnel, api: 1}`、`entry: admit` 和 `failure_mode: closed`，需要 `plugin-processor` 和 `http3`。使用 `extensions.route_requirements.tunnel_policy` 保留独立的精确 CONNECT 资源保护。 `extensions.tunnel_policies` 声明 `id`、`workspace`、`proxy`、`route`、`binding`，以及与 `webtransport.upstream` 一致的 `upstream` 和 `max_lifetime_ms`。通过 `allow_session`、`allow_uni` 和 `allow_upstream` 分别批准会话、单向应用流和上游主动创建的应用流。
+
+入口身份和 Origin 核验通过后，网关必须先取得会话许可才能拨号。现有协议与并发门通过后，每个新应用子流在创建对端任务前取得独立许可。拒绝时释放本次容量并复位该子流。已建立的其它子流仍按自己的许可运行。会话寿命使用原传输与独立策略中更短的非零值。DATAGRAM 按现有会话与字节预算治理。
 
 #### 普通 HTTP 插件的逐次回源复验
 

@@ -15,5 +15,8 @@ pub use dependency_admit::DEPENDENCY;
 mod body_work_admit;
 pub use body_work_admit::BODY_WORK;
 
+mod tunnel_stream_admit;
+pub use tunnel_stream_admit::TUNNEL;
+
 mod session_revalidate;
 pub use session_revalidate::SESSION;
