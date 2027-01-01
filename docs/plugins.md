@@ -148,6 +148,16 @@ return { reject = true }
 
 结束时 `ctx.rpc.outcome` 为 `completed`、`body_error` 或 `cancelled`。仅头部终态或真实尾部提供有效的 `grpc-status` 时，`ctx.rpc.status` 才包含 0 至 16 的整数。HTTP 200 不能证明 RPC 成功。观察失败不会改变交付结果。模拟样本用 `grpc.input_base64` 和 `grpc.output_base64` 提供两个方向的完整消息数组，合计最多 16 条，可用 `grpc.status` 声明模拟终态。整链缺少 RPC 样本时标为未覆盖。
 
+### 按完整 SSE 事件过滤响应
+
+将 `sse_event` 绑定到明确的 `Method=GET` 代理路由。入口采用隔离 Lua、`protocols: [sse]`、`effects: [read_only]`、`failure_mode: closed`。可配合 `response_headers`、`route_matched`、生命周期和终态观察，不能同时配置路由过滤器、WebSocket 帧处理或普通正文变换。宿主对 HTTP 200 的 `text/event-stream` 逐条解析。普通 HTTP 错误照常交付，成功响应类型不符、压缩或分段时在提交前拒绝。非事件流的 204 仍可指示停止重连。
+
+授予 `sse.event.read` 后，`ctx.sse.event` 为事件类型，默认是 `message`，至多 128 字节。`ctx.body` 为多行 `data` 以 LF 连接的 UTF-8 文本。另授 `frame.read` 可读从 1 起计的 `ctx.frame.index`。注释心跳与独立控制字段不计入序号。授予 `sse.filter` 后返回 `{reject = true}` 过滤整条记录及其 `id` 和 `retry`，后续事件仍照常处理。脚本看不到游标，不能改写事件内容。
+
+解析支持跨片 CR、LF 和 CRLF，输出统一使用 LF。单条记录受输入预算和 64 KiB 上限约束，投影编码后仍须满足实际授权大小。空行之前截断的业务记录、无效编码、超限、执行失败或撤权均停止流。下游未消费的帧不计入交付数量。
+
+`stream_end` 使用 `stream.end.read` 和 `failure_mode: open`。观察按 `stream_end`、`complete` 顺序投递。通过 `ctx.sse` 读取已交付数 `sent`、过滤数 `filtered`、最后交付序号 `last_index`（无交付为 0）和 `reason`。终态区分 `eof`、`parse_error`、`policy_error`、`body_error`、`cancelled`、`revoked`、`idle`、`lifetime`、`drain`。交付指网关响应正文交出该帧，不保证客户端已经处理。模拟样本使用 `upstream: [200]`、`sse.reason` 和最多 16 条含 `event`、`data` 的 `sse.events`，省略事件样本时整链标记未覆盖。
+
 ### 在 WebSocket 会话中核验子协议和消息
 
 为 HTTP/1.1 代理路由明确配置 `Method=GET` 和 `ws_frame`，使用隔离 Lua 与 `protocols: [websocket]`。路由需要一个 `ws_upgrade`，可选配两个方向的消息入口及独立关闭观察。可与 `route_matched`、`complete` 和生命周期通知共用，不能同时配置路由过滤器或普通实体处理。握手和消息处理均要求 `failure_mode: closed`。

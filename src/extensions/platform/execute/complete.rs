@@ -7,7 +7,7 @@ use bytes::Bytes;
 use http::{HeaderMap, Method, Response, StatusCode};
 use http_body_util::BodyExt;
 use hyper::body::{Body, Frame, SizeHint};
-use naway_plugin::headers::{TerminalOutcome, TerminalView};
+use naway_plugin::headers::{SseView, StreamReason, TerminalOutcome, TerminalView};
 use std::pin::Pin;
 use std::sync::{atomic::Ordering, Arc};
 use std::task::{Context, Poll};
@@ -16,8 +16,69 @@ use tokio::sync::Semaphore;
 
 static PENDING: Semaphore = Semaphore::const_new(64);
 
+#[derive(Default, Clone)]
+pub(crate) struct SseProgress(Arc<parking_lot::Mutex<Events>>);
+
+#[derive(Default)]
+struct Events {
+    sent: u32,
+    filtered: u32,
+    last_index: u32,
+    reason: Option<StreamReason>,
+}
+
+impl SseProgress {
+    /// 业务作用: 仅在下游正文取到业务帧时确认交付位置，过滤记录不推动可续传位置。
+    ///
+    /// 参数说明:
+    /// - `index`：成功交付的事件序号，过滤时为空。
+    ///
+    /// 返回: 更新本流的已交付或过滤数量，序号来自经过溢出检查的同一事件流。
+    #[cfg(feature = "lua-scripts")]
+    pub(crate) fn record(&self, index: Option<u32>) {
+        let mut events = self.0.lock();
+        if let Some(index) = index {
+            events.sent += 1;
+            events.last_index = index;
+        } else {
+            events.filtered += 1;
+        }
+    }
+
+    /// 业务作用: 将解析器或连接管理确认的停止原因保留到请求终态。
+    ///
+    /// 参数说明:
+    /// - `reason`：已经在下游边界生效的事件流终态。
+    ///
+    /// 返回: 只接受首个原因，后续正文释放不能覆盖已确认的停止事件。
+    pub(crate) fn stop(&self, reason: StreamReason) {
+        self.0.lock().reason.get_or_insert(reason);
+    }
+
+    /// 业务作用: 将已交付的位置和确切终态冻结为不包含业务内容的观察视图。
+    ///
+    /// 参数说明:
+    /// - `outcome`：没有更具体的协议原因时使用的 HTTP 正文终态。
+    ///
+    /// 返回: 可交给本次流观察入口的有限摘要。
+    fn snapshot(&self, outcome: TerminalOutcome) -> SseView {
+        let events = self.0.lock();
+        SseView::End {
+            reason: events.reason.unwrap_or(match outcome {
+                TerminalOutcome::BodyError => StreamReason::BodyError,
+                TerminalOutcome::Completed => StreamReason::Eof,
+                TerminalOutcome::Handoff | TerminalOutcome::Cancelled => StreamReason::Cancelled,
+            }),
+            sent: events.sent,
+            filtered: events.filtered,
+            last_index: events.last_index,
+        }
+    }
+}
+
 pub(crate) struct CompleteScope {
     pending: Option<Box<Pending>>,
+    sse: Option<SseProgress>,
     rpc: bool,
     grpc_status: Option<u8>,
 }
@@ -45,7 +106,12 @@ impl CompleteScope {
         request: &str,
         generation: u64,
     ) -> Option<Self> {
-        if !plan.complete && !plan.steps.iter().any(|step| step.binding.contract.grpc_end) {
+        if !plan.complete
+            && !plan
+                .steps
+                .iter()
+                .any(|step| step.binding.contract.grpc_end || step.binding.contract.stream_end)
+        {
             return None;
         }
         let lease = plan.generation.acquire_complete(plan, method).ok()?;
@@ -53,6 +119,7 @@ impl CompleteScope {
             return None;
         }
         Some(Self {
+            sse: None,
             rpc: false,
             grpc_status: None,
             pending: Some(Box::new(Pending {
@@ -94,6 +161,8 @@ impl CompleteScope {
     ///
     /// 返回: 含原始正文和背压的响应，空响应与升级交接在当前边界注册终态。
     pub(crate) fn response(mut self, response: Response<BoxBody>) -> Response<BoxBody> {
+        // 只有已接入解析器且真正交付的响应才能产生事件流终态，普通错误不冒充空流。
+        self.sse = response.extensions().get::<SseProgress>().cloned();
         if self.rpc && response.body().is_end_stream() {
             self.observe_status(response.headers());
         }
@@ -146,6 +215,7 @@ impl CompleteScope {
             return;
         };
         // 协议终态与 HTTP 终态共用一次排队，按编译顺序先通知 RPC 再通知 complete。
+        let sse = self.sse.as_ref().map(|progress| progress.snapshot(outcome));
         let rpc = self.rpc.then_some(naway_plugin::headers::RpcView::End {
             outcome,
             status: self.grpc_status,
@@ -159,6 +229,7 @@ impl CompleteScope {
                         status,
                     },
                     rpc,
+                    sse,
                 )
                 .await;
         });
@@ -191,16 +262,24 @@ impl Pending {
     /// 参数说明:
     /// - `terminal`：同一请求只分配一次的终态。
     /// - `rpc`：已开始的原生 RPC 所观察到的终止原因和协议状态。
+    /// - `sse`：已交付事件流的终止原因和最后交付位置。
     ///
     /// 返回: 有界执行可用观察入口。缺少权限、超时或故障时只记录该入口的结果。
-    async fn notify(&self, terminal: TerminalView, rpc: Option<naway_plugin::headers::RpcView>) {
+    async fn notify(
+        &self,
+        terminal: TerminalView,
+        rpc: Option<naway_plugin::headers::RpcView>,
+        sse: Option<SseView>,
+    ) {
         let plan = &self.lease.plan;
         let mut used = vec![false; plan.steps.len()];
         for (position, (step, slot)) in plan.steps.iter().zip(&self.lease.slots).enumerate() {
             let Some(slot) = slot else {
                 continue;
             };
-            if step.binding.contract.grpc_end && rpc.is_none() {
+            if step.binding.contract.grpc_end && rpc.is_none()
+                || step.binding.contract.stream_end && sse.is_none()
+            {
                 continue;
             }
             used[position] = true;
@@ -223,6 +302,7 @@ impl Pending {
                             .map(|target| (target, self.method.as_str())),
                         terminal: Some(terminal),
                         rpc: rpc.clone(),
+                        sse: sse.clone(),
                         ..InputFacts::default()
                     },
                 )
@@ -318,7 +398,9 @@ impl Body for CompleteBody {
             Poll::Ready(Some(Err(_))) => self.finish(TerminalOutcome::BodyError),
             Poll::Ready(None) => self.finish(TerminalOutcome::Completed),
             // HTTP/2 交付最终尾部后不会保证再轮询正文。调用方在此处放弃包装器仍是正常结束。
-            Poll::Ready(Some(Ok(frame))) if ended || self.scope.rpc && frame.is_trailers() => {
+            Poll::Ready(Some(Ok(frame)))
+                if ended || (self.scope.rpc || self.scope.sse.is_some()) && frame.is_trailers() =>
+            {
                 self.finish(TerminalOutcome::Completed)
             }
             _ => {}

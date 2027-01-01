@@ -1149,6 +1149,7 @@ fn bind(
                 | "response_body_stream"
                 | "handle"
                 | "select_upstream"
+                | "sse_event"
                 | "ws_upgrade"
                 | "ws_message_in"
                 | "ws_message_out"
@@ -1172,6 +1173,7 @@ fn bind(
                 | "attempt_result"
                 | "on_error"
                 | "grpc_end"
+                | "stream_end"
                 | "ws_close"
         ) || binding.failure_mode == FailureMode::Open,
         "observer and error hooks must not gate delivery"
@@ -1337,6 +1339,8 @@ fn plan(
                     | "response_body"
                     | "response_body_stream"
                     | "handle"
+                    | "sse_event"
+                    | "stream_end"
                     | "ws_upgrade"
                     | "ws_message_in"
                     | "ws_message_out"
@@ -1547,6 +1551,8 @@ fn plan(
         "response_trailers",
         "grpc_message_out",
         "grpc_end",
+        "sse_event",
+        "stream_end",
         "complete",
         "ws_message_in",
         "ws_message_out",
@@ -1586,6 +1592,27 @@ fn plan(
                 metrics: Stats::default(),
             });
         }
+    }
+    if active
+        .values()
+        .any(|entry| entry.contract.sse_event || entry.contract.stream_end)
+    {
+        // 事件解析必须独占未经变换的最终表示。终态只对应确实纳入解析的 GET 事件流。
+        ensure!(
+            route.filters.is_empty()
+                && route.ws_frame.is_none()
+                && route.predicates.iter().any(|value| value == "Method=GET")
+                && active.values().any(|entry| entry.contract.sse_event)
+                && active.values().all(|entry| {
+                    match entry.binding.phase.as_str() {
+                        "sse_event" | "stream_end" => entry.methods.contains("GET"),
+                        "prepare" | "activate" | "drain" | "dispose" | "route_matched"
+                        | "complete" | "response_headers" => true,
+                        _ => false,
+                    }
+                }),
+            "SSE requires GET, an event policy and exclusive response ownership"
+        );
     }
     if active
         .values()

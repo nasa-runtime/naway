@@ -86,6 +86,8 @@ pub(in crate::extensions::platform) fn diagnostic_contract(
         read_zone: false,
         grpc_start: false,
         grpc_end: false,
+        sse_event: false,
+        stream_end: false,
         ws_message: false,
         ws_close: false,
         ws_protocols: BTreeSet::new(),

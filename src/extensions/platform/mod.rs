@@ -33,7 +33,7 @@ use super::condition::ResponseCondition;
 use anyhow::{ensure, Result};
 pub(crate) use compile::{compile, Authority, Preparation};
 pub(crate) use execute::cache::CacheApproval;
-pub(crate) use execute::complete::CompleteScope;
+pub(crate) use execute::complete::{CompleteScope, SseProgress};
 #[cfg(feature = "lua-scripts")]
 pub(crate) use execute::entity::EntityActionError;
 pub(crate) use execute::error::ErrorScope;
@@ -310,6 +310,15 @@ impl Plan {
     /// 返回: 开启流式响应正文入口时为真。
     pub(crate) fn response_stream(&self) -> bool {
         self.response_stream
+    }
+
+    /// 业务作用: 确认此路由是否要求按完整 SSE 事件执行准入。
+    /// 参数说明: 无。
+    /// 返回: 已批准事件入口时为真，普通 HTTP 响应不得跳过解析。
+    pub(crate) fn sse(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|step| step.binding.contract.sse_event)
     }
 
     /// 业务作用: 识别必须通过已授权子协议握手后才能交付的会话路由。

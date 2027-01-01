@@ -16,6 +16,55 @@ pub(crate) struct StreamEntity {
 }
 
 impl Call {
+    /// 业务作用: 判断最终响应是否需要经过 SSE 事件验证。
+    /// 参数说明: 无。
+    /// 返回: 当前路由已声明业务事件入口时为真。
+    pub(crate) fn sse(&self) -> bool {
+        self.plan.sse()
+    }
+
+    /// 业务作用: 在有界队列出队时复验业务授权，防止撤销后继续下发暂存事件。
+    /// 参数说明: 无。
+    /// 返回: 参与该流的授权都连续有效时为真。
+    pub(crate) fn stream_authorized(&self) -> bool {
+        self.lease.validate(&self.used).is_ok()
+    }
+
+    /// 业务作用: 按事件而非底层分片调用业务策略，游标、重试和注释始终由宿主保留。
+    ///
+    /// 参数说明:
+    /// - `event`：事件类型，空类型按协议使用 message。
+    /// - `data`：按行合并后的 UTF-8 数据。
+    /// - `index`：业务事件序号，不含心跳。
+    ///
+    /// 返回: 成功允许交付，明确拒绝只过滤当前事件，其余错误终止流。
+    pub(crate) async fn sse_event(
+        &mut self,
+        event: String,
+        data: Bytes,
+        index: u32,
+    ) -> Result<bool, EntityActionError> {
+        self.sse = Some(naway_plugin::headers::SseView::Event {
+            event,
+        });
+        let result = self
+            .execute_frame(
+                "sse_event",
+                data,
+                FrameView {
+                    index,
+                    end_of_stream: false,
+                },
+            )
+            .await;
+        self.sse = None;
+        match result {
+            Ok(_) => Ok(true),
+            Err(EntityActionError::Denied) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// 业务作用: 将原生 RPC 分派限定在命中计划的固定方法，普通请求没有此方法。
     /// 参数说明: 无。
     /// 返回: 原生 RPC 方法或普通路由的空值。
@@ -53,6 +102,8 @@ impl Call {
         let (enabled, tail_enabled, tail_phase) =
             if matches!(phase, "grpc_message_in" | "grpc_message_out") {
                 (self.plan.grpc(), false, "")
+            } else if phase == "sse_event" {
+                (self.plan.sse(), false, "")
             } else if phase == "request_body_stream" {
                 (
                     self.plan.request_stream(),
@@ -98,6 +149,11 @@ impl Call {
                     &HeaderMap::new(),
                     &[],
                     InputFacts {
+                        sse: entry.contract.sse_event.then(|| {
+                            naway_plugin::headers::SseView::Event {
+                                event: "message".to_owned(),
+                            }
+                        }),
                         body: Some(&[]),
                         frame: Some(frame),
                         ..InputFacts::default()

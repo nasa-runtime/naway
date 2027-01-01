@@ -15,6 +15,8 @@ use std::{
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
+pub(super) mod sse;
+
 static STREAMS: Semaphore = Semaphore::const_new(128);
 
 struct StreamBody {

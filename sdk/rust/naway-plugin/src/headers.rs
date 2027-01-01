@@ -7,6 +7,36 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// SSE 只投影完整事件的类型与正文，重连续传游标由宿主管理。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SseView {
+    Event {
+        event: String,
+    },
+    End {
+        reason: StreamReason,
+        sent: u32,
+        filtered: u32,
+        last_index: u32,
+    },
+}
+
+/// 终态由接收端确认，区分源端自然结束、解析异常和宿主主动停止。
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamReason {
+    Eof,
+    ParseError,
+    PolicyError,
+    BodyError,
+    Cancelled,
+    Revoked,
+    Idle,
+    Lifetime,
+    Drain,
+}
+
 /// WebSocket 握手只暴露签名清单允许的子协议，关闭时不投影对端自由文本。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -49,6 +79,8 @@ pub struct Candidate {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct View {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sse: Option<SseView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ws: Option<WebSocketView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -283,6 +315,10 @@ pub struct Contract {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub ws_protocols: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sse_event: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stream_end: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ws_message: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ws_close: bool,
@@ -334,6 +370,9 @@ impl Contract {
         let lookup = hook.phase == "cache_lookup";
         let store = hook.phase == "cache_store";
         let before_attempt = hook.phase == "before_attempt";
+        let sse_event = hook.phase == "sse_event";
+        let stream_end = hook.phase == "stream_end";
+        let sse = sse_event || stream_end;
         let ws_upgrade = hook.phase == "ws_upgrade";
         let ws_in = hook.phase == "ws_message_in";
         let ws_message = ws_in || hook.phase == "ws_message_out";
@@ -364,6 +403,7 @@ impl Contract {
         ensure!(
             matched
                 || grpc
+                || sse
                 || ws
                 || handle
                 || select_upstream
@@ -411,6 +451,9 @@ impl Contract {
                         | "request.body.reject"
                         | "response.body.read"
                         | "response.body.write"
+                        | "sse.event.read"
+                        | "sse.filter"
+                        | "stream.end.read"
                         | "ws.protocol.read"
                         | "ws.message.read"
                         | "ws.message.write"
@@ -549,7 +592,7 @@ impl Contract {
             );
         }
         ensure!(
-            !has("frame.read") || streaming || grpc_message || ws_message,
+            !has("frame.read") || streaming || grpc_message || ws_message || sse_event,
             "frame facts require streaming body"
         );
         ensure!(
@@ -568,13 +611,22 @@ impl Contract {
                 && (!has("ws.reject") || ws_upgrade || ws_message),
             "invalid WebSocket capability or stage"
         );
-        let read_body =
-            has("request.body.read") || has("response.body.read") || grpc_message || ws_message;
+        ensure!(
+            has("sse.event.read") == sse_event
+                && has("stream.end.read") == stream_end
+                && (!has("sse.filter") || sse_event),
+            "invalid SSE capability or stage"
+        );
+        let read_body = sse_event
+            || has("request.body.read")
+            || has("response.body.read")
+            || grpc_message
+            || ws_message;
         let write_body = has("request.body.write")
             || has("response.body.write")
             || has("grpc.message.write")
             || has("ws.message.write");
-        if grpc || ws {
+        if grpc || ws || sse {
             // 消息权限不能转为普通 HTTP 头、主体或属性的可见性。两个方向的写权相互独立。
             let effect = if !write_body {
                 "read_only"
@@ -627,6 +679,7 @@ impl Contract {
         }
         if matched
             || grpc
+            || sse
             || ws
             || handle
             || select_upstream
@@ -713,6 +766,8 @@ impl Contract {
             grpc_start,
             grpc_end,
             ws_protocols: hook.ws_protocols.iter().cloned().collect(),
+            sse_event,
+            stream_end,
             ws_message,
             ws_close,
             error_codes: if on_error {
@@ -727,7 +782,8 @@ impl Contract {
             select_upstream,
             read_zone: has("upstream.zone.read"),
             cache_partitions: hook.cache_partitions.iter().cloned().collect(),
-            reject: has("ws.reject")
+            reject: has("sse.filter")
+                || has("ws.reject")
                 || has("grpc.reject")
                 || matched && has("route.reject")
                 || request_body && has("request.body.reject")
@@ -742,6 +798,30 @@ impl Contract {
     ///
     /// 返回：仅当视图符合声明、未夹带额外字段并且各头值有界时成功。
     pub fn validate_input(&self, view: &View) -> Result<()> {
+        let sse_valid = match &view.sse {
+            Some(SseView::Event {
+                event,
+            }) => {
+                self.sse_event
+                    && !event.is_empty()
+                    && event.len() <= 128
+                    && !event.contains(['\r', '\n'])
+            }
+            Some(SseView::End {
+                sent,
+                filtered,
+                last_index,
+                ..
+            }) => {
+                self.stream_end
+                    && sent.checked_add(*filtered).is_some_and(|seen| {
+                        (*sent == 0 && *last_index == 0)
+                            || (*sent > 0 && *sent <= *last_index && *last_index <= seen)
+                    })
+            }
+            None => !self.sse_event && !self.stream_end,
+        };
+        ensure!(sse_valid, "invalid SSE projection");
         // 子协议必须来自已批准集合，载荷类型与关闭状态只在各自阶段可见。
         let ws_valid = match &view.ws {
             Some(WebSocketView::Upgrade {
@@ -870,7 +950,10 @@ impl Contract {
             "HTTP body outside view"
         );
         if let Some(body) = &view.body_base64 {
-            decode_body(body)?;
+            let bytes = decode_body(body)?;
+            if self.sse_event {
+                ensure!(std::str::from_utf8(&bytes).is_ok(), "invalid event data");
+            }
         }
         ensure!(
             view.frame.is_some() == self.read_frame,

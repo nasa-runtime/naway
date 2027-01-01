@@ -8762,8 +8762,7 @@ where
                     self.inner.take();
                     self.release_counters();
                     self.done = true;
-                    let error =
-                        std::io::Error::new(std::io::ErrorKind::TimedOut, "stream idle timeout");
+                    let error = std::io::Error::new(std::io::ErrorKind::TimedOut, StreamIdle);
                     Poll::Ready(Some(Err(Box::new(error) as BoxError)))
                 } else {
                     Poll::Pending
@@ -8932,6 +8931,24 @@ impl Body for AbsoluteDeadlineBody {
     }
 }
 
+/// 帧间空闲到期与后端绝对期限、网络故障有不同的流式收尾语义。
+#[derive(Debug)]
+pub(super) struct StreamIdle;
+
+impl std::fmt::Display for StreamIdle {
+    /// 业务作用: 为普通 HTTP 正文保留既有的帧间超时诊断，协议层使用错误类型区分原因。
+    ///
+    /// 参数说明:
+    /// - `out`：宿主错误格式化目标。
+    ///
+    /// 返回: 仅写入固定原因，不携带任何业务内容。
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("stream idle timeout")
+    }
+}
+
+impl std::error::Error for StreamIdle {}
+
 struct IdleTimeoutBody<B> {
     /// 直接持有具体 body，避免先擦除类型再包装造成双重 boxed body。
     inner: B,
@@ -9004,8 +9021,7 @@ where
                 let this = self.as_mut().get_mut();
                 if poll_lazy_idle_timer(this.timeout, &mut this.deadline, &mut this.sleep, cx) {
                     self.done = true;
-                    let err =
-                        std::io::Error::new(std::io::ErrorKind::TimedOut, "stream idle timeout");
+                    let err = std::io::Error::new(std::io::ErrorKind::TimedOut, StreamIdle);
                     Poll::Ready(Some(Err(Box::new(err) as BoxError)))
                 } else {
                     Poll::Pending

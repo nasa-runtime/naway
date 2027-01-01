@@ -716,11 +716,15 @@ impl Generation {
                             | "complete"
                             | "attempt_result"
                             | "grpc_end"
+                            | "stream_end"
                             | "ws_close"
                             | "on_error"
                     )
                 },
-                |wanted| phase == wanted || wanted == "complete" && phase == "grpc_end",
+                |wanted| {
+                    phase == wanted
+                        || wanted == "complete" && matches!(phase, "grpc_end" | "stream_end")
+                },
             );
             // 观察权单独撤销。受保护业务的必要权限不受只读槽位状态影响。
             if !selected

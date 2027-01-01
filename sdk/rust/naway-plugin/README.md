@@ -47,6 +47,8 @@ naway-plugin publish label.nwp --namespace team --public-key "$PUBLIC_KEY" --reg
 
 原生 HTTP/2 的 Lua 入口声明 `protocols: [grpc]`。使用 `grpc.method.read` 的 `grpc_start` 样本填写 `input.rpc`，例如 `{"kind":"start","method":"/store.Catalog/Read"}`。两个消息方向 `grpc_message_in`、`grpc_message_out` 使用 `grpc.message.read` 和 `input.body_base64` 表达单条完整消息，省略传输前缀。授予 `frame.read` 时提供 `input.frame` 的正整数 `index` 和 `end_of_stream: false`。写入需要 `grpc.message.write` 和相应方向的变换权限。使用 `grpc.end.read` 的 `grpc_end` 示例输入为 `{"rpc":{"kind":"end","outcome":"completed","status":7}}`，缺失协议状态时省略 `status`。
 
+SSE 的 Lua 入口使用 `protocols: [sse]`，`sse_event` 通过 `sse.event.read` 读取完整业务事件。样本提供 `input.sse` 为 `{"kind":"event","event":"price"}`，并用 `input.body_base64` 表达已合并的 UTF-8 数据。授予 `sse.filter` 后可用 `{"reject":true}` 过滤当前记录。终态观察 `stream_end` 使用 `stream.end.read`，样本提供 `input.sse` 为 `{"kind":"end","reason":"eof","sent":2,"filtered":1,"last_index":3}`，不携带正文。
+
 WebSocket 的 Lua 入口使用 `protocols: [websocket]`。为 `ws_upgrade` 声明 `ws_protocols: [shop.v1]` 和 `ws.protocol.read`，样本提供 `input.ws` 为 `{"kind":"upgrade","protocol":"shop.v1"}`。`ws_message_in` 与 `ws_message_out` 使用 `ws.message.read`，样本通过 `input.ws` 的 `{"kind":"message","text":true}` 与 `input.body_base64` 表达一条重组完成的文本消息。二进制时 `text` 为假。写入需要 `ws.message.write` 和对应方向变换权限，主动拒绝需要 `ws.reject`。`ws_close` 使用 `ws.close.read` 和 `{"kind":"close","code":1000}`，传输丢失时可省略关闭码。
 
 本地 HTTP 终端 `handle` 使用 `effects: [local_response]` 和 `response.local`。Lua 返回 `{ local_response = { status = 200, content_type = "text/plain", body = "ok" } }`，SDK 样本可在 `expected.local_response` 核对三个字段。仅接受 200、201、202、400、404、409、422，正文须为至多 64 KiB 的 UTF-8 文本或有效的 `application/json` 字符串。普通文本使用 `text/plain`，分帧和响应长度由宿主管理。

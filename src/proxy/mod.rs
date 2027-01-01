@@ -2056,6 +2056,10 @@ impl GatewayProxy {
                 .as_ref()
                 .filter(|plan| plan.enabled_for_request())
             {
+                if plan.sse() && (websocket_upgrade || grpc_request || connect_request) {
+                    // 不允许升级或其它消息协议接管必须接受事件策略的路由。
+                    break 'dispatch text_status(400, "SSE route requires ordinary HTTP");
+                }
                 // 专用升级路由不能让普通 HTTP 在缺少消息保护和会话收尾的情况下回源。
                 if plan.websocket() && !websocket_upgrade {
                     break 'dispatch text_status(400, "WebSocket upgrade required");
@@ -9992,8 +9996,13 @@ fn wrap_sse_drain_response(
         LongProto::Sse,
     );
     let close_wait = guard.closed();
+    let progress = resp
+        .extensions()
+        .get::<crate::extensions::platform::SseProgress>()
+        .cloned();
     resp.map(|body| {
         SseDrainBody {
+            progress,
             // BoxBody 已经 pin 住底层 body；直接保存句柄，避免 SSE 再套一层 Pin<Box<_>>。
             inner: Some(body),
             guard: Some(guard),
@@ -10010,6 +10019,7 @@ fn wrap_sse_drain_response(
 }
 
 struct SseDrainBody {
+    progress: Option<crate::extensions::platform::SseProgress>,
     inner: Option<BoxBody>,
     guard: Option<ConnGuard>,
     close_wait: CloseNotified,
@@ -10040,6 +10050,17 @@ impl Body for SseDrainBody {
             .as_mut()
             .is_some_and(|sleep| sleep.as_mut().poll(cx).is_ready());
         if idle_reached || max_age_reached || Pin::new(&mut self.close_wait).poll(cx).is_ready() {
+            // 排空和超时都会让 HTTP 正文正常结束，释放内层任务前保留真正的事件流原因。
+            if let Some(progress) = &self.progress {
+                use naway_plugin::headers::StreamReason;
+                progress.stop(if idle_reached {
+                    StreamReason::Idle
+                } else if max_age_reached {
+                    StreamReason::Lifetime
+                } else {
+                    StreamReason::Drain
+                });
+            }
             self.inner.take();
             self.guard.take();
             self.done = true;

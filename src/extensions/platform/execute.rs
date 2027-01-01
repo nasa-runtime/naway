@@ -46,6 +46,7 @@ pub(super) struct InputFacts<'a> {
     pub(super) candidates: &'a [naway_plugin::headers::Candidate],
     pub(super) terminal: Option<TerminalView>,
     pub(super) rpc: Option<naway_plugin::headers::RpcView>,
+    pub(super) sse: Option<naway_plugin::headers::SseView>,
     pub(super) ws: Option<naway_plugin::headers::WebSocketView>,
     pub(super) result: Option<AttemptResultView>,
     pub(super) error: Option<ErrorView>,
@@ -68,6 +69,7 @@ pub(crate) struct Call {
     attempt: Option<AttemptFacts>,
     candidates: Vec<naway_plugin::headers::Candidate>,
     selected: Option<usize>,
+    sse: Option<naway_plugin::headers::SseView>,
     ws: Option<naway_plugin::headers::WebSocketView>,
     result: Option<AttemptResultView>,
     stop_retry: bool,
@@ -133,6 +135,7 @@ impl Call {
             attempt: None,
             candidates: Vec::new(),
             selected: None,
+            sse: None,
             ws: None,
             result: None,
             stop_retry: false,
@@ -314,6 +317,7 @@ impl Call {
                             .map(|target| (target, self.method.as_str())),
                         attempt: self.attempt.map(|facts| facts.ordinal),
                         candidates: &self.candidates,
+                        sse: self.sse.clone(),
                         ws: self.ws.clone(),
                         rpc: if entry.contract.grpc_start {
                             self.plan.grpc_method.as_ref().map(|method| {
@@ -544,6 +548,9 @@ impl Step {
             } else {
                 Vec::new()
             },
+            sse: facts
+                .sse
+                .filter(|_| entry.contract.sse_event || entry.contract.stream_end),
             ws: facts.ws,
             rpc: facts
                 .rpc

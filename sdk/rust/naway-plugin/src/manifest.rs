@@ -304,6 +304,7 @@ impl Hook {
     /// 返回：入口可由对应协议表达时成功；字段、阶段或权限缺失则拒绝登记。
     fn validate(&self, package: &Manifest) -> Result<()> {
         let phase = self.phase.as_str();
+        let sse = matches!(phase, "sse_event" | "stream_end");
         let websocket = matches!(
             phase,
             "ws_upgrade" | "ws_message_in" | "ws_message_out" | "ws_close"
@@ -330,6 +331,7 @@ impl Hook {
             } => {
                 headers
                     || grpc
+                    || sse
                     || websocket
                     || before_attempt
                     || trailers
@@ -369,6 +371,8 @@ impl Hook {
                 && self.protocols
                     == [if grpc {
                         "grpc"
+                    } else if sse {
+                        "sse"
                     } else if websocket {
                         "websocket"
                     } else {

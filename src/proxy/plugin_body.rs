@@ -207,6 +207,35 @@ pub(super) async fn response(
     allow_trailers: bool,
     response: Response<BoxBody>,
 ) -> Result<Response<BoxBody>, Rejected> {
+    if call.sse() {
+        if !super::is_sse_response(&response) {
+            // 普通错误仍按 HTTP 返回，成功实体不能靠切换媒体类型绕开事件策略。
+            if response.status().is_success() && response.status() != StatusCode::NO_CONTENT {
+                return Err(Rejected::Representation);
+            }
+            return Ok(response);
+        }
+        if response.status() != StatusCode::OK
+            || response
+                .headers()
+                .get_all(header::CONTENT_TYPE)
+                .iter()
+                .count()
+                != 1
+        {
+            return Err(Rejected::Representation);
+        }
+        validate_representation(response.headers())?;
+        let settings = call
+            .claim_entity_stream("sse_event", false)
+            .map_err(|_| Rejected::Unavailable)?
+            .ok_or(Rejected::Unavailable)?;
+        return super::plugin_stream::sse::attach(
+            call.clone(),
+            settings.chunk.ok_or(Rejected::Unavailable)?,
+            response,
+        );
+    }
     if call.grpc_method().is_some() {
         if !super::is_native_grpc_response(&response) {
             // 宿主的失败响应仍由 HTTP 交付，成功上游不能通过变更媒体类型逃过消息检查。

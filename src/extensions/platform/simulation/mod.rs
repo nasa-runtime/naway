@@ -128,6 +128,10 @@ impl Catalog {
             .context("route missing")?;
         ensure!(plan.digest == digest, "plan changed");
         ensure!(
+            plan.sse() || suite.samples.iter().all(|sample| sample.sse.is_none()),
+            "event sample requires an SSE plan"
+        );
+        ensure!(
             plan.websocket()
                 || suite
                     .samples

@@ -44,6 +44,8 @@ struct Run<'a> {
     body: Option<Vec<u8>>,
     cache_skipped: bool,
     local_body: Option<Vec<u8>>,
+    sse: Option<naway_plugin::headers::SseView>,
+    filtered: bool,
     ws: Option<WebSocketView>,
     rpc: Option<naway_plugin::headers::RpcView>,
     frame: Option<naway_plugin::headers::FrameView>,
@@ -121,6 +123,70 @@ impl Expected {
 }
 
 impl Run<'_> {
+    /// 业务作用: 按完整合成事件执行过滤，使用实际动作计算交付数量和末次位置。
+    ///
+    /// 参数说明:
+    /// - `trial`：与样本绑定的隔离执行计划。
+    /// - `fixture`：事件和给定的源端停止原因。
+    /// - `control`：本次模拟的期限和授权状态。
+    ///
+    /// 返回: 事件观察完成后匹配的 HTTP 正文终态，失权时停止试跑。
+    async fn events(
+        &mut self,
+        trial: &Trial,
+        fixture: &super::sample::SseFixture,
+        control: &Control,
+    ) -> Result<TerminalOutcome, &'static str> {
+        use naway_plugin::headers::{SseView, StreamReason};
+        let (mut sent, mut filtered, mut last_index) = (0, 0, 0);
+        let mut reason = fixture.reason;
+        self.status = Some(StatusCode::OK);
+        for (offset, item) in fixture.events.iter().enumerate() {
+            let index = u32::try_from(offset + 1).map_err(|_| "invalid_sample")?;
+            self.frame = Some(naway_plugin::headers::FrameView {
+                index,
+                end_of_stream: false,
+            });
+            self.sse = Some(SseView::Event {
+                event: item.event.clone(),
+            });
+            self.body = Some(item.data.as_bytes().to_vec());
+            self.filtered = false;
+            self.phase(trial, "sse_event", control).await?;
+            self.partially_hidden = true;
+            self.body = None;
+            self.frame = None;
+            if self.terminal.is_some() {
+                // 实际响应头已经发出，执行异常不能在模拟中改写 HTTP 状态或继续投递后续记录。
+                self.status = Some(StatusCode::OK);
+                reason = StreamReason::PolicyError;
+                break;
+            }
+            if self.filtered {
+                filtered += 1;
+            } else {
+                sent += 1;
+                last_index = index;
+            }
+        }
+        self.sse = Some(SseView::End {
+            reason,
+            sent,
+            filtered,
+            last_index,
+        });
+        self.phase(trial, "stream_end", control).await?;
+        self.sse = None;
+        Ok(match reason {
+            StreamReason::Cancelled => TerminalOutcome::Cancelled,
+            StreamReason::Eof
+            | StreamReason::Idle
+            | StreamReason::Lifetime
+            | StreamReason::Drain => TerminalOutcome::Completed,
+            _ => TerminalOutcome::BodyError,
+        })
+    }
+
     /// 业务作用: 升级成功后按样本顺序交错处理两个方向的消息，保持已经交付的握手状态。
     ///
     /// 参数说明:
@@ -333,7 +399,7 @@ impl Run<'_> {
         let initial = self.fields(phase).clone();
         let observer = matches!(
             phase,
-            "complete" | "attempt_result" | "on_error" | "grpc_end" | "ws_close"
+            "complete" | "attempt_result" | "on_error" | "grpc_end" | "ws_close" | "stream_end"
         );
         let mut staged = None;
         for (index, step) in trial.plan.steps.iter().enumerate() {
@@ -343,7 +409,7 @@ impl Run<'_> {
                 continue;
             }
             control.check()?;
-            if self.terminal.is_some() && !matches!(phase, "complete" | "ws_close") {
+            if self.terminal.is_some() && !matches!(phase, "complete" | "ws_close" | "stream_end") {
                 self.record(index, step, "earlier_terminal", "host");
                 continue;
             }
@@ -422,6 +488,7 @@ impl Run<'_> {
                     attempt: self.attempt,
                     candidates: &candidates,
                     terminal: self.observed_terminal,
+                    sse: self.sse.clone(),
                     ws: self.ws.clone(),
                     rpc: self.rpc.clone(),
                     frame: self.frame,
@@ -497,6 +564,14 @@ impl Run<'_> {
             if let Some(terminal) = view.terminal {
                 event["projection"]["terminal"] = json!(terminal);
             }
+            if let Some(
+                end @ naway_plugin::headers::SseView::End {
+                    ..
+                },
+            ) = &view.sse
+            {
+                event["projection"]["sse"] = json!(end);
+            }
             if let Some(ws) = &view.ws {
                 event["projection"]["ws"] = json!(ws);
             }
@@ -530,6 +605,12 @@ impl Run<'_> {
                     continue;
                 }
             };
+            if reply.action.reject && phase == "sse_event" {
+                // 过滤只结束当前事件的处理链，不得将后续事件误判为整次请求拒绝。
+                event["result"] = json!("filtered");
+                self.filtered = true;
+                break;
+            }
             if reply.action.reject {
                 event["result"] = json!("denied");
                 self.terminal = Some("denied");
@@ -677,6 +758,8 @@ impl Trial {
             body: None,
             cache_skipped: false,
             local_body: None,
+            sse: None,
+            filtered: false,
             ws: None,
             rpc: None,
             frame: None,
@@ -982,6 +1065,34 @@ impl Trial {
                 }
             }
         }
+        let mut stream_outcome = TerminalOutcome::Completed;
+        if self.plan.sse()
+            && run.terminal.is_none()
+            && sample.upstream == [200]
+            && selected.is_none_or(|id| {
+                self.plan.steps.iter().any(|step| {
+                    step.binding.binding.id == id
+                        && (step.binding.contract.sse_event || step.binding.contract.stream_end)
+                })
+            })
+        {
+            let observer_only = selected.is_some_and(|id| {
+                self.plan
+                    .steps
+                    .iter()
+                    .any(|step| step.binding.binding.id == id && step.binding.contract.stream_end)
+            });
+            if let Some(fixture) = sample
+                .sse
+                .as_ref()
+                .filter(|fixture| !observer_only || fixture.events.is_empty())
+            {
+                stream_outcome = run.events(self, fixture, control).await?;
+            } else {
+                // 独立选中观察者时没有过滤结果证据，不能假定所有事件均已交付。
+                run.terminal = Some("uncovered");
+            }
+        }
         if self.plan.complete && run.terminal != Some("uncovered") {
             let status = run
                 .status
@@ -994,7 +1105,7 @@ impl Trial {
                     outcome: if status == 101 {
                         TerminalOutcome::Handoff
                     } else {
-                        TerminalOutcome::Completed
+                        stream_outcome
                     },
                 });
                 run.phase(self, "complete", control).await?;

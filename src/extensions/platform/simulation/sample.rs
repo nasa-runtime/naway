@@ -23,6 +23,20 @@ pub(crate) struct Suite {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub(super) struct SseFixture {
+    pub(super) events: Vec<EventFixture>,
+    pub(super) reason: naway_plugin::headers::StreamReason,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct EventFixture {
+    pub(super) event: String,
+    pub(super) data: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct WebSocketFixture {
     pub(super) protocol: String,
     pub(super) messages: Vec<WebSocketMessage>,
@@ -73,6 +87,8 @@ pub(crate) struct Sample {
     pub(super) grpc: Option<RpcFixture>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) websocket: Option<WebSocketFixture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) sse: Option<SseFixture>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) gateway_error: Option<ErrorView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -301,6 +317,30 @@ impl Suite {
                         "completed" | "denied" | "failed" | "skipped"
                     ),
                     "unknown expected terminal"
+                );
+            }
+            if let Some(sse) = &sample.sse {
+                // 合成记录必须来自同一条成功的响应，不能用 HTTP 正文或其它传输的输入替代。
+                ensure!(
+                    sample.method == "GET"
+                        && sample.grpc.is_none()
+                        && sample.websocket.is_none()
+                        && sample.gateway_error.is_none()
+                        && sample.cache.is_none()
+                        && sample.upstream == [200]
+                        && sample.request_body_base64.is_none()
+                        && sample.response_body_base64.is_none()
+                        && sample.request_trailers.is_empty()
+                        && sample.response_trailers.is_empty()
+                        && sse.events.len() <= 16
+                        && sse.events.iter().all(|item| {
+                            !item.event.is_empty()
+                                && item.event.len() <= 128
+                                && !item.event.contains(['\r', '\n'])
+                                && !item.data.contains('\r')
+                                && item.data.len() <= 65536
+                        }),
+                    "invalid SSE fixture"
                 );
             }
             if let Some(ws) = &sample.websocket {

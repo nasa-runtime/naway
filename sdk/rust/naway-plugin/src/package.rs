@@ -131,6 +131,8 @@ impl Package {
                     | "response_body"
                     | "request_body_stream"
                     | "response_body_stream"
+                    | "sse_event"
+                    | "stream_end"
                     | "ws_upgrade"
                     | "ws_message_in"
                     | "ws_message_out"

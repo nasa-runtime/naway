@@ -24,6 +24,8 @@ const phases = {
   cache_store: "写入公共缓存前",
   response_trailers: "响应尾部",
   response_body_stream: "流式响应正文",
+  sse_event: "SSE 业务事件",
+  stream_end: "SSE 事件流结束",
   ws_upgrade: "WebSocket 握手",
   ws_message_in: "上行 WebSocket 消息",
   ws_message_out: "下行 WebSocket 消息",
