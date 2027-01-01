@@ -77,6 +77,15 @@ yml:
 `schema_version: 1` 和按 Data ID 为键的 `documents` 原文 SHA-256 映射。先写业务原文，
 最后写提交标记，完整匹配后各节点才会发布该代。
 
+本地引导配置使用 `schema_version: 5` 时，可以在 `nacos.plugin_parameter_documents` 中声明独立的业务参数 Data ID。每项包含
+`id`、`workspace`、`data_id`、审阅原文的 `sha256` 和 `exports`，同一 `data_id` 也须列在必需的
+`yml.imports` 中。业务文档参与整组读取和提交标记核对，实际内容按只读数据解析。网关模块的编辑
+和回滚权限无法写入这类 Data ID。远端内容变化后，只有本地批准摘要与新原文匹配才会发布。
+换代时保留文档的工作区、导出范围和普通网关模块。节点会用旧原文复查现有插件清单，确认这次
+发布的变化来自获准参数。
+安装从同工作区用 `parameter_bindings` 引用来源 `id`，入口仍受配置读取授权约束。
+[参数映射配置](docs/plugins.md#从已加载配置映射安装参数)
+
 完整控制面可通过 `GET /api/config/modules` 查询当前具名模块，通过
 `GET /api/config/modules/{name}` 读取活动模块的 YAML 原文、来源、配置代和 ETag。
 Sentinel 和接口守卫分别使用对应业务权限。其它模块使用配置读取权限。响应保留模块基础文档

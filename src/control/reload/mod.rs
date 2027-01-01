@@ -567,68 +567,78 @@ async fn apply_reload_input(
         );
         return false;
     };
-    let (candidate_fingerprint, candidate) = history.with_stable_local_files(|| {
-        let fingerprint = config_fingerprint(cfg_path).ok();
-        if awaiting_startup && history.plugin_restoration() != restoration {
-            // 等待文件事务时原决定可能已经退出，不能改为按普通文件自举候选。
-            return (
-                fingerprint,
-                Err(anyhow::anyhow!("plugin restoration decision changed")),
-            );
-        }
-        #[cfg(feature = "config-providers")]
-        let loaded = {
-            let mut previous = snap.load().providers.clone();
-            let mut observation = input.observation;
-            history.build_action_candidate(|authority| {
-                let candidate = crate::config::load_snapshot_input(
+    let (candidate_fingerprint, candidate, approved_parameters) =
+        history.with_stable_local_files(|| {
+            let fingerprint = config_fingerprint(cfg_path).ok();
+            if awaiting_startup && history.plugin_restoration() != restoration {
+                // 等待文件事务时原决定可能已经退出，不能改为按普通文件自举候选。
+                return (
+                    fingerprint,
+                    Err(anyhow::anyhow!("plugin restoration decision changed")),
+                    false,
+                );
+            }
+            #[cfg(feature = "config-providers")]
+            let loaded = {
+                let mut previous = snap.load().providers.clone();
+                let mut observation = input.observation;
+                history.build_action_candidate(|authority| {
+                    let candidate = crate::config::load_snapshot_input(
+                        cfg_path,
+                        next,
+                        runtime.dynamic_upstreams.clone(),
+                        authority,
+                        crate::control::providers::Input {
+                            previous: previous.clone(),
+                            observation: observation.take(),
+                        },
+                    )?;
+                    // 再构建沿用第一次候选的共享来源目录，原观测只消费一次，不克隆或重放整个远端声明。
+                    previous = candidate.providers.clone();
+                    Ok(candidate)
+                })
+            };
+            #[cfg(not(feature = "config-providers"))]
+            let loaded = history.build_action_candidate(|authority| {
+                crate::config::load_snapshot_input(
                     cfg_path,
                     next,
                     runtime.dynamic_upstreams.clone(),
                     authority,
-                    crate::control::providers::Input {
-                        previous: previous.clone(),
-                        observation: observation.take(),
+                )
+            });
+            let candidate = loaded.and_then(|snapshot| {
+                // 永久节点目录的绑定先于任何资源准备；普通文件热更也不能跨越该启动权威。
+                history.validate_candidate(&snapshot)?;
+                // 文件、远端和受管变更都不能倒退活动目录或用同一修订覆盖不同声明。
+                snapshot
+                    .plugins
+                    .check_catalog_revision(&snap.load().plugins, |id| {
+                        snapshot.proxy(id).is_some()
+                    })?;
+                // 首次启用同步必须经过进程启动恢复，不把仍处于等待状态的候选发布到活动监听。
+                anyhow::ensure!(
+                    if awaiting_startup {
+                        !snapshot.startup_open() && snapshot.plugins.prepared()
+                    } else {
+                        snapshot.startup_open()
                     },
-                )?;
-                // 再构建沿用第一次候选的共享来源目录，原观测只消费一次，不克隆或重放整个远端声明。
-                previous = candidate.providers.clone();
-                Ok(candidate)
-            })
-        };
-        #[cfg(not(feature = "config-providers"))]
-        let loaded = history.build_action_candidate(|authority| {
-            crate::config::load_snapshot_input(
-                cfg_path,
-                next,
-                runtime.dynamic_upstreams.clone(),
-                authority,
-            )
+                    "plugin synchronization requires restart"
+                );
+                anyhow::ensure!(
+                    fingerprint.is_some() && snapshot.config_fingerprint == fingerprint,
+                    "configuration changed during candidate build"
+                );
+                Ok(snapshot)
+            });
+            let approved_parameters = candidate.as_ref().is_ok_and(|next| {
+                let current = snap.load();
+                !current.plugins.same_inventory(&next.plugins)
+                    && crate::config::only_approved_nacos_parameters(cfg_path, &current, next)
+                        .is_ok_and(|approved| approved)
+            });
+            (fingerprint, candidate, approved_parameters)
         });
-        let candidate = loaded.and_then(|snapshot| {
-            // 永久节点目录的绑定先于任何资源准备；普通文件热更也不能跨越该启动权威。
-            history.validate_candidate(&snapshot)?;
-            // 文件、远端和受管变更都不能倒退活动目录或用同一修订覆盖不同声明。
-            snapshot
-                .plugins
-                .check_catalog_revision(&snap.load().plugins, |id| snapshot.proxy(id).is_some())?;
-            // 首次启用同步必须经过进程启动恢复，不把仍处于等待状态的候选发布到活动监听。
-            anyhow::ensure!(
-                if awaiting_startup {
-                    !snapshot.startup_open() && snapshot.plugins.prepared()
-                } else {
-                    snapshot.startup_open()
-                },
-                "plugin synchronization requires restart"
-            );
-            anyhow::ensure!(
-                fingerprint.is_some() && snapshot.config_fingerprint == fingerprint,
-                "configuration changed during candidate build"
-            );
-            Ok(snapshot)
-        });
-        (fingerprint, candidate)
-    });
     let history = history.for_candidate(candidate_fingerprint);
     match candidate {
         Ok(new_snap) => {
@@ -765,7 +775,14 @@ async fn apply_reload_input(
             // 具名 Nacos 的物化文件也能触发本地 watcher；远端来源的权限限制与触发顺序无关。
             let nacos_bootstrap_violation = (trigger == "nacos-config"
                 || (old.named_configuration && old.config_bundle_digest.is_some()))
-            .then(|| remote_bootstrap_change(old.as_ref(), &new_snap))
+            .then(|| {
+                if approved_parameters {
+                    // 证明只覆盖获准参数正文，其余启动权威仍须逐项通过共同门禁。
+                    shared_bootstrap_change(old.as_ref(), &new_snap)
+                } else {
+                    remote_bootstrap_change(old.as_ref(), &new_snap)
+                }
+            })
             .flatten();
             drop(old);
             if let Some(field) = nacos_bootstrap_violation {

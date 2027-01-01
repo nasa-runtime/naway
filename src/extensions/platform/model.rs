@@ -149,7 +149,7 @@ pub struct ParameterBinding {
 }
 
 /// 由部署方审阅原文摘要的工作区配置文件。
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentParameterSource {
     pub id: String,
@@ -159,7 +159,7 @@ pub struct DocumentParameterSource {
 }
 
 /// 原文位置和经部署方批准的精确字节摘要。
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ParameterDocument {
     pub file: String,

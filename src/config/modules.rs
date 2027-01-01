@@ -29,7 +29,7 @@ pub(crate) struct Sources {
 }
 
 /// 归属决定 Admin 读取独立文档必须持有的业务权限。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DocumentDomain {
     Configuration,
     InterfaceGuard,

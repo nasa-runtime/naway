@@ -45,6 +45,10 @@ pub struct GatewayConfig {
     /// 已读取的具名业务文件及其精确观察目标，由加载器填充。
     #[serde(skip)]
     pub(in crate::config) module_sources: Option<std::sync::Arc<crate::config::modules::Sources>>,
+    /// 本进程具名来源物化的参数批准，用于只替换参数原文时复核旧插件清单。
+    #[serde(skip)]
+    pub(in crate::config) named_parameter_documents:
+        Vec<crate::extensions::platform::model::DocumentParameterSource>,
     /// 旧版单入口配置。新版推荐 `proxies[]`;没有配置 `proxies[]` 时,该字段会兼容生成 default proxy。
     #[serde(default)]
     pub server: Option<ServerCfg>,

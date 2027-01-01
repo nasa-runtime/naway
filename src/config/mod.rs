@@ -122,6 +122,8 @@ pub struct GatewaySnapshot {
     pub(crate) named_configuration: bool,
     /// 与该代快照绑定的具名业务原文，仅用于管理面读取。
     pub(crate) named_documents: Arc<[modules::ActiveDocument]>,
+    /// 活动快照采用的具名参数文档批准，供下一候选复验原插件清单。
+    named_parameter_documents: Arc<[crate::extensions::platform::model::DocumentParameterSource]>,
     /// 与原生路由原子发布的下游 xDS 投影，未启用制品时不存在该资源域。
     #[cfg(feature = "xds-server")]
     pub xds_server: Option<Arc<crate::control::xds_server::Plan>>,
@@ -1253,6 +1255,91 @@ pub(crate) fn inspect_snapshot(active: &GatewaySnapshot, version: u64) -> Result
     )
 }
 
+/// 业务作用: 证明具名 Nacos 候选只使用本地批准的新参数，保留对普通远端插件变更的限制。
+///
+/// 参数说明:
+/// - `path`：本轮实际读取的同进程具名入口。
+/// - `active`：仍对业务开放的基线快照。
+/// - `candidate`：已经完整校验、尚未获得发布权的快照。
+///
+/// 返回: 普通模块原文不变、仅更换了已批准的参数正文，且恢复旧参数能重建原插件清单时为真。
+pub(crate) fn only_approved_nacos_parameters(
+    path: &Path,
+    active: &GatewaySnapshot,
+    candidate: &GatewaySnapshot,
+) -> Result<bool> {
+    let old = &active.named_parameter_documents;
+    let new = &candidate.named_parameter_documents;
+    let matching_modules = active
+        .named_documents
+        .iter()
+        .map(|item| (&item.name, item.domain, item.digest))
+        .eq(candidate
+            .named_documents
+            .iter()
+            .map(|item| (&item.name, item.domain, item.digest)));
+    if old.is_empty()
+        || old.len() != new.len()
+        || !matching_modules
+        || active.schema_version != candidate.schema_version
+        || active.source_config_path.as_path() != path
+        || !old.iter().zip(new.iter()).all(|(previous, next)| {
+            previous.workspace == next.workspace
+                && previous.id == next.id
+                && previous.exports == next.exports
+                && Path::new(&previous.document.file).file_name()
+                    == Path::new(&next.document.file).file_name()
+        })
+        || !old
+            .iter()
+            .zip(new.iter())
+            .any(|(previous, next)| previous.document.sha256 != next.document.sha256)
+    {
+        // 缺少同源证明时保持原有远端门禁，不能借参数更新发布新的工作区、模块或读权。
+        return Ok(false);
+    }
+    let mut loaded = load_gateway_config_tracked(path)?;
+    anyhow::ensure!(
+        loaded.value.named_parameter_documents.as_slice() == new.as_ref(),
+        "Nacos parameter approvals changed during publication"
+    );
+    let extensions = loaded
+        .value
+        .extensions
+        .as_mut()
+        .context("missing Nacos parameter extensions")?;
+    let unchanged = extensions
+        .parameter_documents
+        .strip_suffix(new.as_ref())
+        .context("Nacos parameter documents no longer match candidate")?
+        .len();
+    extensions.parameter_documents.truncate(unchanged);
+    extensions.parameter_documents.extend_from_slice(old);
+    loaded.value.named_parameter_documents = old.to_vec();
+    // 使用旧原文和新候选的其余输入独立构建静态清单，确保证据不会掩盖制品、授权或执行计划变化。
+    let baseline = build_snapshot_from_config(
+        path,
+        candidate::Documents {
+            gateway: path,
+            sidecars: None,
+        },
+        candidate.version,
+        DynamicUpstreamStore::new(),
+        loaded,
+        Some(crate::extensions::platform::Authority::Active(
+            &active.plugins,
+            crate::extensions::platform::Preparation::Inspect,
+        )),
+        #[cfg(feature = "config-providers")]
+        crate::control::providers::Input {
+            previous: active.providers.clone(),
+            observation: None,
+        },
+    )?;
+    Ok(baseline.config_fingerprint == candidate.config_fingerprint
+        && active.plugins.same_inventory(&baseline.plugins))
+}
+
 /// 业务作用：加载同源本地文档并把可选来源证据交给唯一语义构建器。
 ///
 /// 参数说明：
@@ -1777,6 +1864,7 @@ fn build_snapshot_from_config(
         scoped_log: crate::observability::logging::scoped::Active::default(),
         named_configuration: cfg.module_sources.is_some(),
         named_documents: Arc::from([]),
+        named_parameter_documents: cfg.named_parameter_documents.into(),
         #[cfg(feature = "xds-server")]
         xds_server,
         ownership,
@@ -5443,8 +5531,10 @@ fn load_gateway_documents(
     let mut loaded = if let Some((overlay, sources)) =
         modules::load(cfg_path, physical, &entry.value, replacements)?
     {
-        let combined: LoadedYml<serde_json::Value> =
+        let mut combined: LoadedYml<serde_json::Value> =
             loader.load_tracked_with_overlays(&[overlay])?;
+        let named_parameter_documents =
+            named_nacos::attach_parameter_documents(cfg_path, &entry.value, &mut combined.value)?;
         crate::extensions::platform::validate_tree(&combined.value)?;
         let mut loaded = LoadedYml {
             value: serde_json::from_value::<GatewayConfig>(combined.value)
@@ -5456,6 +5546,7 @@ fn load_gateway_documents(
             "a local named configuration cannot enable legacy Nacos configuration"
         );
         loaded.value.module_sources = Some(sources);
+        loaded.value.named_parameter_documents = named_parameter_documents;
         loaded
     } else {
         anyhow::ensure!(replacements.is_empty(), "named configuration entry changed");

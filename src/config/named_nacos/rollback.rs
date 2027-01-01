@@ -24,6 +24,23 @@ impl NamedNacos {
         let Some(mut remote) = read_edit_baseline(&client, &plan).await? else {
             return Ok(None);
         };
+        for doc in remote
+            .documents
+            .iter()
+            .filter(|doc| plan.parameter_documents.includes(&doc.source.data_id))
+        {
+            let name = &doc.source.data_id;
+            // 只读文档不参与写回，回滚的整组比较仍须沿用当前批准的业务原文。
+            if target
+                .get(name)
+                .is_some_and(|content| content != &doc.content)
+            {
+                return Ok(None);
+            }
+            target
+                .entry(name.clone())
+                .or_insert_with(|| doc.content.clone());
+        }
         let (mut head, expected_md5) = read_revision(&client, id, group).await?;
         let documents = target
             .iter()
