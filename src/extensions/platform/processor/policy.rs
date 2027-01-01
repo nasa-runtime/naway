@@ -81,6 +81,7 @@ pub(in crate::extensions::platform) fn diagnostic_contract(
         stop_retry: false,
         skip_cache: false,
         limit_cache_ttl: false,
+        handle: false,
         cache_partitions: BTreeSet::new(),
         reject: false,
     })

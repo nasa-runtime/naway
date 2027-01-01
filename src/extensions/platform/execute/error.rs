@@ -54,6 +54,7 @@ impl ErrorScope {
                     result: None,
                     stop_retry: false,
                     cache: None,
+                    local: None,
                     error: None,
                     error_code: None,
                     body: None,

@@ -323,6 +323,7 @@ impl Hook {
                     || trailers
                     || lookup
                     || phase == "cache_store"
+                    || phase == "handle"
                     || body
                     || matches!(
                         phase,

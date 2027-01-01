@@ -55,6 +55,7 @@ fn first_difference(before: &Value, after: &Value) -> Option<Value> {
             "set_headers",
             "set_trailers",
             "cache",
+            "local_response",
             "projection",
             "events",
             "dropped_events",

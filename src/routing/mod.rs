@@ -726,7 +726,13 @@ impl Router {
                 .with_context(|| format!("route `{}` gateway_redirect", c.id))?;
             // CONNECT route 自成一类后端:它没有固定上游,目标由请求方指定并逐次校验。
             // 把它并进普通反代会让"方法匹配"被误当成无约束隧道,正是必须避免的建模错误。
+            // 插件本地终端独占响应来源，不能同时安装回源地址、静态响应或其他处理器。
             let terminal_backends = usize::from(!c.uri.trim().is_empty())
+                + usize::from(
+                    c.plugin_plan
+                        .as_ref()
+                        .is_some_and(|plan| plan.local_handler()),
+                )
                 + usize::from(static_serve.is_some())
                 + usize::from(llm.is_some())
                 + usize::from(agent.is_some())

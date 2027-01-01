@@ -71,6 +71,8 @@ impl Plan {
                         );
                     }
                 }
+                // 后台刷新使用上游传输管线，不能代替本地处理器生成缓存表示。
+                "handle" if !policy.stale_enabled() => {}
                 // 最终头在命中和未命中时分别执行，不能进入缓存的原始表示。
                 "response_headers" | "prepare" | "activate" | "drain" | "dispose" | "complete"
                 | "on_error" => {}
@@ -94,6 +96,13 @@ impl Call {
         for (position, step) in self.plan.steps.iter().enumerate() {
             let entry = &step.binding;
             let phase = entry.binding.phase.as_str();
+            if entry.contract.handle {
+                // 本地终端可按方法生成不同表示，HEAD 不得复用 GET 的执行结果。命中同样需要终端许可。
+                if self.method != http::Method::GET || !entry.methods.contains("GET") {
+                    return None;
+                }
+                self.used[position] = true;
+            }
             if matches!(phase, "cache_lookup" | "cache_store") {
                 // 不能让未获准的 HEAD 借用 GET 生成的结果，写入入口失权时也停止使用旧表示。
                 if !entry.methods.contains(self.method.as_str()) {

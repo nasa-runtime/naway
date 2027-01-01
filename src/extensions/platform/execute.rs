@@ -65,6 +65,7 @@ pub(crate) struct Call {
     result: Option<AttemptResultView>,
     stop_retry: bool,
     cache: Option<cache::Decision>,
+    local: Option<Box<naway_plugin::headers::LocalResponse>>,
     error: Option<ErrorView>,
     error_code: Option<String>,
     body: Option<Bytes>,
@@ -126,6 +127,7 @@ impl Call {
             result: None,
             stop_retry: false,
             cache: None,
+            local: None,
             error: None,
             error_code: None,
             body: None,
@@ -196,6 +198,21 @@ impl Call {
         headers: &mut HeaderMap,
     ) -> Result<()> {
         self.phase("response_headers", Some(status), headers).await
+    }
+
+    /// 业务作用: 所有必需保护通过后，调用本地终端并在授予的表示范围内生成唯一业务响应。
+    /// 参数说明: 无。
+    /// 返回: 通过终端授权与内容核验的响应，缺少结果、失权或动作无效时失败。
+    pub(crate) async fn handle(&mut self) -> Result<http::Response<crate::io::resp::BoxBody>> {
+        self.phase("handle", None, &mut HeaderMap::new()).await?;
+        // 业务结果在最终许可复验前不可见，失权后也不允许改走远端。
+        let _gate = self.lease.validate(&self.used)?;
+        let local = self.local.take().context("local response unavailable")?;
+        Ok(http::Response::builder()
+            .status(local.status)
+            .header(http::header::CONTENT_TYPE, local.content_type)
+            .header(http::header::CONTENT_LENGTH, local.body.len())
+            .body(crate::io::resp::full_body(Bytes::from(local.body)))?)
     }
 
     /// 业务作用：按顺序投影、调用和校验每一步，只允许已通过的暂存结果提供给同阶段后续入口。
@@ -321,6 +338,7 @@ impl Call {
             };
             step.diagnostics(&reply, context);
             let Action {
+                local_response,
                 set_headers,
                 set_trailers,
                 outputs,
@@ -338,6 +356,9 @@ impl Call {
                 #[cfg(feature = "admin-grpc")]
                 trial.deny();
                 return Err(RequestRejected.into());
+            }
+            if let Some(response) = local_response {
+                self.local = Some(Box::new(response));
             }
             if matches!(phase, "cache_lookup" | "cache_store") {
                 // 每阶段只有一个缓存入口，动作暂存至整阶段授权复验通过。

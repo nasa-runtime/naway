@@ -42,6 +42,7 @@ struct Run<'a> {
     error_code: Option<String>,
     body: Option<Vec<u8>>,
     cache_skipped: bool,
+    local_body: Option<Vec<u8>>,
 }
 
 /// 业务作用：只显示可公开的投影字段，省略不可交付的返回值。
@@ -415,9 +416,32 @@ impl Run<'_> {
                     "ttl_ms":reply.action.cache_ttl_ms,
                 });
             }
+            if let Some(local) = &reply.action.local_response {
+                event["local_response"] = json!({
+                    "status":local.status, "content_type":local.content_type, "bytes":local.body.len()
+                });
+            }
             if let Some(code) = reply.action.error_code {
                 event["error_code"] = json!(code);
                 self.error_code = Some(code);
+            }
+            if let Some(local) = reply.action.local_response {
+                // 本地表示随真实动作进入后续阶段，管理面只保留元数据，避免回显业务正文。
+                self.status =
+                    Some(StatusCode::from_u16(local.status).map_err(|_| "invalid_local_response")?);
+                self.response = HeaderMap::new();
+                self.response.insert(
+                    http::header::CONTENT_TYPE,
+                    local
+                        .content_type
+                        .parse()
+                        .map_err(|_| "invalid_local_response")?,
+                );
+                self.response
+                    .insert(http::header::CONTENT_LENGTH, local.body.len().into());
+                self.response_trailers.clear();
+                self.local_body = Some(local.body.into_bytes());
+                self.partially_hidden = true;
             }
             self.cache_skipped |= reply.action.skip_cache;
             if let Some(body) = reply.action.body_base64 {
@@ -495,6 +519,7 @@ impl Trial {
             error_code: None,
             body: None,
             cache_skipped: false,
+            local_body: None,
         };
         for reference in &self.plan.references {
             if selected.is_none() && reference["enabled"] == false {
@@ -582,9 +607,10 @@ impl Trial {
             .collect::<Vec<_>>();
         if run.error.is_none() && run.terminal.is_none() && !cache_steps.is_empty() {
             // 查询资格与是否命中由样本显式提供，试跑不能探测真实共享状态或虚构命中。
-            if cache_steps
-                .iter()
-                .any(|step| !step.binding.methods.contains(&sample.method))
+            if self.plan.local_handler() && sample.method != "GET"
+                || cache_steps
+                    .iter()
+                    .any(|step| !step.binding.methods.contains(&sample.method))
             {
                 run.cache_skipped = true;
             } else {
@@ -611,7 +637,14 @@ impl Trial {
                 }
             }
         }
-        if run.error.is_none() && run.terminal.is_none() && wants_response && !hit {
+        let local = self.plan.steps.iter().any(|step| {
+            step.binding.contract.handle && selected.is_none_or(|id| id == step.binding.binding.id)
+        });
+        if run.error.is_none() && run.terminal.is_none() && local && !hit {
+            // 本地终端独占响应来源，拒绝、失权或动作错误都不能继续消费上游样本。
+            run.phase(self, "handle", control).await?;
+        }
+        if run.error.is_none() && run.terminal.is_none() && wants_response && !hit && !local {
             if selected.is_none() {
                 for (attempt, &status) in sample.upstream.iter().enumerate() {
                     let original = self
@@ -669,14 +702,24 @@ impl Trial {
             run.phase(self, "cache_store", control).await?;
         }
         run.phase(self, "response_headers", control).await?;
-        let response_body = run
-            .entity(
+        let response_body = if local && !hit {
+            if sample.method != "HEAD"
+                && run.local_body.as_ref().is_some_and(|body| !body.is_empty())
+            {
+                run.body = run.local_body.take();
+                run.phase(self, "response_body", control).await?;
+                run.body = None;
+            }
+            None
+        } else {
+            run.entity(
                 self,
                 "response_body",
                 sample.response_body_base64.as_deref(),
                 control,
             )
-            .await?;
+            .await?
+        };
         if !run.response_trailers.is_empty()
             && run.terminal.is_none()
             && sample.method != "HEAD"

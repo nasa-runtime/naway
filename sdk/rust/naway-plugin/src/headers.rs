@@ -134,9 +134,20 @@ pub struct TerminalView {
     pub status: Option<u16>,
 }
 
+/// 普通 HTTP 本地终端只能交付受限文本表示，状态和媒体类型由宿主逐一核验。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalResponse {
+    pub status: u16,
+    pub content_type: String,
+    pub body: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Action {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_response: Option<LocalResponse>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub set_headers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -215,6 +226,8 @@ pub struct Contract {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub limit_cache_ttl: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub handle: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stop_retry: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skip_cache: bool,
@@ -233,6 +246,7 @@ impl Contract {
     /// 返回：可在进程间独立复核的有限合同；不适用的阶段与受保护头被拒绝。
     pub fn compile(manifest: &Manifest, hook: &Hook, enabled_logs: &[String]) -> Result<Self> {
         let matched = hook.phase == "route_matched";
+        let handle = hook.phase == "handle";
         let lookup = hook.phase == "cache_lookup";
         let store = hook.phase == "cache_store";
         let before_attempt = hook.phase == "before_attempt";
@@ -255,6 +269,7 @@ impl Contract {
         let notice = matches!(hook.phase.as_str(), "activate" | "drain" | "dispose");
         ensure!(
             matched
+                || handle
                 || lookup
                 || store
                 || before_attempt
@@ -300,6 +315,7 @@ impl Contract {
                         | "response.body.read"
                         | "response.body.write"
                         | "frame.read"
+                        | "response.local"
                         | "cache.skip"
                         | "cache.partition"
                         | "cache.ttl.limit"
@@ -355,6 +371,17 @@ impl Contract {
                 && has("cache.partition") != hook.cache_partitions.is_empty(),
             "cache capability or partition outside phase"
         );
+        ensure!(
+            has("response.local") == handle,
+            "local response requires handle"
+        );
+        if handle {
+            // 本地响应不能使用未经批准的身份、头部或输入作为表示内容。
+            ensure!(
+                hook.effects == ["local_response"] && hook.reads.principal.is_none(),
+                "invalid local terminal effect or projection"
+            );
+        }
         if lookup || store {
             // 缓存入口只能收紧公共表示的使用，不能修改消息、读身份或把数据传递到其它阶段。
             ensure!(
@@ -440,6 +467,7 @@ impl Contract {
             );
         }
         if matched
+            || handle
             || trailers
             || complete
             || attempt_result
@@ -528,6 +556,7 @@ impl Contract {
             stop_retry: attempt_result && has("retry.stop"),
             skip_cache: has("cache.skip"),
             limit_cache_ttl: has("cache.ttl.limit"),
+            handle,
             cache_partitions: hook.cache_partitions.iter().cloned().collect(),
             reject: matched && has("route.reject")
                 || request_body && has("request.body.reject")
@@ -666,6 +695,25 @@ impl Contract {
     ///
     /// 返回：全部动作及必需输出均通过校验时成功，任一越界则整组丢弃。
     pub fn validate_action(&self, action: &Action) -> Result<()> {
+        ensure!(
+            action.local_response.is_some() == self.handle,
+            "missing or unapproved local response"
+        );
+        if let Some(local) = &action.local_response {
+            // 拒绝重定向、认证挑战、升级和无实体状态，长度与传输字段只由宿主决定。
+            ensure!(
+                matches!(local.status, 200 | 201 | 202 | 400 | 404 | 409 | 422)
+                    && local.body.len() <= 64 * 1024,
+                "invalid local response status or size"
+            );
+            match local.content_type.as_str() {
+                "text/plain" => {}
+                "application/json" => {
+                    serde_json::from_str::<Value>(&local.body)?;
+                }
+                _ => anyhow::bail!("unsupported local response media type"),
+            }
+        }
         ensure!(!action.reject || self.reject, "reject action outside grant");
         ensure!(
             !action.skip_cache

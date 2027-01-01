@@ -309,6 +309,13 @@ impl Plan {
         self.response_stream
     }
 
+    /// 业务作用: 标识普通路由是否由唯一的插件终端负责业务响应。
+    /// 参数说明: 无。
+    /// 返回: 存在已启用的本地处理器时为真，此路由不能再交给上游。
+    pub(crate) fn local_handler(&self) -> bool {
+        self.steps.iter().any(|step| step.binding.contract.handle)
+    }
+
     /// 业务作用: 标记请求方向的尾部处理，供实体所有权与签名边界检查。
     /// 参数说明: 无。
     /// 返回: 至少一个请求尾部入口启用时为真。

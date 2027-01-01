@@ -135,13 +135,33 @@ return { reject = true }
 
 ### 限制公共响应缓存的复用和写入
 
-启用 `proxy_cache public=true` 的普通转发路由可以绑定隔离 Lua `cache_lookup` 和 `cache_store`，每阶段最多一个入口。配置插件时至少启用一个缓存阶段。绑定使用 `failure_mode: closed` 和 `effects: [read_only]`，方法限于 GET 和 HEAD。未覆盖的方法不使用共享结果。可以同时绑定最终响应头、生命周期、终态观察和错误映射入口。请求变换、身份裁决和正文处理不能与此公共缓存组合。原生缓存对授权头、Cookie、条件请求和私有响应的限制始终有效。
+启用 `proxy_cache public=true` 的普通 HTTP 转发或本地处理器路由可以绑定隔离 Lua `cache_lookup` 和 `cache_store`，每阶段最多一个入口。配置插件时至少启用一个缓存阶段。绑定使用 `failure_mode: closed` 和 `effects: [read_only]`，方法限于 GET 和 HEAD。未覆盖的方法不使用共享结果。可以同时绑定最终响应头、生命周期、终态观察和错误映射入口。请求变换、身份裁决和正文处理不能与此公共缓存组合。原生缓存对授权头、Cookie、条件请求和私有响应的限制始终有效。
 
 查询入口可以使用 `request.header.read` 读取原生 `vary` 已覆盖且单独授权的 `accept` 或 `accept-language`。授予 `cache.partition` 时，清单必须用 `cache_partitions` 列出至多 32 个分区。返回 `{ cache_partition = "zh" }` 选择其中一个。键由宿主根据原生摘要、执行计划摘要和所选分区共同生成。L1、Redis L2、同键请求合并及后台刷新使用相同的隔离键。未选择或选择未批准的分区时跳过读取和写入。命中后依然逐次执行最终响应头入口。
 
 写入入口只在原生响应检查通过后调用，授予 `response.status.read` 可读取 `ctx.status`。授予 `cache.ttl.limit` 可返回 `{ cache_ttl_ms = 30000 }` 限制新鲜期，取值为 1 至 604800000 毫秒。宿主取较短的有效期并扣除已有 `Age`，陈旧响应窗口仍服从原生策略。每次后台刷新也要重新执行写入入口。完整正文到达结束且许可仍然有效才允许发布。
 
 两个阶段均可授予 `cache.skip` 并用 `{ skip_cache = true }` 放弃当前缓存操作。执行错误或无效动作会放弃缓存，保留业务转发。授权失效时仍执行网关的撤权门禁。管理台合成样本以 `cache` 指定 `outcome` 为 `bypass`、`hit` 或 `miss`。命中样本只提供 `status` 并清空 `upstream`，未命中样本以 `eligible` 表示是否允许进入写入阶段。未提供缓存事实的整链样本标为未覆盖。
+
+### 用本地处理器交付普通 HTTP 响应
+
+在路由上省略 `uri`，绑定唯一的隔离 Lua `handle` 入口。绑定使用 `failure_mode: closed`，入口声明 `effects: [local_response]` 和 `requires: [response.local]`。声明明确的 `Method=` 谓词，授权与绑定须覆盖全部路由方法，支持 GET、HEAD、POST、PUT、PATCH 和 DELETE。可以另行授予 `request.target.read` 并在 `reads.target` 选择 `workspace`、`proxy`、`route` 或 `method`。入口无法直接读取身份、头、上传内容或回源地址。
+
+```lua
+return function(ctx)
+  return {
+    local_response = {
+      status = 200,
+      content_type = "application/json",
+      body = '{"version":2}'
+    }
+  }
+end
+```
+
+响应状态可选 200、201、202、400、404、409、422。正文是至多 64 KiB 的 UTF-8 文本，仍受入口输出预算约束。媒体类型限于 `text/plain` 和 `application/json`，JSON 必须能完整解析。宿主生成长度并负责交付。授权和准入先于处理器，终端失败返回 503，禁止转入远端。此入口与其它业务终端、逐次回源阶段、流式上传和请求尾部互斥，专用流协议不能使用此终端。
+
+本地处理器的公共缓存只接受 GET，不能启用陈旧响应刷新。命中时跳过处理器，未命中时根据宿主资格执行写入入口。最终响应仍通过响应出口。整链模拟无需上游样本，记录状态、媒体类型和字节数，隐藏本地正文。
 
 ### 在每次业务尝试上设置普通头
 

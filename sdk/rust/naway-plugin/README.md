@@ -45,6 +45,8 @@ naway-plugin publish label.nwp --namespace team --public-key "$PUBLIC_KEY" --reg
 
 `request_trailers` 和 `response_trailers` 在正文结束后处理真实尾部。清单的 `reads.trailers`、`writes.trailers` 只接受允许的自定义 `x-` 字段，使用对应方向的 `request.trailer.read`、`request.trailer.write` 或 `response.trailer.read`、`response.trailer.write`。独立样本用 `input.trailers_base64` 将字段名映射到有序的 Base64 数组。Lua 用 `ctx.trailer_values` 读取解码后的字节串列表，单一值也可从 `ctx.trailers` 读取。返回 `set_trailers` 按字段替换为单一文本值。只有同方法配套完整请求正文的入口可获得 `request.trailer.reject` 以在发送前拒绝。
 
+本地 HTTP 终端 `handle` 使用 `effects: [local_response]` 和 `response.local`。Lua 返回 `{ local_response = { status = 200, content_type = "text/plain", body = "ok" } }`，SDK 样本可在 `expected.local_response` 核对三个字段。仅接受 200、201、202、400、404、409、422，正文须为至多 64 KiB 的 UTF-8 文本或有效的 `application/json` 字符串。普通文本使用 `text/plain`，分帧和响应长度由宿主管理。
+
 `cache_lookup` 的 Lua 样本通过 `input.headers` 提供获准的协商头。声明 `cache.partition` 后，从清单的 `cache_partitions` 中选择一个 `cache_partition`。`cache_store` 可通过 `response.status.read` 读取 `input.status` 对应的状态，并在具有 `cache.ttl.limit` 时返回新鲜期上限 `cache_ttl_ms`。两个阶段均可授予 `cache.skip`，返回 `skip_cache = true` 时不再返回分区或时长。
 
 `before_attempt` 的 Lua 样本仅在入口声明 `attempt.index.read` 时提供 `input.attempt`。运行时的 `ctx.attempt` 是从 1 开始的单次上游尝试编号。逐次入口只能写入已批准的普通请求头。

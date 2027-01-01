@@ -317,6 +317,35 @@ impl Program {
                                 value.as_boolean().context("stop_retry must be a boolean")?;
                             ensure!(self.contract.stop_retry, "stop retry field outside grant");
                         }
+                        "local_response" => {
+                            let fields =
+                                value.as_table().context("local_response must be a table")?;
+                            for pair in fields.clone().pairs::<String, Value>() {
+                                let (name, _) = pair?;
+                                ensure!(
+                                    matches!(name.as_str(), "status" | "content_type" | "body"),
+                                    "unsupported local response field"
+                                );
+                            }
+                            let status: Value = fields.raw_get("status")?;
+                            let body: Value = fields.raw_get("body")?;
+                            let content_type: Value = fields.raw_get("content_type")?;
+                            action.local_response = Some(crate::headers::LocalResponse {
+                                status: u16::try_from(
+                                    status.as_integer().context("expected local HTTP status")?,
+                                )?,
+                                content_type: content_type
+                                    .as_string()
+                                    .context("expected local media type")?
+                                    .to_str()?
+                                    .to_string(),
+                                body: body
+                                    .as_string()
+                                    .context("expected local text")?
+                                    .to_str()?
+                                    .to_string(),
+                            });
+                        }
                         "skip_cache" => {
                             ensure!(self.contract.skip_cache, "cache skip outside grant");
                             action.skip_cache =

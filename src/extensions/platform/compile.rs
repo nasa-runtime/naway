@@ -1124,6 +1124,7 @@ fn bind(
                 | "response_body"
                 | "request_body_stream"
                 | "response_body_stream"
+                | "handle"
                 | "cache_lookup"
                 | "cache_store"
                 | "request_trailers"
@@ -1298,6 +1299,7 @@ fn plan(
                     | "response_headers"
                     | "response_body"
                     | "response_body_stream"
+                    | "handle"
                     | "cache_lookup"
                     | "cache_store"
                     | "request_trailers"
@@ -1483,6 +1485,7 @@ fn plan(
         "request_body_stream",
         "request_trailers",
         "cache_lookup",
+        "handle",
         "before_attempt",
         "sign_attempt",
         "attempt_result",
@@ -1542,7 +1545,7 @@ fn plan(
         .any(|step| {
             matches!(
                 step.binding.binding.phase.as_str(),
-                "route_matched" | "complete" | "attempt_result" | "on_error"
+                "route_matched" | "handle" | "complete" | "attempt_result" | "on_error"
             )
         })
         .then(|| MatchedTarget {
@@ -1550,6 +1553,19 @@ fn plan(
             proxy: proxy.to_owned(),
             route: route.id.clone(),
         });
+    let mut handlers = active
+        .values()
+        .filter(|entry| entry.binding.phase == "handle");
+    if let Some(handler) = handlers.next() {
+        // 成功本地响应只能来自唯一的终端，方法覆盖不完整或执行器失效都不能落入普通转发。
+        ensure!(
+            handlers.next().is_none() && can_require(handler)
+                && route.uri.is_empty()
+                && handler.methods.iter().all(|method| matches!(method.as_str(), "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE"))
+                && !active.values().any(|step| matches!(step.binding.phase.as_str(), "sign_attempt" | "before_attempt" | "attempt_result" | "request_body_stream" | "request_trailers")),
+            "handle requires one local terminal covering all route methods without streaming upload or forwarding steps"
+        );
+    }
     for phase in ["cache_lookup", "cache_store"] {
         ensure!(
             active

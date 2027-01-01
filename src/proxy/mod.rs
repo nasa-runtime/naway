@@ -2327,11 +2327,25 @@ impl GatewayProxy {
                     break 'dispatch resp;
                 }
             }
+            let local_handler = route
+                .plugin_plan
+                .as_ref()
+                .is_some_and(|plan| plan.local_handler());
             let no_upstream = || {
                 if let Some(state) = traffic_response.as_deref() {
                     state.no_upstream();
                 }
             };
+            if local_handler
+                && (has_native_grpc_content_type(&parts.headers)
+                    || websocket_upgrade
+                    || connect_request
+                    || sse_request)
+            {
+                // 升级、隧道和专用流的交付协议与本地表示不兼容，在读取公共缓存前拒绝。
+                no_upstream();
+                break 'dispatch text_status(400, "ordinary HTTP request required");
+            }
             if (route.limit_req.iter().any(|policy| policy.queue.is_some())
                 || matched_sentinel
                     .rate
@@ -2448,6 +2462,23 @@ impl GatewayProxy {
                 // 仅本地中止能证明上游用量为零。单纯延迟后仍须等真实上游报告。
                 no_upstream();
                 response
+            } else if local_handler {
+                // 终端只在授权、配额和缓存短路之后执行。不可用时释放填充权，绝不转入远端分派。
+                no_upstream();
+                let local = match plugin_call.as_deref_mut() {
+                    Some(call) => Box::pin(call.handle()).await.ok(),
+                    None => None,
+                };
+                match local {
+                    Some(response) => response,
+                    None => {
+                        response_cache_key.take();
+                        ErrorScope::classified(
+                            text_status(503, "local handler unavailable"),
+                            ErrorKind::PolicyUnavailable,
+                        )
+                    }
+                }
             } else if let Some(direct) = &route.direct_response {
                 direct_response(direct)
             } else if let Some(redirect) = &route.gateway_redirect {
