@@ -13,6 +13,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use crate::cache::expiry::ExpiringCache;
+use crate::extensions::platform::{CacheApproval, Call};
 
 #[cfg(all(feature = "node-actions", feature = "redis-runtime"))]
 pub(crate) mod actions;
@@ -1854,6 +1855,37 @@ impl HttpCachePolicy {
         }
     }
 
+    /// 业务作用: 前台未命中与后台刷新共用同一响应资格和回填策略，跳过时立即归还合并请求的领导权。
+    ///
+    /// 参数说明:
+    /// - `resp`：最终业务响应，尚未提交首部。
+    /// - `miss`：查询时已经隔离的存储键和本次填充资格。
+    /// - `runtime`：共享缓存后端。
+    /// - `metrics`：宿主缓存指标。
+    /// - `call`：原请求取得的同代插件上下文。
+    ///
+    /// 返回: 仅当原生与插件都允许时安装回填包装，插件失败继续交付原响应。
+    pub(crate) async fn planned_fill(
+        self: &Arc<Self>,
+        mut resp: Response<BoxBody>,
+        miss: CacheMiss,
+        runtime: Arc<SwappableHttpCacheRuntime>,
+        metrics: Arc<Metrics>,
+        call: Option<&mut Call>,
+    ) -> Response<BoxBody> {
+        if let Some(call) = call {
+            // 私有响应与未获准的状态不投递给缓存入口，插件也不能放宽原生约束。
+            if self.response_ttl(&resp).is_none() {
+                return resp;
+            }
+            let Some(approval) = call.cache_store(resp.status()).await else {
+                return resp;
+            };
+            resp.extensions_mut().insert(approval);
+        }
+        self.wrap_fill(resp, miss, runtime, metrics)
+    }
+
     /// 业务作用：包装 miss 响应，在不改变下游 frame/背压的情况下有界复制并于 EOF 回填。
     ///
     /// 参数说明：
@@ -1861,6 +1893,8 @@ impl HttpCachePolicy {
     /// - `miss`: 当前 miss 的稳定缓存 key 与可选 single-flight leader guard。
     /// - `runtime`：共享缓存事实源与后台回填依赖。
     /// - `metrics`：缓存命中、回填与拒绝的固定指标。
+    ///
+    /// 返回: 已按原生新鲜期和可选插件上限约束的回填流，无资格时原样交付。
     pub(crate) fn wrap_fill(
         self: &Arc<Self>,
         mut resp: Response<BoxBody>,
@@ -1876,6 +1910,11 @@ impl HttpCachePolicy {
             key,
             flight,
         } = miss;
+        let approval = resp.extensions_mut().remove::<CacheApproval>();
+        if let Some(limit) = approval.as_ref().and_then(|grant| grant.ttl) {
+            // 新鲜期只能缩短，仍由宿主扣除已有 Age 并实施单向抖动。
+            lifetime.fresh = lifetime.fresh.min(limit);
+        }
         lifetime.fresh = jitter_fresh_ttl(lifetime.fresh, &key, self.ttl_jitter_percent);
         let mut headers = resp.headers().clone();
         sanitize_cached_headers(&mut headers);
@@ -1902,6 +1941,7 @@ impl HttpCachePolicy {
         let policy = self.clone();
         resp.map(|body| {
             CacheFillBody {
+                approval,
                 inner: Box::pin(body),
                 policy,
                 runtime,
@@ -2024,6 +2064,8 @@ struct CacheLifetime {
 /// 原始 frame 不 clone、不重建；只把 data bytes 复制进一个受 route `max_body_bytes` 限制的
 /// BytesMut。缓存资格失效后立即释放 buffer，后续完全退化为透明 body。
 struct CacheFillBody {
+    /// 从原始查询持有到完整实体写入的插件许可，未绑定路由不分配。
+    approval: Option<CacheApproval>,
     /// 上一层 body（通常是 sub_filter 或原上游流）。
     inner: Pin<Box<BoxBody>>,
     /// route cache 与配置。
@@ -2064,6 +2106,11 @@ impl CacheFillBody {
     /// 返回：可回填且名额足够时返回提交任务，EOF 等待 L1 可见；其它情况不缓存并保持正文交付。
     fn start_commit(&mut self) -> Option<tokio::task::JoinHandle<()>> {
         if !self.cacheable {
+            return None;
+        }
+        // 慢响应可能跨越撤权，只有完整 EOF 仍然持有原授权时才能开始发布。
+        let approval = self.approval.take();
+        if approval.as_ref().is_some_and(|grant| !grant.valid()) {
             return None;
         }
         if !self
@@ -2121,6 +2168,10 @@ impl CacheFillBody {
             "HTTP cache EOF commit started"
         );
         Some(tokio::spawn(async move {
+            // 调度等待后先重验，再让同键等待方看到结果。
+            if approval.as_ref().is_some_and(|grant| !grant.valid()) {
+                return;
+            }
             let l2_key = key.clone();
             let expires = entry.stale_until;
             let entry = policy.store.insert(key, entry, expires).await;
@@ -2131,6 +2182,10 @@ impl CacheFillBody {
                 // Arc 只增加引用计数，body 仍与 L1 共用同一块 Bytes backing memory。跨节点 fill
                 // lock 留在本任务直到 Redis SET 完成，防止远端醒来时 L2 尚不可见而重复回源。
                 tokio::spawn(async move {
+                    // L1 完成不代表仍有资格向共享后端发布。
+                    if approval.as_ref().is_some_and(|grant| !grant.valid()) {
+                        return;
+                    }
                     match runtime
                         .store_l2(
                             &l2_key,

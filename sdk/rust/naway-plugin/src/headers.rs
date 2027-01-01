@@ -147,8 +147,14 @@ pub struct Action {
     pub reject: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stop_retry: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_cache: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_partition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_ttl_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_base64: Option<String>,
 }
@@ -204,8 +210,14 @@ pub struct Contract {
     pub read_frame: bool,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub error_codes: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub cache_partitions: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub limit_cache_ttl: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stop_retry: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_cache: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reject: bool,
 }
@@ -221,6 +233,8 @@ impl Contract {
     /// 返回：可在进程间独立复核的有限合同；不适用的阶段与受保护头被拒绝。
     pub fn compile(manifest: &Manifest, hook: &Hook, enabled_logs: &[String]) -> Result<Self> {
         let matched = hook.phase == "route_matched";
+        let lookup = hook.phase == "cache_lookup";
+        let store = hook.phase == "cache_store";
         let before_attempt = hook.phase == "before_attempt";
         let complete = hook.phase == "complete";
         let attempt_result = hook.phase == "attempt_result";
@@ -241,6 +255,8 @@ impl Contract {
         let notice = matches!(hook.phase.as_str(), "activate" | "drain" | "dispose");
         ensure!(
             matched
+                || lookup
+                || store
                 || before_attempt
                 || complete
                 || attempt_result
@@ -284,6 +300,9 @@ impl Contract {
                         | "response.body.read"
                         | "response.body.write"
                         | "frame.read"
+                        | "cache.skip"
+                        | "cache.partition"
+                        | "cache.ttl.limit"
                         | "request.trailer.read"
                         | "request.trailer.write"
                         | "request.trailer.reject"
@@ -296,10 +315,12 @@ impl Contract {
                 !(capability.starts_with("request.header.")
                     && hook.phase != "request_headers"
                     && !before_attempt
+                    && !lookup
                     || matches!(
                         capability.as_str(),
                         "response.status.read" | "response.header.read" | "response.header.write"
                     ) && hook.phase != "response_headers"
+                        && !store
                     || capability.starts_with("request.trailer.") && !request_trailers
                     || capability.starts_with("response.trailer.") && !response_trailers
                     || capability.starts_with("request.body.") && !request_body
@@ -327,6 +348,29 @@ impl Contract {
             (!has("error.read") && !has("error.code.select")) || on_error,
             "gateway error capabilities require on_error"
         );
+        ensure!(
+            (!has("cache.skip") || lookup || store)
+                && (!has("cache.ttl.limit") || store)
+                && (!has("cache.partition") || lookup)
+                && has("cache.partition") != hook.cache_partitions.is_empty(),
+            "cache capability or partition outside phase"
+        );
+        if lookup || store {
+            // 缓存入口只能收紧公共表示的使用，不能修改消息、读身份或把数据传递到其它阶段。
+            ensure!(
+                hook.effects == ["read_only"]
+                    && hook.writes.headers.is_empty()
+                    && hook.reads.target.is_empty()
+                    && hook.reads.principal.is_none()
+                    && hook.inputs.is_empty()
+                    && hook.outputs.is_empty()
+                    && (has("cache.skip") || has("cache.ttl.limit") || has("cache.partition"))
+                    && !has("response.header.read")
+                    && !has("response.header.write")
+                    && !has("request.header.write"),
+                "invalid cache hook projection or effect"
+            );
+        }
         if on_error {
             ensure!(
                 has("error.code.select") != hook.reason_codes.is_empty(),
@@ -427,7 +471,7 @@ impl Contract {
             "property slots and capability disagree"
         );
         ensure!(
-            !status || hook.phase == "response_headers",
+            !status || hook.phase == "response_headers" || store,
             "response status unavailable"
         );
         ensure!(
@@ -482,6 +526,9 @@ impl Contract {
                 BTreeSet::new()
             },
             stop_retry: attempt_result && has("retry.stop"),
+            skip_cache: has("cache.skip"),
+            limit_cache_ttl: has("cache.ttl.limit"),
+            cache_partitions: hook.cache_partitions.iter().cloned().collect(),
             reject: matched && has("route.reject")
                 || request_body && has("request.body.reject")
                 || request_trailers && has("request.trailer.reject"),
@@ -620,6 +667,27 @@ impl Contract {
     /// 返回：全部动作及必需输出均通过校验时成功，任一越界则整组丢弃。
     pub fn validate_action(&self, action: &Action) -> Result<()> {
         ensure!(!action.reject || self.reject, "reject action outside grant");
+        ensure!(
+            !action.skip_cache
+                || self.skip_cache
+                    && action.cache_partition.is_none()
+                    && action.cache_ttl_ms.is_none(),
+            "invalid cache skip action"
+        );
+        // 声明分区后遗漏选择不能回退至全局共享键。
+        ensure!(
+            match &action.cache_partition {
+                Some(name) => self.cache_partitions.contains(name),
+                None => self.cache_partitions.is_empty() || action.skip_cache,
+            },
+            "missing or unapproved cache partition"
+        );
+        if let Some(ms) = action.cache_ttl_ms {
+            ensure!(
+                self.limit_cache_ttl && (1..=604_800_000).contains(&ms),
+                "invalid cache TTL limit"
+            );
+        }
         ensure!(
             !action.stop_retry || self.stop_retry,
             "stop retry action outside grant"

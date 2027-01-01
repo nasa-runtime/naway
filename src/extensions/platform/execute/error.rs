@@ -53,6 +53,7 @@ impl ErrorScope {
                     attempt: None,
                     result: None,
                     stop_retry: false,
+                    cache: None,
                     error: None,
                     error_code: None,
                     body: None,

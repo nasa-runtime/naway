@@ -317,6 +317,23 @@ impl Program {
                                 value.as_boolean().context("stop_retry must be a boolean")?;
                             ensure!(self.contract.stop_retry, "stop retry field outside grant");
                         }
+                        "skip_cache" => {
+                            ensure!(self.contract.skip_cache, "cache skip outside grant");
+                            action.skip_cache =
+                                value.as_boolean().context("skip_cache must be a boolean")?;
+                        }
+                        "cache_partition" => {
+                            let name = value
+                                .as_string()
+                                .context("cache_partition must be a string")?;
+                            action.cache_partition = Some(name.to_str()?.to_string());
+                        }
+                        "cache_ttl_ms" => {
+                            let ms = value
+                                .as_integer()
+                                .context("cache_ttl_ms must be an integer")?;
+                            action.cache_ttl_ms = Some(u64::try_from(ms)?);
+                        }
                         "error_code" => {
                             let code = value.as_string().context("error_code must be a string")?;
                             action.error_code = Some(code.to_str()?.to_string());

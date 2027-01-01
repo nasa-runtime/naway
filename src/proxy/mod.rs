@@ -72,7 +72,7 @@ use crate::extensions::ext_proc::{
     ExtProcAction, ExtProcError, ExtProcPhase, SharedExtProcSession,
 };
 use crate::extensions::graphql::{GraphqlGuardResult, GraphqlOutcome};
-use crate::extensions::platform::{ErrorKind, ErrorScope};
+use crate::extensions::platform::{Call, ErrorKind, ErrorScope};
 use crate::io::compression::{apply_response_compression, AcceptedEncodings};
 use crate::observability::access_log::{AccessLogger, AccessMethod, AccessPath, AccessRecord};
 #[cfg(feature = "proxy-wasm")]
@@ -2404,6 +2404,7 @@ impl GatewayProxy {
                 downstream_proto,
                 &mut response_cache_key,
                 &mut stale_cache_refresh,
+                plugin_call.as_deref_mut(),
                 self.http_cache_runtime.as_ref(),
                 self.metrics.as_ref(),
             )
@@ -2416,6 +2417,7 @@ impl GatewayProxy {
                         route.clone(),
                         parts.clone(),
                         miss,
+                        plugin_call.clone(),
                         client_ip,
                         trusted_inbound,
                         conn.client_cert_verified,
@@ -2970,12 +2972,14 @@ impl GatewayProxy {
                     if let (Some(policy), Some(key)) =
                         (&route.http_cache, response_cache_key.take())
                     {
-                        resp = policy.wrap_fill(
+                        resp = Box::pin(policy.planned_fill(
                             resp,
                             key,
                             self.http_cache_runtime.clone(),
                             self.metrics.clone(),
-                        );
+                            plugin_call.as_deref_mut(),
+                        ))
+                        .await;
                     }
                 }
             }
@@ -5451,8 +5455,21 @@ impl GatewayProxy {
 
     /// 业务作用：派生一次 stale-while-revalidate 刷新。
     ///
-    /// stale 响应已在主请求返回，本任务才等待 Redis fill lock/访问上游。刷新 body 逐帧排空，
-    /// 不 `collect`、不保留第二份完整响应；真正缓存复制仍只发生在 `CacheFillBody` 的配置上限内。
+    /// 参数说明:
+    /// - `snap`：原请求选定的网关快照。
+    /// - `proxy_id`：命中的代理标识。
+    /// - `route`：允许后台刷新的公共路由。
+    /// - `parts`：前台请求完成原生检查后的首部快照。
+    /// - `miss`：命中陈旧表示时取得的隔离键和刷新资格。
+    /// - `plugin_call`：前台已取得的缓存决策租约，保持原分区和写入限制。
+    /// - `client_ip`：入口已核实的客户端地址。
+    /// - `trusted_inbound`：接入来源是否可信。
+    /// - `client_cert_verified`：接入证书验证结果。
+    /// - `downstream_proto`：入口实际使用的协议。
+    /// - `request_id`：发起后台刷新的原请求标识。
+    /// - `request_origin`：响应过滤所需的请求来源。
+    ///
+    /// 返回: 允许等价重放时派生有界刷新，逐帧排空并按原资格回填，不阻塞前台交付。
     #[allow(clippy::too_many_arguments)]
     fn spawn_http_cache_revalidation(
         self: &Arc<Self>,
@@ -5461,6 +5478,7 @@ impl GatewayProxy {
         route: Arc<Route>,
         mut parts: Parts,
         miss: CacheMiss,
+        mut plugin_call: Option<Box<Call>>,
         client_ip: IpAddr,
         trusted_inbound: bool,
         client_cert_verified: bool,
@@ -5500,6 +5518,14 @@ impl GatewayProxy {
                 gateway.metrics.inc_http_cache_revalidation_error();
                 return;
             };
+            // 后台刷新只能使用前台已经选定的隔离键，等待领导权期间失权就停止回源。
+            if plugin_call
+                .as_deref()
+                .is_some_and(|call| !call.cache_valid())
+            {
+                gateway.metrics.inc_http_cache_revalidation_skipped();
+                return;
+            }
             // 缓存保存 identity 表示；与前台 miss 相同，不能让 Accept-Encoding 使上游先压缩。
             parts.headers.remove(http::header::ACCEPT_ENCODING);
             // 后台刷新脱离原 handler 生命周期，单独创建一个以原 server span 为父的内部
@@ -5569,12 +5595,15 @@ impl GatewayProxy {
             if !route.sub_filters.is_empty() {
                 response = wrap_sub_filter_response(response, route.sub_filters.clone());
             }
-            response = policy.wrap_fill(
-                response,
-                miss,
-                gateway.http_cache_runtime.clone(),
-                gateway.metrics.clone(),
-            );
+            response = policy
+                .planned_fill(
+                    response,
+                    miss,
+                    gateway.http_cache_runtime.clone(),
+                    gateway.metrics.clone(),
+                    plugin_call.as_deref_mut(),
+                )
+                .await;
             let fill_started = response.extensions().get::<HttpCacheFill>().is_some();
             while let Some(frame) = response.body_mut().frame().await {
                 if let Err(error) = frame {
@@ -9245,7 +9274,7 @@ pub(super) fn wrap_limit_conn_response(
     })
 }
 
-/// 业务作用：在鉴权/限流之后、熔断/上游之前查询 route 公共响应 L1。
+/// 业务作用：在鉴权和限流后、熔断和业务发送前按同一隔离键查询公共响应缓存。
 ///
 /// 参数说明：
 /// - `route`: 当前命中 route；没有 proxy_cache 时立即返回 None。
@@ -9255,7 +9284,10 @@ pub(super) fn wrap_limit_conn_response(
 /// - `proxy_id`：缓存所属逻辑入口标识。
 /// - `downstream_proto`：可信 listener 的下游协议。
 /// - `stale_refresh`：接收过期表示后台刷新权威的输出槽。
+/// - `plugin_call`：本次请求持有的缓存分区选择与拒绝使用权。
 /// - `runtime`：共享缓存后端与事实源。
+///
+/// 返回: 命中时返回宿主响应，允许回填的 GET 未命中时交付写入资格，旁路不产生任何写入权。
 #[allow(clippy::too_many_arguments)]
 async fn lookup_route_cache(
     route: &Route,
@@ -9264,15 +9296,26 @@ async fn lookup_route_cache(
     downstream_proto: &str,
     miss_key: &mut Option<CacheMiss>,
     stale_refresh: &mut Option<CacheMiss>,
+    mut plugin_call: Option<&mut Call>,
     runtime: &SwappableHttpCacheRuntime,
     metrics: &Metrics,
 ) -> Option<Response<BoxBody>> {
     let policy = route.http_cache.as_ref()?;
     let digest = policy.request_key(parts, proxy_id, route.id.as_str(), downstream_proto)?;
-    match policy
+    let digest = if let Some(call) = plugin_call.as_deref_mut() {
+        // 缓存资格与分区必须先于本地查找、共享读取和并发合并确定。
+        Box::pin(call.cache_key(&digest, &parts.headers)).await?
+    } else {
+        digest
+    };
+    let result = policy
         .lookup(digest, parts, proxy_id, route.id.as_str(), runtime, metrics)
-        .await
-    {
+        .await;
+    // 共享读取或等待同键领导者期间可能撤权，失去资格就丢弃命中结果与回填权。
+    if plugin_call.is_some_and(|call| !call.cache_valid()) {
+        return None;
+    }
+    match result {
         CacheLookup::Bypass => {
             metrics.inc_http_cache_miss();
             None

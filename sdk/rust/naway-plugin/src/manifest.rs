@@ -90,6 +90,8 @@ pub struct Hook {
     pub proposes: Option<Proposal>,
     #[serde(default)]
     pub reason_codes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cache_partitions: Vec<String>,
     #[serde(default)]
     pub inputs: BTreeMap<String, String>,
     #[serde(default)]
@@ -302,6 +304,7 @@ impl Hook {
         let phase = self.phase.as_str();
         let headers = matches!(phase, "request_headers" | "response_headers");
         let before_attempt = phase == "before_attempt";
+        let lookup = phase == "cache_lookup";
         let trailers = matches!(phase, "request_trailers" | "response_trailers");
         let body = matches!(
             phase,
@@ -318,6 +321,8 @@ impl Hook {
                 headers
                     || before_attempt
                     || trailers
+                    || lookup
+                    || phase == "cache_store"
                     || body
                     || matches!(
                         phase,
@@ -352,11 +357,17 @@ impl Hook {
         unique(&self.requires, 32)?;
         unique(&self.effects, 8)?;
         unique(&self.reason_codes, 64)?;
+        unique(&self.cache_partitions, 32)?;
+        ensure!(
+            lookup || self.cache_partitions.is_empty(),
+            "cache partitions require cache_lookup"
+        );
         for item in self
             .requires
             .iter()
             .chain(&self.effects)
             .chain(&self.reason_codes)
+            .chain(&self.cache_partitions)
         {
             identifier(item)?;
         }
@@ -455,8 +466,8 @@ impl Hook {
                 "trailer fields require a trailer phase"
             );
         }
-        if headers || before_attempt {
-            let prefix = if phase == "request_headers" || before_attempt {
+        if headers || before_attempt || lookup {
+            let prefix = if phase == "request_headers" || before_attempt || lookup {
                 "request"
             } else {
                 "response"

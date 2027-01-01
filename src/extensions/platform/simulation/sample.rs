@@ -46,11 +46,25 @@ pub(crate) struct Sample {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) gateway_error: Option<ErrorView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) cache: Option<CacheFixture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) request_body_base64: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) response_body_base64: Option<String>,
     #[serde(default)]
     pub(super) expect: Expected,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum CacheFixture {
+    Bypass,
+    Hit {
+        status: u16,
+    },
+    Miss {
+        eligible: bool,
+    },
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -254,9 +268,19 @@ impl Suite {
             {
                 decode_body(encoded)?;
             }
+            if let Some(CacheFixture::Hit {
+                status,
+            }) = sample.cache
+            {
+                ensure!(
+                    (200..=599).contains(&status) && sample.upstream.is_empty(),
+                    "cache hit requires a status and no upstream"
+                );
+            }
             if let Some(error) = sample.gateway_error {
                 ensure!(
                     sample.upstream.is_empty()
+                        && sample.cache.is_none()
                         && sample.fixtures.is_empty()
                         && sample.request_body_base64.is_none()
                         && sample.response_body_base64.is_none()

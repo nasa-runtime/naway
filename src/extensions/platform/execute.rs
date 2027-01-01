@@ -22,6 +22,7 @@ use std::time::Duration;
 mod attempt;
 #[cfg(feature = "plugin-processor")]
 pub(super) use attempt::AttemptHooks;
+pub(super) mod cache;
 pub(super) mod complete;
 #[cfg(feature = "lua-scripts")]
 pub(super) mod entity;
@@ -63,6 +64,7 @@ pub(crate) struct Call {
     attempt: Option<AttemptFacts>,
     result: Option<AttemptResultView>,
     stop_retry: bool,
+    cache: Option<cache::Decision>,
     error: Option<ErrorView>,
     error_code: Option<String>,
     body: Option<Bytes>,
@@ -123,6 +125,7 @@ impl Call {
             attempt: None,
             result: None,
             stop_retry: false,
+            cache: None,
             error: None,
             error_code: None,
             body: None,
@@ -324,6 +327,9 @@ impl Call {
                 reject,
                 stop_retry,
                 error_code,
+                skip_cache,
+                cache_partition,
+                cache_ttl_ms,
                 body_base64,
             } = reply.action;
             if reject {
@@ -332,6 +338,14 @@ impl Call {
                 #[cfg(feature = "admin-grpc")]
                 trial.deny();
                 return Err(RequestRejected.into());
+            }
+            if matches!(phase, "cache_lookup" | "cache_store") {
+                // 每阶段只有一个缓存入口，动作暂存至整阶段授权复验通过。
+                self.cache = Some(cache::Decision {
+                    skip: skip_cache,
+                    partition: cache_partition,
+                    ttl_ms: cache_ttl_ms,
+                });
             }
             if let Some(body) = body_base64 {
                 // 正文仍属于本请求的暂存副本，全部步骤成功之前不能向业务端或客户端发布。

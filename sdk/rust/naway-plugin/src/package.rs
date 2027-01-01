@@ -131,6 +131,8 @@ impl Package {
                     | "response_body"
                     | "request_body_stream"
                     | "response_body_stream"
+                    | "cache_lookup"
+                    | "cache_store"
                     | "request_trailers"
                     | "response_trailers"
                     | "before_attempt"

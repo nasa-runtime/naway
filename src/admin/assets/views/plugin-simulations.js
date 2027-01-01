@@ -112,6 +112,7 @@ function outcomeView(title, outcome) {
       ["输出", event.outputs],
       ["头部写入", event.set_headers],
       ["尾部写入", event.set_trailers],
+      ["缓存决定", event.cache],
     ]) {
       if (value && Object.keys(value).length) {
         row.append(

@@ -1978,6 +1978,12 @@ impl Router {
                         .as_ref()
                         .is_some_and(|plan| !plan.enabled_for_request())
                     && error_pages.iter().all(|page| !page.is_reroute());
+                // 公共缓存只允许显式声明的隔离策略，旧脚本和未经核对的业务变换仍不能共享表示。
+                if let Some(plan) = &c.plugin_plan {
+                    plan.check_http_cache(http_cache.as_deref())?;
+                }
+                let cache_compatible =
+                    http_cache.is_none() || c.script_plugins.is_empty() && c.plugin_plan.is_some();
                 // 扩展只属于普通公开代理路由；不允许绕过专用协议、层级身份、内部跳转及缓存的所有权边界。
                 anyhow::ensure!(!branch && c.layer.is_none() && !internal && !x_accel_redirect
                     && (error_pages.is_empty() || fixed_error_pages_only)
@@ -1986,10 +1992,10 @@ impl Router {
                     && conditional_returns.is_empty() && llm.is_none() && agent.is_none() && grpc_edge.is_none()
                     && grpc_transcoding.is_none() && dubbo.is_none() && bff_aggregation.is_none()
                     && forward_proxy.is_none() && webtransport.is_none() && early_data.is_none()
-                    && mirrors.is_empty() && hedge.is_none() && http_cache.is_none() && cache_invalidations.is_empty()
+                    && mirrors.is_empty() && hedge.is_none() && cache_compatible && cache_invalidations.is_empty()
                     && c.inference_pool.is_none() && ext_proc.is_none() && external_plugins.is_none()
                     && degraphql.is_none() && pass_request_body && pass_request_headers,
-                    "script_plugins and plugins require ordinary public HTTP forwarding without layered/special terminals, shared cache, alternate execution or external processors");
+                    "script_plugins and plugins require ordinary public HTTP forwarding without layered/special terminals, incompatible cache, alternate execution or external processors");
                 // 每个方向只允许一个运行时拥有实体；头部扩展可跨语言串联，数量与工作集仍共享硬门。
                 let request_script_body = c.script_plugins.iter().any(|p| {
                     matches!(

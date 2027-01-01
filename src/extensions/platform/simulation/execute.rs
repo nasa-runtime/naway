@@ -6,7 +6,7 @@ use super::super::{
     model::FailureMode,
     Step,
 };
-use super::sample::{headers, Expected, Fields, Sample};
+use super::sample::{headers, CacheFixture, Expected, Fields, Sample};
 use super::{Control, Ledger, Suite, Trial};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use http::{HeaderMap, StatusCode};
@@ -41,6 +41,7 @@ struct Run<'a> {
     error: Option<ErrorView>,
     error_code: Option<String>,
     body: Option<Vec<u8>>,
+    cache_skipped: bool,
 }
 
 /// 业务作用：只显示可公开的投影字段，省略不可交付的返回值。
@@ -216,6 +217,7 @@ impl Run<'_> {
         phase: &str,
         control: &Control,
     ) -> Result<(), &'static str> {
+        let cache = matches!(phase, "cache_lookup" | "cache_store");
         let tail = matches!(phase, "request_trailers" | "response_trailers");
         let original_status = self.status;
         let late_response = phase == "response_trailers"
@@ -292,6 +294,10 @@ impl Run<'_> {
                 },
             ) else {
                 self.record(index, step, "projection_failed", "host");
+                if cache {
+                    self.cache_skipped = true;
+                    continue;
+                }
                 if observer {
                     continue;
                 }
@@ -368,6 +374,8 @@ impl Run<'_> {
                     }
                     if !sent {
                         self.terminal = Some("uncovered");
+                    } else if cache {
+                        self.cache_skipped = true;
                     } else if spec.failure_mode != FailureMode::Open || !fault.recoverable() {
                         self.terminal = Some("failed");
                         self.status = Some(StatusCode::SERVICE_UNAVAILABLE);
@@ -400,10 +408,18 @@ impl Run<'_> {
             event[key] = json!(written);
             event["events"] = json!(reply.events.len());
             event["dropped_events"] = json!(reply.dropped_events);
+            if cache {
+                event["cache"] = json!({
+                    "skip":reply.action.skip_cache,
+                    "partition":reply.action.cache_partition,
+                    "ttl_ms":reply.action.cache_ttl_ms,
+                });
+            }
             if let Some(code) = reply.action.error_code {
                 event["error_code"] = json!(code);
                 self.error_code = Some(code);
             }
+            self.cache_skipped |= reply.action.skip_cache;
             if let Some(body) = reply.action.body_base64 {
                 self.body = Some(decode_body(&body).map_err(|_| "invalid_body_result")?);
             }
@@ -478,6 +494,7 @@ impl Trial {
             error: sample.gateway_error,
             error_code: None,
             body: None,
+            cache_skipped: false,
         };
         for reference in &self.plan.references {
             if selected.is_none() && reference["enabled"] == false {
@@ -548,10 +565,53 @@ impl Trial {
                 selected == Some(&spec.id)
                     && matches!(
                         spec.phase.as_str(),
-                        "response_headers" | "response_trailers"
+                        "response_headers" | "response_trailers" | "cache_store"
                     )
             });
-        if run.error.is_none() && run.terminal.is_none() && wants_response {
+        let mut hit = false;
+        let mut store = false;
+        let cache_steps = self
+            .plan
+            .steps
+            .iter()
+            .filter(|step| {
+                let binding = &step.binding.binding;
+                selected.is_none_or(|id| id == binding.id)
+                    && matches!(binding.phase.as_str(), "cache_lookup" | "cache_store")
+            })
+            .collect::<Vec<_>>();
+        if run.error.is_none() && run.terminal.is_none() && !cache_steps.is_empty() {
+            // 查询资格与是否命中由样本显式提供，试跑不能探测真实共享状态或虚构命中。
+            if cache_steps
+                .iter()
+                .any(|step| !step.binding.methods.contains(&sample.method))
+            {
+                run.cache_skipped = true;
+            } else {
+                match sample.cache {
+                    None => run.terminal = Some("uncovered"),
+                    Some(CacheFixture::Bypass) => run.cache_skipped = true,
+                    Some(fixture) => {
+                        run.phase(self, "cache_lookup", control).await?;
+                        if !run.cache_skipped {
+                            match fixture {
+                                CacheFixture::Hit {
+                                    status,
+                                } => {
+                                    run.status = StatusCode::from_u16(status).ok();
+                                    hit = true;
+                                }
+                                CacheFixture::Miss {
+                                    eligible,
+                                } => store = eligible && sample.method == "GET",
+                                CacheFixture::Bypass => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if run.error.is_none() && run.terminal.is_none() && wants_response && !hit {
             if selected.is_none() {
                 for (attempt, &status) in sample.upstream.iter().enumerate() {
                     let original = self
@@ -604,6 +664,9 @@ impl Trial {
                     .push(json!({"phase":"upstream","reason":"fixture_missing","source":"host"}));
                 run.terminal = Some("uncovered");
             }
+        }
+        if store && run.terminal.is_none() && run.status.is_some() {
+            run.phase(self, "cache_store", control).await?;
         }
         run.phase(self, "response_headers", control).await?;
         let response_body = run
@@ -665,6 +728,10 @@ impl Trial {
             "simulated_calls":run.simulated_calls,
             "now_ms":suite.now_ms+sample.elapsed_ms,
         });
+        if !cache_steps.is_empty() {
+            result["cache_hit"] = json!(hit);
+            result["cache_skipped"] = json!(run.cache_skipped);
+        }
         if let Some(code) = run.error_code {
             result["error_code"] = json!(code);
         }

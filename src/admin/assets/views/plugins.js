@@ -18,6 +18,8 @@ const phases = {
   response_body: "完整响应正文",
   request_body_stream: "流式请求正文",
   request_trailers: "请求尾部",
+  cache_lookup: "查询公共缓存前",
+  cache_store: "写入公共缓存前",
   response_trailers: "响应尾部",
   response_body_stream: "流式响应正文",
   before_attempt: "每次回源前",

@@ -133,6 +133,16 @@ return { reject = true }
 
 需要由请求尾部决定放行时，给入口授予 `request.trailer.reject`，同一路由必须为每个适用方法启用完整 `request_body`。返回 `{ reject = true }` 时，网关在发送前返回 403。没有尾部时入口不会执行，不能用这个入口要求发送方必须提供尾部。流式方向的失败会终止传输，之前发送的内容无法撤回。
 
+### 限制公共响应缓存的复用和写入
+
+启用 `proxy_cache public=true` 的普通转发路由可以绑定隔离 Lua `cache_lookup` 和 `cache_store`，每阶段最多一个入口。配置插件时至少启用一个缓存阶段。绑定使用 `failure_mode: closed` 和 `effects: [read_only]`，方法限于 GET 和 HEAD。未覆盖的方法不使用共享结果。可以同时绑定最终响应头、生命周期、终态观察和错误映射入口。请求变换、身份裁决和正文处理不能与此公共缓存组合。原生缓存对授权头、Cookie、条件请求和私有响应的限制始终有效。
+
+查询入口可以使用 `request.header.read` 读取原生 `vary` 已覆盖且单独授权的 `accept` 或 `accept-language`。授予 `cache.partition` 时，清单必须用 `cache_partitions` 列出至多 32 个分区。返回 `{ cache_partition = "zh" }` 选择其中一个。键由宿主根据原生摘要、执行计划摘要和所选分区共同生成。L1、Redis L2、同键请求合并及后台刷新使用相同的隔离键。未选择或选择未批准的分区时跳过读取和写入。命中后依然逐次执行最终响应头入口。
+
+写入入口只在原生响应检查通过后调用，授予 `response.status.read` 可读取 `ctx.status`。授予 `cache.ttl.limit` 可返回 `{ cache_ttl_ms = 30000 }` 限制新鲜期，取值为 1 至 604800000 毫秒。宿主取较短的有效期并扣除已有 `Age`，陈旧响应窗口仍服从原生策略。每次后台刷新也要重新执行写入入口。完整正文到达结束且许可仍然有效才允许发布。
+
+两个阶段均可授予 `cache.skip` 并用 `{ skip_cache = true }` 放弃当前缓存操作。执行错误或无效动作会放弃缓存，保留业务转发。授权失效时仍执行网关的撤权门禁。管理台合成样本以 `cache` 指定 `outcome` 为 `bypass`、`hit` 或 `miss`。命中样本只提供 `status` 并清空 `upstream`，未命中样本以 `eligible` 表示是否允许进入写入阶段。未提供缓存事实的整链样本标为未覆盖。
+
 ### 在每次业务尝试上设置普通头
 
 已启用插件身份保护的普通 HTTP 路由可绑定位于隔离 Lua 的 `before_attempt`。网关选定本次业务实例后，入口只修改该尝试的普通头副本。使用 `attempt.index.read` 可读取从 1 开始的 `ctx.attempt`。
@@ -330,7 +340,7 @@ return { reject = true }
 
 ## 资源、故障和观测
 
-普通公开 HTTP 转发路由每条最多引用 16 个绑定。当前执行范围排除共享缓存、内部改派、镜像、分层和专用协议终端。主配置须显式声明 `schema_version: 5`。具名业务模块如声明版本，必须与主入口一致。此合同拒绝 `script_plugins`、`wasm_plugins`、`external_plugins`、`ext_proc`、旧外部鉴权过滤器及旧 WebSocket 方向链。未具备所需执行器的节点拒绝安装。
+普通公开 HTTP 转发路由每条最多引用 16 个绑定。共享缓存只接受具有明确缓存决策的受限组合。执行范围排除内部改派、镜像、分层和专用协议终端。主配置须显式声明 `schema_version: 5`。具名业务模块如声明版本，必须与主入口一致。此合同拒绝 `script_plugins`、`wasm_plugins`、`external_plugins`、`ext_proc`、旧外部鉴权过滤器及旧 WebSocket 方向链。未具备所需执行器的节点拒绝安装。
 
 Lua 入口使用独立工作进程，准备时检查脚本工厂，调用时重建隔离状态。每个 Grant 的 `max_in_flight` 为 1 到 16，多个绑定共用该许可。允许 1 到 5000 毫秒的 `timeout_ms`，绑定只能收紧。输入预算 64 到 131072 字节，输出预算 2 到 131072 字节。`max_memory_bytes` 默认 2 MiB，可选 256 KiB 到 16 MiB。`max_instructions` 默认 100000，可选 100 到 10000000。
 

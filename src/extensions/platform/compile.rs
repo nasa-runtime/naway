@@ -1124,6 +1124,8 @@ fn bind(
                 | "response_body"
                 | "request_body_stream"
                 | "response_body_stream"
+                | "cache_lookup"
+                | "cache_store"
                 | "request_trailers"
                 | "response_trailers"
         ) || binding.failure_mode == FailureMode::Closed,
@@ -1296,6 +1298,8 @@ fn plan(
                     | "response_headers"
                     | "response_body"
                     | "response_body_stream"
+                    | "cache_lookup"
+                    | "cache_store"
                     | "request_trailers"
                     | "response_trailers"
                     | "on_error"
@@ -1392,6 +1396,8 @@ fn plan(
                     | "response_body"
                     | "request_body_stream"
                     | "response_body_stream"
+                    | "cache_lookup"
+                    | "cache_store"
                     | "request_trailers"
                     | "response_trailers"
             )
@@ -1476,9 +1482,11 @@ fn plan(
         "request_body",
         "request_body_stream",
         "request_trailers",
+        "cache_lookup",
         "before_attempt",
         "sign_attempt",
         "attempt_result",
+        "cache_store",
         "on_error",
         "response_headers",
         "response_body",
@@ -1542,6 +1550,16 @@ fn plan(
             proxy: proxy.to_owned(),
             route: route.id.clone(),
         });
+    for phase in ["cache_lookup", "cache_store"] {
+        ensure!(
+            active
+                .values()
+                .filter(|entry| entry.binding.phase == phase)
+                .count()
+                <= 1,
+            "only one cache decision per phase is supported"
+        );
+    }
     let request_entity = active
         .values()
         .any(|entry| entry.binding.phase == "request_body");

@@ -32,6 +32,7 @@ mod worker;
 use super::condition::ResponseCondition;
 use anyhow::{ensure, Result};
 pub(crate) use compile::{compile, Authority, Preparation};
+pub(crate) use execute::cache::CacheApproval;
 pub(crate) use execute::complete::CompleteScope;
 #[cfg(feature = "lua-scripts")]
 pub(crate) use execute::entity::EntityActionError;

@@ -1,0 +1,165 @@
+//! 公共响应缓存只接收经批准的有限分区和更严格的回填上限。
+
+use super::{Call, Lease, Plan};
+use crate::cache::http::HttpCachePolicy;
+use anyhow::{ensure, Result};
+use http::{HeaderMap, HeaderName, StatusCode};
+use sha2::{Digest, Sha256};
+use std::{sync::Arc, time::Duration};
+
+#[derive(Clone)]
+pub(super) struct Decision {
+    pub(super) skip: bool,
+    pub(super) partition: Option<String>,
+    pub(super) ttl_ms: Option<u64>,
+}
+
+#[derive(Clone)]
+pub(crate) struct CacheApproval {
+    pub(crate) ttl: Option<Duration>,
+    lease: Arc<Lease>,
+    used: Vec<bool>,
+}
+
+impl CacheApproval {
+    /// 业务作用: 在真实正文结束和共享存储之前重新确认本次缓存决策仍获授权。
+    /// 参数说明: 无。
+    /// 返回: 参与该表示的许可都未中断时为真，失效时必须丢弃回填。
+    pub(crate) fn valid(&self) -> bool {
+        self.lease.validate(&self.used).is_ok()
+    }
+}
+
+impl Plan {
+    /// 业务作用: 只允许公开、可确定表示归属的 HTTP 路由与缓存插件共同使用。
+    ///
+    /// 参数说明:
+    /// - `policy`：路由上显式启用的原生公共缓存策略。
+    ///
+    /// 返回: 阶段、方法与原生隔离维度均可核实时通过，否则拒绝发布。
+    pub(crate) fn check_http_cache(&self, policy: Option<&HttpCachePolicy>) -> Result<()> {
+        let enabled = self.steps.iter().any(|step| {
+            matches!(
+                step.binding.binding.phase.as_str(),
+                "cache_lookup" | "cache_store"
+            )
+        });
+        ensure!(
+            enabled == policy.is_some(),
+            "cache hooks require an explicit public cache and vice versa on plugin routes"
+        );
+        let Some(policy) = policy else {
+            return Ok(());
+        };
+        for step in &self.steps {
+            let entry = &step.binding;
+            match entry.binding.phase.as_str() {
+                "cache_lookup" | "cache_store" => {
+                    ensure!(
+                        entry
+                            .methods
+                            .iter()
+                            .all(|method| matches!(method.as_str(), "GET" | "HEAD")),
+                        "public cache hooks require GET or HEAD"
+                    );
+                    for field in &entry.contract.read_headers {
+                        // 插件不能用较粗的枚举值替代原生 Vary，也不能读取凭据、客户端身份或任意私有字段。
+                        ensure!(
+                            matches!(field.as_str(), "accept" | "accept-language")
+                                && policy.covers_vary(&HeaderName::from_bytes(field.as_bytes())?),
+                            "cache input requires a public negotiation field covered by vary"
+                        );
+                    }
+                }
+                // 最终头在命中和未命中时分别执行，不能进入缓存的原始表示。
+                "response_headers" | "prepare" | "activate" | "drain" | "dispose" | "complete"
+                | "on_error" => {}
+                _ => anyhow::bail!("plugin phase incompatible with public cache"),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Call {
+    /// 业务作用: 在原生请求资格成立后调用查询入口，将签名计划和可选有限分区统一加入存储摘要。
+    ///
+    /// 参数说明:
+    /// - `native`：原生缓存按归属、目标、查询和 Vary 生成的摘要。
+    /// - `headers`：当前请求的只读字段来源。
+    ///
+    /// 返回: 可供两级缓存和并发合并共同使用的摘要，未获准、跳过或执行失败时不读也不写。
+    pub(crate) async fn cache_key(&mut self, native: &str, headers: &HeaderMap) -> Option<String> {
+        let mut lookup = false;
+        for (position, step) in self.plan.steps.iter().enumerate() {
+            let entry = &step.binding;
+            let phase = entry.binding.phase.as_str();
+            if matches!(phase, "cache_lookup" | "cache_store") {
+                // 不能让未获准的 HEAD 借用 GET 生成的结果，写入入口失权时也停止使用旧表示。
+                if !entry.methods.contains(self.method.as_str()) {
+                    return None;
+                }
+                lookup |= phase == "cache_lookup";
+                self.used[position] = true;
+            }
+        }
+        if !self.cache_valid() {
+            return None;
+        }
+        self.cache = None;
+        let partition = if lookup {
+            let mut projection = HeaderMap::new();
+            for name in [http::header::ACCEPT, http::header::ACCEPT_LANGUAGE] {
+                for value in headers.get_all(&name) {
+                    projection.try_append(name.clone(), value.clone()).ok()?;
+                }
+            }
+            self.phase("cache_lookup", None, &mut projection)
+                .await
+                .ok()?;
+            let decision = self.cache.take()?;
+            if decision.skip {
+                return None;
+            }
+            decision.partition
+        } else {
+            None
+        };
+        // 异步回调结束后再确认归属，在同一个读门内冻结两级查询的完整键。
+        let _gate = self.lease.validate(&self.used).ok()?;
+        let fields =
+            serde_json::to_vec(&("public-http-plugin", native, &self.plan.digest, partition))
+                .ok()?;
+        Some(format!("{:x}", Sha256::digest(fields)))
+    }
+
+    /// 业务作用: 为共享表示的读取或后台刷新重验查询阶段锁定的许可。
+    /// 参数说明: 无。
+    /// 返回: 当前请求已使用的授权和租约均有效时为真。
+    pub(crate) fn cache_valid(&self) -> bool {
+        self.lease.validate(&self.used).is_ok()
+    }
+
+    /// 业务作用: 仅为已通过原生响应资格判断的实体取得写入许可和新鲜期上限。
+    ///
+    /// 参数说明:
+    /// - `status`：最终选中的业务响应状态。
+    ///
+    /// 返回: 需随实体保持到真实结束的许可，拒绝或失败时只放弃本次回填。
+    pub(crate) async fn cache_store(&mut self, status: StatusCode) -> Option<CacheApproval> {
+        self.cache = None;
+        self.phase("cache_store", Some(status), &mut HeaderMap::new())
+            .await
+            .ok()?;
+        let ttl = match self.cache.take() {
+            Some(decision) if decision.skip => return None,
+            Some(decision) => decision.ttl_ms.map(Duration::from_millis),
+            None => None,
+        };
+        Some(CacheApproval {
+            ttl,
+            lease: self.lease.clone(),
+            used: self.used.clone(),
+        })
+    }
+}
