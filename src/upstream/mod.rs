@@ -1328,28 +1328,43 @@ impl UpstreamDirectory {
         self.dynamic.managed_observer.get()?.snapshot()
     }
 
-    /// 业务作用：枚举配置了主动健康探测的服务及其当前实例，并传递实例的
-    /// 真实传输协议，供后台以与数据面相同的 H1/H2/H3 语义探测。
+    /// 业务作用：为各已批准来源的发现端点提供同一服务探测策略，实际探测仍沿用数据面传输身份。
     ///
     /// 参数说明: 无。
     ///
-    /// 返回：当前快照中的服务、策略与可见实例列表；未配置探测的服务不返回。
+    /// 返回：各服务当前获准探测的实例。同一具名服务中重复登记的物理端点只占一个探测名额。
     pub fn active_health_targets(&self) -> Vec<crate::upstream::health::HealthTarget> {
+        let dynamic = self.dynamic.services.load();
+        let now = Instant::now();
+        let probe_target =
+            |inst: &Arc<UpstreamInstance>| crate::upstream::health::HealthInstanceTarget {
+                key: inst.health_key.to_string(),
+                uri: inst.uri.to_string(),
+                protocol: inst.protocol,
+                tls_profile: inst.tls_profile.clone(),
+            };
         self.services
             .iter()
             .filter_map(|(name, svc)| {
                 let policy = svc.active_health.clone()?;
-                let current_instances = self.instances_for(name, svc);
-                let instances = current_instances
-                    .as_slice()
-                    .iter()
-                    .map(|inst| crate::upstream::health::HealthInstanceTarget {
-                        key: inst.health_key.to_string(),
-                        uri: inst.uri.to_string(),
-                        protocol: inst.protocol,
-                        tls_profile: inst.tls_profile.clone(),
-                    })
-                    .collect::<Vec<_>>();
+                let instances = if let Some(sources) = &svc.managed_sources {
+                    let mut seen = HashSet::new();
+                    // 冻结同次观察中的各个来源，忽略过期和失权端点，避免探测已经撤下的地址。
+                    sources
+                        .candidates
+                        .iter()
+                        .filter_map(|source| source.confirmed(&dynamic, now))
+                        .flat_map(|state| state.instances.iter())
+                        .filter(|instance| seen.insert(instance.health_key.clone()))
+                        .map(probe_target)
+                        .collect::<Vec<_>>()
+                } else {
+                    self.instances_for(name, svc)
+                        .as_slice()
+                        .iter()
+                        .map(probe_target)
+                        .collect()
+                };
                 Some(crate::upstream::health::HealthTarget {
                     service: name.clone(),
                     policy,

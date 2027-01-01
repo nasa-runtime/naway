@@ -27,6 +27,7 @@ impl Submission<'_> {
     ///
     /// 参数说明:
     /// - `reservation`：持有本次固定端点的预留及可能存在的具名来源证据。
+    /// - `checker`：已发布的主动健康判断权威。
     /// - `valid`：在提交前检查协议与 TLS 身份的本地条件。
     /// - `send`：同步提交唯一业务副本并返回应答等待句柄。
     ///
@@ -34,18 +35,30 @@ impl Submission<'_> {
     fn commit<T>(
         &mut self,
         reservation: &UpstreamReservation,
+        checker: &crate::upstream::health::ActiveHealthChecker,
         valid: impl FnOnce() -> bool,
         send: impl FnOnce() -> T,
     ) -> anyhow::Result<T> {
-        // 发布门只覆盖同步提交，连接就绪前和等待响应时都不持有它。
+        // 先复验来源，再取得健康提交门。两把锁仅覆盖同步入队，不在连接或响应等待期间持有。
         #[cfg(feature = "plugin-processor")]
         let _source = reservation
             .discovery
             .as_ref()
-            .map(|permit| permit.submission().ok_or(Closed))
+            .map(|permit| permit.endpoint.submission().ok_or(Closed))
+            .transpose()?;
+        #[cfg(feature = "plugin-processor")]
+        let _health = reservation
+            .discovery
+            .as_ref()
+            .and_then(|permit| permit.health.as_ref())
+            .map(|(service, policy)| {
+                checker
+                    .submission(service, *policy, &reservation.health_key, &reservation.base)
+                    .ok_or(Closed)
+            })
             .transpose()?;
         #[cfg(not(feature = "plugin-processor"))]
-        let _ = reservation;
+        let _ = (reservation, checker);
         match self {
             #[cfg(feature = "plugin-processor")]
             Self::Decision(attempt) => attempt.commit(valid, send),
@@ -187,7 +200,7 @@ pub(super) async fn dispatch(
         Sender::H1(mut sender) => {
             origin_form(&mut request)?;
             let waiting = attempt
-                .commit(reservation, valid, || {
+                .commit(reservation, &proxy.active_health, valid, || {
                     mark()?;
                     proxy.metrics.inc_upstream_attempt();
                     Ok::<_, Closed>(sender.tx.send_request(request))
@@ -200,7 +213,7 @@ pub(super) async fn dispatch(
         Sender::H2(mut sender, active) => {
             *request.version_mut() = http::Version::HTTP_2;
             let waiting = attempt
-                .commit(reservation, valid, || {
+                .commit(reservation, &proxy.active_health, valid, || {
                     mark()?;
                     proxy.metrics.inc_upstream_attempt();
                     Ok::<_, Closed>(sender.send_request(request))

@@ -374,11 +374,10 @@ pub(in crate::extensions::platform) fn validate_targets(
                     });
                     default == Some(approved.resolved_alias()) && matches_target(approved)
                 } else {
-                    // 当前主动探测和窗口摘除以宿主默认来源对账，其他来源尚不能共享这些事实。
+                    // 窗口摘除和负载反馈仍以宿主默认来源对账，其他来源不能借用其状态。
                     service.sources.len() > 1
                         && !source_choices.is_empty()
                         && source_choices.iter().all(matches_target)
-                        && service.health_check.is_none()
                         && service.outlier.is_none()
                         && service.load_feedback.is_none()
                 };

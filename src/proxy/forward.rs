@@ -7815,7 +7815,7 @@ impl super::GatewayProxy {
     /// - `selected`：插件已选节点。省略时在当前来源内运行宿主负载均衡。
     /// - `source`：本次请求已固定的来源，省略时沿用服务默认目录。
     ///
-    /// 返回：成功时给出 RAII `UpstreamReservation`；无健康实例或预算满时返回 503 类错误。
+    /// 返回：取得本次实例预留和受保护发送所需的复验凭据，缺少健康候选或资源额度时拒绝。
     #[allow(clippy::too_many_arguments)]
     fn reserve_upstream_choice(
         &self,
@@ -7939,12 +7939,19 @@ impl super::GatewayProxy {
             let discovery = if (selected.is_some() || source.is_some())
                 && config.source == crate::upstream::ServiceSource::Registry
             {
-                // 宿主在已选来源中预留的节点也可能在等待传输时失去证据，按同一方式复验。
-                Some(
-                    snap.upstreams
-                        .registry_endpoint_permit(service, source, &inst)
-                        .ok_or(ForwardError::PluginDecision)?,
-                )
+                // 发现事实和主动探测可以在建连时变化，保留同一来源和同一服务策略的交付复验条件。
+                let endpoint = snap
+                    .upstreams
+                    .registry_endpoint_permit(service, source, &inst)
+                    .ok_or(ForwardError::PluginDecision)?;
+                let health = config
+                    .active_health
+                    .as_ref()
+                    .map(|policy| (Arc::from(service), policy.identity(config.protocol)));
+                Some(RegistryDispatchPermit {
+                    endpoint,
+                    health,
+                })
             } else {
                 None
             };
@@ -8767,6 +8774,13 @@ fn client_shard_index<'a>(
     }
 }
 
+/// 具名端点在协议就绪时复验的目录证据及可选主动探测身份。
+#[cfg(feature = "plugin-processor")]
+struct RegistryDispatchPermit {
+    endpoint: crate::upstream::dynamic::EndpointPermit,
+    health: Option<(Arc<str>, crate::upstream::health::PolicyIdentity)>,
+}
+
 /// 一次上游选择的 RAII 预留。
 ///
 /// invariant：构造成功后 least_conn/pending 已各自加一；预留在收到响应头后把计数器移交给
@@ -8790,9 +8804,9 @@ struct UpstreamReservation {
     feedback: Option<crate::upstream::load::observation::Observation>,
     /// 当前实例窗口观察权；发送完成或取消时归还，不移交响应正文。
     outlier: Option<crate::upstream::passive::window::Attempt>,
-    /// 插件预留的具名端点必须在协议交付时仍由同一目录权威确认。
+    /// 具名选址同时复验当前发现证据与主动摘除后才允许交付。
     #[cfg(feature = "plugin-processor")]
-    discovery: Option<crate::upstream::dynamic::EndpointPermit>,
+    discovery: Option<RegistryDispatchPermit>,
     /// least_conn 在途计数器；直连 URI 不参与服务级 LB，故为空。
     counter: Option<Arc<AtomicU64>>,
     ///  每实例在途请求预算计数器。

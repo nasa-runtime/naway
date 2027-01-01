@@ -218,7 +218,7 @@ impl ActiveHealthPolicy {
     }
 }
 
-/// 一个服务的探测目标:策略 + 当前实例列表(静态来自 yml,nacos 来自动态目录)。
+/// 一个逻辑服务的探测策略与当前仍具备发现资格的物理实例。
 pub struct HealthTarget {
     /// 逻辑服务名。
     pub service: String,
@@ -284,6 +284,9 @@ impl InstanceHealth {
 pub struct ActiveHealthChecker {
     /// 热路径读：按服务、策略和传输协议隔离的当前拒绝事实。
     unhealthy: ArcSwap<Rejections>,
+    /// 仅同步交付与拒绝事实交换使用，探测、汇总及旧事实回收不占用发布门。
+    #[cfg(feature = "plugin-processor")]
+    publication: parking_lot::RwLock<()>,
     /// 仅后台任务持有:每实例连续成功/失败计数 + 健康标记 + 上次探测时刻。
     state: Mutex<CycleState>,
     metrics: Arc<Metrics>,
@@ -291,6 +294,12 @@ pub struct ActiveHealthChecker {
     permits: tokio::sync::Semaphore,
     /// 每服务健康汇总的共享快照:供 `/metrics` 出 gw_upstream_healthy{service} 低基数指标。
     summary: ArcSwap<Vec<ServiceHealthSummary>>,
+}
+
+/// 受保护的协议交付在此守卫下复验主动摘除，并与同策略的健康事实发布互斥。
+#[cfg(feature = "plugin-processor")]
+pub(crate) struct HealthSubmission<'a> {
+    _guard: parking_lot::RwLockReadGuard<'a, ()>,
 }
 
 impl ActiveHealthChecker {
@@ -304,6 +313,8 @@ impl ActiveHealthChecker {
     pub fn new(metrics: Arc<Metrics>) -> Arc<Self> {
         Arc::new(Self {
             unhealthy: ArcSwap::from_pointee(Rejections::default()),
+            #[cfg(feature = "plugin-processor")]
+            publication: parking_lot::RwLock::new(()),
             state: Mutex::new(CycleState::default()),
             metrics,
             permits: tokio::sync::Semaphore::new(scheduler::MAX_CONCURRENT_PROBES),
@@ -322,6 +333,35 @@ impl ActiveHealthChecker {
     /// 返回：共享拒绝事实；调用方必须用当前服务与策略身份取得对应端点集合。
     pub fn unhealthy_set(&self) -> Arc<Rejections> {
         self.unhealthy.load_full()
+    }
+
+    /// 业务作用：在传输就绪后复验当前探测拒绝，并在同步交付期间冻结对应健康事实。
+    ///
+    /// 参数说明：
+    /// - `service`：本次预留所属的逻辑业务服务。
+    /// - `policy`：该预留对应的主动探测及传输策略身份。
+    /// - `endpoint`：被预留端点的独立健康身份。
+    /// - `uri`：端点地址，用于兼容按地址登记的主动拒绝。
+    ///
+    /// 返回：当前策略允许该端点时取得短时提交守卫，已发布主动摘除事实时禁止交付。
+    #[cfg(feature = "plugin-processor")]
+    pub(crate) fn submission(
+        &self,
+        service: &str,
+        policy: PolicyIdentity,
+        endpoint: &str,
+        uri: &str,
+    ) -> Option<HealthSubmission<'_>> {
+        let guard = self.publication.read();
+        let current = self.unhealthy.load();
+        let rejected = current.service(service, Some(policy));
+        if rejected.contains(endpoint) || rejected.contains(uri) {
+            // 新健康结果可能在连接握手期间发布，旧实例预留不能越过同一服务的主动摘除。
+            return None;
+        }
+        Some(HealthSubmission {
+            _guard: guard,
+        })
     }
 
     /// 业务作用：向 metrics 暴露每服务 healthy/total 的低基数共享快照，避免逐采集重扫状态表。
@@ -412,10 +452,17 @@ impl ActiveHealthChecker {
                     total: target.instances.len() as u32,
                 })
                 .collect::<Vec<_>>();
+            let count = unhealthy.count() as u64;
+            let next = Arc::new(unhealthy);
+            let previous = {
+                // 先交换数据面拒绝事实，监控才能回显已生效的摘除。新旧事实的计算与析构留在发布门外。
+                #[cfg(feature = "plugin-processor")]
+                let _publish = self.publication.write();
+                self.unhealthy.swap(next)
+            };
+            drop(previous);
             self.summary.store(Arc::new(summary));
-            self.metrics
-                .set_active_health_unhealthy(unhealthy.count() as u64);
-            self.unhealthy.store(Arc::new(unhealthy));
+            self.metrics.set_active_health_unhealthy(count);
         }
     }
 }
