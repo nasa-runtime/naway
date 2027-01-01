@@ -1790,6 +1790,13 @@ fn request_cookie_value<'a>(parts: &'a Parts, name: &str) -> Option<&'a str> {
     None
 }
 
+#[cfg(feature = "plugin-processor")]
+#[derive(Default)]
+struct RetryObservation {
+    stop: bool,
+    facts: Option<(naway_plugin::headers::AttemptResultView, Option<u32>)>,
+}
+
 /// 单次主上游发送的不可变执行参数；收拢参数以避免 retry 调用点发生位置错配。
 struct UpstreamSendContext<'a> {
     /// 当前上游 attempt 从发送到完整响应的预算；未声明或0不增加绝对时限。
@@ -1807,7 +1814,7 @@ struct UpstreamSendContext<'a> {
     /// retry 序号，从 1 开始。
     attempt: usize,
     #[cfg(feature = "plugin-processor")]
-    retry_stop: Option<&'a mut bool>,
+    retry: Option<&'a mut RetryObservation>,
     /// 网关生成的请求标识，重试据此沿用同一分片亲和。
     request_id: &'a str,
     /// 原生 gRPC 主上游响应的长流治理；内部/插件调用及非 gRPC 请求为空。
@@ -2233,7 +2240,7 @@ impl super::GatewayProxy {
                 .backend_request_timeout_ms
                 .is_none_or(|timeout| timeout == 0)
         {
-            return self.forward_inner(ctx).await;
+            return self.forward_inner(ctx, None).await;
         }
         let deadline =
             timeout_ms.map(|timeout| TokioInstant::now() + Duration::from_millis(timeout));
@@ -2244,7 +2251,7 @@ impl super::GatewayProxy {
             .cloned();
         // 计时器只借用固定的转发状态，完成或取消时仍在离开本作用域前释放上游资源。
         let response = {
-            let operation = std::pin::pin!(self.forward_inner(ctx));
+            let operation = std::pin::pin!(self.forward_inner(ctx, deadline));
             with_absolute_deadline(deadline, pacing.as_ref(), operation).await?
         };
         // 失败响应可能在等待其它尝试时耗尽自己的预算；发布响应头前拒绝，避免交付已失效正文。
@@ -2272,6 +2279,7 @@ impl super::GatewayProxy {
     async fn forward_inner(
         &self,
         mut ctx: ForwardRequest<'_>,
+        _forward_deadline: Option<TokioInstant>,
     ) -> Result<Response<BoxBody>, ForwardError> {
         #[cfg(feature = "plugin-processor")]
         if ctx
@@ -2579,7 +2587,7 @@ impl super::GatewayProxy {
                             upstream: primary_upstream.as_ref(),
                             attempt: 1,
                             #[cfg(feature = "plugin-processor")]
-                            retry_stop: None,
+                            retry: None,
                             request_id: ctx.request_id,
                             grpc_drain: grpc_drain.as_ref(),
                             browser_grpc: browser_grpc.clone(),
@@ -2602,7 +2610,7 @@ impl super::GatewayProxy {
                                 upstream: secondary_upstream.as_ref(),
                                 attempt: 2,
                                 #[cfg(feature = "plugin-processor")]
-                                retry_stop: None,
+                                retry: None,
                                 request_id: ctx.request_id,
                                 grpc_drain: grpc_drain.as_ref(),
                                 browser_grpc: browser_grpc.clone(),
@@ -2758,6 +2766,35 @@ impl super::GatewayProxy {
             });
             let mut original = ctx.parts;
             loop {
+                // 只有进入下一次选择时才需记录排除身份，首发成功无需为重试向量分配内存。
+                let attempt_count = attempted.len() + 1;
+                // retry budget：route 的 next_upstream 只决定「能不能重试」，
+                //   预算决定「现在还能不能再发」。第一次尝试不占预算,只有真正的
+                //   重试才申请名额;拿不到就停止重试并返回既有结果,而不是继续放大风暴。
+                let retry_permit = if attempt_count > 1 {
+                    match retry_budget_gate.as_ref() {
+                        Some((policy, state)) => match state.try_acquire(policy) {
+                            Some(permit) => Some(permit),
+                            None => {
+                                self.metrics.inc_upstream_retry_exhausted();
+                                tracing::debug!(
+                                    route = %ctx.route.id,
+                                    "retry budget exhausted, stop retrying"
+                                );
+                                if let Some(resp) = last_response {
+                                    return Ok(resp);
+                                }
+                                if let Some(err) = last_error {
+                                    return Err(err);
+                                }
+                                return Err(ForwardError::Overloaded(UpstreamOverload::Retry));
+                            }
+                        },
+                        None => None,
+                    }
+                } else {
+                    None
+                };
                 let reservation = match self
                     .reserve_business_upstream(
                         ctx.snap,
@@ -2795,35 +2832,6 @@ impl super::GatewayProxy {
                 )?;
                 let attempt_upstream = reservation.base.clone();
                 let attempt_health_key = reservation.health_key.clone();
-                // 只有进入下一次选择时才需记录排除身份，首发成功无需为重试向量分配内存。
-                let attempt_count = attempted.len() + 1;
-                // retry budget：route 的 next_upstream 只决定「能不能重试」，
-                //   预算决定「现在还能不能再发」。第一次尝试不占预算,只有真正的
-                //   重试才申请名额;拿不到就停止重试并返回既有结果,而不是继续放大风暴。
-                let retry_permit = if attempt_count > 1 {
-                    match retry_budget_gate.as_ref() {
-                        Some((policy, state)) => match state.try_acquire(policy) {
-                            Some(permit) => Some(permit),
-                            None => {
-                                self.metrics.inc_upstream_retry_exhausted();
-                                tracing::debug!(
-                                    route = %ctx.route.id,
-                                    "retry budget exhausted, stop retrying"
-                                );
-                                if let Some(resp) = last_response {
-                                    return Ok(resp);
-                                }
-                                if let Some(err) = last_error {
-                                    return Err(err);
-                                }
-                                return Err(ForwardError::Overloaded(UpstreamOverload::Retry));
-                            }
-                        },
-                        None => None,
-                    }
-                } else {
-                    None
-                };
                 let admission_permit = self.acquire_admission(service).await?;
                 // 每次取得自适应并发名额后单独计时，队列等待与前次尝试都不计入当前实例。
                 let attempt_started = admission_permit.as_ref().map(|_| std::time::Instant::now());
@@ -2843,7 +2851,7 @@ impl super::GatewayProxy {
                     false,
                 )?;
                 #[cfg(feature = "plugin-processor")]
-                let mut retry_stop = false;
+                let mut retry = RetryObservation::default();
                 let result = self
                     .send_upstream_request(
                         parts,
@@ -2858,7 +2866,7 @@ impl super::GatewayProxy {
                             upstream: attempt_upstream.as_ref(),
                             attempt: attempt_count,
                             #[cfg(feature = "plugin-processor")]
-                            retry_stop: Some(&mut retry_stop),
+                            retry: Some(&mut retry),
                             request_id: ctx.request_id,
                             grpc_drain: grpc_drain.as_ref(),
                             browser_grpc: browser_grpc.clone(),
@@ -2873,16 +2881,15 @@ impl super::GatewayProxy {
                 drop(admission_permit);
                 drop(retry_permit);
                 #[cfg(feature = "plugin-processor")]
-                let retry_allowed = !retry_stop;
+                let retry_allowed = !retry.stop;
                 #[cfg(not(feature = "plugin-processor"))]
                 let retry_allowed = true;
-                match result {
+                let (previous, eligible) = match result {
                     Ok(resp) => {
-                        let should_retry = retry_allowed
+                        let eligible = retry_allowed
                             && retry_policy
                                 .as_ref()
-                                .map(|policy| should_retry_status(policy, resp.status()))
-                                .unwrap_or(false);
+                                .is_some_and(|p| should_retry_status(p, resp.status()));
                         if resp.status().is_server_error() {
                             self.record_upstream_failure(&attempt_health_key, passive_policy);
                         } else {
@@ -2900,26 +2907,7 @@ impl super::GatewayProxy {
                             affinity_service.map(Arc::from),
                             affinity,
                         );
-                        if should_retry && attempt_count < max_attempts {
-                            self.metrics.inc_upstream_retry_status();
-                            tracing::debug!(
-                                route = %ctx.route.id,
-                                status = annotated.status().as_u16(),
-                                "retry next upstream by response status"
-                            );
-                            // 先归还准入名额再退避。没有其它静态目标时沿用耗尽语义，保留本次响应。
-                            retry_backoff(retry_policy.as_ref()).await;
-                            if let Some(next) = replay {
-                                original = next;
-                                attempted.push(attempt_health_key);
-                                last_response = Some(annotated);
-                                continue;
-                            }
-                        }
-                        if should_retry {
-                            self.metrics.inc_upstream_retry_exhausted();
-                        }
-                        return Ok(annotated);
+                        (Ok(annotated), eligible)
                     }
                     Err(e) => {
                         // 本地输入、容量或流量门不是后端故障；不能触发摘除、重试或延迟学习。
@@ -2932,31 +2920,94 @@ impl super::GatewayProxy {
                             crate::runtime::admission::AdmissionOutcome::UpstreamRejected,
                             elapsed,
                         );
-                        let should_retry = retry_allowed
+                        let eligible = retry_allowed
                             && retry_policy
                                 .as_ref()
-                                .map(|policy| should_retry_error(policy, &e))
-                                .unwrap_or(false);
-                        if should_retry && attempt_count < max_attempts {
-                            self.metrics.inc_upstream_retry_error();
-                            tracing::debug!(
-                                route = %ctx.route.id,
-                                error = %e,
-                                "retry next upstream by error"
-                            );
-                            // 已排除的健康身份不得因重试复用；新的尝试只使用未注入转发头的原始请求。
-                            retry_backoff(retry_policy.as_ref()).await;
-                            if let Some(next) = replay {
-                                original = next;
-                                attempted.push(attempt_health_key);
-                                last_error = Some(e);
-                                continue;
-                            }
-                        }
-                        if should_retry {
-                            self.metrics.inc_upstream_retry_exhausted();
-                        }
-                        return Err(e);
+                                .is_some_and(|p| should_retry_error(p, &e));
+                        (Err(e), eligible)
+                    }
+                };
+                if !eligible {
+                    return previous;
+                }
+                let Some(next) = replay.filter(|_| attempt_count < max_attempts) else {
+                    self.metrics.inc_upstream_retry_exhausted();
+                    return previous;
+                };
+                attempted.push(attempt_health_key);
+                #[cfg(feature = "plugin-processor")]
+                let mut next = next;
+                #[cfg(feature = "plugin-processor")]
+                let voted = if ctx
+                    .route
+                    .plugin_plan
+                    .as_ref()
+                    .is_some_and(|plan| plan.decides_retry())
+                {
+                    // 只读检查不占用重试许可，裁决与退避完毕后才在循环顶部真正占用。
+                    if retry_budget_gate
+                        .as_ref()
+                        .is_some_and(|(policy, state)| !state.available(policy))
+                    {
+                        self.metrics.inc_upstream_retry_exhausted();
+                        return previous;
+                    }
+                    let (Some(service), Some((facts, trace)), Some(guard)) = (
+                        service,
+                        retry.facts,
+                        next.extensions
+                            .get_mut::<crate::extensions::platform::SendGuard>(),
+                    ) else {
+                        return previous;
+                    };
+                    if facts.attempt as usize != attempt_count
+                        || !self
+                            .business_candidates(ctx.snap, service.name, &attempted)
+                            .is_ok_and(|nodes| !nodes.is_empty())
+                    {
+                        return previous;
+                    }
+                    // 原响应的独立截止点也限制等待，避免沿用已经失效的响应副本。
+                    let response_end = previous
+                        .as_ref()
+                        .ok()
+                        .and_then(|resp| resp.extensions().get::<UpstreamAttemptDeadline>())
+                        .map(|d| d.0);
+                    let deadline = _forward_deadline
+                        .into_iter()
+                        .chain(response_end)
+                        .min()
+                        .map(TokioInstant::into_std);
+                    let backoff = retry_policy.as_ref().map_or(0, |p| p.backoff_ms);
+                    if Box::pin(guard.retry_within(facts, trace, backoff, deadline))
+                        .await
+                        .is_none()
+                    {
+                        return previous;
+                    }
+                    true
+                } else {
+                    false
+                };
+                #[cfg(not(feature = "plugin-processor"))]
+                let voted = false;
+                if !voted {
+                    retry_backoff(retry_policy.as_ref()).await;
+                }
+                // 下一次选址失败只可交付最近一次结果，不能把更早的响应覆盖到未知交付上。
+                original = next;
+                match previous {
+                    Ok(resp) => {
+                        self.metrics.inc_upstream_retry_status();
+                        tracing::debug!(route=%ctx.route.id,status=resp.status().as_u16(),"retry next upstream by response status");
+                        last_response = Some(resp);
+                        last_error = None;
+                    }
+                    Err(error) => {
+                        self.metrics.inc_upstream_retry_error();
+                        tracing::debug!(route=%ctx.route.id,%error,"retry next upstream by error");
+                        last_error = Some(error);
+                        last_response = None;
                     }
                 }
             }
@@ -3029,7 +3080,7 @@ impl super::GatewayProxy {
                     upstream: attempt_upstream.as_ref(),
                     attempt: 1,
                     #[cfg(feature = "plugin-processor")]
-                    retry_stop: None,
+                    retry: None,
                     request_id: ctx.request_id,
                     grpc_drain: grpc_drain.as_ref(),
                     browser_grpc: browser_grpc.clone(),
@@ -3337,11 +3388,12 @@ impl super::GatewayProxy {
             .await
         };
         #[cfg(feature = "plugin-processor")]
-        if let Some(attempt) = protected.as_mut().filter(|attempt| attempt.has_result()) {
-            // 传输已经给出结果。观察入口不能把已收到的响应变成超时，只能阻止下一次选址。
-            let stop = Box::pin(attempt.notify_result()).await;
-            if let Some(retry_stop) = ctx.retry_stop {
-                *retry_stop = stop;
+        if let Some(attempt) = protected.as_mut() {
+            // 同一传输事实共用一次，24 的观察失败不授予或取消 61 的许可。
+            let stop = attempt.has_result() && Box::pin(attempt.notify_result()).await;
+            if let Some(retry) = ctx.retry {
+                retry.stop = stop;
+                retry.facts = attempt.retry_facts();
             }
         }
         let resp = match result {
@@ -6625,12 +6677,7 @@ fn request_content_length(parts: &Parts) -> Option<u64> {
 
 /// 业务作用：按路由声明判断响应状态是否允许重试，不把所有失败状态自动重发。
 fn should_retry_status(policy: &NextUpstreamPolicy, status: StatusCode) -> bool {
-    match status {
-        StatusCode::BAD_GATEWAY => policy.http_502,
-        StatusCode::SERVICE_UNAVAILABLE => policy.http_503,
-        StatusCode::GATEWAY_TIMEOUT => policy.http_504,
-        _ => false,
-    }
+    policy.retries_status(status.as_u16())
 }
 
 /// 业务作用：按路由声明判断连接或传输错误的重试资格，保留不可重放请求的边界。

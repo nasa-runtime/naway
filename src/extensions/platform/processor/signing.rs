@@ -341,7 +341,7 @@ pub(in crate::extensions::platform) fn validate_targets(
                 );
             }
         }
-        if route.plan.selects_upstream() {
+        if route.plan.selects_upstream() || route.plan.decides_retry() {
             let service = upstreams
                 .services
                 .get(&policy.service)

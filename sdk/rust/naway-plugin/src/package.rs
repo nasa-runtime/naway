@@ -193,6 +193,7 @@ impl Package {
                     | "response_trailers"
                     | "before_attempt"
                     | "attempt_result"
+                    | "retry_decide"
                     | "response_headers"
                     | "complete"
                     | "on_error"

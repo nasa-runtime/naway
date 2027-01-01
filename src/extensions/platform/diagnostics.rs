@@ -342,6 +342,7 @@ impl Step {
                 | "request_headers"
                 | "before_attempt"
                 | "attempt_result"
+                | "retry_decide"
                 | "on_error"
                 | "response_headers"
                 | "complete"

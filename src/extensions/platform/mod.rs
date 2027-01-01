@@ -196,6 +196,7 @@ pub(crate) struct Plan {
     matched_target: Option<MatchedTarget>,
     before_attempt: bool,
     attempt_result: bool,
+    retry: Option<Box<crate::upstream::NextUpstreamPolicy>>,
     on_error: bool,
     complete: bool,
     request_entity: bool,
@@ -311,6 +312,7 @@ impl Plan {
             grpc_service: None,
             before_attempt: false,
             attempt_result: false,
+            retry: None,
             on_error: false,
             complete: false,
             request_entity: false,
@@ -419,6 +421,13 @@ impl Plan {
     /// 返回: 已通过方法和传输检查的 RPC 路由为真，普通 HTTP 实体处理不能占用同一方向。
     pub(crate) fn grpc(&self) -> bool {
         self.grpc_method.is_some()
+    }
+
+    /// 只有显式绑定了强制裁决的路由才为重试构造结果视图。
+    pub(crate) fn decides_retry(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|step| step.binding.contract.retry_decide)
     }
 
     /// 业务作用: 区分需逐次选址的受保护业务请求和沿用宿主负载均衡的请求。

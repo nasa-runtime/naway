@@ -61,6 +61,7 @@ impl ErrorScope {
                     ws: None,
                     result: None,
                     stop_retry: false,
+                    retry_vote: None,
                     cache: None,
                     local: None,
                     error: None,

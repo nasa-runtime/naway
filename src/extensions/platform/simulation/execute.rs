@@ -402,12 +402,51 @@ impl Run<'_> {
         control: &Control,
     ) -> Result<(), &'static str> {
         self.observed_result = Some(AttemptResultView {
+            retry: None,
             attempt: ordinal,
             outcome: AttemptOutcome::Responded,
             status: Some(status),
             cancelled: false,
         });
         self.phase(trial, "attempt_result", control).await?;
+        self.observed_result = None;
+        Ok(())
+    }
+
+    // 试跑中的下一次上游样本代表另有可用节点。剩余时间必须显式给出，不读取线上健康或并发状态。
+    async fn retry(
+        &mut self,
+        trial: &Trial,
+        index: usize,
+        status: u16,
+        control: &Control,
+    ) -> Result<(), &'static str> {
+        let policy = trial.plan.retry.as_ref().ok_or("invalid_sample")?;
+        if index + 1 >= policy.max_attempts() || !policy.retries_status(status) {
+            self.stop_retry = true;
+            return Ok(());
+        }
+        let Some(&remaining_ms) = self.sample.retry_remaining_ms.get(index) else {
+            self.events
+                .push(json!({"phase":"retry_decide","reason":"fixture_missing","source":"host"}));
+            self.terminal = Some("uncovered");
+            return Ok(());
+        };
+        if remaining_ms <= policy.backoff_ms {
+            self.stop_retry = true;
+            return Ok(());
+        }
+        self.observed_result = Some(AttemptResultView {
+            attempt: u32::try_from(index + 1).map_err(|_| "invalid_sample")?,
+            outcome: AttemptOutcome::Responded,
+            status: Some(status),
+            cancelled: false,
+            retry: Some(naway_plugin::headers::RetryView {
+                remaining_ms,
+                has_alternative: true,
+            }),
+        });
+        self.phase(trial, "retry_decide", control).await?;
         self.observed_result = None;
         Ok(())
     }
@@ -735,10 +774,17 @@ impl Run<'_> {
             if let Some(error) = view.error {
                 event["projection"]["error"] = json!(error);
             }
-            let (reply, extra) = match result {
+            let (reply, extra) = match result.and_then(|(reply, extra)| {
+                step.check_delay(&reply.action)?;
+                Ok((reply, extra))
+            }) {
                 Ok(reply) => reply,
                 Err(fault) => {
                     event["result"] = json!(fault.name());
+                    if phase == "retry_decide" && sent {
+                        self.stop_retry = true;
+                        continue;
+                    }
                     if observer {
                         continue;
                     }
@@ -765,7 +811,36 @@ impl Run<'_> {
                 self.status = Some(StatusCode::FORBIDDEN);
                 continue;
             }
-            let stop_retry = reply.action.stop_retry;
+            let mut stop_retry = reply.action.stop_retry;
+            if let Some(vote) = reply.action.retry {
+                use naway_plugin::headers::RetryVote;
+                let delay = match vote {
+                    RetryVote::Stop => {
+                        stop_retry = true;
+                        0
+                    }
+                    RetryVote::Continue => 0,
+                    RetryVote::Delay(ms) => u64::from(ms),
+                };
+                let delay = delay.max(
+                    trial
+                        .plan
+                        .retry
+                        .as_ref()
+                        .ok_or("invalid_sample")?
+                        .backoff_ms,
+                );
+                let remaining = view
+                    .result
+                    .and_then(|r| r.retry)
+                    .ok_or("invalid_sample")?
+                    .remaining_ms;
+                stop_retry |= delay >= remaining;
+                event["vote"] = json!(vote);
+                if !stop_retry {
+                    event["delay_ms"] = json!(delay);
+                }
+            }
             event["result"] = json!(if stop_retry {
                 "stop_retry"
             } else {
@@ -1118,6 +1193,19 @@ impl Trial {
             run.phase(self, "select_upstream", control).await?;
             run.attempt = None;
         }
+        if selected.is_some_and(|id| {
+            self.plan
+                .steps
+                .iter()
+                .any(|step| step.binding.binding.id == id && step.binding.contract.retry_decide)
+        }) {
+            if let Some(&status) = sample.upstream.first() {
+                run.retry(self, 0, status, control).await?;
+                run.status = StatusCode::from_u16(status).ok();
+            } else {
+                run.terminal = Some("uncovered");
+            }
+        }
         let wants_response = !self.plan.udp() && selected.is_none()
             || self.plan.steps.iter().any(|step| {
                 let spec = &step.binding.binding;
@@ -1225,6 +1313,13 @@ impl Trial {
                             // 停止建议只能保留本次样本结果，后续样本不能覆盖它。
                             run.status =
                                 Some(StatusCode::from_u16(status).map_err(|_| "invalid_sample")?);
+                            break;
+                        }
+                    }
+                    if self.plan.retry.is_some() && attempt + 1 < sample.upstream.len() {
+                        run.retry(self, attempt, status, control).await?;
+                        if run.stop_retry || run.terminal.is_some() {
+                            run.status = StatusCode::from_u16(status).ok();
                             break;
                         }
                     }

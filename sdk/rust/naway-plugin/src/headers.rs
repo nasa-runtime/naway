@@ -218,7 +218,24 @@ pub enum AttemptOutcome {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct RetryView {
+    pub remaining_ms: u64,
+    pub has_alternative: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetryVote {
+    Stop,
+    Continue,
+    Delay(u32),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct AttemptResultView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryView>,
     pub attempt: u32,
     pub outcome: AttemptOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -274,6 +291,8 @@ pub struct LocalResponse {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Action {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryVote>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choice: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -343,6 +362,8 @@ pub struct Contract {
     pub read_terminal: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_result: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retry_decide: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_error: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -479,6 +500,7 @@ impl Contract {
         let grpc = grpc_start || grpc_message || grpc_end;
         let complete = hook.phase == "complete";
         let attempt_result = hook.phase == "attempt_result";
+        let retry_decide = hook.phase == "retry_decide";
         let on_error = hook.phase == "on_error";
         let request_body = matches!(hook.phase.as_str(), "request_body" | "request_body_stream");
         let response_body = matches!(
@@ -509,6 +531,7 @@ impl Contract {
                 || before_attempt
                 || complete
                 || attempt_result
+                || retry_decide
                 || on_error
                 || request_body
                 || response_body
@@ -555,6 +578,7 @@ impl Contract {
                         | "terminal.read"
                         | "attempt.result.read"
                         | "retry.stop"
+                        | "retry.decide"
                         | "error.read"
                         | "error.code.select"
                         | "prepare.check"
@@ -633,8 +657,11 @@ impl Contract {
             "terminal facts require complete"
         );
         ensure!(
-            (!has("attempt.result.read") && !has("retry.stop")) || attempt_result,
-            "attempt result capabilities require attempt_result"
+            (attempt_result || !has("retry.stop"))
+                && (!has("attempt.result.read") || attempt_result || retry_decide)
+                && has("retry.decide") == retry_decide
+                && (!retry_decide || has("attempt.result.read")),
+            "invalid attempt observation or retry decision capabilities"
         );
         ensure!(
             !has("route.reject") || matched,
@@ -876,6 +903,7 @@ impl Contract {
             || trailers
             || complete
             || attempt_result
+            || retry_decide
             || on_error
             || prepare
             || notice
@@ -958,7 +986,8 @@ impl Contract {
             read_target: hook.reads.target.iter().cloned().collect(),
             read_attempt: has("attempt.index.read"),
             read_terminal: complete && has("terminal.read"),
-            read_result: attempt_result && has("attempt.result.read"),
+            read_result: has("attempt.result.read"),
+            retry_decide,
             read_error: on_error && has("error.read"),
             read_lifecycle: notice && has("generation.read"),
             read_body,
@@ -1182,12 +1211,16 @@ impl Contract {
             );
         }
         ensure!(
-            view.result.is_some() == self.read_result,
+            view.result.is_some() == self.read_result
+                && view.result.is_some_and(|r| r.retry.is_some()) == self.retry_decide,
             "attempt result outside view"
         );
         if let Some(result) = view.result {
             ensure!(
                 result.attempt > 0
+                    && result.retry.is_none_or(|retry| retry.remaining_ms > 0
+                        && !result.cancelled
+                        && !matches!(result.outcome, AttemptOutcome::Uncertain))
                     && match result.outcome {
                         AttemptOutcome::Responded => result
                             .status
@@ -1342,6 +1375,11 @@ impl Contract {
                 "invalid cache TTL limit"
             );
         }
+        ensure!(
+            action.retry.is_some() == self.retry_decide
+                && !matches!(action.retry, Some(RetryVote::Delay(0 | 60001..))),
+            "missing or invalid retry vote"
+        );
         ensure!(
             !action.stop_retry || self.stop_retry,
             "stop retry action outside grant"

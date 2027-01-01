@@ -116,7 +116,13 @@ pub const STAGES: &[Stage] = &[
     stage(23, "sign_attempt", Route, Processor, "attempt"),
     // 同步移交给上游传输。24 是逐次结果，61 只能在允许重试时返回 21。
     stage(24, "attempt_result", Route, LuaWithProcessor, "attempt_end"),
-    stage(61, "retry_decide", Route, Planned, "retry_eligible"),
+    stage(
+        61,
+        "retry_decide",
+        Route,
+        LuaWithProcessor,
+        "retry_eligible",
+    ),
     stage(58, "circuit_record", Route, Planned, "final_attempt_end"),
     stage(59, "fallback_select", Route, Planned, "open_or_failure"),
     stage(25, "cache_store", Route, Lua, "cache_fill"),

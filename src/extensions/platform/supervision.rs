@@ -18,7 +18,6 @@ pub(super) enum Fault {
     Backoff,
     #[cfg(feature = "plugin-processor")]
     Transport,
-    #[cfg(feature = "plugin-processor")]
     InvalidReply,
     Unavailable,
 }
@@ -45,7 +44,6 @@ impl Fault {
             Self::Backoff => "restart_backoff",
             #[cfg(feature = "plugin-processor")]
             Self::Transport => "remote_transport",
-            #[cfg(feature = "plugin-processor")]
             Self::InvalidReply => "invalid_reply",
             Self::Unavailable => "unavailable",
         }
@@ -103,7 +101,6 @@ impl Counters {
             Fault::Backoff => &self.backoff,
             #[cfg(feature = "plugin-processor")]
             Fault::Transport => &self.transport,
-            #[cfg(feature = "plugin-processor")]
             Fault::InvalidReply => &self.invalid_reply,
             Fault::Unavailable => &self.unavailable,
         };

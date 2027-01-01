@@ -98,6 +98,7 @@ impl SendGuard {
         };
         if let Ok(attempt) = u32::try_from(ordinal) {
             let result = naway_plugin::headers::AttemptResultView {
+                retry: None,
                 attempt,
                 outcome: naway_plugin::headers::AttemptOutcome::NotSent,
                 status: None,
@@ -105,6 +106,51 @@ impl SendGuard {
             };
             hooks.observe(result, None).await;
         }
+    }
+
+    /// 仅在宿主已经判定可重试后进入。等待和执行同享身份及转发总期限，失权保留原结果。
+    pub(crate) async fn retry_within(
+        &mut self,
+        mut facts: naway_plugin::headers::AttemptResultView,
+        trace: Option<u32>,
+        host_delay: u64,
+        deadline: Option<Instant>,
+    ) -> Option<()> {
+        use naway_plugin::headers::{AttemptOutcome, RetryView};
+        if matches!(facts.outcome, AttemptOutcome::Uncertain) || facts.cancelled {
+            return None;
+        }
+        self.principal_key()?;
+        let end = deadline.map_or(self.expires, |d| d.min(self.expires));
+        let remaining_ms =
+            u64::try_from(end.saturating_duration_since(Instant::now()).as_millis()).ok()?;
+        if host_delay >= remaining_ms {
+            return None;
+        }
+        facts.retry = Some(RetryView {
+            remaining_ms,
+            has_alternative: true,
+        });
+        let hooks = self.attempt_hooks.as_mut()?;
+        let (delay, index) = tokio::time::timeout_at(end.into(), hooks.retry(facts, trace))
+            .await
+            .ok()??;
+        *Arc::make_mut(&mut self.used).get_mut(index)? = true;
+        let slot = self.lease.slots.get(index)?.as_ref()?;
+        self.principal_key()?;
+        let delay = Duration::from_millis(host_delay.max(delay));
+        if delay >= end.saturating_duration_since(Instant::now()) {
+            return None;
+        }
+        if !delay.is_zero() {
+            tokio::select! {
+                biased;
+                _=slot.revoked()=>return None,
+                _=tokio::time::sleep(delay)=>{}
+            }
+        }
+        self.principal_key()?;
+        (Instant::now() < end).then_some(())
     }
 
     /// 业务作用：将一般请求阶段实际消费的授权纳入稍后每次发送的复验范围。

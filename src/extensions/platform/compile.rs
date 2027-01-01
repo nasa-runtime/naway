@@ -237,7 +237,13 @@ pub(crate) fn compile(
             .as_ref()
             .map(|s| PathLimits::from(&s.limits))
             .unwrap_or_default();
-        registry.routes("default", &mut cfg.routes, ownership, limits)?;
+        registry.routes(
+            "default",
+            &mut cfg.routes,
+            ownership,
+            limits,
+            &cfg.upstreams,
+        )?;
     } else {
         for proxy in &mut cfg.proxies {
             registry.routes(
@@ -245,6 +251,7 @@ pub(crate) fn compile(
                 &mut proxy.routes,
                 ownership,
                 PathLimits::from(&proxy.limits),
+                &cfg.upstreams,
             )?;
         }
     }
@@ -577,6 +584,7 @@ impl<'a> Registry<'a> {
                 "services":grant.services,"prepare":grant.prepare,"target_fields":grant.target_fields,
                 "audiences":grant.audiences,"principal":grant.principal,"principal_read":grant.principal_read,"principal_output":grant.principal_output,
                 "admission":grant.admission,"native":grant.native,
+                "max_retry_delay_ms":grant.max_retry_delay_ms,
                 "signing_templates":grant.signing_templates,
                 "inputs":grant.inputs,"outputs":grant.outputs,"log_templates":grant.log_templates
             }));
@@ -826,6 +834,7 @@ impl<'a> Registry<'a> {
         routes: &mut [RouteCfg],
         ownership: &OwnershipCatalog,
         limits: PathLimits,
+        upstreams: &crate::config::model::UpstreamsCfg,
     ) -> Result<()> {
         #[cfg(feature = "plugin-processor")]
         super::processor::check_resources(proxy, routes, self.requirements.values().copied())?;
@@ -884,6 +893,47 @@ impl<'a> Registry<'a> {
             )
             .with_context(|| format!("route {proxy}/{} plugin plan", route.id))?;
             plan.path_limits = limits;
+            if plan.decides_retry() {
+                let service = route
+                    .uri
+                    .strip_prefix("lb://")
+                    .and_then(|name| upstreams.services.get(name))
+                    .context("retry service missing")?;
+                let policy = crate::upstream::NextUpstreamPolicy::parse(
+                    service.next_upstream.as_deref(),
+                    service.next_upstream_tries,
+                    service.next_upstream_backoff_ms,
+                )?;
+                ensure!(
+                    service.instances.len() >= 2
+                        && policy.has_trigger()
+                        && policy.max_attempts() > 1,
+                    "retry_decide requires a retryable service with two or more nodes"
+                );
+                // 选择范围、重试触发条件和预算任一变化都需要重新核对试跑与审批证据。
+                plan.digest = digest(&serde_json::to_vec(&(
+                    "retry.v1",
+                    &plan.digest,
+                    &service.next_upstream,
+                    policy.tries,
+                    policy.backoff_ms,
+                    service.retry_budget.as_ref().map(|b| {
+                        (
+                            b.enabled,
+                            b.budget_percent,
+                            b.min_retry_concurrency,
+                            b.min_retries_per_window,
+                            b.window_ms,
+                        )
+                    }),
+                    service
+                        .instances
+                        .iter()
+                        .map(|n| (&n.uri, n.healthy, n.down, n.backup, n.weight))
+                        .collect::<Vec<_>>(),
+                ))?);
+                plan.retry = Some(Box::new(policy));
+            }
             for step in &plan.steps {
                 if let Some(Condition::Path {
                     literal,
@@ -1087,6 +1137,11 @@ fn check_grant(grant: &Grant, package: &Package, entry: &Hook) -> Result<()> {
     methods(&grant.scope.methods)?;
     let native = matches!(package.manifest.runtime, Runtime::Native { .. });
     ensure!(native == grant.native.is_some(), "native grant mismatch");
+    ensure!(
+        grant.max_retry_delay_ms.is_some() == (entry.phase == "retry_decide")
+            && grant.max_retry_delay_ms.is_none_or(|ms| ms <= 60000),
+        "retry decision requires an explicit delay limit"
+    );
     let mut required = entry.requires.clone();
     if let Some(approval) = &grant.native {
         // 启动权限只交给监督器，业务入口不能自行申请或转交执行宿主命令的资格。
@@ -1215,7 +1270,7 @@ fn check_grant(grant: &Grant, package: &Package, entry: &Hook) -> Result<()> {
                     && limits.max_output_bytes >= 64
             } else {
                 grant.prepare.is_none()
-                    && if entry.phase == "select_upstream" {
+                    && if matches!(entry.phase.as_str(), "select_upstream" | "retry_decide") {
                         grant.services.len() == 1
                     } else {
                         grant.services.is_empty()
@@ -1307,6 +1362,7 @@ fn bind(
                 | "response_body_stream"
                 | "handle"
                 | "select_upstream"
+                | "retry_decide"
                 | "discover"
                 | "validate_config"
                 | "ingress"
@@ -1834,7 +1890,12 @@ fn plan(
             !step.binding.contract.read_target.is_empty()
                 || matches!(
                     step.binding.binding.phase.as_str(),
-                    "route_matched" | "handle" | "complete" | "attempt_result" | "on_error"
+                    "route_matched"
+                        | "handle"
+                        | "complete"
+                        | "attempt_result"
+                        | "retry_decide"
+                        | "on_error"
                 )
         })
         .then(|| MatchedTarget {
@@ -1844,6 +1905,25 @@ fn plan(
         });
     #[cfg(feature = "plugin-processor")]
     {
+        let mut retries = active.values().filter(|entry| entry.contract.retry_decide);
+        if let Some(retry) = retries.next() {
+            let service = route
+                .uri
+                .strip_prefix("lb://")
+                .context("retry requires a fixed service")?;
+            ensure!(
+                retries.next().is_none()
+                    && protection.is_some()
+                    && can_require(retry)
+                    && retry.grant.services == [service]
+                    && required.contains(&retry.binding.id)
+                    && retry
+                        .methods
+                        .iter()
+                        .all(|m| matches!(m.as_str(), "GET" | "HEAD")),
+                "retry_decide requires one mandatory protected read-only binding for this service"
+            );
+        }
         let mut selectors = active
             .values()
             .filter(|entry| entry.contract.select_upstream);
@@ -1872,7 +1952,7 @@ fn plan(
             handlers.next().is_none() && can_require(handler)
                 && route.uri.is_empty()
                 && handler.methods.iter().all(|method| matches!(method.as_str(), "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE"))
-                && !active.values().any(|step| matches!(step.binding.phase.as_str(), "sign_attempt" | "before_attempt" | "attempt_result" | "request_body_stream" | "request_trailers")),
+                && !active.values().any(|step| matches!(step.binding.phase.as_str(), "sign_attempt" | "before_attempt" | "attempt_result" | "retry_decide" | "request_body_stream" | "request_trailers")),
             "handle requires one local terminal covering all route methods without streaming upload or forwarding steps"
         );
     }
@@ -2006,6 +2086,7 @@ fn plan(
         matched_target,
         before_attempt,
         attempt_result,
+        retry: None,
         on_error,
         complete,
         request_entity,

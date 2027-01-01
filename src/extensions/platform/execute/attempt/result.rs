@@ -38,6 +38,36 @@ impl AttemptHooks {
             && call.stop_retry
     }
 
+    /// 只接受本轮唯一的明确表决。后续 21、22 和发送门使用含裁决授权的新副本。
+    pub(in crate::extensions::platform) async fn retry(
+        &mut self,
+        result: AttemptResultView,
+        trace: Option<u32>,
+    ) -> Option<(u64, usize)> {
+        use naway_plugin::headers::RetryVote;
+        let mut call = self.call.as_ref().clone();
+        let index = call
+            .plan
+            .steps
+            .iter()
+            .position(|step| step.binding.contract.retry_decide)?;
+        call.attempt = Some(AttemptFacts {
+            ordinal: result.attempt,
+            trace,
+        });
+        call.result = Some(result);
+        call.phase("retry_decide", None, &mut HeaderMap::new())
+            .await
+            .ok()?;
+        let ms = match call.retry_vote? {
+            RetryVote::Stop => return None,
+            RetryVote::Continue => 0,
+            RetryVote::Delay(ms) => u64::from(ms),
+        };
+        std::sync::Arc::make_mut(&mut self.call).used[index] = true;
+        Some((ms, index))
+    }
+
     /// 业务作用: 被取消的尝试也只登记一次结果，观察任务受独立容量限制。
     ///
     /// 参数说明:

@@ -2032,7 +2032,16 @@ pub struct NextUpstreamPolicy {
 
 impl NextUpstreamPolicy {
     /// 业务作用：编译重试触发条件、次数和退避，保证失败转移具有明确上限。
-    fn parse(raw: Option<&[String]>, tries: usize, backoff_ms: u64) -> Result<Self> {
+    pub(crate) fn retries_status(&self, status: u16) -> bool {
+        match status {
+            502 => self.http_502,
+            503 => self.http_503,
+            504 => self.http_504,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn parse(raw: Option<&[String]>, tries: usize, backoff_ms: u64) -> Result<Self> {
         let Some(items) = raw else {
             let mut policy = Self::default_retry();
             policy.tries = tries;

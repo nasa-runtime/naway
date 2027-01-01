@@ -355,6 +355,19 @@ impl Program {
                                 value.as_boolean().context("reject must be a boolean")?;
                             ensure!(self.contract.reject, "reject field outside grant");
                         }
+                        "retry" => {
+                            use crate::headers::RetryVote;
+                            action.retry = Some(match value {
+                                Value::String(ref s) if s.as_bytes().as_ref() == b"stop" => {
+                                    RetryVote::Stop
+                                }
+                                Value::String(ref s) if s.as_bytes().as_ref() == b"continue" => {
+                                    RetryVote::Continue
+                                }
+                                Value::Integer(n) => RetryVote::Delay(u32::try_from(n)?),
+                                _ => bail!("invalid retry vote"),
+                            });
+                        }
                         "stop_retry" => {
                             action.stop_retry =
                                 value.as_boolean().context("stop_retry must be a boolean")?;

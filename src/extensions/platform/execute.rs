@@ -86,6 +86,7 @@ pub(crate) struct Call {
     ws: Option<naway_plugin::headers::WebSocketView>,
     result: Option<AttemptResultView>,
     stop_retry: bool,
+    retry_vote: Option<naway_plugin::headers::RetryVote>,
     cache: Option<cache::Decision>,
     local: Option<Box<naway_plugin::headers::LocalResponse>>,
     error: Option<ErrorView>,
@@ -186,6 +187,7 @@ impl Call {
             ws: None,
             result: None,
             stop_retry: false,
+            retry_vote: None,
             cache: None,
             local: None,
             error: None,
@@ -309,7 +311,10 @@ impl Call {
         #[cfg(feature = "plugin-processor")]
         if let Some(guard) = parts.extensions.get_mut::<super::SendGuard>() {
             guard.include_headers(&self.used);
-            if self.plan.before_attempt || self.plan.attempt_result || self.plan.selects_upstream()
+            if self.plan.before_attempt
+                || self.plan.attempt_result
+                || self.plan.selects_upstream()
+                || self.plan.decides_retry()
             {
                 guard.attempt_hooks = Some(AttemptHooks::new(self));
             }
@@ -543,6 +548,7 @@ impl Call {
                 outputs,
                 reject,
                 stop_retry,
+                retry,
                 error_code,
                 skip_cache,
                 cache_partition,
@@ -607,14 +613,19 @@ impl Call {
             }
             self.outputs[position] = outputs;
             self.stop_retry |= stop_retry;
+            if let Some(vote) = retry {
+                self.retry_vote = Some(vote);
+            }
             if let Some(code) = error_code {
                 self.error_code = Some(code);
             }
-            event.finish(if stop_retry {
-                "stop_retry"
-            } else {
-                "continued"
-            });
+            event.finish(
+                if stop_retry || matches!(retry, Some(naway_plugin::headers::RetryVote::Stop)) {
+                    "stop_retry"
+                } else {
+                    "continued"
+                },
+            );
             #[cfg(feature = "admin-grpc")]
             trial.pass();
             step.metrics.continued.fetch_add(1, Ordering::Relaxed);
@@ -755,10 +766,10 @@ impl Step {
         _deadline: std::time::Instant,
     ) -> Result<(Reply, BTreeMap<String, Vec<String>>), Fault> {
         match input {
-            Payload::Local(bytes) => self
-                .invoke(slot, &bytes, event)
-                .await
-                .map(|reply| (reply, BTreeMap::new())),
+            Payload::Local(bytes) => self.invoke(slot, &bytes, event).await.and_then(|reply| {
+                self.check_delay(&reply.action)?;
+                Ok((reply, BTreeMap::new()))
+            }),
             #[cfg(feature = "plugin-processor")]
             Payload::Headers(request) => {
                 // RPC 的传输状态只在实际命中远端入口后创建，避免扩大所有本地阶段的任务栈。
@@ -772,6 +783,20 @@ impl Step {
                 call.await
             }
         }
+    }
+
+    pub(super) fn check_delay(&self, action: &Action) -> Result<(), Fault> {
+        if let Some(naway_plugin::headers::RetryVote::Delay(ms)) = action.retry {
+            if self
+                .binding
+                .grant
+                .max_retry_delay_ms
+                .is_none_or(|limit| ms > limit)
+            {
+                return Err(Fault::InvalidReply);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn encode(

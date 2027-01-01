@@ -370,9 +370,10 @@ export function grantEditor(ui, version, hook) {
     if (native) {
       data.native = { isolation_profile: "native-local-v1", max_workers: 1 };
     }
-    if (remote) {
+    if (remote || ["select_upstream","retry_decide"].includes(hook.phase)) {
       data.services = [];
     }
+    if (hook.phase === "retry_decide") data.max_retry_delay_ms = 250;
     if (hook.phase === "authenticate") {
       data.audiences = [];
       data.principal = {

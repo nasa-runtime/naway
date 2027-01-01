@@ -147,6 +147,12 @@ pub struct Grant {
     #[serde(default)]
     pub log_templates: Vec<String>,
     pub limits: Limits,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_retry_delay_ms: Option<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

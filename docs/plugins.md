@@ -413,6 +413,41 @@ end
 
 单独授予 `retry.stop` 后，入口可返回 `{ stop_retry = true }`，保留当前响应或错误并停止后续重试。重试方法、预算和实例选择仍由宿主管理。观察入口失权或执行失败时保留宿主的重试判断。取消时在有观察容量的情况下安排只读通知，通知结果不影响已取消的请求。
 
+#### 重试裁决
+
+第 61 项 `retry_decide` 运行在第 24 项观察之后、下一次第 21 项选址之前。只在受保护的普通 GET、HEAD 路由上启用。指定 `lb://` 静态单源，2 至 32 个节点，沿用第 21 项的服务范围限制，开启可用的 `next_upstream` 条件。需要同时编译 `lua-scripts` 和 `plugin-processor`。
+
+```yaml
+# 隔离 Lua 包的 hooks 项
+- phase: retry_decide
+  entry: vote
+  protocols: [http]
+  effects: [read_only]
+  requires: [attempt.result.read, retry.decide, config.read]
+  reads:
+    config: {mode: paths, paths: [/delay_ms]}
+```
+
+例如安装此包后定义绑定 `vote-books`。绑定使用 `failure_mode: closed`，授权锁定 `services: [books]`、对应方法与路由，并填 `max_retry_delay_ms: 250`。该值为允许插件提出的最大延迟，范围 0 至 60000，零只允许停止或沿用宿主退避。在路由的 `plugins.retry_decide` 中显式引用唯一绑定，同时把 `vote-books` 列入该路由保护要求的 `required_bindings`。配置值由包的 Schema 和授权投影共同限定。
+
+```lua
+return function(ctx)
+  local r = ctx.result
+  if r.status ~= 503 or r.attempt ~= 1 or not r.retry.has_alternative then
+    return {retry = "stop"}
+  end
+  if ctx.config.delay_ms >= r.retry.remaining_ms then
+    return {retry = "stop"}
+  end
+  return {retry = ctx.config.delay_ms}  -- 示例配置为正整数
+end
+```
+
+* 只有宿主允许重放、24 未建议停止、次数和预算有余量、仍有健康备选且已确认响应或未移交时才投递。已经移交且结果未知时停止。视图只增加剩余毫秒数与是否有备选，不暴露地址或凭据。
+* 必须返回一个明确决定。`"stop"` 保留原结果，`"continue"` 沿用宿主退避，正整数与宿主退避取较大值。超时、错误、越权或无法完成等待均停止。退避时不持有活动重试位，结束时重验授权、重新取预算，再选址、签名和移交。失去第 61 项授权只阻止追加尝试。
+* 试跑样本的 `upstream: [503, 200]` 表示可提供另一个节点的结果。用 `retry_remaining_ms: [1000]` 给出每次候选重试的剩余时间。缺失必需样本显示未覆盖。试跑报告记录决定和拟等待毫秒数，不实际休眠、占用生产预算或回源。
+
+
 ### 映射网关错误
 
 一条普通 HTTP 路由可以绑定一个隔离 Lua `on_error`。宿主在响应提交前投递自己确认的认证、保护、请求正文或回源错误。入口使用 `effects: [read_only]` 和 `failure_mode: open`。授予 `error.read` 后可读取 `ctx.error.kind` 和 `ctx.error.status`。入口接收稳定的类别和状态，业务凭据、正文及后端异常文本不进入调用视图。
@@ -650,7 +685,7 @@ Lua 入口使用独立工作进程，准备时检查脚本工厂，调用时重�
 在插件中心的“路由执行链”展开“按依赖排序的插件链与本机支持范围”，或读取 `GET /api/plugins/capabilities` 的 `capabilities.stages`。编号由 [SDK 阶段表](../sdk/rust/naway-plugin/src/stages.rs) 固定。按生命周期和触发事件识别分支，同阶段先满足数据依赖，再按 `order` 和绑定名排序。只有显式启用、通过预检且实际到达的步骤会运行。
 
 * `compiled` 表示本机编译了相应模块，具体协议、制品、权限与路由组合仍需预检。`not_compiled` 表示本机缺少必要的构建特性。
-* `planned` 仅说明预留的执行位置，不能装配。当前 54–73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
+* `planned` 仅说明预留的执行位置，不能装配。当前 54–60、62–73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
 * 普通 HTTP 每次回源在 23 之后、24 之前同步移交。重试重入 21。连接、会话、每次依赖调用及后台事件按各自触发条件执行，不能按表循环调用。
 
 <details>
@@ -699,7 +734,7 @@ Lua 入口使用独立工作进程，准备时检查脚本工厂，调用时重�
 | 23 | `sign_attempt` | 路由 | `attempt` | 裁决处理器 |
 | — | **宿主实际发送到选定的业务节点** | 每次尝试 | 传输就绪并复验通过 | 首发、重试分别计数 |
 | 24 | `attempt_result` | 路由 | `attempt_end` | Lua 与裁决处理器 |
-| 61 | `retry_decide` | 路由 | `retry_eligible` | 预留 |
+| 61 | `retry_decide` | 路由 | `retry_eligible` | Lua 与裁决处理器 |
 | 58 | `circuit_record` | 路由 | `final_attempt_end` | 预留 |
 | 59 | `fallback_select` | 路由 | `open_or_failure` | 预留 |
 | 25 | `cache_store` | 路由 | `cache_fill` | Lua |

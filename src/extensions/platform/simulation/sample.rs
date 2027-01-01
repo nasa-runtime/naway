@@ -111,6 +111,8 @@ pub(crate) struct Sample {
     #[serde(default)]
     pub(super) upstream: Vec<u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) retry_remaining_ms: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) candidate_zones: Vec<Vec<Option<String>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) grpc: Option<RpcFixture>,
@@ -431,7 +433,12 @@ impl Suite {
                 "invalid candidate fixture"
             );
             ensure!(
-                sample.upstream.len() <= 8
+                sample.retry_remaining_ms.len() <= sample.upstream.len()
+                    && sample
+                        .retry_remaining_ms
+                        .iter()
+                        .all(|ms| (1..=86400000).contains(ms))
+                    && sample.upstream.len() <= 8
                     && sample
                         .upstream
                         .iter()

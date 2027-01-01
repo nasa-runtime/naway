@@ -268,21 +268,28 @@ impl Attempt {
             .attempt_hooks
             .as_ref()
             .filter(|hooks| hooks.has_results())?;
+        Some((hooks.clone(), self.facts(cancelled)?))
+    }
+
+    /// 61 使用传输层实际结果，不能从错误类型猜测是否已经交付。
+    pub(crate) fn retry_facts(&self) -> Option<(AttemptResultView, Option<u32>)> {
+        Some((self.facts(false)?, self.event.attempt()))
+    }
+
+    fn facts(&self, cancelled: bool) -> Option<AttemptResultView> {
         let attempt = u32::try_from(self.ordinal).ok()?;
         let outcome = match self.stage {
             Stage::Reserved | Stage::Queued => AttemptOutcome::NotSent,
             Stage::Submitted => AttemptOutcome::Uncertain,
             Stage::Response => AttemptOutcome::Responded,
         };
-        Some((
-            hooks.clone(),
-            AttemptResultView {
-                attempt,
-                outcome,
-                status: self.status,
-                cancelled,
-            },
-        ))
+        Some(AttemptResultView {
+            retry: None,
+            attempt,
+            outcome,
+            status: self.status,
+            cancelled,
+        })
     }
 
     /// 业务作用: 判断当前请求是否已取得逐次结果的观察资格。

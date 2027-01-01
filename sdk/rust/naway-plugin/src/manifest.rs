@@ -454,6 +454,7 @@ impl Hook {
                             | "route_matched"
                             | "complete"
                             | "attempt_result"
+                            | "retry_decide"
                             | "on_error"
                     )
             }
@@ -589,6 +590,7 @@ impl Hook {
                     | "route_matched"
                     | "complete"
                     | "attempt_result"
+                    | "retry_decide"
                     | "on_error"
             ) || (self.reads.principal.is_none() && self.effects == ["read_only"]),
             "preparation, route match, result and error hooks must be read only"
