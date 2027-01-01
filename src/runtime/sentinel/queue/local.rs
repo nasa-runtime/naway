@@ -41,6 +41,16 @@ struct Entry {
     _slot: StateSlot,
 }
 
+/// 由宿主固定的调度身份及适用的状态限额。
+#[derive(Clone, Copy)]
+pub(crate) struct QueueKey<'a> {
+    pub(crate) key: &'a str,
+    pub(crate) scope: &'a str,
+    pub(crate) max_active_keys: usize,
+    pub(crate) active_keys_fail_open: bool,
+    pub(crate) state_budget: Option<&'a crate::control::ownership::state::Budget>,
+}
+
 struct Waiting {
     entry: Arc<Entry>,
     ticket: u64,
@@ -64,6 +74,22 @@ impl Default for Local {
 }
 
 impl Local {
+    /// 业务作用: 校验候选能否沿用调度合同或在旧债务结束后启用新的合同。
+    ///
+    /// 参数说明:
+    /// - `key`：规则的稳定宿主调度身份。
+    /// - `policy`：新规划的排队策略。移作其他保护计算时为空。
+    ///
+    /// 返回: 可兼容承接或没有仍存活到期项时为真。
+    #[cfg(feature = "plugin-processor")]
+    pub(crate) fn compatible(&self, key: &str, policy: Option<Policy>) -> bool {
+        self.entries.lock().values.get(key).is_none_or(|entry| {
+            policy == Some(entry.policy)
+                || (Arc::strong_count(entry) == 1
+                    && entry.schedule.lock().can_replace(self.now_us()))
+        })
+    }
+
     /// 业务作用：在同维度FIFO与共享资源预算内等待实际匀速放行权，取消自动归还本地名额。
     ///
     /// 参数说明：
@@ -95,14 +121,42 @@ impl Local {
         {
             return Err(Rejected::Unavailable);
         }
-        if self.retired.load(Ordering::Acquire) {
-            return Err(Rejected::Retired);
-        }
-        let Some(entry) = self.entry(request, policy)? else {
-            super::metrics::state_open();
-            return Ok(());
+        let key = QueueKey {
+            key: request.key,
+            scope: request.scope,
+            max_active_keys: request.max_active_keys,
+            active_keys_fail_open: request.active_keys_fail_open,
+            state_budget: request.state_budget,
         };
-        let (reservation, retained) = {
+        self.admit_guarded(key, policy, context, || Ok(())).await
+    }
+
+    /// 业务作用: 在创建预约与实际领取时同时复核宿主授权，异步等待期间归还提交门。
+    ///
+    /// 参数说明:
+    /// - `key`：独立策略的真实计量身份及状态资源。
+    /// - `policy`：已验证的间隔、队列容量和最大等待。
+    /// - `context`：固定的请求期限和实体上界。
+    /// - `gate`：同步取得当前授权的回调，失败时不能继续预约或领取。
+    ///
+    /// 返回: 当前请求实际领取后成功。失权、超时或容量不足时归还预约。
+    pub(crate) async fn admit_guarded<G>(
+        self: &Arc<Self>,
+        key: QueueKey<'_>,
+        policy: Policy,
+        context: Context,
+        gate: impl Fn() -> Result<G, Rejected>,
+    ) -> Result<(), Rejected> {
+        let (entry, reservation, retained) = {
+            // 只在同步调度范围持有授权，撤权不能越过创建和实际放行的临界区。
+            let _gate = gate()?;
+            if self.retired.load(Ordering::Acquire) {
+                return Err(Rejected::Retired);
+            }
+            let Some(entry) = self.entry(key, policy)? else {
+                super::metrics::state_open();
+                return Ok(());
+            };
             let mut schedule = entry.schedule.lock();
             let now = self.now_us();
             let remaining = context
@@ -112,7 +166,7 @@ impl Local {
                 .min(u128::from(u64::MAX)) as u64;
             let deadline = now.checked_add(remaining).ok_or(Rejected::Clock)?;
             // 快路径不占用等待名额；只有确实需要延迟时才验证实体上界并预留实际资源。
-            match schedule.reserve(policy, now, deadline, false) {
+            let (reservation, retained) = match schedule.reserve(policy, now, deadline, false) {
                 Reservation::Rejected(Rejected::UnknownBody) => {
                     let bytes = context.retained_bound.ok_or(Rejected::UnknownBody)?;
                     let retained = Retained::acquire(bytes).ok_or(Rejected::Capacity)?;
@@ -122,7 +176,9 @@ impl Local {
                     )
                 }
                 result => (result, None),
-            }
+            };
+            drop(schedule);
+            (entry, reservation, retained)
         };
         let (ticket, due_us) = match reservation {
             Reservation::Admitted => return Ok(()),
@@ -156,7 +212,12 @@ impl Local {
             if self.retired.load(Ordering::Acquire) {
                 return Err(Rejected::Retired);
             }
-            match entry.schedule.lock().claim(policy, ticket, self.now_us()) {
+            let result = {
+                // 排队期间可能换代或撤权。只有持有当前权限的队首才能推进实际放行时刻。
+                let _gate = gate()?;
+                entry.schedule.lock().claim(policy, ticket, self.now_us())
+            };
+            match result {
                 Claim::Admitted => return Ok(()),
                 Claim::Rejected(reason) => return Err(reason),
                 Claim::Wait(next) => wait_us = next,
@@ -173,7 +234,7 @@ impl Local {
     /// 返回：共享状态；规则显式允许的维度软门可返回None，物理或归属不足始终拒绝。
     fn entry(
         self: &Arc<Self>,
-        request: RateLimitRequest<'_>,
+        request: QueueKey<'_>,
         policy: Policy,
     ) -> Result<Option<Arc<Entry>>, Rejected> {
         if let Some(budget) = request.state_budget {
@@ -186,13 +247,17 @@ impl Local {
         if self.retired.load(Ordering::Acquire) {
             return Err(Rejected::Retired);
         }
+        let now = self.now_us();
         if let Some(entry) = entries.values.get(request.key) {
-            if entry.policy != policy || entry.scope.as_ref() != request.scope {
+            if entry.policy == policy && entry.scope.as_ref() == request.scope {
+                return Ok(Some(entry.clone()));
+            }
+            // 不匹配的新策略只能接管已清空预约且间隔已经结束的状态。
+            if Arc::strong_count(entry) != 1 || !entry.schedule.lock().expired(now) {
                 return Err(Rejected::Unavailable);
             }
-            return Ok(Some(entry.clone()));
+            entries.sweep(now);
         }
-        let now = self.now_us();
         let active = entries.scopes.get(request.scope).copied().unwrap_or(0);
         if now.saturating_sub(entries.last_sweep_us) >= 1_000_000
             || active >= request.max_active_keys

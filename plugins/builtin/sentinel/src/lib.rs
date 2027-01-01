@@ -1,6 +1,8 @@
 //! 随发行版注册的本地连续令牌桶。配置和算法均由插件持有。
 use anyhow::{ensure, Context, Result};
-use naway_plugin::rate::{Descriptor, Proposal, RatePolicy, Verdict};
+use naway_plugin::rate::{
+    Descriptor, Proposal, QueueDescriptor, QueueSchedule, RatePolicy, Verdict,
+};
 use serde_json::{json, Value};
 
 pub const RATE: Descriptor = Descriptor {
@@ -22,6 +24,79 @@ pub const RATE: Descriptor = Descriptor {
     prepare: Bucket::prepare,
 };
 
+pub const QUEUE: QueueDescriptor = QueueDescriptor {
+    id: "naway.sentinel",
+    api: 1,
+    entry: "queue",
+    implementation: include_bytes!("lib.rs"),
+    schema: || {
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["rate", "behavior", "max_queue", "max_wait_ms"],
+            "properties": {
+                "rate": {"type": "string", "minLength": 1, "maxLength": 32},
+                "behavior": {"type": "string", "enum": ["queue"]},
+                "max_queue": {"type": "integer", "minimum": 1, "maximum": 4096},
+                "max_wait_ms": {"type": "integer", "minimum": 1, "maximum": 60000}
+            }
+        })
+    },
+    prepare: prepare_queue,
+};
+
+/// 业务作用: 将匀速规则转换为保守微秒间隔，等待实体仍由宿主管理。
+///
+/// 参数说明:
+/// - `config`：已获准的速率、队列容量与最长等待。
+///
+/// 返回: 返回固定调度参数。非法单位、空队列或无限等待阻止准备。
+fn prepare_queue(config: &Value) -> Result<QueueSchedule> {
+    let (limit, window_ms) = parse_rate(config)?;
+    let max_pending = config["max_queue"]
+        .as_u64()
+        .context("missing queue capacity")?;
+    let max_wait_ms = config["max_wait_ms"]
+        .as_u64()
+        .context("missing queue wait")?;
+    ensure!(
+        config["behavior"] == "queue"
+            && (1..=4096).contains(&max_pending)
+            && (1..=60_000).contains(&max_wait_ms),
+        "invalid queue policy"
+    );
+    Ok(QueueSchedule {
+        min_gap_us: (window_ms * 1000).div_ceil(limit).max(1),
+        max_pending: max_pending as usize,
+        max_wait_ms,
+    })
+}
+
+/// 业务作用: 统一解析网关路由策略批准的速率及时间单位。
+///
+/// 参数说明:
+/// - `config`：包含速率声明的策略投影。
+///
+/// 返回: 返回每窗口的正请求数和窗口毫秒数，非法速率阻止准备。
+fn parse_rate(config: &Value) -> Result<(u64, u64)> {
+    let raw = config["rate"].as_str().context("missing rate")?.trim();
+    let (n, window) = match raw.split_once('/') {
+        None => (raw, 1000),
+        Some((n, suffix)) => (
+            n.strip_suffix('r').unwrap_or(n),
+            match suffix {
+                "s" => 1000,
+                "m" | "min" => 60000,
+                "h" => 3600000,
+                _ => anyhow::bail!("unsupported rate unit"),
+            },
+        ),
+    };
+    let limit = u64::from(n.parse::<u32>().context("invalid rate")?);
+    ensure!(limit > 0, "rate must be positive");
+    Ok((limit, window))
+}
+
 // 一个令牌等于 window 个单位，每毫秒补 limit 个单位。状态保留不足一枚令牌的部分。
 struct Bucket {
     limit: u64,
@@ -36,21 +111,7 @@ impl Bucket {
     ///
     /// 返回: 返回独立令牌桶算法。未知单位、非法速率或容量溢出时拒绝。
     fn prepare(config: &Value) -> Result<Box<dyn RatePolicy>> {
-        let raw = config["rate"].as_str().context("missing rate")?.trim();
-        let (n, window) = match raw.split_once('/') {
-            None => (raw, 1000),
-            Some((n, suffix)) => (
-                n.strip_suffix('r').unwrap_or(n),
-                match suffix {
-                    "s" => 1000,
-                    "m" | "min" => 60000,
-                    "h" => 3600000,
-                    _ => anyhow::bail!("unsupported rate unit"),
-                },
-            ),
-        };
-        let limit = n.parse::<u32>().context("invalid rate")? as u64;
-        ensure!(limit > 0, "rate must be positive");
+        let (limit, window) = parse_rate(config)?;
         let burst = config["burst"].as_u64().unwrap_or(0);
         let capacity = (limit + burst)
             .checked_mul(window)

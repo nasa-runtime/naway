@@ -19,6 +19,7 @@ pub enum Scope {
 pub enum Support {
     Lua,
     Processor,
+    Builtin,
     LuaOrHeaderProcessor,
     LuaWithProcessor,
     LuaWithEdge,
@@ -80,7 +81,7 @@ pub const STAGES: &[Stage] = &[
     stage(13, "authorize", Route, Processor, "route"),
     stage(14, "admit", Route, Processor, "route"),
     stage(54, "rate_limit", Route, Processor, "logical_request"),
-    stage(55, "queue_schedule", Route, Planned, "logical_request"),
+    stage(55, "queue_schedule", Route, Builtin, "logical_request"),
     stage(
         15,
         "request_headers",

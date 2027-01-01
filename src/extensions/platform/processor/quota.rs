@@ -27,6 +27,7 @@ use std::{
 #[derive(Default, Debug)]
 pub(in crate::extensions::platform) struct Book {
     pub(super) rates: super::rate::Ledger,
+    pub(super) queues: OnceLock<Arc<crate::runtime::sentinel::queue::local::Local>>,
     epoch: OnceLock<Instant>,
     windows: Mutex<Windows>,
 }
@@ -217,8 +218,11 @@ impl Book {
         ensure!(
             next.routes
                 .iter()
-                .flat_map(|route| &route.plan.rates)
-                .all(|op| self.rates.compatible(op)),
+                .all(|route| route.plan.rates.iter().all(|op| op.compatible(
+                    &route.plan.steps[op.position].binding,
+                    &self.rates,
+                    self.queues.get().map(Arc::as_ref),
+                ))),
             "incompatible active rate state"
         );
         Ok(())

@@ -3,13 +3,19 @@ use anyhow::{ensure, Context, Result};
 use naway_plugin::stages::{find, Scope, Stage, Support, STAGES};
 use serde_json::{json, Value};
 
+/// 业务作用: 向管理端区分节点已编译能力、预留阶段与由父阶段执行的动作。
+///
+/// 参数说明:
+/// - `stage`：SDK 中的稳定阶段和执行器要求。
+///
+/// 返回: 返回节点可装配范围的标记，具体路由和授权仍需候选校验。
 fn availability(stage: &Stage) -> &'static str {
     let lua = cfg!(feature = "lua-scripts");
     let processor = cfg!(feature = "plugin-processor");
     let compiled = match stage.support {
         Support::Planned => return "planned",
         Support::IncludedIn(_) => return "included",
-        Support::Processor => processor,
+        Support::Processor | Support::Builtin => processor,
         Support::LuaOrHeaderProcessor => lua || processor,
         Support::LuaWithProcessor => lua && processor,
         Support::LuaWithEdge => lua && cfg!(feature = "grpc-edge"),

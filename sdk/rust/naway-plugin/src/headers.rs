@@ -250,6 +250,7 @@ pub enum ErrorKind {
     AccessDenied,
     QuotaExhausted,
     RateLimited,
+    QueueLimited,
     PolicyUnavailable,
     UpstreamFailure,
     UpstreamTimeout,

@@ -20,6 +20,7 @@ use std::{
 
 pub(in crate::extensions::platform) enum Binding {
     Builtin(Box<dyn RatePolicy>),
+    Queue(crate::runtime::sentinel::queue::Policy),
     Remote(Box<remote::Provider>),
 }
 
@@ -107,7 +108,42 @@ pub(in crate::extensions::platform) struct Operation {
     rule: ManagedFlow,
     domain: RateDomain,
 }
+/// 业务作用: 由规则的控制行为确定真正关联的阶段，避免同一规则同时扣减和排队。
+///
+/// 参数说明:
+/// - `rule`：已解析的受管流控声明。
+///
+/// 返回: 匀速行为使用排队入口，其余行为使用速率入口。
+fn phase(rule: &ManagedFlow) -> &'static str {
+    if rule.parameters.get("behavior").and_then(Value::as_str) == Some("queue") {
+        "queue_schedule"
+    } else {
+        "rate_limit"
+    }
+}
+
 impl Operation {
+    /// 业务作用: 让发布者同时检查计量状态与同身份队列的交接条件。
+    ///
+    /// 参数说明:
+    /// - `bound`：候选已准备的执行绑定。
+    /// - `ledger`：活动代的本机计量权威。
+    /// - `queues`：已产生的调度状态。
+    ///
+    /// 返回: 无不兼容余额、预约或放行间隔时为真。
+    pub(super) fn compatible(
+        &self,
+        bound: &Bound,
+        ledger: &Ledger,
+        queues: Option<&crate::runtime::sentinel::queue::local::Local>,
+    ) -> bool {
+        let policy = match &bound.rate {
+            Some(Binding::Queue(policy)) => Some(*policy),
+            _ => None,
+        };
+        ledger.compatible(self) && queues.is_none_or(|queues| queues.compatible(&self.key, policy))
+    }
+
     /// 业务作用: 为管理端投影已编译的速率操作及其前序依赖。
     ///
     /// 参数说明: 无。
@@ -115,7 +151,7 @@ impl Operation {
     /// 返回: 返回策略、提供者、绑定和域等可回显字段，不暴露算法状态。
     pub(in crate::extensions::platform) fn describe(&self) -> Value {
         json!({"policy":self.rule.id,"provider":self.rule.provider.kind,"binding":self.rule.provider.binding,
-            "domain":self.domain.id,"scope":"local","key":"route","after":self.rule.after})
+            "domain":self.domain.id,"scope":"local","key":"route","phase":phase(&self.rule),"after":self.rule.after})
     }
 }
 
@@ -155,6 +191,73 @@ fn methods(route: &RouteCfg) -> Result<Vec<String>> {
         "unsupported rate_limit method"
     );
     Ok(methods)
+}
+
+/// 业务作用: 从发行声明校验并准备一份纯计算或调度策略。
+///
+/// 参数说明:
+/// - `binding`：真实路由引用的发行入口。
+/// - `source`：发行注册表的查找坐标。
+/// - `config`：实际规则的有效参数。
+/// - `rule`：当前策略及状态边界。
+/// - `domain`：部署方批准的宿主容量。
+///
+/// 返回: 返回准备好的执行器、参数契约、实现与状态格式。超出批准范围时拒绝。
+fn prepare_builtin(
+    binding: &model::Binding,
+    source: &model::Builtin,
+    config: &Value,
+    rule: &ManagedFlow,
+    domain: &RateDomain,
+) -> Result<(Binding, Value, &'static [u8], &'static str)> {
+    if binding.phase == "queue_schedule" {
+        let entry = super::super::BUILTIN_QUEUES
+            .iter()
+            .find(|r| r.id == source.id && r.api == source.api && r.entry == binding.entry)
+            .context("unknown builtin queue provider")?;
+        let schema = (entry.schema)();
+        naway_plugin::schema::check(&schema)?;
+        naway_plugin::schema::validate(&schema, config, false)?;
+        let schedule = (entry.prepare)(config)?;
+        ensure!(
+            (1..=3_600_000_000).contains(&schedule.min_gap_us)
+                && (1..=domain.max_pending).contains(&schedule.max_pending)
+                && (1..=60_000).contains(&schedule.max_wait_ms),
+            "queue policy exceeds approved bounds"
+        );
+        let policy = crate::runtime::sentinel::queue::Policy {
+            interval_us: schedule.min_gap_us,
+            capacity: schedule.max_pending,
+            max_wait: std::time::Duration::from_millis(schedule.max_wait_ms),
+        };
+        return Ok((
+            Binding::Queue(policy),
+            schema,
+            entry.implementation,
+            "queue.schedule.v1",
+        ));
+    }
+
+    let entry = super::super::BUILTIN_RATES
+        .iter()
+        .find(|r| r.id == source.id && r.api == source.api && r.entry == binding.entry)
+        .context("unknown builtin rate provider")?;
+    let schema = (entry.schema)();
+    naway_plugin::schema::check(&schema)?;
+    naway_plugin::schema::validate(&schema, config, false)?;
+    let policy = (entry.prepare)(config)?;
+    ensure!(
+        policy.state_bytes() <= rule.state.max_state_bytes
+            && policy.idle_ms() <= rule.state.idle_ttl_ms
+            && policy.max_retry_ms() <= domain.max_retry_ms,
+        "builtin rate state or retention exceeds budget"
+    );
+    Ok((
+        Binding::Builtin(policy),
+        schema,
+        entry.implementation,
+        entry.format,
+    ))
 }
 
 impl Rules {
@@ -222,7 +325,7 @@ impl Rules {
             let matches = spec
                 .bindings
                 .iter()
-                .filter(|b| b.id == r.provider.binding && b.phase == "rate_limit");
+                .filter(|b| b.id == r.provider.binding && b.phase == phase(r));
             ensure!(matches.count() > 0, "unknown rate binding");
             match r.provider.kind.as_str() {
                 "builtin" => {
@@ -272,16 +375,12 @@ impl Rules {
         warn: bool,
     ) -> Result<Bound> {
         let source = b.builtin.as_ref().context("missing builtin")?;
-        let descriptor = super::super::BUILTIN_RATES
-            .iter()
-            .find(|r| r.id == source.id && r.api == source.api && r.entry == b.entry)
-            .context("unknown builtin rate provider")?;
         ensure!(
             cfg!(panic = "unwind")
                 && b.installation.is_empty()
                 && b.grant.is_empty()
                 && b.config == json!({})
-                && b.phase == "rate_limit"
+                && matches!(b.phase.as_str(), "rate_limit" | "queue_schedule")
                 && b.inputs.is_empty()
                 && b.order == 0
                 && b.when.is_none()
@@ -291,6 +390,7 @@ impl Rules {
         );
         let mut matching = self.builtins.values().filter(|r| {
             r.provider.binding == b.id
+                && phase(r) == b.phase
                 && super::super::compile::owner(ownership, &r.proxy, &r.route).ok()
                     == Some(&b.workspace)
         });
@@ -320,31 +420,17 @@ impl Rules {
             "builtin method mismatch"
         );
         let config = serde_json::to_value(&flow.parameters)?;
-        let (policy, schema, bytes, idle, retry) =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_> {
-                let schema = (descriptor.schema)();
-                naway_plugin::schema::check(&schema)?;
-                naway_plugin::schema::validate(&schema, &config, false)?;
-                let policy = (descriptor.prepare)(&config)?;
-                let budgets = (
-                    policy.state_bytes(),
-                    policy.idle_ms(),
-                    policy.max_retry_ms(),
-                );
-                Ok((policy, schema, budgets.0, budgets.1, budgets.2))
-            }))
-            .map_err(|_| anyhow::anyhow!("builtin rate preparation failed"))??;
         let domain = self
             .domains
             .get(&(b.workspace.clone(), flow.state.domain.clone()))
             .context("missing local rate domain")?;
-        ensure!(
-            bytes <= flow.state.max_state_bytes
-                && idle <= flow.state.idle_ttl_ms
-                && retry <= domain.max_retry_ms,
-            "builtin rate state or retention exceeds budget"
-        );
-        let artifact = digest(descriptor.implementation);
+        // 只为已验证归属的目标运行发行版算法，异常不能把未准备的实例写入候选。
+        let (policy, schema, implementation, format) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                prepare_builtin(b, source, &config, flow, domain)
+            }))
+            .map_err(|_| anyhow::anyhow!("builtin rate preparation failed"))??;
+        let artifact = digest(implementation);
         let grant = Arc::new(Grant {
             id: format!("@builtin.{}", b.id),
             workspace: b.workspace.clone(),
@@ -370,13 +456,7 @@ impl Rules {
             "naway",
             ownership.binding(&b.workspace).map(|v| v.owner),
         )?;
-        let identity = digest(&serde_json::to_vec(&(
-            b,
-            &*grant,
-            flow,
-            descriptor.format,
-            schema,
-        ))?);
+        let identity = digest(&serde_json::to_vec(&(b, &*grant, flow, format, schema))?);
         Ok(Bound {
             binding: b.clone(),
             grant,
@@ -390,7 +470,7 @@ impl Rules {
             contract: Default::default(),
             decision: None,
             remote_headers: None,
-            rate: Some(Binding::Builtin(policy)),
+            rate: Some(policy),
             input_contracts: Default::default(),
             output_contracts: Default::default(),
             warn_on_err: b.warn_on_err.unwrap_or(warn),
@@ -425,6 +505,9 @@ impl Rules {
         let required = requirement
             .map(|r| r.required_rates.as_slice())
             .unwrap_or_default();
+        let required_queues = requirement
+            .map(|r| r.required_queues.as_slice())
+            .unwrap_or_default();
         let bindings = plan
             .steps
             .iter()
@@ -434,14 +517,19 @@ impl Rules {
             .collect::<BTreeSet<_>>();
         if pending.is_empty() {
             ensure!(
-                bindings.is_empty() && required.is_empty(),
+                bindings.is_empty() && required.is_empty() && required_queues.is_empty(),
                 "rate_limit missing enabled rule"
             );
             return Ok(());
         }
         ensure!(
-            pending.len() <= super::super::MAX_REFERENCES,
-            "rate chain capacity"
+            pending.len() <= super::super::MAX_REFERENCES
+                && pending
+                    .iter()
+                    .filter(|r| phase(r) == "queue_schedule")
+                    .count()
+                    <= 1,
+            "rate chain or queue capacity"
         );
         super::policy::direct_route(route)?;
         let uri = route.uri.parse::<http::Uri>()?;
@@ -459,6 +547,7 @@ impl Rules {
                 && plan.steps.iter().all(|s| matches!(
                     s.binding.binding.phase.as_str(),
                     "rate_limit"
+                        | "queue_schedule"
                         | "authenticate"
                         | "authorize"
                         | "admit"
@@ -473,10 +562,12 @@ impl Rules {
         let methods = methods(route)?;
         let mut ordered = BTreeSet::new();
         while !pending.is_empty() {
-            let mut ready = pending
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| r.after.iter().all(|v| ordered.contains(v)));
+            // 速率阶段结束后才允许排队，规则依赖不能把任一阶段前移。
+            let scheduling = pending.iter().all(|rule| phase(rule) == "queue_schedule");
+            let mut ready = pending.iter().enumerate().filter(|(_, r)| {
+                (phase(r) == "queue_schedule") == scheduling
+                    && r.after.iter().all(|v| ordered.contains(v))
+            });
             let index = ready
                 .next()
                 .context("rate dependency cycle or missing predecessor")?
@@ -504,6 +595,7 @@ impl Rules {
                     && bound.binding.order == 0
                     && bound.when.is_none()
                     && bound.binding.timeout_ms <= d.receipt_ttl_ms
+                    && bound.binding.phase == phase(&r)
                     && methods.iter().all(|m| bound.methods.contains(m)),
                 "rate domain, method, order or capacity mismatch"
             );
@@ -511,6 +603,10 @@ impl Rules {
                 Binding::Builtin(_) => {
                     ensure!(r.provider.kind == "builtin", "rate provider mismatch");
                     "builtin"
+                }
+                Binding::Queue(_) => {
+                    ensure!(r.provider.kind == "builtin", "queue provider mismatch");
+                    "queue.schedule.v1"
                 }
                 Binding::Remote(provider) => {
                     let grant = bound.grant.rate.as_ref().context("missing rate grant")?;
@@ -560,7 +656,15 @@ impl Rules {
             });
         }
         ensure!(
-            bindings == positions && required.iter().all(|r| ordered.contains(r)),
+            bindings == positions
+                && required.iter().all(|id| plan
+                    .rates
+                    .iter()
+                    .any(|op| op.rule.id == *id && phase(&op.rule) == "rate_limit"))
+                && required_queues.iter().all(|id| plan
+                    .rates
+                    .iter()
+                    .any(|op| op.rule.id == *id && phase(&op.rule) == "queue_schedule")),
             "orphan rate binding or missing required policy"
         );
         // 限流入口没有属性输入或输出。仅重新排列这些位置，保持其他步骤的依赖索引不变。

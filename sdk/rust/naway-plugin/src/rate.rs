@@ -12,6 +12,24 @@ pub struct Descriptor {
     pub prepare: fn(&Value) -> Result<Box<dyn RatePolicy>>,
 }
 
+/// 已注册的只读匀速策略。宿主掌握队列、计时和领取权。
+pub struct QueueDescriptor {
+    pub id: &'static str,
+    pub api: u32,
+    pub entry: &'static str,
+    pub implementation: &'static [u8],
+    pub schema: fn() -> Value,
+    pub prepare: fn(&Value) -> Result<QueueSchedule>,
+}
+
+/// 由策略计算的固定间隔与等待上限。
+#[derive(Clone, Copy)]
+pub struct QueueSchedule {
+    pub min_gap_us: u64,
+    pub max_pending: usize,
+    pub max_wait_ms: u64,
+}
+
 pub struct Proposal {
     pub state: Vec<u8>,
     pub verdict: Verdict,

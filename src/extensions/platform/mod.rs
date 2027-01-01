@@ -77,6 +77,8 @@ use std::sync::Arc;
 // 发行版唯一的内置速率插件装配点。外部制品不能注册进程内执行器。
 #[cfg(feature = "plugin-processor")]
 const BUILTIN_RATES: &[naway_plugin::rate::Descriptor] = &[naway_builtin_sentinel::RATE];
+#[cfg(feature = "plugin-processor")]
+const BUILTIN_QUEUES: &[naway_plugin::rate::QueueDescriptor] = &[naway_builtin_sentinel::QUEUE];
 const MAX_REFERENCES: usize = 16;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 
@@ -349,6 +351,16 @@ impl Plan {
     /// 返回: 计划包含速率操作时返回真。
     pub(crate) fn rate_limited(&self) -> bool {
         !self.rates.is_empty()
+    }
+
+    /// 业务作用: 仅为实际包含排队的路由准备实体预算与原始等待期限。
+    /// 参数说明: 无。
+    /// 返回: 本计划需要宿主管理的队列时返回真。
+    #[cfg(feature = "plugin-processor")]
+    pub(crate) fn queues_requests(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|step| step.binding.binding.phase == "queue_schedule")
     }
 
     pub(crate) fn conditional_http(&self) -> bool {
@@ -713,6 +725,22 @@ impl Catalog {
             "entry":d.entry,"schema":(d.schema)(),"artifact":naway_plugin::digest(d.implementation)})).collect::<Vec<_>>();
         #[cfg(not(feature = "plugin-processor"))]
         let builtin_rates = Vec::<Value>::new();
+        #[cfg(feature = "plugin-processor")]
+        let builtin_queues = BUILTIN_QUEUES
+            .iter()
+            .map(|entry| {
+                json!({
+                    "id": entry.id,
+                    "api": entry.api,
+                    "phase": "queue_schedule",
+                    "entry": entry.entry,
+                    "schema": (entry.schema)(),
+                    "artifact": naway_plugin::digest(entry.implementation),
+                })
+            })
+            .collect::<Vec<_>>();
+        #[cfg(not(feature = "plugin-processor"))]
+        let builtin_queues = Vec::<Value>::new();
         json!({
             "generation":generation,
             "scope":"local",
@@ -725,6 +753,7 @@ impl Catalog {
                       "actions":["proceed","replace","failure"],"max_values":32,"max_bytes":131072}
                 })}else{json!({})},
                 "builtin_rates":builtin_rates,
+                "builtin_queues":builtin_queues,
                 "grpc_protocols":if cfg!(feature="plugin-processor") {json!({
                     "naway.sentinel.v1.RatePolicy":{"phases":["rate_limit"],"features":naway_plugin::RATE_FEATURES,
                     "mode":"managed","scope":"local","key":"route"},

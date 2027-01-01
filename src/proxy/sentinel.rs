@@ -311,7 +311,7 @@ impl GatewayProxy {
 /// - `body_upper`：正文实现保证的剩余字节上界，未知时为空。
 ///
 /// 返回：带保守结构开销的逻辑保留字节；未知或溢出不能进入等待态。
-fn retained_bound(parts: &Parts, body_upper: Option<u64>) -> Option<u64> {
+pub(super) fn retained_bound(parts: &Parts, body_upper: Option<u64>) -> Option<u64> {
     let mut total = body_upper?.checked_add(4096)?;
     total = total.checked_add(parts.method.as_str().len() as u64)?;
     total = total.checked_add(parts.uri.scheme_str().map_or(0, str::len) as u64)?;

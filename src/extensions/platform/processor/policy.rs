@@ -408,7 +408,9 @@ pub(in crate::extensions::platform) fn check_resources<'a>(
 ) -> Result<()> {
     for rule in requirements.filter(|rule| {
         rule.target.proxy == proxy
-            && (rule.authentication.is_some() || !rule.required_rates.is_empty())
+            && (rule.authentication.is_some()
+                || !rule.required_rates.is_empty()
+                || !rule.required_queues.is_empty())
     }) {
         let Some(resource) = rule.resource.as_ref() else {
             anyhow::bail!("identity protection requires a resource range");

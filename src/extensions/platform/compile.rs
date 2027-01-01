@@ -615,15 +615,14 @@ impl<'a> Registry<'a> {
             identifier(&rule.id)?;
             unique(&rule.required_bindings, MAX_REFERENCES)?;
             unique(&rule.required_rates, MAX_REFERENCES)?;
+            unique(&rule.required_queues, MAX_REFERENCES)?;
+            let managed = !rule.required_rates.is_empty() || !rule.required_queues.is_empty();
             ensure!(
-                rule.required_rates.is_empty()
-                    || (cfg!(feature = "plugin-processor") && rule.resource.is_some()),
-                "rate policy needs an independent resource requirement"
+                !managed || (cfg!(feature = "plugin-processor") && rule.resource.is_some()),
+                "managed policy needs an independent resource requirement"
             );
             ensure!(
-                (!rule.required_bindings.is_empty()
-                    || rule.authentication.is_some()
-                    || !rule.required_rates.is_empty())
+                (!rule.required_bindings.is_empty() || rule.authentication.is_some() || managed)
                     && ids.insert((&rule.workspace, &rule.id)),
                 "empty or duplicate route requirement"
             );
@@ -634,7 +633,7 @@ impl<'a> Registry<'a> {
                         && rule.authorization.is_none()
                         && rule.quota.is_none()
                         && rule.signing.is_none()
-                        && (rule.resource.is_none() || !rule.required_rates.is_empty())),
+                        && (rule.resource.is_none() || managed)),
                 "identity policies require plugin-processor and authentication"
             );
             let target = &rule.target;

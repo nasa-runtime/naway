@@ -361,7 +361,7 @@ impl Call {
                 slot.is_some()
                     && matches!(
                         step.binding.binding.phase.as_str(),
-                        "request_headers" | "response_headers" | "rate_limit"
+                        "request_headers" | "response_headers" | "rate_limit" | "queue_schedule"
                     )
             })
             && !self.plan.websocket()

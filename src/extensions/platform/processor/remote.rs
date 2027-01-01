@@ -556,8 +556,12 @@ pub(in crate::extensions::platform) fn prepare(catalog: &Catalog, start: bool) -
         .collect();
     let mut external = Vec::new();
     for bound in pending {
-        if matches!(&bound.rate, Some(super::rate::Binding::Builtin(_))) {
+        if matches!(
+            &bound.rate,
+            Some(super::rate::Binding::Builtin(_) | super::rate::Binding::Queue(_))
+        ) {
             if start {
+                // 内置策略只登记本机执行槽，避免把匀速计划误交给远程握手。
                 catalog.generation.register(&bound, Executor::Builtin)?;
             }
         } else {

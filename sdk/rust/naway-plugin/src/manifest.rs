@@ -401,6 +401,9 @@ impl Hook {
         let stage = crate::stages::find(phase).context("unknown plugin phase")?;
         match stage.support {
             crate::stages::Support::Planned => anyhow::bail!("phase {phase} has no executor"),
+            crate::stages::Support::Builtin => {
+                anyhow::bail!("phase {phase} requires an issuer builtin")
+            }
             crate::stages::Support::IncludedIn(parent) => {
                 anyhow::bail!("phase {phase} is an action of stage {parent}")
             }

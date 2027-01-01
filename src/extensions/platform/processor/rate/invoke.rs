@@ -4,6 +4,7 @@ use super::{ledger::Decision, Binding, Operation};
 use crate::extensions::platform::{
     diagnostics, lifecycle::Lease, supervision::Fault, trace::Trace, SendGuard,
 };
+use crate::runtime::sentinel::queue::{self, local::QueueKey, Policy, Rejected};
 use http::{request::Parts, StatusCode};
 use std::{
     sync::atomic::{AtomicU64, Ordering},
@@ -32,16 +33,26 @@ pub(super) fn next_id() -> anyhow::Result<String> {
     ))
 }
 #[derive(Clone)]
-pub(crate) struct Rejection(Option<Instant>);
+pub(crate) struct Rejection {
+    retry_at: Option<Instant>,
+    queue: bool,
+}
 
 impl Rejection {
+    /// 业务作用: 区分调度拒绝和已作速率计量的超限响应。
+    /// 参数说明: 无。
+    /// 返回: 调度拒绝时为真，用于宿主选择对应的错误类别。
+    pub(crate) fn is_queue(&self) -> bool {
+        self.queue
+    }
+
     /// 业务作用: 在真正交付拒绝时计算提示的剩余等待。
     ///
     /// 参数说明: 无。
     ///
     /// 返回: 仍有效时向上取整为秒，缺失或过期时省略。
     pub(crate) fn retry_seconds(&self) -> Option<u64> {
-        let left = self.0?.checked_duration_since(Instant::now())?;
+        let left = self.retry_at?.checked_duration_since(Instant::now())?;
         (!left.is_zero()).then(|| left.as_secs() + u64::from(left.subsec_nanos() > 0))
     }
 }
@@ -77,7 +88,12 @@ pub(in crate::extensions::platform) async fn admit(
         used[position] = true;
         let span = trace.span("binding", Some(position), None);
         span.dispatched();
-        match op.decide(lease, used, generation, expires).await {
+        let queued = matches!(&step.binding.rate, Some(Binding::Queue(_)));
+        let decision = match &step.binding.rate {
+            Some(Binding::Queue(policy)) => op.schedule(lease, used, parts, *policy, expires).await,
+            _ => op.decide(lease, used, generation, expires).await,
+        };
+        match decision {
             Ok(Decision::Allow) => {
                 step.metrics.continued.fetch_add(1, Ordering::Relaxed);
                 span.finish("continued");
@@ -85,7 +101,10 @@ pub(in crate::extensions::platform) async fn admit(
             Ok(Decision::Limited(retry_at)) => {
                 step.metrics.denied.fetch_add(1, Ordering::Relaxed);
                 span.finish("denied");
-                parts.extensions.insert(Rejection(retry_at));
+                parts.extensions.insert(Rejection {
+                    retry_at,
+                    queue: queued,
+                });
                 return Err(StatusCode::TOO_MANY_REQUESTS);
             }
             Err(fault) => {
@@ -98,6 +117,71 @@ pub(in crate::extensions::platform) async fn admit(
 }
 
 impl Operation {
+    /// 业务作用: 在已授权的本地队列中为原请求预约时序并实际领取。
+    ///
+    /// 参数说明:
+    /// - `lease`：实际路由的同代执行许可。
+    /// - `used`：本次请求已参与的前序授权。
+    /// - `parts`：带原始请求期限、实体上界及宿主资源归属的元数据。
+    /// - `policy`：已批准的本地匀速调度参数。
+    /// - `expires`：前序保护赋予的最晚使用时刻。
+    ///
+    /// 返回: 实际领取后允许继续。排队满、无法保留实体或等待到期返回拒绝，失权和状态故障终止请求。
+    async fn schedule(
+        &self,
+        lease: &Lease,
+        used: &[bool],
+        parts: &Parts,
+        policy: Policy,
+        expires: Option<Instant>,
+    ) -> Result<Decision, Fault> {
+        let step = &lease.plan.steps[self.position];
+        let slot = lease.slots[self.position]
+            .as_ref()
+            .ok_or(Fault::Unavailable)?;
+        let mut context = *parts
+            .extensions
+            .get::<queue::Context>()
+            .ok_or(Fault::Unavailable)?;
+        let now = Instant::now();
+        context.deadline = context
+            .deadline
+            .min(now + Duration::from_millis(step.binding.binding.timeout_ms));
+        if let Some(expires) = expires {
+            context.deadline = context.deadline.min(expires);
+        }
+        let key = QueueKey {
+            key: &self.key,
+            scope: &self.key,
+            max_active_keys: 1,
+            active_keys_fail_open: false,
+            state_budget: parts.extensions.get(),
+        };
+        step.metrics.calls.fetch_add(1, Ordering::Relaxed);
+        let queue = lease.book.queues.get_or_init(Default::default);
+        let admit = queue.admit_guarded(key, policy, context, || {
+            lease.validate(used).map_err(|_| Rejected::Retired)
+        });
+        // 唤醒旧请求只用于释放原预约。取得许可的同步门还要校验全部前序授权。
+        let result = tokio::select! {
+            biased;
+            _ = slot.revoked() => return Err(Fault::Unavailable),
+            result = admit => result,
+        };
+        match result {
+            Ok(()) => Ok(Decision::Allow),
+            Err(Rejected::Capacity | Rejected::Deadline | Rejected::UnknownBody) => {
+                Ok(Decision::Limited(None))
+            }
+            Err(
+                Rejected::Clock
+                | Rejected::StateCapacity
+                | Rejected::Unavailable
+                | Rejected::Retired,
+            ) => Err(Fault::Unavailable),
+        }
+    }
+
     /// 业务作用: 在同一受理期限内对一个命中策略执行条件计算和提交。
     ///
     /// 参数说明:
@@ -148,6 +232,7 @@ impl Operation {
                     })?
                     .map_err(|_| Fault::InvalidReply)?
                 }
+                Binding::Queue(_) => return Err(Fault::Unavailable),
                 Binding::Remote(provider) => {
                     let client = slot
                         .channels

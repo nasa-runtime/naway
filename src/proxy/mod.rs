@@ -2103,6 +2103,28 @@ impl GatewayProxy {
                     {
                         break 'dispatch text_status(400, "rate limit requires ordinary HTTP");
                     }
+                    if plan.queues_requests() {
+                        // 只冻结可能保留的实体上界。账本和队列不读正文，也不会延长原请求期限。
+                        let retained_bound = sentinel::retained_bound(
+                            &parts,
+                            forward_body
+                                .as_ref()
+                                .map_or(Some(0), |body| body.size_hint().upper()),
+                        );
+                        let deadline = started
+                            + Duration::from_millis(
+                                route
+                                    .request_timeout_ms
+                                    .filter(|ms| *ms > 0)
+                                    .unwrap_or(60_000),
+                            );
+                        parts
+                            .extensions
+                            .insert(crate::runtime::sentinel::queue::Context {
+                                deadline,
+                                retained_bound,
+                            });
+                    }
                 }
                 if plan.conditional_http()
                     && (websocket_upgrade || grpc_request || connect_request || sse_request)
@@ -2186,12 +2208,14 @@ impl GatewayProxy {
                             .extensions
                             .remove::<crate::extensions::platform::RateRejection>(
                         ) {
-                            let mut response = text_status(429, "rate limit exceeded");
+                            let (text, kind) = if rejected.is_queue() {
+                                ("request queue unavailable", ErrorKind::QueueLimited)
+                            } else {
+                                ("rate limit exceeded", ErrorKind::RateLimited)
+                            };
+                            let mut response = text_status(429, text);
                             response.extensions_mut().insert(rejected);
-                            break 'dispatch ErrorScope::classified(
-                                response,
-                                ErrorKind::RateLimited,
-                            );
+                            break 'dispatch ErrorScope::classified(response, kind);
                         }
                         break 'dispatch ErrorScope::classified(
                             text_status(429, "principal quota exhausted"),
@@ -2964,7 +2988,9 @@ impl GatewayProxy {
             .is_some_and(|p| p.rate_limited())
             && matches!(
                 resp.extensions().get::<ErrorKind>(),
-                Some(ErrorKind::RateLimited | ErrorKind::PolicyUnavailable)
+                Some(
+                    ErrorKind::RateLimited | ErrorKind::QueueLimited | ErrorKind::PolicyUnavailable
+                )
             ) {
             Some((
                 resp.status(),
@@ -3504,7 +3530,9 @@ impl GatewayProxy {
             if resp.status() != status {
                 resp = text_status(
                     status.as_u16(),
-                    if denied.is_some() {
+                    if denied.as_ref().is_some_and(|r| r.is_queue()) {
+                        "request queue unavailable"
+                    } else if denied.is_some() {
                         "rate limit exceeded"
                     } else {
                         "plugin execution unavailable"

@@ -104,6 +104,7 @@ impl ErrorScope {
                     | ErrorKind::AccessDenied
                     | ErrorKind::QuotaExhausted
                     | ErrorKind::RateLimited
+                    | ErrorKind::QueueLimited
                     | ErrorKind::PolicyUnavailable
             )
         )

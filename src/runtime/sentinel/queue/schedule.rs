@@ -20,6 +20,17 @@ pub(crate) struct Schedule {
 }
 
 impl Schedule {
+    /// 业务作用: 只读判断一份策略是否已经归还全部预约并结束放行间隔。
+    ///
+    /// 参数说明:
+    /// - `now_us`：同一权威的当前单调时刻。
+    ///
+    /// 返回: 状态可由新合同安全接管时返回真，预检不修改预约。
+    #[cfg(feature = "plugin-processor")]
+    pub(crate) fn can_replace(&self, now_us: u64) -> bool {
+        now_us >= self.clock_us && self.tickets.is_empty() && now_us >= self.next_due_us
+    }
+
     /// 业务作用：原子决定立即准入或预留有限未来时刻，拒绝分支不推进调度债务。
     ///
     /// 参数说明：

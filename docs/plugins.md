@@ -760,7 +760,7 @@ flow:
 在插件中心的“路由执行链”展开“按依赖排序的插件链与本机支持范围”，或读取 `GET /api/plugins/capabilities` 的 `capabilities.stages`。编号由 [SDK 阶段表](../sdk/rust/naway-plugin/src/stages.rs) 固定。按生命周期和触发事件识别分支，同阶段先满足数据依赖，再按 `order` 和绑定名排序。只有显式启用、通过预检且实际到达的步骤会运行。
 
 * `compiled` 表示本机编译了相应模块，具体协议、制品、权限与路由组合仍需预检。`not_compiled` 表示本机缺少必要的构建特性。
-* `planned` 仅说明预留的执行位置，不能装配。当前 55–60、62–73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
+* `planned` 仅说明预留的执行位置，不能装配。当前 56–60、62–73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
 * 普通 HTTP 每次回源在 23 之后、24 之前同步移交。重试重入 21。连接、会话、每次依赖调用及后台事件按各自触发条件执行，不能按表循环调用。
 
 <details>
@@ -785,7 +785,7 @@ flow:
 | 13 | `authorize` | 路由 | `route` | 裁决处理器 |
 | 14 | `admit` | 路由 | `route` | 裁决处理器 |
 | 54 | `rate_limit` | 路由 | `logical_request` | `plugin-processor` 内置或受管 gRPC |
-| 55 | `queue_schedule` | 路由 | `logical_request` | 预留 |
+| 55 | `queue_schedule` | 路由 | `logical_request` | 内置匀速策略 |
 | 15 | `request_headers` | 路由 | `request` | Lua 或头部处理器 |
 | 36 | `ws_upgrade` | 路由 | `upgrade` | Lua |
 | 32 | `grpc_start` | 路由 | `rpc` | Lua |
@@ -848,6 +848,16 @@ flow:
 认证内部的[单节点 Redis 预读](processor.md#11-的单节点-redis-固定预读)属于 11。它和后续 21 选择的业务服务独立，重试业务请求不重做预读。表中 67、68 在每次取得依赖客户端或开始正文工作前触发，69、72、65、71 分别随建流、操作、续权和交付触发，73 属于后台窗口。它们不在 UDP 会话结束时集中调用。
 
 </details>
+
+#### 受管匀速排队
+
+`queue_schedule` 在独立速率计量之后、请求头插件之前执行。当前支持同一 `plugin-processor` 构建中的内置 Sentinel、单节点、明确方法和精确路径的普通 HTTP 固定直连。每条路由最多选择一份匀速策略。它可以和独立 `rate_limit` 组合，已经提交的速率用量在后续排队拒绝时保留。
+
+使用 `builtin: {id: naway.sentinel, api: 1}`、`phase: queue_schedule`、`entry: queue` 和 `failure_mode: closed` 定义绑定，并在路由 `plugins.queue_schedule` 中显式引用。独立规则文件保持 `schema_version: 2`，沿用同级 `flow` 中的路由、状态域和 `provider: {kind: builtin, binding: queue}`。例如规则填写 `rate: 4r/s`、`behavior: queue`、`max_queue: 4`、`max_wait_ms: 1500`。该域的 `max_pending` 至少为 4。部署方可在路由保护要求的 `required_queues` 中锁定策略 ID。已有 `required_rates` 单独约束速率策略。
+
+算法给出微秒级最小间隔，宿主按队首顺序管理预约及领取。实际领取同时受最小间隔、配置等待上限、绑定期限和请求最早截止约束。等待需要已知的正文上界与可用保留预算。饱和、截止或无法保留时返回 429，错误分类为 `queue_limited`。失权或调度状态异常返回 503。两种拒绝都阻止回源并设置 `Cache-Control: no-store`。
+
+取消会释放原预约与内存份额。同一兼容规则热更保留最后实际放行时刻，旧计划不能继续领取。仍持有预约或未结束放行间隔时，变更调度合同的候选不得接管。重新连接不会恢复此前已经排队的请求。外部执行器、集群队列及专用协议使用各自的能力检查。
 
 #### 普通 HTTP 插件的逐次回源复验
 
