@@ -835,7 +835,16 @@ impl Contract {
                 "invalid trailer projection or effect"
             );
         }
-        if matched
+        if matches!(hook.phase.as_str(), "request_headers" | "response_headers") {
+            ensure!(
+                !has("route.reject")
+                    && hook.reads.target.iter().all(|field| matches!(
+                        field.as_str(),
+                        "workspace" | "proxy" | "route" | "method"
+                    )),
+                "unsupported ordinary header target or effect"
+            );
+        } else if matched
             || grpc
             || event
             || udp

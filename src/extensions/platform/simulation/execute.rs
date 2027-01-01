@@ -1,7 +1,7 @@
 //! 合成请求按生产计划的顺序和阶段边界执行，应答来自样本，不分配真实上游。
 
 use super::super::{
-    execute::{stage_headers, stage_trailers, HeaderWrites, InputFacts},
+    execute::{stage_groups, stage_trailers, HeaderWrites, InputFacts},
     explanation::displayable,
     model::FailureMode,
     Step,
@@ -19,6 +19,11 @@ use std::collections::BTreeMap;
 
 #[cfg(feature = "plugin-processor")]
 mod processor;
+
+type StepResult = Result<
+    (naway_plugin::headers::Reply, BTreeMap<String, Vec<String>>),
+    super::super::supervision::Fault,
+>;
 
 struct Run<'a> {
     sample: &'a Sample,
@@ -553,7 +558,7 @@ impl Run<'_> {
                 }
             }
             let base = &initial;
-            let Ok(input) = step.encode(
+            let Ok(view) = step.project(
                 self.status,
                 staged.as_ref().unwrap_or(base),
                 &self.outputs,
@@ -590,41 +595,71 @@ impl Run<'_> {
                 self.status = Some(StatusCode::SERVICE_UNAVAILABLE);
                 continue;
             };
-            #[cfg(feature = "lua-scripts")]
-            let (sent, result) = trial.lua(index, &input, control).await?;
-            #[cfg(not(feature = "lua-scripts"))]
-            let (sent, result): (_, Result<naway_plugin::headers::Reply, _>) =
-                (false, Err(super::super::supervision::Fault::Unavailable));
+            #[cfg(feature = "plugin-processor")]
+            let fixture = entry.remote_headers.as_ref().map(|remote| {
+                processor::headers(
+                    trial,
+                    index,
+                    remote,
+                    &view,
+                    self.sample.fixtures.get(&spec.id),
+                )
+            });
+            #[cfg(not(feature = "plugin-processor"))]
+            let fixture: Option<Option<StepResult>> = None;
+            let (sent, simulated, result) = match fixture {
+                Some(None) => {
+                    self.record(index, step, "fixture_missing", "host");
+                    self.terminal = Some("uncovered");
+                    continue;
+                }
+                Some(Some(outcome)) => (false, true, outcome),
+                None => {
+                    let Ok(_input) = step.encode_local(view.clone()) else {
+                        self.record(index, step, "projection_failed", "host");
+                        if cache {
+                            self.cache_skipped = true;
+                            continue;
+                        }
+                        if observer {
+                            continue;
+                        }
+                        self.terminal = Some("failed");
+                        self.status = Some(StatusCode::SERVICE_UNAVAILABLE);
+                        continue;
+                    };
+                    #[cfg(feature = "lua-scripts")]
+                    let (sent, result) = trial.lua(index, &_input, control).await?;
+                    #[cfg(not(feature = "lua-scripts"))]
+                    let (sent, result) =
+                        (false, Err(super::super::supervision::Fault::Unavailable));
+                    (sent, false, result.map(|reply| (reply, BTreeMap::new())))
+                }
+            };
             control.check()?;
             if !trial.available() {
                 return Err("grant_unavailable");
             }
             self.calls += usize::from(sent);
+            self.simulated_calls += usize::from(simulated);
             let event = self.record(
                 index,
                 step,
-                if sent {
+                if simulated {
+                    "simulated"
+                } else if sent {
                     "executed"
                 } else {
                     "unavailable"
                 },
-                if sent {
+                if simulated {
+                    "fixture"
+                } else if sent {
                     "isolated"
                 } else {
                     "host"
                 },
             );
-            let view: naway_plugin::headers::View = match serde_json::from_slice(&input) {
-                Ok(view) => view,
-                #[cfg(feature = "lua-scripts")]
-                Err(_) => {
-                    serde_json::from_slice::<naway_plugin::lua::ScopedInvocation>(&input)
-                        .map_err(|_| "projection_failed")?
-                        .view
-                }
-                #[cfg(not(feature = "lua-scripts"))]
-                Err(_) => return Err("projection_failed"),
-            };
             let headers: BTreeMap<_, _> = view
                 .headers
                 .into_iter()
@@ -670,14 +705,14 @@ impl Run<'_> {
             if let Some(error) = view.error {
                 event["projection"]["error"] = json!(error);
             }
-            let reply = match result {
+            let (reply, extra) = match result {
                 Ok(reply) => reply,
                 Err(fault) => {
                     event["result"] = json!(fault.name());
                     if observer {
                         continue;
                     }
-                    if !sent {
+                    if !sent && !simulated {
                         self.terminal = Some("uncovered");
                     } else if cache {
                         self.cache_skipped = true;
@@ -713,9 +748,22 @@ impl Run<'_> {
                 ("set_headers", reply.action.set_headers)
             };
             let written = visible(&changes);
-            let hidden =
-                outputs.len() != reply.action.outputs.len() || written.len() != changes.len();
+            let hidden = outputs.len() != reply.action.outputs.len()
+                || written.len() != changes.len()
+                || !extra.is_empty();
             event["outputs"] = json!(outputs);
+            if !extra.is_empty() {
+                let mut groups = BTreeMap::new();
+                for (name, more) in &extra {
+                    if let Some(first) = written.get(name) {
+                        let values = std::iter::once(first).chain(more).collect::<Vec<_>>();
+                        if displayable(name, &json!(values)) {
+                            groups.insert(name, values);
+                        }
+                    }
+                }
+                event["replace_groups"] = json!(groups);
+            }
             event[key] = json!(written);
             event["events"] = json!(reply.events.len());
             event["dropped_events"] = json!(reply.dropped_events);
@@ -777,7 +825,7 @@ impl Run<'_> {
             } else {
                 writes
                     .claim(step, &changes)
-                    .and_then(|()| stage_headers(base, &mut staged, changes))
+                    .and_then(|()| stage_groups(base, &mut staged, changes, extra))
             };
             if result.is_err() {
                 self.events.last_mut().expect("executed step")["result"] = json!("header_capacity");

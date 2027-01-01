@@ -2,7 +2,7 @@
 
 插件团队在自己的仓库编写和签名。部署方登记发布方、精确制品、安装和授权。每条路由用绑定 ID 显式选择执行入口。仅登记一个版本或创建安装不会改变任何请求。
 
-普通 HTTP 路由可以同时选择[远端认证与授权处理器](processor.md)、[主体准入](admission.md)和 Lua 头部入口。处理器使用 `plugin-processor`，共享主体准入还需 `redis-runtime`，Lua 使用 `lua-scripts`。认证、授权和配置的准入策略全部通过后才进入一般请求头处理。
+普通 HTTP 路由可以同时选择[远端认证与授权处理器](processor.md)、[主体准入](admission.md)和 Lua 或远端头部入口。处理器使用 `plugin-processor`，共享主体准入还需 `redis-runtime`，Lua 使用 `lua-scripts`。认证、授权和配置的准入策略全部通过后才进入一般请求头处理。
 
 [原生授权插件](native-plugins.md)可作为同一受保护路由的附加裁决。启用 `native-plugins` 后，节点还需独立批准发布者和运行器，允许加载的原生库只在受限子进程中工作。
 
@@ -117,6 +117,33 @@ plugins:
 ```
 
 停用本路由的 `show` 不改变其他引用。撤销它的 Grant 会阻断仍需该 Grant 的请求。撤销制品会封闭使用它的全部入口。正式准备、延迟预热和试跑都从已验证的内存包按制品摘要与入口取件。每个绑定的进程、授权、参数及并发上限独立，跨入口数据仍需显式声明属性和输入。换版以整份安装为单位，所有受影响入口必须重新核对。未绑定脚本只做静态检查，不在网关主进程执行。
+
+## 混合使用 Lua 和远端头部入口
+
+启用 `plugin-processor` 即可在普通 HTTP/1、HTTP/2 代理路由上使用 [HeaderProcessor](../sdk/rust/naway-processor/proto/processor-headers-v1.proto)。与 Lua 混用时额外启用 `lua-scripts`。节点在 `/api/plugins/capabilities` 的 `grpc_protocols` 公布阶段、字段和动作。声明明确的路由方法，并用普通绑定的 `order` 和 `inputs` 指定依赖。两个执行器都只看到本次获准的字段和上一步已验证的暂存结果。
+
+将上面的双入口示例改成远端服务时，移除两个 Lua 文件，把清单的 runtime 换为以下内容，再重新签名和批准新的制品摘要。
+
+```yaml
+runtime:
+  kind: grpc
+  protocol: naway.extensions.v1.HeaderProcessor
+  release: headers-r1
+```
+
+沿用[独立部署记录](processor.md)，在工作区内将制品、发布版本、服务名、TLS 名称、信任根和副本地址绑定到一起。示例可以使用服务名 `header-pool`，每份入口 Grant 需指定 `services: [header-pool]` 和 `prepare: {allow_describe: true}`，安装指定 `service_ref: header-pool`。绑定不能指定地址。静态预检不建连，正式准备对每个副本执行 Describe。任一副本的版本、特性、阶段、可见字段、属性合同或可用预算不符都会阻止发布。每个绑定复用自己的通道，按调用轮换副本，单次调用不跨副本重放。
+
+- 请求头和响应头各自只能读取、整组替换选定方向的普通字段。字段组保留 1 至 32 个有序 UTF-8 值，单个空字符串有效。首批不支持删除、追加、拒绝业务请求或主动诊断。
+- 请求和响应入口都可通过 `request.target.read` 声明 `reads.target`，范围限于 `workspace`、`proxy`、`route`、`method`。Grant 的 `target_fields` 逐项匹配。只有响应入口声明并获准 `response.status.read` 才能读取状态。仅声明状态条件仍会暴露命中该条件的事实，审批时需考虑这一点。
+- 远端按 [SDK 合同](../sdk/rust/naway-processor/README.md#普通-http-头部服务)回填关联号、执行代、阶段及唯一结果。宿主验证全部头组和属性，任一项失败即丢弃该步全部写入。请求头阶段失败关闭时不回源，响应头阶段失败不会触发再次回源。
+- Admin 合成试跑只使用手工输入的模拟回包。以下为样本的 `fixtures` 字段，键为绑定 ID。缺少命中项的回包时结果为未覆盖。输出中 `simulated_calls` 单列模拟调用，`calls` 只计隔离执行的调用。试跑无法证明生产服务的连通性、行为和版本。
+
+```json
+{
+  "send": {"outcome": "headers", "replace": [{"name": "x-request-label", "values": ["demo"]}]},
+  "show": {"outcome": "headers", "replace": [{"name": "x-response-label", "values": ["ok", ""]}]}
+}
+```
 
 ## 参数、阶段和共享数据
 

@@ -241,6 +241,10 @@ pub(in crate::extensions::platform) struct Remote {
 }
 
 impl Remote {
+    pub(in crate::extensions::platform) fn budgets(&self) -> (usize, usize) {
+        (self.input, self.output)
+    }
+
     /// 业务作用：公开当前通道已经完成的协商结果，排除地址、证书及业务内容。
     ///
     /// 参数说明: 无。
@@ -274,11 +278,14 @@ impl Remote {
     ///
     /// 返回：仅当 TLS、版本、特性、阶段、预算均有效时取得可调用通道。
     async fn prepare(bound: &Bound) -> Result<Self> {
-        let decision = bound
-            .decision
-            .as_ref()
-            .context("processor decision missing")?;
-        let record = decision.deployment()?;
+        let record = match &bound.remote_headers {
+            Some(headers) => &*headers.deployment,
+            None => bound
+                .decision
+                .as_ref()
+                .context("processor decision missing")?
+                .deployment()?,
+        };
         let diagnostics = !bound.contract.diagnostics.is_empty();
         let mut clients = Vec::with_capacity(record.replicas.len().max(1));
         let mut input = bound.grant.limits.max_input_bytes;
@@ -286,7 +293,7 @@ impl Remote {
         // 所有成员完成协商后才允许交付新代。顺序协商沿用现有每批并发与总时限。
         for address in record.members() {
             let (client, peer_input, peer_output) =
-                Self::prepare_member(bound, decision, record, address, diagnostics).await?;
+                Self::prepare_member(bound, record, address, diagnostics).await?;
             input = input.min(peer_input);
             output = output.min(peer_output);
             clients.push(client);
@@ -315,7 +322,6 @@ impl Remote {
     /// 返回: 独立验证的客户端及最大输入输出，缺少任何必需资格时拒绝整组。
     async fn prepare_member(
         bound: &Bound,
-        decision: &super::Decision,
         record: &Deployment,
         address: SocketAddr,
         diagnostics: bool,
@@ -332,6 +338,14 @@ impl Remote {
                 .await
                 .context("processor TLS connection failed")?,
         );
+        if let Some(headers) = &bound.remote_headers {
+            let (input, output) = headers.negotiate(bound, &client, &record.release).await?;
+            return Ok((client, input, output));
+        }
+        let decision = bound
+            .decision
+            .as_ref()
+            .context("processor decision missing")?;
         let reply = client
             .describe(
                 DescribeRequest {
@@ -421,7 +435,7 @@ pub(in crate::extensions::platform) fn prepare(catalog: &Catalog, start: bool) -
         .flat_map(|route| &route.plan.steps)
         .map(|step| step.binding.clone())
         .filter(|bound| {
-            bound.decision.is_some()
+            (bound.decision.is_some() || bound.remote_headers.is_some())
                 && !bound.blocked()
                 && seen.insert((bound.binding.workspace.clone(), bound.binding.id.clone()))
         })
@@ -434,7 +448,10 @@ pub(in crate::extensions::platform) fn prepare(catalog: &Catalog, start: bool) -
         .map(
             |bound| match bound.decision.as_ref().map(|decision| &decision.provider) {
                 Some(Provider::Grpc(record)) => record.replicas.len().max(1),
-                _ => 1,
+                _ => bound
+                    .remote_headers
+                    .as_ref()
+                    .map_or(1, |h| h.deployment.replicas.len().max(1)),
             },
         )
         .sum::<usize>();
@@ -460,21 +477,15 @@ pub(in crate::extensions::platform) fn prepare(catalog: &Catalog, start: bool) -
             .map(|(bound, _size)| async move {
                 // 许可覆盖整个握手与交付过程，已撤权的候选不能利用准备通道重新外呼。
                 let opening=bound.access.preparing()?;
-                let decision = bound
-                    .decision
-                    .as_ref()
-                    .context("missing processor decision")?;
-                // 启动方式由已批准的包和部署锁决定，任一执行器准备失败都不能通过另一方式重试。
                 let prepare = async {
-                    match &decision.provider {
-                        Provider::Grpc(_) => Remote::prepare(&bound).await.map(Client::Grpc),
-                        #[cfg(feature = "native-plugins")]
-                        Provider::Native(program) => {
-                            super::native::Pool::prepare(&bound.access,program, _size, decision.minimum_input)
-                                .await
-                                .map(Client::Native)
+                    #[cfg(feature = "native-plugins")]
+                    if let Some(decision) = &bound.decision {
+                        if let Provider::Native(program) = &decision.provider {
+                            return super::native::Pool::prepare(&bound.access,program, _size, decision.minimum_input)
+                                .await.map(Client::Native);
                         }
                     }
+                    Remote::prepare(&bound).await.map(Client::Grpc)
                 };
                 let client = tokio::select! {
                     biased;

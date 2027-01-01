@@ -439,6 +439,17 @@ impl Generation {
         ))
     }
 
+    #[cfg(feature = "plugin-processor")]
+    pub(super) fn header_budgets(&self, bound: &Bound) -> Option<(usize, usize)> {
+        let state = self.registry.read();
+        let slot = state.active.get(*bound.slot.get()?)?;
+        match slot.channels.processor.load_full().as_deref()? {
+            super::processor::Client::Grpc(remote) => Some(remote.budgets()),
+            #[cfg(feature = "native-plugins")]
+            super::processor::Client::Native(_) => None,
+        }
+    }
+
     /// 业务作用：展示当前执行槽的授权占用与执行器健康，不读取工作进程环境或业务数据。
     ///
     /// 参数说明:

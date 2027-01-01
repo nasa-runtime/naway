@@ -94,14 +94,14 @@ pub(crate) struct Call {
 }
 
 /// 普通 HTTP 只传递许可，绝不借用认证主体。每个重试副本在其各自的传输就绪后再检查一次。
-#[cfg(feature = "lua-scripts")]
+#[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
 #[derive(Clone)]
 pub(crate) struct HeaderPermit {
     lease: Arc<Lease>,
     send: Arc<[bool]>,
 }
 
-#[cfg(feature = "lua-scripts")]
+#[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
 impl HeaderPermit {
     pub(crate) async fn closed(&self) {
         use futures::{stream::FuturesUnordered, StreamExt};
@@ -296,7 +296,6 @@ impl Call {
             }
             return;
         }
-        #[cfg(feature = "lua-scripts")]
         if self
             .plan
             .steps
@@ -412,13 +411,15 @@ impl Call {
             let slot = self.lease.slots[position]
                 .as_ref()
                 .context("plugin slot unavailable")?;
+            let deadline =
+                std::time::Instant::now() + Duration::from_millis(entry.binding.timeout_ms);
             let input = {
                 // 同一同步边界保护授权读取和受限字段复制，异步调用不持有发布读锁。
                 let _gate = self.lease.validate(&self.used).inspect_err(|_| {
                     event.finish("revoked");
                     step.metrics.denied.fetch_add(1, Ordering::Relaxed);
                 })?;
-                step.encode(
+                step.project(
                     status,
                     staged.as_ref().unwrap_or(headers),
                     &self.outputs,
@@ -451,6 +452,7 @@ impl Call {
                         ..InputFacts::default()
                     },
                 )
+                .and_then(|view| step.payload(view, context))
                 .inspect_err(|_| {
                     event.finish("projection_failed");
                     step.metrics.denied.fetch_add(1, Ordering::Relaxed);
@@ -467,9 +469,9 @@ impl Call {
                     step.metrics.denied.fetch_add(1, Ordering::Relaxed);
                     anyhow::bail!("plugin grant revoked");
                 }
-                result = tokio::time::timeout(
-                    Duration::from_millis(entry.binding.timeout_ms),
-                    step.invoke(slot, &input, &event),
+                result = tokio::time::timeout_at(
+                    deadline.into(),
+                    step.dispatch(slot, input, &event,deadline),
                 ) => result.unwrap_or(Err(Fault::Timeout)),
             };
             // 已完成的插件结果在宿主验证和应用前仍可能遇到更高优先级的撤权。
@@ -477,7 +479,7 @@ impl Call {
                 event.finish("revoked");
                 step.metrics.denied.fetch_add(1, Ordering::Relaxed);
             })?;
-            let reply = match outcome {
+            let (reply, extra) = match outcome {
                 Ok(reply) => reply,
                 Err(fault) => {
                     event.finish(fault.name());
@@ -561,7 +563,7 @@ impl Call {
                 stage_trailers(headers, &mut staged, set_trailers)?;
             } else {
                 writes.claim(step, &set_headers)?;
-                stage_headers(headers, &mut staged, set_headers)?;
+                stage_groups(headers, &mut staged, set_headers, extra)?;
             }
             self.outputs[position] = outputs;
             self.stop_retry |= stop_retry;
@@ -652,16 +654,30 @@ pub(super) fn stage_headers(
     staged: &mut Option<HeaderMap>,
     changes: BTreeMap<String, String>,
 ) -> Result<()> {
+    stage_groups(headers, staged, changes, BTreeMap::new())
+}
+
+pub(super) fn stage_groups(
+    headers: &HeaderMap,
+    staged: &mut Option<HeaderMap>,
+    changes: BTreeMap<String, String>,
+    mut extra: BTreeMap<String, Vec<String>>,
+) -> Result<()> {
     if changes.is_empty() {
+        ensure!(extra.is_empty(), "unattached header values");
         return Ok(());
     }
     let target = staged.get_or_insert_with(|| headers.clone());
     for (name, value) in changes {
-        target.try_insert(
-            HeaderName::from_bytes(name.as_bytes())?,
-            HeaderValue::from_str(&value)?,
-        )?;
+        let key = HeaderName::from_bytes(name.as_bytes())?;
+        target.try_insert(key.clone(), HeaderValue::from_str(&value)?)?;
+        if let Some(values) = extra.remove(&name) {
+            for item in values {
+                target.try_append(key.clone(), HeaderValue::from_str(&item)?)?;
+            }
+        }
     }
+    ensure!(extra.is_empty(), "unattached header values");
     ensure!(
         target
             .iter()
@@ -673,7 +689,61 @@ pub(super) fn stage_headers(
     Ok(())
 }
 
+enum Payload {
+    Local(Vec<u8>),
+    #[cfg(feature = "plugin-processor")]
+    Headers(Box<naway_processor::v1::HeaderInvocation>),
+}
+
 impl Step {
+    fn payload(&self, view: View, _context: super::diagnostics::Context<'_>) -> Result<Payload> {
+        #[cfg(feature = "plugin-processor")]
+        if let Some(headers) = &self.binding.remote_headers {
+            return Ok(Payload::Headers(Box::new(headers.project(
+                &self.binding,
+                view,
+                _context,
+            )?)));
+        }
+        self.encode_local(view).map(Payload::Local)
+    }
+    async fn dispatch(
+        &self,
+        slot: &Granted,
+        input: Payload,
+        event: &super::trace::Span,
+        _deadline: std::time::Instant,
+    ) -> Result<(Reply, BTreeMap<String, Vec<String>>), Fault> {
+        match input {
+            Payload::Local(bytes) => self
+                .invoke(slot, &bytes, event)
+                .await
+                .map(|reply| (reply, BTreeMap::new())),
+            #[cfg(feature = "plugin-processor")]
+            Payload::Headers(request) => {
+                // RPC 的传输状态只在实际命中远端入口后创建，避免扩大所有本地阶段的任务栈。
+                let remote = self
+                    .binding
+                    .remote_headers
+                    .as_ref()
+                    .ok_or(Fault::Unavailable)?;
+                let call: futures::future::BoxFuture<'_, _> =
+                    Box::pin(remote.invoke(&self.binding, slot, *request, event, _deadline));
+                call.await
+            }
+        }
+    }
+
+    pub(super) fn encode(
+        &self,
+        status: Option<StatusCode>,
+        headers: &HeaderMap,
+        outputs: &[BTreeMap<String, String>],
+        facts: InputFacts<'_>,
+    ) -> Result<Vec<u8>> {
+        self.encode_local(self.project(status, headers, outputs, facts)?)
+    }
+
     /// 业务作用：按编译期已批准的字段与依赖构造视图，既不暴露未选中的头，也不回退到客户端字段。
     ///
     /// 参数说明:
@@ -683,13 +753,13 @@ impl Step {
     /// - `facts`：宿主按阶段冻结的路由、尝试与终态事实。
     ///
     /// 返回：按入口预算编码的完整视图；头部非法、输入缺失或超限均在外呼前拒绝。
-    pub(super) fn encode(
+    pub(super) fn project(
         &self,
         status: Option<StatusCode>,
         headers: &HeaderMap,
         outputs: &[BTreeMap<String, String>],
         facts: InputFacts<'_>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<View> {
         let entry = &self.binding;
         let max = entry.grant.limits.max_input_bytes;
         let mut remaining = max;
@@ -791,6 +861,11 @@ impl Step {
             view.inputs.insert(name.clone(), value.clone());
         }
         entry.contract.validate_input(&view)?;
+        Ok(view)
+    }
+    pub(super) fn encode_local(&self, view: View) -> Result<Vec<u8>> {
+        let entry = &self.binding;
+        let max = entry.grant.limits.max_input_bytes;
         let bytes = serde_json::to_vec(&view)?;
         ensure!(bytes.len() <= max, "plugin view exceeds budget");
         #[cfg(feature = "lua-scripts")]

@@ -3186,11 +3186,11 @@ impl super::GatewayProxy {
         let submission = protected.as_mut().map(protected::Submission::Decision);
         #[cfg(all(feature = "lua-scripts", not(feature = "plugin-processor")))]
         let submission = None;
-        #[cfg(feature = "lua-scripts")]
+        #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
         let headers = parts
             .extensions
             .remove::<crate::extensions::platform::HeaderPermit>();
-        #[cfg(feature = "lua-scripts")]
+        #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
         let submission = submission.or_else(|| {
             // 既有 HTTP/3 上游使用独立传输。组合计划在预检中限定为 HTTP/1 或 HTTP/2。
             headers

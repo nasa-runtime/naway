@@ -10,6 +10,7 @@ fn availability(stage: &Stage) -> &'static str {
         Support::Planned => return "planned",
         Support::IncludedIn(_) => return "included",
         Support::Processor => processor,
+        Support::LuaOrHeaderProcessor => lua || processor,
         Support::LuaWithProcessor => lua && processor,
         Support::LuaWithEdge => lua && cfg!(feature = "grpc-edge"),
         Support::Lua => lua,

@@ -1,5 +1,7 @@
 //! 处理器只能提出当前阶段的裁决。身份、受众、有效期和业务写入由宿主决定。
 
+pub(in crate::extensions::platform) mod headers;
+pub(super) use headers::Headers;
 mod invoke;
 #[cfg(feature = "native-plugins")]
 pub(in crate::extensions::platform) mod native;

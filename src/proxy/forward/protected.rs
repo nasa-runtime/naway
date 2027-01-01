@@ -4,7 +4,6 @@ use super::http_pool::{origin_form, recycle, Sender};
 use super::*;
 #[cfg(feature = "plugin-processor")]
 use crate::extensions::platform::Attempt;
-#[cfg(feature = "lua-scripts")]
 use crate::extensions::platform::HeaderPermit;
 use crate::proxy::GatewayProxy;
 
@@ -12,7 +11,6 @@ use crate::proxy::GatewayProxy;
 pub(super) enum Submission<'a> {
     #[cfg(feature = "plugin-processor")]
     Decision(&'a mut Attempt),
-    #[cfg(feature = "lua-scripts")]
     Headers(&'a HeaderPermit),
 }
 
@@ -21,7 +19,6 @@ impl Submission<'_> {
         match self {
             #[cfg(feature = "plugin-processor")]
             Self::Decision(attempt) => attempt.closed().await,
-            #[cfg(feature = "lua-scripts")]
             Self::Headers(permit) => permit.closed().await,
         }
     }
@@ -34,7 +31,6 @@ impl Submission<'_> {
         match self {
             #[cfg(feature = "plugin-processor")]
             Self::Decision(attempt) => attempt.commit(valid, send),
-            #[cfg(feature = "lua-scripts")]
             Self::Headers(permit) => permit.commit(valid, send),
         }
     }
@@ -174,7 +170,6 @@ pub(super) async fn dispatch(
     #[cfg(feature = "plugin-processor")]
     match attempt {
         Submission::Decision(attempt) => attempt.responded(response.status()),
-        #[cfg(feature = "lua-scripts")]
         Submission::Headers(_) => {}
     }
     let Some(retirement) = client.retirement.take() else {

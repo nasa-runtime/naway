@@ -667,9 +667,8 @@ impl<'a> Registry<'a> {
                 }
                 #[cfg(feature = "plugin-processor")]
                 Runtime::Grpc {
-                    protocol,
                     ..
-                } if protocol == "naway.extensions.v1.Processor" => {
+                } => {
                     ensure!(item.service_ref.is_some(), "missing processor service");
                 }
                 #[cfg(feature = "native-plugins")]
@@ -982,7 +981,7 @@ impl<'a> Registry<'a> {
                     continue;
                 }
                 #[cfg(feature = "plugin-processor")]
-                if bound.decision.is_some() {
+                if bound.decision.is_some() || bound.remote_headers.is_some() {
                     continue;
                 }
                 capacity += bound.grant.limits.max_in_flight;
@@ -1158,7 +1157,7 @@ fn check_grant(grant: &Grant, package: &Package, entry: &Hook) -> Result<()> {
                 .is_none_or(|n| (100..=10_000_000).contains(&n)),
         "unsupported plugin budget"
     );
-    if remote || native {
+    if (remote && !package.manifest.runtime.grpc_headers()) || native {
         #[cfg(feature = "plugin-processor")]
         super::processor::check_grant(grant, package, entry)?;
         #[cfg(not(feature = "plugin-processor"))]
@@ -1175,12 +1174,24 @@ fn check_grant(grant: &Grant, package: &Package, entry: &Hook) -> Result<()> {
             "route match target fields not granted"
         );
         ensure!(
-            (if entry.phase == "select_upstream" {
-                grant.services.len() == 1
+            (if remote {
+                unique(&grant.services, 16)?;
+                for service in &grant.services {
+                    identifier(service)?;
+                }
+                !grant.services.is_empty()
+                    && grant.prepare.as_ref().is_some_and(|p| p.allow_describe)
+                    && limits.max_memory_bytes.is_none()
+                    && limits.max_instructions.is_none()
+                    && limits.max_output_bytes >= 64
             } else {
-                grant.services.is_empty()
-            }) && grant.prepare.is_none()
-                && grant.audiences.is_empty()
+                grant.prepare.is_none()
+                    && if entry.phase == "select_upstream" {
+                        grant.services.len() == 1
+                    } else {
+                        grant.services.is_empty()
+                    }
+            }) && grant.audiences.is_empty()
                 && grant.principal.is_none()
                 && grant.admission.is_none()
                 && grant.signing_templates.is_empty()
@@ -1337,7 +1348,25 @@ fn bind(
         "configuration exceeds input budget"
     );
     #[cfg(feature = "plugin-processor")]
+    let remote_headers = if manifest.runtime.grpc_headers() {
+        Some(super::processor::Headers::new(
+            installed
+                .deployment
+                .clone()
+                .context("header deployment missing")?,
+            manifest,
+            entry,
+            grant,
+            &config,
+        )?)
+    } else {
+        None
+    };
+    #[cfg(feature = "plugin-processor")]
     let provider = match &manifest.runtime {
+        Runtime::Grpc {
+            ..
+        } if remote_headers.is_some() => None,
         Runtime::Grpc {
             ..
         } => Some(super::processor::Provider::Grpc(
@@ -1373,16 +1402,15 @@ fn bind(
             super::processor::Decision::new(provider, grant, manifest, entry, binding, &config)
         })
         .transpose()?;
-    let contract = match &manifest.runtime {
-        #[cfg(feature = "plugin-processor")]
-        Runtime::Grpc {
-            ..
-        }
-        | Runtime::Native {
-            ..
-        } => super::processor::diagnostic_contract(manifest, entry, grant)?,
-        _ => Contract::compile(manifest, entry, &grant.log_templates)?,
+    let header_contract = || Contract::compile(manifest, entry, &grant.log_templates);
+    #[cfg(feature = "plugin-processor")]
+    let contract = if decision.is_some() {
+        super::processor::diagnostic_contract(manifest, entry, grant)?
+    } else {
+        header_contract()?
     };
+    #[cfg(not(feature = "plugin-processor"))]
+    let contract = header_contract()?;
     ensure!(
         binding.inputs.keys().eq(entry.inputs.keys()),
         "binding must connect all declared inputs"
@@ -1428,6 +1456,8 @@ fn bind(
         contract,
         #[cfg(feature = "plugin-processor")]
         decision,
+        #[cfg(feature = "plugin-processor")]
+        remote_headers,
         input_contracts: entry.inputs.clone(),
         output_contracts: entry.outputs.clone(),
         warn_on_err,
@@ -1772,10 +1802,11 @@ fn plan(
     let matched_target = steps
         .iter()
         .any(|step| {
-            matches!(
-                step.binding.binding.phase.as_str(),
-                "route_matched" | "handle" | "complete" | "attempt_result" | "on_error"
-            )
+            !step.binding.contract.read_target.is_empty()
+                || matches!(
+                    step.binding.binding.phase.as_str(),
+                    "route_matched" | "handle" | "complete" | "attempt_result" | "on_error"
+                )
         })
         .then(|| MatchedTarget {
             workspace: workspace.to_owned(),
@@ -1877,7 +1908,12 @@ fn plan(
             "prepare" | "activate" | "complete" | "on_error" | "drain" | "dispose"
         )
     });
-    let conditional_http = writers.conditional
+    #[cfg(feature = "plugin-processor")]
+    let remote_headers = active.values().any(|bound| bound.remote_headers.is_some());
+    #[cfg(not(feature = "plugin-processor"))]
+    let remote_headers = false;
+    let conditional_http = remote_headers
+        || writers.conditional
         || active
             .values()
             .any(|b| matches!(b.when, Some(Condition::Path { .. })));

@@ -1117,7 +1117,8 @@ export function mount(root, session, openReviews, focus = {}) {
         "执行故障处置",
         choose([
           ["closed", "拒绝请求"],
-          ...(artifact.runtime.kind === "lua"
+          ...(artifact.runtime.kind === "lua" ||
+          artifact.runtime.protocol === "naway.extensions.v1.HeaderProcessor"
             ? [["open", "跳过可选步骤"]]
             : []),
         ]),

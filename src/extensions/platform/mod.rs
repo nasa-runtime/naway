@@ -49,7 +49,7 @@ pub(crate) use execute::stream::StreamEntity;
 pub use execute::udp::UdpSession;
 pub(crate) use execute::websocket::{WebSocketOffer, WebSocketSession};
 pub(crate) use execute::Call;
-#[cfg(feature = "lua-scripts")]
+#[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
 pub(crate) use execute::HeaderPermit;
 #[cfg(feature = "node-actions")]
 pub(crate) use fleet::revision;
@@ -251,6 +251,8 @@ struct Bound {
     contract: Contract,
     #[cfg(feature = "plugin-processor")]
     decision: Option<processor::Decision>,
+    #[cfg(feature = "plugin-processor")]
+    remote_headers: Option<processor::Headers>,
     input_contracts: BTreeMap<String, String>,
     output_contracts: BTreeMap<String, String>,
     warn_on_err: bool,
@@ -671,6 +673,12 @@ impl Catalog {
             "draining":self.generation.draining(),
             "unified":self.unified,
             "capabilities":{"stages":stages::describe(),"lua":cfg!(feature="lua-scripts"),"grpc":cfg!(feature="plugin-processor"),
+                "grpc_protocols":if cfg!(feature="plugin-processor") {json!({
+                    "naway.extensions.v1.Processor":{"phases":["authenticate","authorize","admit","sign_attempt"]},
+                    "naway.extensions.v1.HeaderProcessor":{"phases":["request_headers","response_headers"],
+                      "feature":"headers.text.v1","read_status":"optional","target_fields":["workspace","proxy","route","method"],
+                      "actions":["proceed","replace","failure"],"max_values":32,"max_bytes":131072}
+                })} else {json!({})},
                 "lua_protocols":if cfg!(feature="lua-scripts") {json!({"naway.lua/v1":{"max_entries":1},
                     "naway.lua/v2":{"max_entries":32,"phases":["request_headers","response_headers"]}})} else {json!({})},
                 "native":native,"native_compiled":cfg!(feature="native-plugins")},

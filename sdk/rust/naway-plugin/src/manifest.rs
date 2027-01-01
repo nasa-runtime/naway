@@ -189,6 +189,12 @@ pub fn unique(values: &[String], max: usize) -> Result<()> {
     Ok(())
 }
 
+impl Runtime {
+    pub fn grpc_headers(&self) -> bool {
+        matches!(self, Self::Grpc {protocol,..} if protocol=="naway.extensions.v1.HeaderProcessor")
+    }
+}
+
 impl Manifest {
     /// 业务作用：从签名清单生成精确的逻辑版本名，供安装锁与部署描述共同核对。
     ///
@@ -491,6 +497,12 @@ impl Hook {
                     }],
             "phase and runtime disagree"
         );
+        if package.runtime.grpc_headers() {
+            ensure!(
+                !self.requires.iter().any(|name| name == "log.emit"),
+                "headers.text.v1 does not carry diagnostics"
+            );
+        }
         unique(&self.requires, 32)?;
         unique(&self.effects, 8)?;
         unique(&self.reason_codes, 64)?;

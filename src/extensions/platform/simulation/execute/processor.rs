@@ -206,3 +206,81 @@ impl Run<'_> {
         accepted
     }
 }
+
+/// 只按合成样本构造合同应答。试跑不取得真实通道，也不允许服务返回值替代活动计划。
+pub(super) fn headers(
+    trial: &Trial,
+    index: usize,
+    remote: &super::super::super::processor::Headers,
+    view: &naway_plugin::headers::View,
+    fixture: Option<&Fixture>,
+) -> Option<super::StepResult> {
+    use super::super::super::{
+        diagnostics::Context, processor::headers::validate, supervision::Fault,
+    };
+    use naway_processor::v1::{self, header_reply::Result as Verdict};
+    use prost::Message;
+    let entry = &trial.plan.steps[index].binding;
+    let fixture = fixture?;
+    let context = Context {
+        request: "00000000000000000000",
+        generation: 1,
+        position: index,
+        attempt: None,
+    };
+    let Ok(request) = remote.project(entry, view.clone(), context) else {
+        return Some(Err(Fault::InvalidReply));
+    };
+    let (input, output) = trial.plan.generation.header_budgets(entry).unwrap_or((
+        entry.grant.limits.max_input_bytes,
+        entry.grant.limits.max_output_bytes,
+    ));
+    if request.encoded_len() > input {
+        return Some(Err(Fault::Capacity));
+    }
+    let (replace, outputs) = match fixture {
+        Fixture::Headers {
+            replace,
+            outputs,
+        } => (replace, outputs),
+        Fixture::Unavailable => return Some(Err(Fault::Unavailable)),
+        _ => return Some(Err(Fault::InvalidReply)),
+    };
+    let result = if replace.is_empty() {
+        Verdict::Proceed(v1::Empty {})
+    } else {
+        Verdict::Patch(v1::HeaderPatch {
+            replace: replace
+                .iter()
+                .map(|field| v1::HeaderValues {
+                    name: field.name.clone(),
+                    values: field.values.iter().map(|v| v.as_bytes().to_vec()).collect(),
+                })
+                .collect(),
+        })
+    };
+    let reply = v1::HeaderReply {
+        call_id: request.call_id,
+        generation: request.generation,
+        phase: if entry.binding.phase == "request_headers" {
+            1
+        } else {
+            2
+        },
+        result: Some(result),
+        outputs: outputs
+            .iter()
+            .map(|slot| v1::TextProperty {
+                slot: Some(v1::PropertySlot {
+                    name: slot.name.clone(),
+                    contract: slot.contract.clone(),
+                }),
+                text: Some(slot.text.clone()),
+            })
+            .collect(),
+    };
+    if reply.encoded_len() > output {
+        return Some(Err(Fault::InvalidReply));
+    }
+    Some(validate(entry, reply))
+}

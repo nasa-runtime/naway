@@ -166,6 +166,13 @@ pub(super) struct Expected {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Fixture {
+    #[cfg(feature = "plugin-processor")]
+    Headers {
+        #[serde(default)]
+        replace: Vec<HeaderGroup>,
+        #[serde(default)]
+        outputs: Vec<Property>,
+    },
     Authenticated {
         subject: String,
         #[serde(default)]
@@ -186,6 +193,23 @@ pub(super) enum Fixture {
     },
 }
 
+#[cfg(feature = "plugin-processor")]
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HeaderGroup {
+    pub(super) name: String,
+    pub(super) values: Vec<String>,
+}
+
+#[cfg(feature = "plugin-processor")]
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Property {
+    pub(super) name: String,
+    pub(super) contract: String,
+    pub(super) text: String,
+}
+
 impl Fixture {
     /// 业务作用：仅接收有限的合成裁决，不接收端点地址、凭据或签名材料。
     ///
@@ -194,6 +218,44 @@ impl Fixture {
     /// 返回：主体别名、声明和逐尝试模板均符合结构限制时成功。
     fn validate(&self) -> Result<()> {
         match self {
+            #[cfg(feature = "plugin-processor")]
+            Self::Headers {
+                replace,
+                outputs,
+            } => {
+                ensure!(
+                    replace.len() <= 32 && outputs.len() <= 16,
+                    "too many fixture fields"
+                );
+                let mut names = BTreeSet::new();
+                for field in replace {
+                    let name = HeaderName::from_bytes(field.name.as_bytes())?;
+                    ensure!(
+                        name.as_str() == field.name
+                            && names.insert(&field.name)
+                            && !protected(&field.name)
+                            && (1..=32).contains(&field.values.len())
+                            && field
+                                .values
+                                .iter()
+                                .all(|v| displayable(&field.name, &serde_json::json!(v))),
+                        "invalid header fixture"
+                    );
+                    for value in &field.values {
+                        HeaderValue::from_str(value)?;
+                    }
+                }
+                names.clear();
+                for slot in outputs {
+                    identifier(&slot.name)?;
+                    ensure!(
+                        names.insert(&slot.name)
+                            && slot.contract.len() <= 128
+                            && displayable(&slot.name, &serde_json::json!(slot.text)),
+                        "invalid output fixture"
+                    );
+                }
+            }
             Self::Authenticated {
                 subject,
                 claims,
