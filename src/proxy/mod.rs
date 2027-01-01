@@ -1003,16 +1003,12 @@ impl GatewayProxy {
         self.acme_http01.clone()
     }
 
-    /// 业务作用：配置换版后低频对账常驻上游 identity 表。
-    ///
-    /// 只删除已不在新快照、计数为 0 且 map 是唯一 `Arc` owner 的 entry；旧请求/body/
-    /// transport 仍持有 handle 时必须保留，避免同 identity 重建第二个计数器突破上限。
-    /// 扫描只发生在 reload reconcile，不进入每请求成功路径。
+    /// 业务作用：在快照发布后回收失效服务和端点，同时保留仍获准的各来源调度状态。
     ///
     /// 参数说明：
-    /// - `snap`：决定哪些服务与实例仍然可用的网关快照。
+    /// - `snap`：决定逻辑服务、具名来源和证据期限的已发布网关快照。
     ///
-    /// 返回：撤下失效实例的缓存并保留在途请求仍需的计数器与物理连接预算。
+    /// 返回：撤下失效实例的缓存并保留在途请求仍需的计数器、轮询游标和物理连接预算。
     pub fn reconcile_runtime_identities(&self, snap: &GatewaySnapshot) {
         self.workspace_runtime.reconcile(&snap.ownership);
         let (active_services, active_identities) = snap.upstreams.runtime_identities();
@@ -1048,8 +1044,11 @@ impl GatewayProxy {
         self.upstream_admission
             .retain(|service, _| active_services.contains(service));
         let rr_len = {
-            self.upstream_rr
-                .retain(|service, _| active_services.contains(service));
+            // 保留仍获准的源内游标，删除来源后旧游标不能长期挂在同名逻辑服务下。
+            let source_keys = snap.upstreams.source_rr_keys().collect::<HashSet<_>>();
+            self.upstream_rr.retain(|key, _| {
+                active_services.contains(key) || source_keys.contains(key.as_str())
+            });
             self.upstream_rr.len()
         };
 
@@ -9258,15 +9257,19 @@ impl GatewayProxy {
         }
     }
 
-    /// 业务作用：取某服务的下一个 round_robin 序号(单调递增、wrapping);选择逻辑对候选数取模。
-    pub(super) fn upstream_rr_next(&self, service: &str) -> u64 {
-        // 命中稳态只拿 DashMap shard 共享读 guard，并在 entry 内做 relaxed 原子递增；服务首次
-        // 出现才走 entry 写路径。游标仅用于分流顺序，不发布其它内存，因此不需要更强 ordering。
-        if let Some(counter) = self.upstream_rr.get(service) {
+    /// 业务作用：为本次负载均衡取得当前服务或具名来源的下一轮轮询序号。
+    ///
+    /// 参数说明：
+    /// - `key`：经快照确认的逻辑服务或具体来源游标身份。
+    ///
+    /// 返回：原子递增前的序号，计数回绕后继续用于同源候选取模。
+    pub(super) fn upstream_rr_next(&self, key: &str) -> u64 {
+        // 游标只决定同一候选范围的顺序，不承担证据发布或授权同步。
+        if let Some(counter) = self.upstream_rr.get(key) {
             return counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         self.upstream_rr
-            .entry(service.to_owned())
+            .entry(key.to_owned())
             .or_insert_with(|| AtomicU64::new(0))
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }

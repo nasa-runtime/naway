@@ -3035,7 +3035,7 @@ impl super::GatewayProxy {
                     };
                     if facts.attempt as usize != attempt_count
                         || !self
-                            .business_candidates(ctx.snap, service.name, None, &attempted)
+                            .business_candidates(ctx.snap, service.name, None, true, &attempted)
                             .is_ok_and(|nodes| !nodes.is_empty())
                     {
                         return previous;
@@ -7625,15 +7625,21 @@ impl super::GatewayProxy {
                 .strip_prefix("lb://")
                 .ok_or(ForwardError::PluginDecision)?;
             let ordinal = excluded.len() + 1;
-            let decision = if let Some((approved, pinned, deadline)) = guard.source_scope() {
-                // 选源、目录查询和选点共用截止点。重试只重新读取原来源，不再交付其它来源列表。
-                tokio::time::timeout_at(deadline.into(), async {
+            let decision = if let Some(scope) = guard.source_scope() {
+                // 选源、目录查询和获准的选点共用截止点。重试只在已选来源内继续。
+                tokio::time::timeout_at(scope.deadline.into(), async {
                     let mut available = Vec::new();
-                    if pinned.is_none() {
-                        for target in approved {
+                    if scope.pinned.is_none() {
+                        for target in scope.approved {
                             let alias = target.resolved_alias();
                             if !self
-                                .business_candidates(snap, service, Some(alias), excluded)?
+                                .business_candidates(
+                                    snap,
+                                    service,
+                                    Some(alias),
+                                    scope.selects_nodes,
+                                    excluded,
+                                )?
                                 .is_empty()
                             {
                                 available.push(alias);
@@ -7644,25 +7650,37 @@ impl super::GatewayProxy {
                         .select_source(ordinal, &available)
                         .await
                         .map_err(|_| ForwardError::PluginDecision)?;
-                    let nodes =
-                        self.business_candidates(snap, service, Some(&source.alias), excluded)?;
-                    let node = guard
-                        .select_upstream(ordinal, &nodes, Some(&source))
-                        .await
-                        .map_err(|_| ForwardError::PluginDecision)?;
-                    if std::time::Instant::now() >= deadline {
+                    let selected = if scope.selects_nodes {
+                        let nodes = self.business_candidates(
+                            snap,
+                            service,
+                            Some(&source.alias),
+                            true,
+                            excluded,
+                        )?;
+                        Some(
+                            guard
+                                .select_upstream(ordinal, &nodes, Some(&source))
+                                .await
+                                .map_err(|_| ForwardError::PluginDecision)?,
+                        )
+                    } else {
+                        // 只获准选源时，候选节点和句柄不会经过执行器，由宿主在同源内选点。
+                        None
+                    };
+                    if std::time::Instant::now() >= scope.deadline {
                         return Err(ForwardError::PluginDecision);
                     }
-                    Ok((node, Some(source.alias)))
+                    Ok((selected, Some(source.alias)))
                 })
                 .await
                 .unwrap_or(Err(ForwardError::PluginDecision))
             } else {
-                let nodes = self.business_candidates(snap, service, None, excluded)?;
+                let nodes = self.business_candidates(snap, service, None, true, excluded)?;
                 guard
                     .select_upstream(ordinal, &nodes, None)
                     .await
-                    .map(|node| (node, None))
+                    .map(|node| (Some(node), None))
                     .map_err(|_| ForwardError::PluginDecision)
             };
             let reserved = decision.and_then(|(node, source)| {
@@ -7673,7 +7691,8 @@ impl super::GatewayProxy {
                     limits,
                     hints,
                     None,
-                    Some((&node, source.as_deref())),
+                    node.as_ref(),
+                    source.as_deref(),
                 )
             });
             if reserved.is_err() {
@@ -7698,6 +7717,7 @@ impl super::GatewayProxy {
     /// - `snap`：请求持有的服务目录和健康配置。
     /// - `service`：已经获准选择的逻辑业务服务。
     /// - `source`：本次固定的来源，隐式选择继续使用宿主来源。
+    /// - `project_nodes`：需要投影完整节点候选时为真，只核对来源可用性时为假。
     /// - `excluded`：同一请求此前已经使用的健康身份。
     ///
     /// 返回: 本层可用实例的完整集合，缺失健康依据时不向插件投递候选。
@@ -7707,6 +7727,7 @@ impl super::GatewayProxy {
         snap: &GatewaySnapshot,
         service: &str,
         source: Option<&str>,
+        project_nodes: bool,
         excluded: &[Arc<str>],
     ) -> Result<Vec<Arc<crate::upstream::UpstreamInstance>>, ForwardError> {
         let config = snap
@@ -7738,14 +7759,16 @@ impl super::GatewayProxy {
         let active_unhealthy = active_facts
             .as_ref()
             .map(|(facts, identity)| facts.service(service, Some(*identity)));
-        Ok(snap.upstreams.business_candidates(service, source, |key| {
-            excluded.iter().any(|prior| prior.as_ref() == key)
-                || window_excluded
-                    .iter()
-                    .any(|blocked| blocked.as_ref() == key)
-                || passive_excluded.iter().any(|blocked| blocked == key)
-                || active_unhealthy.is_some_and(|set| set.contains(key))
-        }))
+        Ok(snap
+            .upstreams
+            .business_candidates(service, source, project_nodes, |key| {
+                excluded.iter().any(|prior| prior.as_ref() == key)
+                    || window_excluded
+                        .iter()
+                        .any(|blocked| blocked.as_ref() == key)
+                    || passive_excluded.iter().any(|blocked| blocked == key)
+                    || active_unhealthy.is_some_and(|set| set.contains(key))
+            }))
     }
 
     /// 业务作用：解析直连或 `lb://service` 上游、执行健康/LB 选择，并同时占用 least_conn 与过载预算。
@@ -7776,6 +7799,7 @@ impl super::GatewayProxy {
             hints,
             inference_endpoints,
             None,
+            None,
         )
     }
 
@@ -7788,7 +7812,8 @@ impl super::GatewayProxy {
     /// - `limits`: 当前 proxy 的资源预算；pending 与连接池参数都随本次预留固化。
     /// - `inference_endpoints`: EPP 已批准的当前池子集；存在时所有选择与重试都不得越界。
     /// - `hints`：本请求冻结的哈希、亲和与负载选择上下文。
-    /// - `selected`：插件选出的节点及其可能显式确定的来源。未使用节点选择时沿用宿主算法。
+    /// - `selected`：插件已选节点。省略时在当前来源内运行宿主负载均衡。
+    /// - `source`：本次请求已固定的来源，省略时沿用服务默认目录。
     ///
     /// 返回：成功时给出 RAII `UpstreamReservation`；无健康实例或预算满时返回 503 类错误。
     #[allow(clippy::too_many_arguments)]
@@ -7800,7 +7825,8 @@ impl super::GatewayProxy {
         limits: &crate::config::model::ServerLimitsCfg,
         hints: crate::upstream::LbSelectHints,
         inference_endpoints: Option<&InferenceEndpointSelection>,
-        selected: Option<(&Arc<crate::upstream::UpstreamInstance>, Option<&str>)>,
+        selected: Option<&Arc<crate::upstream::UpstreamInstance>>,
+        source: Option<&str>,
     ) -> Result<UpstreamReservation, ForwardError> {
         if let Some(service) = upstream.strip_prefix("lb://") {
             // 一次分派使用同一份服务策略。无法确认被动健康策略时关闭分派，不能按未配置处理。
@@ -7871,15 +7897,24 @@ impl super::GatewayProxy {
                             .expect("subset presence was checked")
                             .permits(health_key))
             };
-            let inst = if let Some((choice, source)) = selected {
+            let inst = if let Some(choice) = selected {
                 // 插件等待期间健康或主备层可能改变。重新计算完整可用层，绝不把未选节点伪装成故障节点。
                 snap.upstreams
-                    .business_candidates(service, source, is_excluded)
+                    .business_candidates(service, source, true, is_excluded)
                     .into_iter()
                     .find(|node| Arc::ptr_eq(node, choice))
             } else {
-                snap.upstreams.select_instance_observed(
+                // 不同来源共享业务入口时各自轮询，热更保留仍在配置中的来源游标。
+                let counter = match source {
+                    Some(alias) => snap
+                        .upstreams
+                        .source_rr_key(service, alias)
+                        .ok_or_else(|| ForwardError::NoHealthyUpstream(service.to_owned()))?,
+                    None => service,
+                };
+                snap.upstreams.select_instance_from_source(
                     service,
+                    source,
                     hints,
                     is_excluded,
                     |instance| {
@@ -7896,21 +7931,22 @@ impl super::GatewayProxy {
                             .map(|counter| counter.load(Ordering::Relaxed))
                             .unwrap_or(0)
                     },
-                    || self.upstream_rr_next(service),
+                    || self.upstream_rr_next(counter),
                 )
             }
             .ok_or_else(|| ForwardError::NoHealthyUpstream(service.to_owned()))?;
             #[cfg(feature = "plugin-processor")]
-            let discovery = match selected {
-                Some((_, source)) if config.source == crate::upstream::ServiceSource::Registry => {
-                    // 暂存来源证据后仍可能等待其它资源，必须保留同一来源下的交付复验。
-                    Some(
-                        snap.upstreams
-                            .registry_endpoint_permit(service, source, &inst)
-                            .ok_or(ForwardError::PluginDecision)?,
-                    )
-                }
-                _ => None,
+            let discovery = if (selected.is_some() || source.is_some())
+                && config.source == crate::upstream::ServiceSource::Registry
+            {
+                // 宿主在已选来源中预留的节点也可能在等待传输时失去证据，按同一方式复验。
+                Some(
+                    snap.upstreams
+                        .registry_endpoint_permit(service, source, &inst)
+                        .ok_or(ForwardError::PluginDecision)?,
+                )
+            } else {
+                None
             };
             let base = inst.uri.clone();
             let health_key = inst.health_key.clone();

@@ -86,6 +86,7 @@ pub(in crate::extensions::platform) fn diagnostic_contract(
         limit_cache_ttl: false,
         handle: false,
         select_upstream: false,
+        source_only: false,
         read_zone: false,
         grpc_start: false,
         grpc_end: false,

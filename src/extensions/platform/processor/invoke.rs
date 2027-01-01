@@ -87,20 +87,8 @@ impl SendGuard {
     /// 参数说明: 无。
     ///
     /// 返回: 两阶段入口的来源范围、可能已选的来源和总截止点。单阶段入口沿用原调用合同。
-    pub(crate) fn source_scope(
-        &self,
-    ) -> Option<(
-        &[crate::config::model::RegistryServiceRef],
-        Option<&str>,
-        Instant,
-    )> {
-        let (sources, pinned, timeout) = self.attempt_hooks.as_ref()?.source_scope()?;
-        Some((
-            sources,
-            pinned,
-            self.expires
-                .min(Instant::now() + Duration::from_millis(timeout)),
-        ))
+    pub(crate) fn source_scope(&self) -> Option<super::super::execute::SourceScope<'_>> {
+        self.attempt_hooks.as_ref()?.source_scope(self.expires)
     }
 
     /// 业务作用: 用受保护的主体许可运行本次来源选择，并复验返回的来源仍归本请求使用。

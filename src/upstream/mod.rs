@@ -659,8 +659,36 @@ impl UpstreamDirectory {
         F: FnMut(&UpstreamInstance) -> u64,
         R: FnOnce() -> u64,
     {
+        self.select_instance_from_source(service, None, hints, is_excluded, load, rr)
+    }
+
+    /// 业务作用：在已确定的目录来源内运行原生负载均衡，来源不可用时维持原选择边界。
+    ///
+    /// 参数说明：
+    /// - `service`：请求冻结的逻辑服务名。
+    /// - `source`：本次尝试已获准使用的来源，省略时沿用宿主默认来源。
+    /// - `hints`：已计算的哈希与亲和提示。
+    /// - `is_excluded`：按地址或健康身份筛除的实例。
+    /// - `load`：借用候选实例读取同代反馈或在途计数。
+    /// - `rr`：轮询与随机抽样使用的单调游标。
+    ///
+    /// 返回：仅在同源内取得作为本次预留依据的可用实例，未知来源或空集返回空。
+    pub(crate) fn select_instance_from_source<E, F, R>(
+        &self,
+        service: &str,
+        source: Option<&str>,
+        hints: LbSelectHints,
+        is_excluded: E,
+        load: F,
+        rr: R,
+    ) -> Option<Arc<UpstreamInstance>>
+    where
+        E: Fn(&str) -> bool,
+        F: FnMut(&UpstreamInstance) -> u64,
+        R: FnOnce() -> u64,
+    {
         let svc = self.services.get(service)?;
-        let instances = self.instances_for(service, svc);
+        let instances = self.selection_instances(service, svc, source);
         let slice = instances.as_slice();
         let affinity = hints.affinity.filter(|_| svc.session_affinity.is_some());
         let hash = hints.hash.filter(|_| svc.lb_policy.requires_hash_key());
@@ -988,23 +1016,63 @@ impl UpstreamDirectory {
             .collect()
     }
 
-    /// 业务作用：收集当前可能被数据面选择的 service 与完整 `health_key`，供 reload 后低频回收
-    /// 常驻 LB/预算表。Nacos 超过 stale TTL 时 `instances_for` 为空，旧 identity 仅在计数为 0
-    /// 且无活跃 Arc handle 后才会被调用方删除。
+    /// 业务作用：收集当前配置仍承认的服务和新鲜端点供低频回收，保留具名候选来源的运行预算。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：逻辑服务和完整端点身份集合。已失效证据不再阻止旧计数器和连接池回收。
     pub fn runtime_identities(&self) -> (HashSet<String>, HashSet<Arc<str>>) {
         let mut services = HashSet::with_capacity(self.services.len());
         let mut identities = HashSet::new();
         for (name, service) in &self.services {
             services.insert(name.clone());
-            let instances = self.instances_for(name, service);
-            identities.extend(
-                instances
-                    .as_slice()
-                    .iter()
-                    .map(|instance| instance.health_key.clone()),
-            );
+            let mut retain = |instances: UpstreamInstances<'_>| {
+                identities.extend(
+                    instances
+                        .as_slice()
+                        .iter()
+                        .map(|instance| instance.health_key.clone()),
+                );
+            };
+            if let Some(sources) = &service.managed_sources {
+                for source in &sources.candidates {
+                    retain(self.selection_instances(name, service, Some(source.alias.as_str())));
+                }
+            } else {
+                retain(self.instances_for(name, service));
+            }
         }
         (services, identities)
+    }
+
+    /// 业务作用: 为宿主负载均衡选择原逻辑服务或已确定来源的独立轮询游标。
+    ///
+    /// 参数说明:
+    /// - `service`：当前业务逻辑服务。
+    /// - `source`：本次请求选定的具名来源。
+    ///
+    /// 返回: 匹配来源的进程内游标身份。指定来源未获认可时返回空。
+    pub(crate) fn source_rr_key(&self, service: &str, source: &str) -> Option<&str> {
+        self.services
+            .get(service)?
+            .registry_source(Some(source))
+            .map(|candidate| candidate.slot.as_str())
+    }
+
+    /// 业务作用: 枚举当前候选仍批准的来源游标，热更回收只撤下被移除的来源。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 可用于轮询的内部目录槽位，静态和旧式动态后端沿用逻辑服务名。
+    pub(crate) fn source_rr_keys(&self) -> impl Iterator<Item = &str> {
+        self.services.values().flat_map(|service| {
+            service.managed_sources.iter().flat_map(|sources| {
+                sources
+                    .candidates
+                    .iter()
+                    .map(|candidate| candidate.slot.as_str())
+            })
+        })
     }
 
     /// 业务作用：生成 Admin 只读发现视图，列出 native 与 xDS 上游的当前实例和可选择数量。
@@ -1326,18 +1394,46 @@ impl UpstreamDirectory {
         }
     }
 
+    /// 业务作用: 在固定逻辑服务内定位获准的显式目录，保持默认选源和来源失效的语义。
+    ///
+    /// 参数说明:
+    /// - `service`：当前快照内的逻辑服务名。
+    /// - `policy`：与逻辑服务同代的来源和传输策略。
+    /// - `source`：经批准的显式来源别名，省略时走原服务默认目录。
+    ///
+    /// 返回: 当前来源仍有证据时共享实例，指定来源缺席或失效时提供空视图。
+    fn selection_instances<'a>(
+        &'a self,
+        service: &str,
+        policy: &'a ServiceSnapshot,
+        source: Option<&str>,
+    ) -> UpstreamInstances<'a> {
+        let Some(alias) = source else {
+            return self.instances_for(service, policy);
+        };
+        // 指定来源的记录不能由默认中心补位，避免在不同注册权威之间移动业务请求。
+        let Some(candidate) = policy.registry_source(Some(alias)) else {
+            return UpstreamInstances::Empty;
+        };
+        self.dynamic
+            .current_instances(&candidate.slot, Some(candidate.binding), 0)
+            .map_or(UpstreamInstances::Empty, UpstreamInstances::Dynamic)
+    }
+
     /// 业务作用: 在宿主确定的唯一业务来源内提供完整可用层，禁止用另一中心补齐候选。
     ///
     /// 参数说明:
     /// - `service`：当前路由已批准的逻辑服务。
     /// - `source`：经独立批准且在本次操作固定的来源别名，省略时使用宿主默认来源。
+    /// - `project_nodes`：调用方是否有节点选择权。只确认来源可用时仅在宿主内保留首个合格证据。
     /// - `excluded`：请求历史及当前健康策略排除的地址或端点身份。
     ///
-    /// 返回: 主备与地域层筛选后的节点。来源失效、候选超限或缺少有效层时返回空集。
+    /// 返回: 已筛选的最优层完整集合或一个内部存在性证据。失效、节点投影超限或缺少可选层时返回空集。
     pub(crate) fn business_candidates(
         &self,
         service: &str,
         source: Option<&str>,
+        project_nodes: bool,
         excluded: impl Fn(&str) -> bool,
     ) -> Vec<Arc<UpstreamInstance>> {
         let Some(policy) = self.services.get(service) else {
@@ -1349,20 +1445,10 @@ impl UpstreamDirectory {
         ) {
             return Vec::new();
         }
-        let current = if let Some(alias) = source {
-            // 显式选源失败不能退回默认，原请求的重试也必须留在此来源。
-            let Some(candidate) = policy.registry_source(Some(alias)) else {
-                return Vec::new();
-            };
-            self.dynamic
-                .current_instances(&candidate.slot, Some(candidate.binding), 0)
-                .map_or(UpstreamInstances::Empty, UpstreamInstances::Dynamic)
-        } else {
-            self.instances_for(service, policy)
-        };
+        let current = self.selection_instances(service, policy, source);
         let instances = current.as_slice();
-        // 超限时不能返回部分候选。具名来源的实例需要当前发布者和时效证据。
-        if instances.len() > 32 {
+        // 只有真正向执行器投影节点时才执行数量上限，来源存在性检查不裁剪宿主负载均衡集合。
+        if project_nodes && instances.len() > 32 {
             return Vec::new();
         }
         let Some(layer) = CandidateLayer::resolve(instances, policy.locality.as_ref(), &excluded)
@@ -1372,6 +1458,11 @@ impl UpstreamDirectory {
         instances
             .iter()
             .filter(|node| layer.accepts(node, &excluded))
+            .take(if project_nodes {
+                instances.len()
+            } else {
+                1
+            })
             .cloned()
             .collect()
     }

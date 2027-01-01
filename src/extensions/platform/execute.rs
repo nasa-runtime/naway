@@ -21,7 +21,7 @@ use std::time::Duration;
 #[cfg(feature = "plugin-processor")]
 mod attempt;
 #[cfg(feature = "plugin-processor")]
-pub(super) use attempt::AttemptHooks;
+pub(super) use attempt::{AttemptHooks, SourceScope};
 pub(super) mod cache;
 pub(super) mod complete;
 pub(super) mod connection;

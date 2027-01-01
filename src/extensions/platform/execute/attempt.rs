@@ -5,6 +5,7 @@ use anyhow::{ensure, Result};
 use http::HeaderMap;
 use naway_plugin::headers::{Candidate, SourceChoice, UpstreamSelection};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 mod result;
 
@@ -13,6 +14,14 @@ pub(in crate::extensions::platform) struct AttemptHooks {
     call: Arc<Call>,
     results: Option<Arc<Lease>>,
     source: Option<Arc<OnceLock<String>>>,
+}
+
+/// 本次选择共享的部署批准、锁定来源和排他截止点。
+pub(crate) struct SourceScope<'a> {
+    pub approved: &'a [crate::config::model::RegistryServiceRef],
+    pub pinned: Option<&'a str>,
+    pub deadline: Instant,
+    pub selects_nodes: bool,
 }
 
 impl AttemptHooks {
@@ -47,18 +56,16 @@ impl AttemptHooks {
         }
     }
 
-    /// 业务作用: 读取来源选择批准和本请求已确定的来源，给两个选择步骤分配共同预算。
+    /// 业务作用: 读取来源选择批准和本请求已确定的来源，保留独立的节点选择权与共用时间上限。
     ///
-    /// 参数说明: 无。
+    /// 参数说明:
+    /// - `expires`：当前主体授权的截止点。
     ///
-    /// 返回: 只有已声明两阶段选择的入口才能获得允许列表、原来源及本阶段总超时。
+    /// 返回: 具备选源许可时提供允许列表、原来源、节点权限及整个选址步骤的截止时间。
     pub(in crate::extensions::platform) fn source_scope(
         &self,
-    ) -> Option<(
-        &[crate::config::model::RegistryServiceRef],
-        Option<&str>,
-        u64,
-    )> {
+        expires: Instant,
+    ) -> Option<SourceScope<'_>> {
         let source = self.source.as_ref()?;
         let entry = self
             .call
@@ -66,11 +73,13 @@ impl AttemptHooks {
             .steps
             .iter()
             .find(|step| step.binding.contract.selects_source())?;
-        Some((
-            &entry.binding.grant.registry_sources,
-            source.get().map(String::as_str),
-            entry.binding.binding.timeout_ms,
-        ))
+        Some(SourceScope {
+            approved: &entry.binding.grant.registry_sources,
+            pinned: source.get().map(String::as_str),
+            deadline: expires
+                .min(Instant::now() + Duration::from_millis(entry.binding.binding.timeout_ms)),
+            selects_nodes: !entry.binding.contract.source_only,
+        })
     }
 
     /// 业务作用: 在首次尝试向插件投影来源句柄，后续重试锁定原来源并更新本次的关联句柄。

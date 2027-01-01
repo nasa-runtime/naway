@@ -410,6 +410,9 @@ pub struct Contract {
     pub handle: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub select_upstream: bool,
+    /// 来源选择成立后，由宿主独立完成节点负载均衡。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source_only: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_zone: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -478,9 +481,10 @@ pub fn rpc_method(path: &str) -> bool {
 ///
 /// 参数说明:
 /// - `view`：宿主提供的完整当前阶段视图。
+/// - `allows_nodes`：当前入口是否取得独立的节点选择权。
 ///
-/// 返回: 来源候选与当前句柄表配对且无额外信息时成功，节点阶段还须关联一个已选来源。
-fn validate_source_selection(view: &View) -> Result<()> {
+/// 返回: 来源候选与当前句柄表配对时成功。节点阶段还须具备权限，并关联一个已选来源。
+fn validate_source_selection(view: &View, allows_nodes: bool) -> Result<()> {
     let event = view
         .event
         .as_ref()
@@ -525,7 +529,8 @@ fn validate_source_selection(view: &View) -> Result<()> {
         UpstreamSelection::Nodes {
             source,
         } => ensure!(
-            valid_source(&source)
+            allows_nodes
+                && valid_source(&source)
                 && view
                     .candidates
                     .iter()
@@ -772,9 +777,8 @@ impl Contract {
             "local response requires handle"
         );
         ensure!(
-            has("upstream.select") == select_upstream
-                && (!(has("upstream.zone.read") || has("upstream.source.select"))
-                    || select_upstream),
+            (has("upstream.select") || has("upstream.source.select")) == select_upstream
+                && (!has("upstream.zone.read") || has("upstream.select")),
             "upstream capability outside selection"
         );
         if select_upstream {
@@ -1109,6 +1113,7 @@ impl Contract {
             limit_cache_ttl: has("cache.ttl.limit"),
             handle,
             select_upstream,
+            source_only: has("upstream.source.select") && !has("upstream.select"),
             read_zone: has("upstream.zone.read"),
             cache_partitions: hook.cache_partitions.iter().cloned().collect(),
             reject: has("event.reject")
@@ -1158,7 +1163,7 @@ impl Contract {
             "invalid event projection"
         );
         if self.selects_source() {
-            validate_source_selection(view)?;
+            validate_source_selection(view, !self.source_only)?;
         }
         let udp_valid = match view.udp {
             Some(UdpView::Open {
