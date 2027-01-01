@@ -680,7 +680,7 @@ impl Catalog {
                 })}else{json!({})},
                 "grpc_protocols":if cfg!(feature="plugin-processor") {json!({
                     "naway.extensions.v1.Processor":{"phases":["authenticate","authorize","admit","sign_attempt"],
-                      "authenticate_features":if cfg!(feature="redis-runtime"){json!(["redis.lookup.v1"])}else{json!([])}},
+                      "authenticate_features":if cfg!(feature="redis-runtime"){json!(["redis.lookup.v1","redis.lookup.resume.v1"])}else{json!([])}},
                     "naway.extensions.v1.HeaderProcessor":{"phases":["request_headers","response_headers"],
                       "feature":"headers.text.v1","read_status":"optional","target_fields":["workspace","proxy","route","method"],
                       "actions":["proceed","replace","failure"],"max_values":32,"max_bytes":131072}

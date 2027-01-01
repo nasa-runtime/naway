@@ -86,8 +86,10 @@ impl Run<'_> {
                 .grant
                 .principal
                 .as_ref()
-                .is_some_and(|g| g.lookup.is_some());
-            if lookup
+                .and_then(|g| g.lookup.as_ref());
+            let resume = lookup.is_some_and(|g| g.resume.is_some());
+            let skip = resume && matches!(fixture, Fixture::Invalid);
+            if (lookup.is_some() && !skip)
                 != matches!(
                     fixture,
                     Fixture::LookupHit { .. } | Fixture::LookupMiss | Fixture::LookupUnavailable
@@ -97,7 +99,24 @@ impl Run<'_> {
                 self.terminal = Some("uncovered");
                 continue;
             }
-            if lookup {
+            if resume
+                && !matches!(
+                    fixture,
+                    Fixture::LookupHit { .. }
+                        | Fixture::LookupMiss
+                        | Fixture::LookupUnavailable
+                        | Fixture::Invalid
+                )
+            {
+                self.record(index, step, "fixture_mismatch", "host");
+                self.terminal = Some("uncovered");
+                continue;
+            }
+            if lookup.is_some() && !skip {
+                if resume {
+                    self.simulated_calls += 1;
+                    self.record(index, step, "need", "fixture");
+                }
                 let result = match fixture {
                     Fixture::LookupHit {
                         expires_at_ms,
@@ -113,6 +132,9 @@ impl Run<'_> {
                 if matches!(result, "expired" | "unavailable") {
                     self.stop(StatusCode::SERVICE_UNAVAILABLE);
                     continue;
+                }
+                if resume {
+                    self.record(index, step, "resume", "fixture");
                 }
             }
             self.simulated_calls += 1;

@@ -47,6 +47,8 @@ pub(super) struct Resource {
     address: SocketAddr,
     username: String,
     password_env: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    allow_resume: bool,
     connections: usize,
     queue: usize,
     max_bytes: usize,
@@ -98,6 +100,7 @@ impl Resource {
             && issuer.kinds.first() == Some(&self.kind)
             && g.max_bytes <= self.max_bytes
             && g.timeout_ms <= self.timeout_ms
+            && (g.resume.is_none() || self.allow_resume)
     }
 }
 
@@ -257,7 +260,7 @@ struct Record {
     data: Value,
 }
 
-fn current(slot: &Granted, deadline: Instant) -> Result<(), Fault> {
+pub(super) fn current(slot: &Granted, deadline: Instant) -> Result<(), Fault> {
     if !slot.valid() {
         return Err(Fault::Unavailable);
     }

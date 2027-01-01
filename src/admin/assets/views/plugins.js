@@ -1607,7 +1607,7 @@ export function mount(root, session, openReviews, focus = {}) {
             row.append(
               element(
                 "p",
-                `Redis 固定预读 · ${read.resource} @ ${read.revision} · 资源池累计查询 ${read.queries} · 命令 ${read.commands} · 建连 ${read.connections_opened} · 队满拒绝 ${read.queue_rejected} · 在途 ${read.in_flight} · 空闲 ${read.idle}`,
+                `Redis ${current.suspension_limit ? `按需查询 · 挂起 ${current.suspended}/${current.suspension_limit}` : "固定预读"} · ${read.resource} @ ${read.revision} · 资源池累计查询 ${read.queries} · 命令 ${read.commands} · 建连 ${read.connections_opened} · 队满拒绝 ${read.queue_rejected} · 在途 ${read.in_flight} · 空闲 ${read.idle}`,
                 "subtle",
               ),
             );
@@ -2345,7 +2345,7 @@ export function mount(root, session, openReviews, focus = {}) {
           stage.name === "authenticate" &&
           report.capabilities.grpc_protocols?.["naway.extensions.v1.Processor"]?.authenticate_features?.includes("redis.lookup.v1")
         ) {
-          stages.append(element("p", "可选 Redis 固定预读，须单独授权并与每个认证副本协商。", "subtle"));
+          stages.append(element("p", "可选 Redis 固定预读或按需查询，须单独授权并与每个认证副本协商。", "subtle"));
         }
         if (stage.name === "request_headers" && report.capabilities.principal_export) {
           stages.append(element("p", "受保护的具名服务可授权专用 Lua 入口将主体投影写入单个请求头。", "subtle"));

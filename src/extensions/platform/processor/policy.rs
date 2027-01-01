@@ -160,7 +160,8 @@ pub(in crate::extensions::platform) fn check_grant(
             "native.execute" => native && entry.phase == "authorize",
             "config.read" | "request.target.read" | "log.emit" => true,
             "credential.bearer.read" | "principal.propose" => authenticate,
-            "redis.lookup" => authenticate && cfg!(feature = "redis-runtime"),
+            "redis.lookup" | "redis.lookup.resume" =>
+                authenticate && cfg!(feature = "redis-runtime"),
             "principal.read" =>
                 matches!(entry.phase.as_str(), "authorize" | "admit" | "sign_attempt"),
             "authorization.decide" => entry.phase == "authorize",
@@ -203,10 +204,20 @@ pub(in crate::extensions::platform) fn check_grant(
             .as_ref()
             .context("principal grant required")?;
         ensure!(
-            entry.reads.lookup.as_ref() == issuance.lookup.as_ref().map(|g| &g.alias),
+            entry.reads.lookup.as_ref() == issuance.lookup.as_ref().map(|g| &g.alias)
+                && has("redis.lookup.resume")
+                    == issuance.lookup.as_ref().is_some_and(|g| g.resume.is_some()),
             "lookup input and grant disagree"
         );
         if let Some(read) = &issuance.lookup {
+            if let Some(resume) = &read.resume {
+                ensure!(
+                    (1..=grant.limits.max_in_flight).contains(&resume.max_suspended)
+                        && (1024..=524288).contains(&resume.max_exchange_bytes)
+                        && grant.limits.max_output_bytes >= 192,
+                    "invalid lookup continuation limits"
+                );
+            }
             identifier(&read.resource)?;
             identifier(&read.revision)?;
             ensure!(
@@ -321,8 +332,16 @@ impl Decision {
             };
             entries.insert(hook.entry.clone(), phase);
         }
-        let minimum_input = 64
-            + serde_json::to_vec(config)?.len()
+        let minimum_input = if grant
+            .principal
+            .as_ref()
+            .and_then(|g| g.lookup.as_ref())
+            .is_some_and(|g| g.resume.is_some())
+        {
+            256
+        } else {
+            64
+        } + serde_json::to_vec(config)?.len()
             + binding.id.len()
             + binding.entry.len()
             + manifest.plugin().len();

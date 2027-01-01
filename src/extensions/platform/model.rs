@@ -205,11 +205,24 @@ pub struct Issuance {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LookupGrant {
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub resume: Option<ResumeGrant>,
     pub alias: String,
     pub resource: String,
     pub revision: String,
     pub max_bytes: usize,
     pub timeout_ms: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResumeGrant {
+    pub max_suspended: usize,
+    pub max_exchange_bytes: usize,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

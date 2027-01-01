@@ -147,6 +147,35 @@ impl Processor {
         .await
     }
 
+    /// 在已批准的单一通道建立双向流。每条消息继续通过严格编解码器。
+    /// 调用方负责限定首轮、恢复次数和总预算，最终结果须等到成功尾部才能使用。
+    pub async fn lookup<S>(
+        &self,
+        turns: S,
+        timeout: Duration,
+        max_input: usize,
+        max_output: usize,
+    ) -> Result<tonic::Streaming<super::v1::LookupAnswer>, Status>
+    where
+        S: tonic::codegen::tokio_stream::Stream<Item = super::v1::LookupTurn> + Send + 'static,
+    {
+        let mut grpc = Grpc::new(self.channel.clone())
+            .max_encoding_message_size(max_input.min(256 * 1024))
+            .max_decoding_message_size(max_output.min(256 * 1024));
+        grpc.ready()
+            .await
+            .map_err(|_| Status::unavailable("processor not ready"))?;
+        let mut request = Request::new(turns);
+        request.set_timeout(timeout);
+        grpc.streaming(
+            request,
+            PathAndQuery::from_static("/naway.extensions.v1.LookupProcessor/Authenticate"),
+            CheckedCodec::<super::v1::LookupTurn, super::v1::LookupAnswer>::default(),
+        )
+        .await
+        .map(tonic::Response::into_inner)
+    }
+
     async fn unary<T: Message + Send + 'static, U: Message + Name + Default + Send + 'static>(
         &self,
         path: &'static str,

@@ -73,11 +73,13 @@ struct Origin {
 }
 
 struct Authority {
+    suspended: AtomicUsize,
+    suspension_limit: AtomicUsize,
     used: AtomicUsize,
     limit: AtomicUsize,
 }
 
-pub(super) struct Permit<'a>(&'a Authority);
+pub(super) struct Permit<'a>(&'a AtomicUsize);
 
 #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
 impl Slot {
@@ -229,6 +231,7 @@ impl Registry {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Granted {
     slot: Arc<Slot>,
     #[cfg(feature = "admin-grpc")]
@@ -475,6 +478,8 @@ impl Generation {
         #[cfg(not(feature = "plugin-processor"))]
         let (remote, native) = (None::<serde_json::Value>, None::<serde_json::Value>);
         Some(serde_json::json!({
+            "suspended":slot.authority.suspended.load(Ordering::Acquire),
+            "suspension_limit":slot.authority.suspension_limit.load(Ordering::Acquire),
             "in_flight":slot.authority.used.load(Ordering::Acquire),
             "limit":slot.authority.limit.load(Ordering::Acquire),
             "pool":pool,
@@ -564,6 +569,15 @@ impl Generation {
             .map(|slot| slot.authority.clone())
             .unwrap_or_else(|| {
                 Arc::new(Authority {
+                    suspended: AtomicUsize::new(0),
+                    suspension_limit: AtomicUsize::new(
+                        bound
+                            .grant
+                            .principal
+                            .as_ref()
+                            .and_then(|g| g.lookup.as_ref()?.resume.as_ref())
+                            .map_or(0, |g| g.max_suspended),
+                    ),
                     used: AtomicUsize::new(0),
                     limit: AtomicUsize::new(limit),
                 })
@@ -944,7 +958,22 @@ impl Granted {
                 (value < auth.limit.load(Ordering::Acquire)).then_some(value + 1)
             })
             .map_err(|_| Fault::Capacity)?;
-        Ok(Permit(auth))
+        Ok(Permit(&auth.used))
+    }
+
+    /// 等待宿主操作不占执行席位。相同工作区和授权的所有绑定与排空代共享挂起上限。
+    #[cfg(all(feature = "plugin-processor", feature = "redis-runtime"))]
+    pub(super) fn suspend(&self) -> Result<Permit<'_>, Fault> {
+        if !self.valid() {
+            return Err(Fault::Unavailable);
+        }
+        let auth = &self.authority;
+        auth.suspended
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                (used < auth.suspension_limit.load(Ordering::Acquire)).then_some(used + 1)
+            })
+            .map_err(|_| Fault::Capacity)?;
+        Ok(Permit(&auth.suspended))
     }
 
     /// 业务作用：向正在等待执行器的调用提供立即撤权的取消通知。
@@ -972,7 +1001,7 @@ impl Drop for Permit<'_> {
     ///
     /// 返回：准确释放一个名额，其他代共享相同的在途计数。
     fn drop(&mut self) {
-        self.0.used.fetch_sub(1, Ordering::AcqRel);
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -1163,6 +1192,10 @@ impl Catalog {
                 // 候选尚未对外签发租约，缩小上限时保留全部旧计数，待自然释放后才允许再取得额度。
                 let entry = Arc::get_mut(incoming).expect("unpublished plugin slot is exclusive");
                 existing.limit.store(entry.limit, Ordering::Release);
+                existing.suspension_limit.store(
+                    entry.authority.suspension_limit.load(Ordering::Acquire),
+                    Ordering::Release,
+                );
                 entry.authority = existing.clone();
             }
         }

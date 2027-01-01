@@ -237,9 +237,36 @@ lookup:
 * 处理器只看到 `AuthenticateInput.lookup` 的别名和 `miss` 或 `hit`。未命中可答 `Invalid`。命中可答 `Invalid` 或为同一 subject 和投影 JSON 提交主体，不能扩展权限。宿主用认证起点计算寿命，取记录 TTL、授权上限与提案期限的最小值。依赖不可用或数据非法不调用处理器，返回 503。重试业务请求前继续检查主体和许可。
 * Admin 的绑定详情下 `executor.remote.lookup` 回显同一资源池累计逻辑查询、驱动命令提交、TCP 建连和排队拒绝，以及当前使用中与空闲的连接槽。命令提交次数不代表 Redis 已确认次数。合成试跑可提供 `lookup_hit`（主体别名、claims 和 expires_at_ms）、`lookup_miss`、`lookup_unavailable`，分别模拟命中后提交、未命中后拒绝、查询故障。试跑只检查模拟裁决和计划，不访问生产数据或证明线上数据格式正确。
 
+## 11 的按需查询
+
+适用于以上单节点 Redis 和 gRPC 认证入口。插件先读经授权的目标和配置，可直接拒绝，也可申请一次固定查询。网关独占令牌、键、连接和结果的发行权限。插件没有通用 Redis 客户端。
+
+1. 签名包保留 `redis.lookup` 和 `reads.lookup`，增加 `requires` 项 `redis.lookup.resume`。授权的能力列表同步增加该项。禁止同时声明读取原始 Bearer。
+2. 在上述授权的 `principal.lookup` 内增加下列 `resume`。挂起上限为 1 到该授权的 `max_in_flight`。交换预算为 1024 至 524288 字节，按最多四条 protobuf 消息的长度累计，含最终诊断，不含 gRPC 帧头。每条消息还受成员协商后的输入、输出上限约束。
+3. 部署记录的 `lookup` 增加 `"allow_resume": true`，更新资源修订和授权修订。每个副本的 Describe 必须同时支持 `redis.lookup.v1` 与 `redis.lookup.resume.v1`，并挂载 [LookupProcessor](../sdk/rust/naway-processor/proto/processor-lookup-v1.proto)。
+
+```yaml
+resume:
+  max_suspended: 1
+  max_exchange_bytes: 32768
+```
+
+```text
+网关 → 同一处理器流    Start(操作号, 调用号 A, 代, 目标, 配置, 操作引用, 输入引用)
+处理器 → 网关          Final(invalid 或 failure) 结束，零查询
+                      或 Need(原操作引用, 原输入引用)
+网关                  取得挂起位后释放执行席位，执行一次只读查询
+网关 → 同一处理器流    重新取执行席位，Resume(同一操作号, 新调用号 B, 同代, 结果引用, hit 或 miss)
+处理器 → 网关          Final(原结果引用, principal 或 invalid 或 failure)，以成功状态结束流
+```
+
+网关逐轮检查操作号、调用号、代和引用。只有命中后才允许提交与投影一致的主体。未命中应返回 invalid。重复 Need、多余回包、代或引用错误、截止时间到达、授权撤销和流异常均停止，不能重放或切换到另一个副本。两轮共用一次绑定总时限。查询另受资源授权的子时限约束，恢复后仍按首次认证起点保守计算 TTL。
+
+同一工作区和授权下的路由、新代与旧代共享挂起上限。Admin 在 `executor` 分别展示 `suspended`、`suspension_limit` 和执行中的 `in_flight`。试跑用 `invalid` 模拟首轮拒绝，用上述三种查询样本覆盖 Need 后的结果。模拟调用按实际轮数计，查询失败没有恢复轮。
+
 ## 把获准的主体字段写入请求头
 
-适用于同时启用 `plugin-processor` 和 `lua-scripts` 的受保护普通 HTTP 路由，目标是具名 `lb://` 服务。第 11 项用原始凭据或上述固定预读产生主体。第 13 项分别按自己的授权取得投影。第 15 项在整条认证和授权链成功后，允许专用 Lua 绑定从同一主体派生一个请求头。每个入口单独授予读取和输出权限。
+适用于同时启用 `plugin-processor` 和 `lua-scripts` 的受保护普通 HTTP 路由，目标是具名 `lb://` 服务。第 11 项用原始凭据、固定预读或按需查询产生主体。第 13 项分别按自己的授权取得投影。第 15 项在整条认证和授权链成功后，允许专用 Lua 绑定从同一主体派生一个请求头。每个入口单独授予读取和输出权限。
 
 以 `lb://books` 为例，独立签名的 Lua 包在 `hooks` 增加以下入口。
 

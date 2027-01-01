@@ -11,9 +11,13 @@ Rust 服务依赖本目录的 `naway-processor` 包，默认启用 `server`。�
 - 服务原样回填 `call_id` 与 `generation`。失败使用已定义的 `Failure`，不附带凭据、堆栈或业务文本。请求期限到达或流被取消时立即停止工作。
 - 仅协商了 `diagnostics.batch.v1` 时使用 [独立诊断服务](proto/processor-diagnostics-v1.proto)。将裁决按完整 `InvokeReply` 编码到 `verdict`，诊断按 `DiagnosticBatch` 单独编码到 `batch`。每项是从 1 开始连续编号的 `DiagnosticEvent`。无日志时省略批次。
 
+## 按需查询认证
+
+在同一服务实现 [LookupProcessor.Authenticate](proto/processor-lookup-v1.proto)，Rust 接口为 `v1::lookup_processor_server::LookupProcessor`。先消费 Start 并立即发送首轮答复，不能等待客户端关闭发送方向。首轮直接拒绝或报告故障时结果引用留空。若发送 Need，原样回填两个引用，等同一条流上的 Resume，再原样回填结果引用。两轮各自回填该轮的操作号、调用号、代。最终答复可按协商附一批诊断。主动以成功状态结束流。具体限制见[授权和交互顺序](../../../docs/processor.md#11-的按需查询)。
+
 ## 接收边界
 
-启用 `client` 后，`Processor::new` 只接收调用方配置的 Tonic 通道。调用方负责服务身份、部署锁、外层本地超时、取消以及输入和裁决的业务授权。客户端按逐次上限收发，并等到只收到一条消息且 RPC 成功结束才交付结果。不会自动重放业务请求。
+启用 `client` 后，`Processor::new` 只接收调用方配置的 Tonic 通道。调用方负责服务身份、部署锁、外层本地超时、取消以及输入和裁决的业务授权。单次应答方法按逐次上限收发，并等到只收到一条消息且 RPC 成功结束才交付结果。不会自动重放业务请求。双向方法 `lookup` 返回响应流，宿主负责逐轮关联、回合与累计字节上限，并消费到成功的流尾。
 
 `decode` 和本包的 gRPC 解码器在反序列化前检查原始字段。每条消息最多 256 KiB、2048 个字段、12 层子消息。未知字段、重复单值、互斥分支重复或缺失、无效线型、重复的资源或签名事实名称均拒绝。服务还需设置与公布能力相符的传输帧上限。内部 JSON、模板参数、具体阶段与授权的对应关系由业务边界另行检查。
 

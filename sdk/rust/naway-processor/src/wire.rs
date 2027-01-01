@@ -36,7 +36,16 @@ pub fn decode<T: Message + Name + Default>(source: &[u8]) -> Result<T, InvalidMe
     }
     let mut remaining = 2048;
     inspect(&descriptor, source, 0, &mut remaining)?;
-    T::decode(source).map_err(Into::into)
+    let message = T::decode(source).map_err(InvalidMessage::from)?;
+    // 双向查询按整条流累计原始消息字节，拒绝可被重编码缩短的变体。
+    if matches!(
+        descriptor.full_name(),
+        "naway.extensions.v1.LookupTurn" | "naway.extensions.v1.LookupAnswer"
+    ) && source.len() != message.encoded_len()
+    {
+        return Err(malformed());
+    }
+    Ok(message)
 }
 
 #[derive(Debug, Clone, Copy)]

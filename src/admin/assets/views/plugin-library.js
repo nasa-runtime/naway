@@ -384,6 +384,9 @@ export function grantEditor(ui, version, hook) {
       };
       if (hook.reads.lookup) {
         data.principal.lookup = {
+          ...(hook.requires.includes("redis.lookup.resume")
+            ? { resume: { max_suspended: 1, max_exchange_bytes: 32768 } }
+            : {}),
           alias: hook.reads.lookup,
           resource: "",
           revision: "",

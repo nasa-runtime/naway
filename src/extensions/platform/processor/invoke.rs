@@ -1,6 +1,8 @@
 //! 每次请求建立独立的可信主体，裁决只消费声明的字段。服务端错误文本不进入日志或响应。
 
 mod attempt;
+#[cfg(feature = "redis-runtime")]
+mod resume;
 use super::super::{
     lifecycle::{Granted, Lease},
     supervision::Fault,
@@ -650,7 +652,6 @@ impl Request<'_> {
         input: Input,
         invocation: Invocation<'_>,
     ) -> Result<(Verdict, Reply), Fault> {
-        let _permit = slot.permit()?;
         let client = slot
             .channels
             .processor
@@ -668,11 +669,32 @@ impl Request<'_> {
             else {
                 return Err(Fault::Unavailable);
             };
-            let resource = match client.as_ref() {
-                Client::Grpc(remote) => remote.lookup.as_ref().ok_or(Fault::Unavailable)?,
+            let remote = match client.as_ref() {
+                Client::Grpc(remote) => remote,
                 #[cfg(feature = "native-plugins")]
                 _ => return Err(Fault::Unavailable),
             };
+            if binding
+                .grant
+                .principal
+                .as_ref()
+                .and_then(|g| g.lookup.as_ref()?.resume.as_ref())
+                .is_some()
+            {
+                return Box::pin(self.resume(
+                    resume::Exchange {
+                        step,
+                        slot,
+                        entry,
+                        remote,
+                        invocation,
+                        deadline,
+                    },
+                    bytes,
+                ))
+                .await;
+            }
+            let resource = remote.lookup.as_ref().ok_or(Fault::Unavailable)?;
             let lookup = resource
                 .read(slot, step, entry, bytes, invocation.started)
                 .await?;
@@ -690,6 +712,7 @@ impl Request<'_> {
         } else {
             (input, None, deadline)
         };
+        let _permit = slot.permit()?;
         let mut call_id = format!("{}-{}-{}", self.generation, self.request_id, position);
         if let Input::SignAttempt(sign) = &input {
             // 同一请求的不同发送尝试不得互相认领签名选择结果。
@@ -791,6 +814,15 @@ impl Client {
     }
 }
 
+fn transport_fault(status: tonic::Status) -> Fault {
+    match status.code() {
+        tonic::Code::DataLoss | tonic::Code::OutOfRange => Fault::InvalidReply,
+        tonic::Code::DeadlineExceeded => Fault::Timeout,
+        tonic::Code::ResourceExhausted => Fault::Capacity,
+        _ => Fault::Transport,
+    }
+}
+
 impl Remote {
     /// 业务作用：按已协商的方法完成单次裁决，诊断通道失败时不重复调用基础方法。
     ///
@@ -804,12 +836,6 @@ impl Remote {
         step: &Step,
         request: v1::InvokeRequest,
     ) -> Result<(v1::InvokeReply, Reply), Fault> {
-        let failure = |status: tonic::Status| match status.code() {
-            tonic::Code::DataLoss | tonic::Code::OutOfRange => Fault::InvalidReply,
-            tonic::Code::DeadlineExceeded => Fault::Timeout,
-            tonic::Code::ResourceExhausted => Fault::Capacity,
-            _ => Fault::Transport,
-        };
         // 逻辑授权对应本次唯一 RPC。成员失败后不得把已提交的裁决交给其它副本重做。
         let super::remote::Member::Grpc(client) = self.member() else {
             return Err(Fault::Unavailable);
@@ -818,7 +844,7 @@ impl Remote {
             let verdict = client
                 .invoke(request, self.input, self.output)
                 .await
-                .map_err(failure)?;
+                .map_err(transport_fault)?;
             return Ok((verdict, diagnostics(&[])));
         }
         let envelope = v1::DiagnosticInvocation {
@@ -834,7 +860,7 @@ impl Remote {
                 self.output + DIAGNOSTIC_BUDGET * 2,
             )
             .await
-            .map_err(failure)?;
+            .map_err(transport_fault)?;
         if response.verdict.len() > self.output {
             return Err(Fault::InvalidReply);
         }

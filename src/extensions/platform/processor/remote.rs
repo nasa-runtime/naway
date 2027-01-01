@@ -383,13 +383,17 @@ impl Remote {
         if diagnostics {
             features.push(DIAGNOSTICS.to_owned());
         }
-        if bound
+        let lookup = bound
             .grant
             .principal
             .as_ref()
-            .is_some_and(|g| g.lookup.is_some())
-        {
+            .and_then(|g| g.lookup.as_ref());
+        let resume = lookup.is_some_and(|g| g.resume.is_some());
+        if lookup.is_some() {
             features.push("redis.lookup.v1".to_owned());
+        }
+        if resume {
+            features.push("redis.lookup.resume.v1".to_owned());
         }
         let client = Processor::new(
             record
@@ -465,7 +469,13 @@ impl Remote {
             .max_output_bytes
             .min(entry.max_output_bytes as usize);
         ensure!(
-            input >= decision.minimum_input && output >= 64,
+            input >= decision.minimum_input
+                && output
+                    >= if resume {
+                        192
+                    } else {
+                        64
+                    },
             "insufficient negotiated processor budget"
         );
         Ok((Member::Grpc(client), input, output))

@@ -541,6 +541,10 @@ impl Hook {
                 == (phase == "request_headers" && self.reads.principal.is_some()),
             "principal export must be explicit"
         );
+        ensure!(
+            !has("redis.lookup.resume") || has("redis.lookup"),
+            "resumable lookup requires the managed lookup capability"
+        );
         if let Some(alias) = &self.reads.lookup {
             identifier(alias)?;
             ensure!(
