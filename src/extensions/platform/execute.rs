@@ -33,6 +33,7 @@ pub(super) mod error;
 pub(super) mod notices;
 #[cfg(feature = "lua-scripts")]
 pub(super) mod stream;
+pub(super) mod udp;
 pub(super) mod websocket;
 
 #[derive(Clone, Copy)]
@@ -48,6 +49,7 @@ pub(super) struct InputFacts<'a> {
     pub(super) candidates: &'a [naway_plugin::headers::Candidate],
     pub(super) terminal: Option<TerminalView>,
     pub(super) rpc: Option<naway_plugin::headers::RpcView>,
+    pub(super) udp: Option<naway_plugin::headers::UdpView>,
     pub(super) edge: Option<naway_plugin::headers::EdgeView>,
     pub(super) sse: Option<naway_plugin::headers::SseView>,
     pub(super) ws: Option<naway_plugin::headers::WebSocketView>,
@@ -72,6 +74,7 @@ pub(crate) struct Call {
     attempt: Option<AttemptFacts>,
     candidates: Vec<naway_plugin::headers::Candidate>,
     selected: Option<usize>,
+    udp: Option<naway_plugin::headers::UdpView>,
     edge: Option<naway_plugin::headers::EdgeView>,
     sse: Option<naway_plugin::headers::SseView>,
     ws: Option<naway_plugin::headers::WebSocketView>,
@@ -103,6 +106,52 @@ impl std::fmt::Display for RequestRejected {
 impl std::error::Error for RequestRejected {}
 
 impl Call {
+    /// 业务作用: 以已取得的同代许可初始化一次请求或会话，隔离每次调用的输出、状态和执行痕迹。
+    ///
+    /// 参数说明:
+    /// - `plan`：当前请求或监听器已批准的不可变入口。
+    /// - `method`：真实 HTTP 方法或监听器的协议名。
+    /// - `request_id`：宿主生成的关联标识。
+    /// - `generation`：命中快照的配置版本。
+    /// - `lease`：已按方法和入口用途取得的同代执行许可。
+    /// - `trace`：当前请求独占的跟踪上下文。
+    ///
+    /// 返回: 尚未执行任何入口的隔离上下文，不能复用其它会话的临时状态。
+    fn with_lease(
+        plan: &Arc<Plan>,
+        method: Method,
+        request_id: &str,
+        generation: u64,
+        lease: Lease,
+        trace: Trace,
+    ) -> Self {
+        Self {
+            trace,
+            request: request_id.to_owned(),
+            generation,
+            plan: plan.clone(),
+            lease: Arc::new(lease),
+            used: vec![false; plan.steps.len()],
+            method,
+            outputs: vec![BTreeMap::new(); plan.steps.len()],
+            attempt: None,
+            candidates: Vec::new(),
+            selected: None,
+            udp: None,
+            edge: None,
+            sse: None,
+            ws: None,
+            result: None,
+            stop_retry: false,
+            cache: None,
+            local: None,
+            error: None,
+            error_code: None,
+            body: None,
+            frame: None,
+        }
+    }
+
     /// 业务作用：固定路由与方法，先完成请求阶段，再把同一组属性留给最终响应。
     ///
     /// 参数说明:
@@ -127,30 +176,14 @@ impl Call {
             trace.span("lease", None, None).finish("unavailable");
             StatusCode::SERVICE_UNAVAILABLE
         })?;
-        let mut call = Self {
-            trace,
-            request: request_id.to_owned(),
+        let mut call = Self::with_lease(
+            plan,
+            parts.method.clone(),
+            request_id,
             generation,
-            plan: plan.clone(),
-            lease: Arc::new(lease),
-            used: vec![false; plan.steps.len()],
-            method: parts.method.clone(),
-            outputs: vec![BTreeMap::new(); plan.steps.len()],
-            attempt: None,
-            candidates: Vec::new(),
-            selected: None,
-            edge: None,
-            sse: None,
-            ws: None,
-            result: None,
-            stop_retry: false,
-            cache: None,
-            local: None,
-            error: None,
-            error_code: None,
-            body: None,
-            frame: None,
-        };
+            lease,
+            trace,
+        );
         if plan.matched_target.is_some() {
             // 仅向命中路由绑定投递固定坐标。门禁拒绝时不执行认证、准入或业务回源。
             call.phase("route_matched", None, &mut parts.headers)
@@ -322,6 +355,7 @@ impl Call {
                             .map(|target| (target, self.method.as_str())),
                         attempt: self.attempt.map(|facts| facts.ordinal),
                         candidates: &self.candidates,
+                        udp: self.udp,
                         edge: self.edge.clone(),
                         sse: self.sse.clone(),
                         ws: self.ws.clone(),
@@ -554,6 +588,7 @@ impl Step {
             } else {
                 Vec::new()
             },
+            udp: facts.udp,
             edge: facts.edge.filter(|_| entry.contract.edge).map(|mut edge| {
                 // 只允许在当前动作内查看有效目标，租户名和净载荷长度均须独立读取授权。
                 if !entry.contract.edge_tenant {

@@ -19,6 +19,8 @@ use std::io::Read;
 use std::path::{Component, Path};
 use std::sync::Arc;
 
+mod listener;
+
 type Key = (String, String);
 type Index<T> = BTreeMap<Key, T>;
 
@@ -107,6 +109,11 @@ pub(crate) fn compile(
         }
         ensure!(
             cfg.extensions.is_none()
+                && cfg
+                    .stream
+                    .listeners
+                    .iter()
+                    .all(|listener| listener.plugins.is_none())
                 && cfg
                     .routes
                     .iter()
@@ -220,6 +227,7 @@ pub(crate) fn compile(
             registry.routes(&proxy.id, &mut proxy.routes, ownership)?;
         }
     }
+    registry.listeners(&cfg.stream.listeners, ownership)?;
     ensure!(
         registry.requirements.is_empty(),
         "protected plugin route missing from candidate"
@@ -471,8 +479,15 @@ impl<'a> Registry<'a> {
             check_grant(grant, package, entry)
                 .with_context(|| format!("invalid grant {}", grant.id))?;
             for route in &grant.scope.routes {
+                let workspace = if listener::phase(&grant.phase) {
+                    // 监听器和 HTTP 路由可能同名，必须按被批准动作选择真实归属目录。
+                    ensure!(grant.scope.proxy == "stream", "invalid stream grant scope");
+                    listener::owner(ownership, route)?
+                } else {
+                    owner(ownership, &grant.scope.proxy, route)?
+                };
                 ensure!(
-                    owner(ownership, &grant.scope.proxy, route)? == grant.workspace,
+                    workspace == grant.workspace,
                     "grant scope crosses route owner"
                 );
             }
@@ -1149,6 +1164,8 @@ fn bind(
                 | "response_body_stream"
                 | "handle"
                 | "select_upstream"
+                | "udp_session_open"
+                | "udp_datagram"
                 | "edge_subscribe"
                 | "edge_publish"
                 | "edge_push"
@@ -1177,6 +1194,7 @@ fn bind(
                 | "on_error"
                 | "grpc_end"
                 | "stream_end"
+                | "udp_session_close"
                 | "ws_close"
         ) || binding.failure_mode == FailureMode::Open,
         "observer and error hooks must not gate delivery"

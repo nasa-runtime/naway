@@ -23,6 +23,22 @@ pub(crate) struct Suite {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub(super) struct UdpFixture {
+    pub(super) ipv6: bool,
+    pub(super) datagrams: Vec<Datagram>,
+    pub(super) reason: naway_plugin::headers::UdpReason,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Datagram {
+    pub(super) from_client: bool,
+    pub(super) bytes: u32,
+    pub(super) sent: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct EdgeFixture {
     pub(super) phase: String,
     pub(super) tenant: String,
@@ -100,6 +116,8 @@ pub(crate) struct Sample {
     pub(super) sse: Option<SseFixture>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) edge: Option<EdgeFixture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) udp: Option<UdpFixture>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) gateway_error: Option<ErrorView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -328,6 +346,30 @@ impl Suite {
                         "completed" | "denied" | "failed" | "skipped"
                     ),
                     "unknown expected terminal"
+                );
+            }
+            if let Some(udp) = &sample.udp {
+                // 连续的数据报共用一个来源和会话，必须由首份上行报文建立，不能假借 HTTP 状态证明投递。
+                ensure!(
+                    sample.method == "UDP"
+                        && sample.edge.is_none()
+                        && sample.grpc.is_none()
+                        && sample.websocket.is_none()
+                        && sample.sse.is_none()
+                        && sample.gateway_error.is_none()
+                        && sample.cache.is_none()
+                        && sample.upstream.is_empty()
+                        && sample.fixtures.is_empty()
+                        && sample.request_body_base64.is_none()
+                        && sample.response_body_base64.is_none()
+                        && sample.request_trailers.is_empty()
+                        && sample.response_trailers.is_empty()
+                        && sample.request_headers.is_empty()
+                        && sample.response_headers.is_empty()
+                        && udp.datagrams.len() <= 32
+                        && udp.datagrams.first().is_some_and(|item| item.from_client)
+                        && udp.datagrams.iter().all(|item| item.bytes <= 65507),
+                    "invalid UDP sample"
                 );
             }
             if let Some(edge) = &sample.edge {

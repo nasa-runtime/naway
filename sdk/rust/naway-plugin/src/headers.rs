@@ -7,6 +7,38 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// UDP 会话只投影地址族、逐方向报文元数据和计数，不暴露源地址或数据报正文。
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum UdpView {
+    Open {
+        ipv6: bool,
+    },
+    Datagram {
+        from_client: bool,
+        index: u32,
+        bytes: u32,
+    },
+    Close {
+        reason: UdpReason,
+        allowed: u64,
+        sent: u64,
+        dropped: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UdpReason {
+    PolicyError,
+    Idle,
+    Lifetime,
+    Closed,
+    Revoked,
+    Transport,
+    Cancelled,
+}
+
 /// Edge 投递目标以宿主通过身份和租户检查后的范围为准，插件不能指定替代目标。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -90,6 +122,8 @@ pub struct Candidate {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct View {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp: Option<UdpView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge: Option<EdgeView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -328,6 +362,12 @@ pub struct Contract {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub ws_protocols: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub udp_open: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub udp_datagram: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub udp_close: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub edge: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub edge_tenant: bool,
@@ -389,6 +429,10 @@ impl Contract {
         let lookup = hook.phase == "cache_lookup";
         let store = hook.phase == "cache_store";
         let before_attempt = hook.phase == "before_attempt";
+        let udp_open = hook.phase == "udp_session_open";
+        let udp_datagram = hook.phase == "udp_datagram";
+        let udp_close = hook.phase == "udp_session_close";
+        let udp = udp_open || udp_datagram || udp_close;
         let edge_message = matches!(hook.phase.as_str(), "edge_publish" | "edge_push");
         let edge = edge_message || hook.phase == "edge_subscribe";
         let sse_event = hook.phase == "sse_event";
@@ -424,6 +468,7 @@ impl Contract {
         ensure!(
             matched
                 || grpc
+                || udp
                 || edge
                 || sse
                 || ws
@@ -473,6 +518,10 @@ impl Contract {
                         | "request.body.reject"
                         | "response.body.read"
                         | "response.body.write"
+                        | "udp.open.read"
+                        | "udp.datagram.read"
+                        | "udp.close.read"
+                        | "udp.reject"
                         | "edge.scope.read"
                         | "edge.tenant.read"
                         | "edge.size.read"
@@ -638,6 +687,13 @@ impl Contract {
             "invalid WebSocket capability or stage"
         );
         ensure!(
+            has("udp.open.read") == udp_open
+                && has("udp.datagram.read") == udp_datagram
+                && has("udp.close.read") == udp_close
+                && (!has("udp.reject") || udp_open || udp_datagram),
+            "invalid UDP capability or phase"
+        );
+        ensure!(
             has("edge.scope.read") == edge
                 && (!has("edge.tenant.read") || edge)
                 && (!has("edge.size.read") || edge_message)
@@ -659,7 +715,7 @@ impl Contract {
             || has("response.body.write")
             || has("grpc.message.write")
             || has("ws.message.write");
-        if grpc || ws || sse || edge {
+        if grpc || ws || sse || edge || udp {
             // 消息权限不能转为普通 HTTP 头、主体或属性的可见性。两个方向的写权相互独立。
             let effect = if !write_body {
                 "read_only"
@@ -712,6 +768,7 @@ impl Contract {
         }
         if matched
             || grpc
+            || udp
             || edge
             || sse
             || ws
@@ -800,6 +857,9 @@ impl Contract {
             grpc_start,
             grpc_end,
             ws_protocols: hook.ws_protocols.iter().cloned().collect(),
+            udp_open,
+            udp_datagram,
+            udp_close,
             edge,
             edge_tenant: has("edge.tenant.read"),
             edge_size: has("edge.size.read"),
@@ -819,7 +879,8 @@ impl Contract {
             select_upstream,
             read_zone: has("upstream.zone.read"),
             cache_partitions: hook.cache_partitions.iter().cloned().collect(),
-            reject: has("edge.reject")
+            reject: has("udp.reject")
+                || has("edge.reject")
                 || has("sse.filter")
                 || has("ws.reject")
                 || has("grpc.reject")
@@ -836,6 +897,28 @@ impl Contract {
     ///
     /// 返回：仅当视图符合声明、未夹带额外字段并且各头值有界时成功。
     pub fn validate_input(&self, view: &View) -> Result<()> {
+        let udp_valid = match view.udp {
+            Some(UdpView::Open {
+                ..
+            }) => self.udp_open,
+            Some(UdpView::Datagram {
+                index,
+                bytes,
+                ..
+            }) => self.udp_datagram && index > 0 && bytes <= 65507,
+            Some(UdpView::Close {
+                allowed,
+                sent,
+                dropped,
+                ..
+            }) => {
+                self.udp_close
+                    && sent <= allowed
+                    && allowed.saturating_add(dropped) <= 2 * u64::from(u32::MAX)
+            }
+            None => !self.udp_open && !self.udp_datagram && !self.udp_close,
+        };
+        ensure!(udp_valid, "invalid UDP projection");
         ensure!(
             view.edge.is_some() == self.edge,
             "missing or unexpected Edge facts"

@@ -13,6 +13,12 @@ pub struct StreamCfg {
 /// L4 TCP listener 配置。
 #[derive(Debug, Deserialize, Clone)]
 pub struct StreamListenerCfg {
+    /// 按传输协议在监听器上显式启用的入口，不能继承同名 HTTP 路由授权。
+    #[serde(
+        default,
+        deserialize_with = "crate::extensions::platform::model::present"
+    )]
+    pub plugins: Option<crate::extensions::platform::model::References>,
     /// listener 唯一标识。
     pub id: String,
     /// 本地监听地址。

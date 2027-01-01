@@ -41,6 +41,7 @@ pub(crate) use execute::entity::EntityActionError;
 pub(crate) use execute::error::ErrorScope;
 #[cfg(feature = "lua-scripts")]
 pub(crate) use execute::stream::StreamEntity;
+pub use execute::udp::UdpSession;
 pub(crate) use execute::websocket::{WebSocketOffer, WebSocketSession};
 pub(crate) use execute::Call;
 #[cfg(feature = "node-actions")]
@@ -53,6 +54,7 @@ use naway_plugin::headers::Contract;
 pub(crate) use naway_plugin::headers::ErrorKind;
 #[cfg(feature = "lua-scripts")]
 pub(crate) use naway_plugin::headers::FrameView;
+pub use naway_plugin::headers::UdpReason;
 #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
 pub(crate) use observation::Samples;
 #[cfg(feature = "plugin-processor")]
@@ -153,6 +155,7 @@ pub(crate) struct Catalog {
     grants: Vec<Value>,
     bindings: Vec<Value>,
     routes: Vec<RouteRecord>,
+    listeners: BTreeMap<String, Arc<Plan>>,
     pub(crate) templates: Vec<Value>,
     pub(crate) template_links: Vec<Value>,
 }
@@ -267,6 +270,40 @@ impl std::fmt::Debug for Plan {
 }
 
 impl Plan {
+    /// 业务作用: 创建不携带 HTTP 执行资格的基础计划，供监听器与无绑定的隔离预览复用。
+    ///
+    /// 参数说明:
+    /// - `generation`：当前候选持有的授权与执行器集合。
+    /// - `digest`：已复核配置与绑定身份的摘要。
+    ///
+    /// 返回: 只属于指定代的空计划，不会隐式启用任何请求或响应处理。
+    fn empty(generation: Arc<lifecycle::Generation>, digest: String) -> Self {
+        Self {
+            trace_layout: Default::default(),
+            generation,
+            digest,
+            references: Vec::new(),
+            steps: Vec::new(),
+            required: Default::default(),
+            matched_target: None,
+            grpc_method: None,
+            grpc_service: None,
+            before_attempt: false,
+            attempt_result: false,
+            on_error: false,
+            complete: false,
+            request_entity: false,
+            response_entity: false,
+            request_stream: false,
+            response_stream: false,
+            request_trailers: false,
+            response_trailers: false,
+            request_steps: false,
+            #[cfg(feature = "plugin-processor")]
+            protection: None,
+        }
+    }
+
     /// 业务作用：标记实际转发必须携带本次请求裁决的路由。
     ///
     /// 参数说明: 无。
@@ -312,6 +349,16 @@ impl Plan {
     /// 返回: 开启流式响应正文入口时为真。
     pub(crate) fn response_stream(&self) -> bool {
         self.response_stream
+    }
+
+    /// 业务作用: 标识通过协议和监听器归属核对的 UDP 计划。
+    /// 参数说明: 无。
+    /// 返回: 存在 UDP 执行入口时为真，试跑不能借用普通 HTTP 应答。
+    pub(crate) fn udp(&self) -> bool {
+        self.steps.iter().any(|step| {
+            let contract = &step.binding.contract;
+            contract.udp_open || contract.udp_datagram || contract.udp_close
+        })
     }
 
     /// 业务作用: 识别仅在宿主 Edge 动作通过原生权限检查后启用的附加投递裁决。

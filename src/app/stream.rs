@@ -21,6 +21,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::{info, warn};
 
 use gateway::config::{GatewaySnapshot, StreamRouteRuntime, StreamRuntime};
+use gateway::extensions::platform::{UdpReason, UdpSession};
 use gateway::observability::access_log::{AccessLogger, AccessMethod, AccessPath, AccessRecord};
 use gateway::observability::logging::scoped::Module;
 use gateway::observability::metrics::Metrics;
@@ -486,15 +487,42 @@ pub(super) fn spawn_stream_udp_loop(
     });
 }
 
-/// 业务作用：固定 UDP 会话归属并预留容量，再建立有界队列与上游任务。
+/// 待准入的首包只占队列，不能被当作已经获得上游发送权的业务会话。
+pub(super) struct UdpQueueSlot {
+    sessions: Arc<ParkingMutex<HashMap<SocketAddr, UdpSessionHandle>>>,
+    id: u64,
+    peer: SocketAddr,
+    active: Option<(Arc<AtomicU64>, Arc<Metrics>)>,
+}
+
+impl Drop for UdpQueueSlot {
+    /// 业务作用: 在准入拒绝、会话结束或任务取消时撤回本次队列并归还已登记的连接数。
+    /// 参数说明: 无。
+    /// 返回: 只移除原会话标识仍匹配的记录，同一来源新建的会话不会被旧任务覆盖。
+    fn drop(&mut self) {
+        let mut sessions = self.sessions.lock();
+        if sessions
+            .get(&self.peer)
+            .is_some_and(|current| current.id == self.id)
+        {
+            sessions.remove(&self.peer);
+        }
+        drop(sessions);
+        if let Some((connections, metrics)) = self.active.take() {
+            finish_stream_connection(connections, metrics);
+        }
+    }
+}
+
+/// 业务作用：固定 UDP 会话归属，预留有界队列后独立完成准入和上游选择。
 ///
 /// 参数说明：
-/// - `listener`：为入口与目录
-/// - `sessions`：为入口与目录
-/// - `peer`：是首包
-/// - `first`：是首包
-/// - `runtime`：标识入口
-/// - `state`：为常驻数据面
+/// - `listener`：承载所有下游收发的监听套接字。
+/// - `sessions`：当前入口的来源队列目录。
+/// - `peer`：下游来源地址。
+/// - `first`：已预留内存的首份数据报。
+/// - `runtime`：用于复核快照的监听器标识。
+/// - `state`：共享的封禁、资源及选址状态。
 /// - `resource_budget`：限制正文内存。
 ///
 /// 返回：容量、归属或选址失败时丢弃首包；成功时会话持有名额直至终止。
@@ -524,14 +552,7 @@ pub(super) fn create_udp_session(
     };
     let observation = snapshot.stream_observation(&runtime.id);
     let traffic = observation.as_ref().map(|observation| observation.handle());
-    let connection = state.conn_registry.register(
-        Arc::from(format!("stream:{}", runtime.id)),
-        peer.ip(),
-        None,
-        snapshot.version,
-        gateway::runtime::connections::LongProto::Udp,
-    );
-    // 先登记再复验封禁，覆盖首包准入与登记之间已经完成的封禁通知。
+    // 在分配队列之前按本次固定的监听器快照核对来源，等待准入后还需复验。
     if !snapshot.ip_policy.is_allowed(peer.ip()) || state.blacklist.is_blocked(peer.ip()) {
         record_stream_udp_drop(&state.metrics, traffic.as_ref());
         return;
@@ -548,30 +569,10 @@ pub(super) fn create_udp_session(
         record_stream_udp_drop(&state.metrics, traffic.as_ref());
         return;
     };
-    let reservation = match resolve_stream_upstream(
-        &snapshot,
-        &route,
-        &state.lb,
-        &state.active_health,
-        peer.ip(),
-    ) {
-        Ok(reservation) if reservation.tls_profile.is_none() => reservation,
-        Ok(_) => {
-            record_stream_udp_drop(&state.metrics, traffic.as_ref());
-            return;
-        }
-        Err(error) => {
-            snapshot.scoped_log.record_instance(Module::Stream, &runtime.id, || {
-                warn!(stream = %runtime.id, %peer, %error, "resolve UDP stream upstream failed");
-            });
-            record_stream_udp_drop(&state.metrics, traffic.as_ref());
-            return;
-        }
-    };
     let output = snapshot
         .scoped_log
         .output(Module::Stream, Some(&runtime.id));
-    drop(snapshot);
+    // 只为首包保留有界待准入队列，后续同源报文排在它之后。共享监听器不等待任何执行器。
     let receive_buffer_bytes = runtime.udp.max_datagram_bytes.saturating_add(1);
     let Ok(receive_buffer_permit) = resource_budget
         .try_acquire_many_owned(u32::try_from(receive_buffer_bytes).unwrap_or(u32::MAX))
@@ -593,36 +594,112 @@ pub(super) fn create_udp_session(
             traffic: traffic.clone(),
         },
     );
-    state.active_connections.fetch_add(1, Ordering::Relaxed);
-    state.metrics.inc_active_connection();
-    state.metrics.inc_stream_connection();
-    state.metrics.inc_stream_udp_datagram(true);
-    if let Some(observation) = &observation {
-        observation.admit();
-    }
+    let mut slot = UdpQueueSlot {
+        sessions,
+        id,
+        peer,
+        active: None,
+    };
     tokio::spawn(gateway::observability::logging::scoped::route(
         output,
-        run_udp_session(
-            listener,
-            sessions,
-            id,
-            peer,
-            runtime,
-            route,
-            reservation,
-            receiver,
-            receive_buffer_permit,
-            workspace_permit,
-            observation,
-            connection,
-            state,
-        ),
+        async move {
+            let request_id = next_stream_request_id();
+            let policy =
+                match UdpSession::open(&snapshot, &runtime.id, peer.is_ipv6(), &request_id).await {
+                    Ok(policy) => policy,
+                    Err(_) => {
+                        // 未取得准入不能登记业务会话、启动探测或影响上游健康。
+                        record_stream_udp_drop(&state.metrics, traffic.as_ref());
+                        return;
+                    }
+                };
+            // 排空期间队列可能已被收回，旧任务不能在监听器退出后重新建立会话。
+            if !snapshot.startup_open()
+                || slot
+                    .sessions
+                    .lock()
+                    .get(&peer)
+                    .is_none_or(|current| current.id != id)
+            {
+                record_stream_udp_drop(&state.metrics, traffic.as_ref());
+                return;
+            }
+            let connection = state.conn_registry.register(
+                Arc::from(format!("stream:{}", runtime.id)),
+                peer.ip(),
+                None,
+                snapshot.version,
+                gateway::runtime::connections::LongProto::Udp,
+            );
+            // 先登记再复验封禁，覆盖首包准入与登记之间已经完成的封禁通知。
+            if !snapshot.ip_policy.is_allowed(peer.ip()) || state.blacklist.is_blocked(peer.ip()) {
+                record_stream_udp_drop(&state.metrics, traffic.as_ref());
+                return;
+            }
+            let reservation = match resolve_stream_upstream(
+                &snapshot,
+                &route,
+                &state.lb,
+                &state.active_health,
+                peer.ip(),
+            ) {
+                Ok(reservation) if reservation.tls_profile.is_none() => reservation,
+                Ok(_) => {
+                    if let Some(policy) = policy {
+                        drop(slot);
+                        policy.finish(UdpReason::Transport);
+                    }
+                    record_stream_udp_drop(&state.metrics, traffic.as_ref());
+                    return;
+                }
+                Err(error) => {
+                    snapshot.scoped_log.record_instance(Module::Stream, &runtime.id, || {
+                        warn!(stream = %runtime.id, %peer, %error, "resolve UDP stream upstream failed");
+                    });
+                    if let Some(policy) = policy {
+                        drop(slot);
+                        policy.finish(UdpReason::Transport);
+                    }
+                    record_stream_udp_drop(&state.metrics, traffic.as_ref());
+                    return;
+                }
+            };
+
+            drop(snapshot);
+            state.active_connections.fetch_add(1, Ordering::Relaxed);
+            state.metrics.inc_active_connection();
+            state.metrics.inc_stream_connection();
+            state.metrics.inc_stream_udp_datagram(true);
+            slot.active = Some((state.active_connections.clone(), state.metrics.clone()));
+            if let Some(observation) = &observation {
+                observation.admit();
+            }
+            run_udp_session(
+                listener,
+                slot,
+                request_id,
+                policy,
+                peer,
+                runtime,
+                route,
+                reservation,
+                receiver,
+                receive_buffer_permit,
+                workspace_permit,
+                observation,
+                connection,
+                state,
+            )
+            .await;
+        },
     ));
 }
 
 /// 入口撤销时没有获得新的健康证据，只有真实到期才结算未收到首个回包的尝试。
 enum UdpSessionEnd {
     Closed,
+    Policy,
+    Revoked,
     Idle,
     Timeout,
 }
@@ -659,8 +736,9 @@ where
 ///
 /// 参数说明：
 /// - `listener`：已绑定的 UDP 入口。
-/// - `sessions`：当前入口的会话目录。
-/// - `id`：本次会话的唯一标识。
+/// - `slot`：本次会话在来源目录和连接计数中持有的唯一位置。
+/// - `request_id`：首包准入与会话访问日志共用的标识。
+/// - `policy`：与监听器同代的双向报文策略和结束观察权。
 /// - `peer`：下游客户端地址。
 /// - `runtime`：当前会话固定的运行态。
 /// - `route`：已经选择的路由。
@@ -675,8 +753,9 @@ where
 /// 返回：只用期限内的首个有效回包结束探测。已向上游发包且始终无有效回包的到期会话记一次被动失败，随后撤下原会话并归还容量。
 pub(super) async fn run_udp_session(
     listener: Arc<UdpSocket>,
-    sessions: Arc<ParkingMutex<HashMap<SocketAddr, UdpSessionHandle>>>,
-    id: u64,
+    slot: UdpQueueSlot,
+    request_id: String,
+    mut policy: Option<UdpSession>,
     peer: SocketAddr,
     runtime: StreamRuntime,
     route: StreamRouteRuntime,
@@ -691,7 +770,7 @@ pub(super) async fn run_udp_session(
     let traffic = observation.as_ref().map(|observation| observation.handle());
     let started = std::time::Instant::now();
     let log_ctx = StreamAccessLogCtx {
-        request_id: next_stream_request_id(),
+        request_id,
         stream_id: Arc::from(format!("{}:{}", runtime.id, route.id)),
         upstream: reservation.log_target.clone(),
         peer: peer.to_string(),
@@ -704,6 +783,7 @@ pub(super) async fn run_udp_session(
     // 零长度报文也能完成发送和应答。不能从累计字节推断是否真正请求过上游或收到过响应。
     let mut sent_upstream = false;
     let mut received_upstream = false;
+    let watch = policy.as_ref().map(UdpSession::revoked);
     let serving = async {
         let setup = async {
             let upstream_addr = tokio::net::lookup_host(reservation.addr.as_str())
@@ -749,6 +829,21 @@ pub(super) async fn run_udp_session(
                         return Ok::<_, anyhow::Error>(UdpSessionEnd::Closed);
                     };
                     // 等待可写时会话和探测权各自可能失效，两项都仍有效才能发送。
+                    if let Some(policy) = policy.as_mut() {
+                        // 首包与后续报文共用发送门，零长度也消耗方向序号。拒绝不续期，执行异常终止会话。
+                        match send_udp_before_expiry(expiry.as_mut(), policy.allow(true, datagram.bytes.len())).await {
+                            None => break,
+                            Some(Ok(true)) => {}
+                            Some(Ok(false)) => {
+                                record_stream_udp_drop(&state.metrics, traffic.as_ref());
+                                continue;
+                            }
+                            Some(Err(_)) => {
+                                record_stream_udp_drop(&state.metrics, traffic.as_ref());
+                                return Ok(UdpSessionEnd::Policy);
+                            }
+                        }
+                    }
                     let sending = Attempt::within_probe_deadline(outlier.as_ref(), upstream.send(&datagram.bytes));
                     let Some(result) = send_udp_before_expiry(expiry.as_mut(), sending).await else {
                         break;
@@ -757,6 +852,9 @@ pub(super) async fn run_udp_session(
                         .context("UDP probe send deadline exceeded")?
                         .context("send UDP upstream datagram")?;
                     sent_upstream = true;
+                    if let Some(policy) = policy.as_mut() {
+                        policy.sent();
+                    }
                     if let Some(traffic) = &traffic {
                         traffic.datagram_sent(gateway::observability::stream_traffic::Direction::DownstreamToUpstream, sent);
                     }
@@ -779,11 +877,29 @@ pub(super) async fn run_udp_session(
                     if let Some(attempt) = outlier.take() {
                         attempt.complete(false, started.elapsed());
                     }
+                    if let Some(policy) = policy.as_mut() {
+                        // 收到上游报文已证明后端有响应，下行拒绝只影响交付。拒绝不续期，执行异常终止会话。
+                        match send_udp_before_expiry(expiry.as_mut(), policy.allow(false, length)).await {
+                            None => break,
+                            Some(Ok(true)) => {}
+                            Some(Ok(false)) => {
+                                record_stream_udp_drop(&state.metrics, traffic.as_ref());
+                                continue;
+                            }
+                            Some(Err(_)) => {
+                                record_stream_udp_drop(&state.metrics, traffic.as_ref());
+                                return Ok(UdpSessionEnd::Policy);
+                            }
+                        }
+                    }
                     let sending = listener.send_to(&upstream_buffer[..length], peer);
                     let Some(result) = send_udp_before_expiry(expiry.as_mut(), sending).await else {
                         break;
                     };
                     let sent = result.context("send UDP downstream datagram")?;
+                    if let Some(policy) = policy.as_mut() {
+                        policy.sent();
+                    }
                     if let Some(traffic) = &traffic {
                         traffic.datagram_sent(gateway::observability::stream_traffic::Direction::UpstreamToDownstream, sent);
                     }
@@ -812,11 +928,27 @@ pub(super) async fn run_udp_session(
     let result = tokio::select! {
         biased;
         _ = connection.closed() => None,
+        // 空闲、等待源端或正在执行报文策略时撤权都必须中止原会话，不能转化成上游故障。
+        _ = async {
+            if let Some(watch) = watch {
+                watch.await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => Some(Ok(UdpSessionEnd::Revoked)),
         result = serving => Some(result),
     };
 
+    let reason = match &result {
+        None | Some(Ok(UdpSessionEnd::Closed)) => UdpReason::Closed,
+        Some(Ok(UdpSessionEnd::Idle)) => UdpReason::Idle,
+        Some(Ok(UdpSessionEnd::Timeout)) => UdpReason::Lifetime,
+        Some(Ok(UdpSessionEnd::Policy)) => UdpReason::PolicyError,
+        Some(Ok(UdpSessionEnd::Revoked)) => UdpReason::Revoked,
+        Some(Err(_)) => UdpReason::Transport,
+    };
     match result {
-        None => {
+        None | Some(Ok(UdpSessionEnd::Policy | UdpSessionEnd::Revoked)) => {
             // 管理关闭不是上游健康证据，未完成的恢复探测仅随作用域撤销。
             state.metrics.add_stream_bytes(down, up);
             log_stream_access(&state.access_log, &log_ctx, 403, down, up);
@@ -852,14 +984,11 @@ pub(super) async fn run_udp_session(
             tracing::debug!(stream = %runtime.id, %peer, %error, "UDP stream session failed");
         }
     }
-    {
-        let mut table = sessions.lock();
-        // 先结算健康结果，再撤下目录中的原会话，允许同一来源重建时按已发布的健康状态选址。
-        if table.get(&peer).is_some_and(|current| current.id == id) {
-            table.remove(&peer);
-        }
+    // 先完成健康结算再撤下原会话。只读观察不占用来源位置，也不能修改已发送的报文计数。
+    drop(slot);
+    if let Some(policy) = policy {
+        policy.finish(reason);
     }
-    finish_stream_connection(state.active_connections.clone(), state.metrics.clone());
 }
 
 /// 业务作用：启动 L4 stream TCP accept loop。

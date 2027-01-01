@@ -180,6 +180,9 @@ impl Program {
         if let Some(attempt) = view.attempt {
             ctx.raw_set("attempt", attempt)?;
         }
+        if let Some(udp) = &view.udp {
+            ctx.raw_set("udp", json_value(&lua, &serde_json::to_value(udp)?, 0)?)?;
+        }
         if let Some(edge) = &view.edge {
             ctx.raw_set("edge", json_value(&lua, &serde_json::to_value(edge)?, 0)?)?;
         }

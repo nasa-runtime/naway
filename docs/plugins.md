@@ -148,6 +148,45 @@ return { reject = true }
 
 结束时 `ctx.rpc.outcome` 为 `completed`、`body_error` 或 `cancelled`。仅头部终态或真实尾部提供有效的 `grpc-status` 时，`ctx.rpc.status` 才包含 0 至 16 的整数。HTTP 200 不能证明 RPC 成功。观察失败不会改变交付结果。模拟样本用 `grpc.input_base64` 和 `grpc.output_base64` 提供两个方向的完整消息数组，合计最多 16 条，可用 `grpc.status` 声明模拟终态。整链缺少 RPC 样本时标为未覆盖。
 
+### 在 UDP 监听器上检查会话和数据报
+
+在统一配置的 `stream.listeners[]` 上设置 `protocol: udp` 和 `plugins`。授权范围使用 `scope.proxy: stream`，`scope.routes` 列出实际工作区持有的监听器标识，绑定方法仅为 `UDP`。例如，已声明相应授权和绑定的监听器可以这样引用。
+
+```yaml
+stream:
+  listeners:
+    - id: echo
+      protocol: udp
+      listen: 127.0.0.1:9000
+      upstream: 127.0.0.1:9001
+      udp:
+        idle_timeout_ms: 30000
+        max_sessions: 256
+        max_datagram_bytes: 1200
+      plugins:
+        udp_session_open:
+          - binding: udp-start
+            enabled: true
+        udp_datagram:
+          - binding: udp-size
+            enabled: true
+        udp_session_close:
+          - binding: udp-end
+            enabled: true
+```
+
+三个入口使用隔离 Lua、`protocols: [udp]` 和 `effects: [read_only]`。脚本只能读取本阶段获准的元数据，不能读取报文内容或网络地址。准入和逐报文策略使用 `failure_mode: closed`，授予 `udp.reject` 才能返回 `{reject = true}`。
+
+| 入口 | 协议事实和动作 |
+|---|---|
+| `udp_session_open` | `udp.open.read` 提供 `ctx.udp.ipv6`。来源与工作区检查通过后，首包先占用有界待准入队列。准入拒绝时不建立后端会话，也不触发结束观察 |
+| `udp_datagram` | `udp.datagram.read` 提供 `ctx.udp` 中的 `from_client`、`index` 和 `bytes`。首包、后续上行和下行均在发送前执行。两个方向独立从 1 起计，零字节和被策略拒绝的报文也占用序号。拒绝只丢弃当前报文且不延长空闲期限 |
+| `udp_session_close` | `udp.close.read` 提供 `ctx.udp` 中的 `reason`、`allowed`、`sent` 和 `dropped`。使用 `failure_mode: open`。观察权独立，通知失败不影响回收 |
+
+`allowed` 记录通过策略的报文数，`sent` 记录套接字成功发送的报文数，`dropped` 仅记录策略明确拒绝的报文数。超长、队列已满等宿主拒绝仍由监听器指标统计。结束原因包括 `idle`、`lifetime`、`closed`、`revoked`、`policy_error`、`transport` 和 `cancelled`。必要的执行权限失效会停止原会话，同一来源重建时重新准入并从头计数。UDP 不触发 TCP 连接回调。
+
+模拟以整条会话为单位，使用 `method: UDP` 和空 `upstream`。在 `udp` 内提供 `ipv6`、`reason` 和按到达顺序排列的 `datagrams`。每项包含 `from_client`、`bytes` 和 `sent`，第一项必须来自客户端，最多 32 条。只有通过策略且样本明确发送成功的报文才计入发送数。
+
 ### 收紧 Edge 订阅和投递范围
 
 在启用 `grpc-edge` 和隔离 Lua 的网关上，为已有的 `grpc_edge` 路由绑定 `protocols: [grpc_edge]`、`effects: [read_only]` 和 `failure_mode: closed` 的动作入口。订阅与发布使用独立路由、凭证和授权范围，先由宿主核对方法、身份、租户和 `authz`。插件不能替代这些检查，也不能改写目标、消息或回执。普通未匹配 Edge 方法的请求仍遵循原代理路由。

@@ -47,6 +47,8 @@ naway-plugin publish label.nwp --namespace team --public-key "$PUBLIC_KEY" --reg
 
 原生 HTTP/2 的 Lua 入口声明 `protocols: [grpc]`。使用 `grpc.method.read` 的 `grpc_start` 样本填写 `input.rpc`，例如 `{"kind":"start","method":"/store.Catalog/Read"}`。两个消息方向 `grpc_message_in`、`grpc_message_out` 使用 `grpc.message.read` 和 `input.body_base64` 表达单条完整消息，省略传输前缀。授予 `frame.read` 时提供 `input.frame` 的正整数 `index` 和 `end_of_stream: false`。写入需要 `grpc.message.write` 和相应方向的变换权限。使用 `grpc.end.read` 的 `grpc_end` 示例输入为 `{"rpc":{"kind":"end","outcome":"completed","status":7}}`，缺失协议状态时省略 `status`。
 
+UDP 的 Lua 入口使用 `protocols: [udp]`。样本通过 `input.udp` 表达当前阶段。会话准入 `udp_session_open` 需要 `udp.open.read`，输入如 `{"kind":"open","ipv6":false}`。数据报 `udp_datagram` 需要 `udp.datagram.read`，输入如 `{"kind":"datagram","from_client":true,"index":1,"bytes":0}`。已授权 `udp.reject` 时可拒绝会话或当前报文。观察 `udp_session_close` 使用 `udp.close.read`，输入如 `{"kind":"close","reason":"idle","allowed":3,"sent":2,"dropped":1}`。报文不提供正文。
+
 Edge 使用 `protocols: [grpc_edge]` 和 `edge.scope.read`。`edge_subscribe`、`edge_publish` 从 `input.edge.scope` 取得群组，`edge_push` 读取单推目标。群发样本可用 `{"scope":"prices","bytes":128}`，仅在具有 `edge.size.read` 时填写 `bytes`。具有 `edge.tenant.read` 时还须填写 `tenant`。授予 `edge.reject` 后可返回 `{"reject":true}`，不支持返回修改后的消息和目标。
 
 SSE 的 Lua 入口使用 `protocols: [sse]`，`sse_event` 通过 `sse.event.read` 读取完整业务事件。样本提供 `input.sse` 为 `{"kind":"event","event":"price"}`，并用 `input.body_base64` 表达已合并的 UTF-8 数据。授予 `sse.filter` 后可用 `{"reject":true}` 过滤当前记录。终态观察 `stream_end` 使用 `stream.end.read`，样本提供 `input.sse` 为 `{"kind":"end","reason":"eof","sent":2,"filtered":1,"last_index":3}`，不携带正文。

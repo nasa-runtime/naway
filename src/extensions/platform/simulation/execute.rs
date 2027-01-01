@@ -44,6 +44,7 @@ struct Run<'a> {
     body: Option<Vec<u8>>,
     cache_skipped: bool,
     local_body: Option<Vec<u8>>,
+    udp: Option<naway_plugin::headers::UdpView>,
     edge: Option<naway_plugin::headers::EdgeView>,
     sse: Option<naway_plugin::headers::SseView>,
     filtered: bool,
@@ -124,6 +125,66 @@ impl Expected {
 }
 
 impl Run<'_> {
+    /// 业务作用: 对同一来源的合成报文重放准入和按方向计数，只有明确的发送事实才可计入交付。
+    ///
+    /// 参数说明:
+    /// - `trial`：已核对协议的隔离计划。
+    /// - `fixture`：一组按顺序到达的报文元数据和终止原因。
+    /// - `control`：任务期限、取消与授权状态。
+    ///
+    /// 返回: 完成准入、报文裁决和结束观察。准入拒绝时无结束观察，撤销运行资格时中止。
+    async fn datagrams(
+        &mut self,
+        trial: &Trial,
+        fixture: &super::sample::UdpFixture,
+        control: &Control,
+    ) -> Result<(), &'static str> {
+        use naway_plugin::headers::{UdpReason, UdpView};
+        self.udp = Some(UdpView::Open {
+            ipv6: fixture.ipv6,
+        });
+        self.phase(trial, "udp_session_open", control).await?;
+        self.status = None;
+        if self.terminal.is_some() {
+            self.udp = None;
+            return Ok(());
+        }
+        let mut indices = [0, 0];
+        let (mut allowed, mut sent, mut dropped) = (0, 0, 0);
+        let mut reason = fixture.reason;
+        for item in &fixture.datagrams {
+            let index = &mut indices[usize::from(item.from_client)];
+            *index += 1;
+            self.udp = Some(UdpView::Datagram {
+                from_client: item.from_client,
+                index: *index,
+                bytes: item.bytes,
+            });
+            self.filtered = false;
+            self.phase(trial, "udp_datagram", control).await?;
+            self.status = None;
+            if self.terminal.is_some() {
+                reason = UdpReason::PolicyError;
+                break;
+            }
+            if self.filtered {
+                dropped += 1;
+            } else {
+                allowed += 1;
+                sent += u64::from(item.sent);
+            }
+        }
+        self.udp = Some(UdpView::Close {
+            reason,
+            allowed,
+            sent,
+            dropped,
+        });
+        self.phase(trial, "udp_session_close", control).await?;
+        self.udp = None;
+        Ok(())
+    }
+
     /// 业务作用: 按完整合成事件执行过滤，使用实际动作计算交付数量和末次位置。
     ///
     /// 参数说明:
@@ -400,7 +461,13 @@ impl Run<'_> {
         let initial = self.fields(phase).clone();
         let observer = matches!(
             phase,
-            "complete" | "attempt_result" | "on_error" | "grpc_end" | "ws_close" | "stream_end"
+            "complete"
+                | "attempt_result"
+                | "on_error"
+                | "grpc_end"
+                | "ws_close"
+                | "stream_end"
+                | "udp_session_close"
         );
         let mut staged = None;
         for (index, step) in trial.plan.steps.iter().enumerate() {
@@ -410,7 +477,12 @@ impl Run<'_> {
                 continue;
             }
             control.check()?;
-            if self.terminal.is_some() && !matches!(phase, "complete" | "ws_close" | "stream_end") {
+            if self.terminal.is_some()
+                && !matches!(
+                    phase,
+                    "complete" | "ws_close" | "stream_end" | "udp_session_close"
+                )
+            {
                 self.record(index, step, "earlier_terminal", "host");
                 continue;
             }
@@ -489,6 +561,7 @@ impl Run<'_> {
                     attempt: self.attempt,
                     candidates: &candidates,
                     terminal: self.observed_terminal,
+                    udp: self.udp,
                     edge: self.edge.clone(),
                     sse: self.sse.clone(),
                     ws: self.ws.clone(),
@@ -574,6 +647,9 @@ impl Run<'_> {
             {
                 event["projection"]["sse"] = json!(end);
             }
+            if let Some(udp) = view.udp {
+                event["projection"]["udp"] = json!(udp);
+            }
             if let Some(ws) = &view.ws {
                 event["projection"]["ws"] = json!(ws);
             }
@@ -607,8 +683,8 @@ impl Run<'_> {
                     continue;
                 }
             };
-            if reply.action.reject && phase == "sse_event" {
-                // 过滤只结束当前事件的处理链，不得将后续事件误判为整次请求拒绝。
+            if reply.action.reject && matches!(phase, "sse_event" | "udp_datagram") {
+                // 过滤只结束当前事件或数据报的处理链，不能让后续输入一起被拒绝。
                 event["result"] = json!("filtered");
                 self.filtered = true;
                 break;
@@ -760,6 +836,7 @@ impl Trial {
             body: None,
             cache_skipped: false,
             local_body: None,
+            udp: None,
             edge: None,
             sse: None,
             filtered: false,
@@ -788,6 +865,12 @@ impl Trial {
         }) {
             // 只在明确选中准备入口时做一次隔离检查，样本不能签发候选的运行资格。
             run.phase(self, "prepare", control).await?;
+        } else if self.plan.udp() {
+            if let Some(fixture) = &sample.udp {
+                run.datagrams(self, fixture, control).await?;
+            } else {
+                run.terminal = Some("uncovered");
+            }
         } else if let Some(error) = run.error {
             // 样本直接在宿主错误出口开始。已确认的错误不能继续认证、签名或模拟业务发送。
             run.status = Some(StatusCode::from_u16(error.status).map_err(|_| "invalid_sample")?);
@@ -930,7 +1013,7 @@ impl Trial {
             run.phase(self, "select_upstream", control).await?;
             run.attempt = None;
         }
-        let wants_response = selected.is_none()
+        let wants_response = !self.plan.udp() && selected.is_none()
             || self.plan.steps.iter().any(|step| {
                 let spec = &step.binding.binding;
                 selected == Some(&spec.id)

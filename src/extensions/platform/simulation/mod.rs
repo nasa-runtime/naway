@@ -98,36 +98,21 @@ impl Catalog {
             .map(|record| record.plan.clone())
             .or_else(|| {
                 let key = (workspace.into(), proxy.into(), route.into());
-                self.unbound.get(&key).map(|digest| {
-                    Arc::new(Plan {
-                        trace_layout: Default::default(),
-                        generation: self.generation.clone(),
-                        digest: digest.clone(),
-                        references: Vec::new(),
-                        steps: Vec::new(),
-                        required: Default::default(),
-                        matched_target: None,
-                        grpc_method: None,
-                        grpc_service: None,
-                        before_attempt: false,
-                        attempt_result: false,
-                        on_error: false,
-                        complete: false,
-                        request_entity: false,
-                        response_entity: false,
-                        request_stream: false,
-                        response_stream: false,
-                        request_trailers: false,
-                        response_trailers: false,
-                        request_steps: false,
-                        #[cfg(feature = "plugin-processor")]
-                        protection: None,
-                    })
-                })
+                self.unbound
+                    .get(&key)
+                    .map(|digest| Arc::new(Plan::empty(self.generation.clone(), digest.clone())))
             })
             .context("route missing")?;
         ensure!(plan.digest == digest, "plan changed");
         for sample in &suite.samples {
+            ensure!(
+                if plan.udp() {
+                    sample.method == "UDP" && suite.binding.is_none() && sample.upstream.is_empty()
+                } else {
+                    sample.udp.is_none()
+                },
+                "UDP samples require a listener plan and complete session"
+            );
             if let Some(edge) = &sample.edge {
                 // 不允许用其它动作、方法或未绑定的消费者替代本次要观察的裁决。
                 ensure!(
