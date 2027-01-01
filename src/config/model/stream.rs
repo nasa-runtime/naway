@@ -71,6 +71,9 @@ pub struct StreamPrereadCfg {
     /// 是否启用 TLS ClientHello SNI preread。
     #[serde(default)]
     pub ssl_preread: bool,
+    /// 普通 TCP 插件请求的固定前缀长度；零表示不额外读取。
+    #[serde(default)]
+    pub prefix_bytes: usize,
     /// 解析 MQTT 3.1/3.1.1/5 CONNECT client id，用于精确 route；未开启时零协议解析成本。
     #[serde(default)]
     pub mqtt_connect: bool,
@@ -87,6 +90,7 @@ impl Default for StreamPrereadCfg {
     fn default() -> Self {
         Self {
             ssl_preread: false,
+            prefix_bytes: 0,
             mqtt_connect: false,
             timeout_ms: default_stream_preread_timeout_ms(),
             max_bytes: default_stream_preread_max_bytes(),

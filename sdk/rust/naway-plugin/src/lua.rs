@@ -180,6 +180,9 @@ impl Program {
         if let Some(attempt) = view.attempt {
             ctx.raw_set("attempt", attempt)?;
         }
+        if let Some(event) = &view.event {
+            ctx.raw_set("event", json_value(&lua, event, 0)?)?;
+        }
         if let Some(udp) = &view.udp {
             ctx.raw_set("udp", json_value(&lua, &serde_json::to_value(udp)?, 0)?)?;
         }
@@ -327,6 +330,15 @@ impl Program {
                         }
                         "outputs" => {
                             action.outputs = string_map(value, 16)?;
+                        }
+                        "choice" => {
+                            action.choice = Some(
+                                value
+                                    .as_string()
+                                    .context("choice must be a string")?
+                                    .to_str()?
+                                    .to_string(),
+                            );
                         }
                         "reject" => {
                             action.reject =

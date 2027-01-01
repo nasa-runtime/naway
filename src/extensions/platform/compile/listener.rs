@@ -9,6 +9,13 @@ use anyhow::{ensure, Context, Result};
 use serde_json::json;
 use std::{collections::BTreeSet, sync::Arc};
 
+const TCP: [&str; 5] = [
+    "connection_open",
+    "stream_preread",
+    "stream_route",
+    "stream_close",
+    "connection_close",
+];
 const UDP: [&str; 3] = ["udp_session_open", "udp_datagram", "udp_session_close"];
 
 /// 业务作用: 为授权校验区分传输监听器入口与普通 HTTP 入口。
@@ -18,7 +25,7 @@ const UDP: [&str; 3] = ["udp_session_open", "udp_datagram", "udp_session_close"]
 ///
 /// 返回: 仅由监听器拥有的动作返回真。
 pub(super) fn phase(name: &str) -> bool {
-    UDP.contains(&name)
+    UDP.contains(&name) || TCP.contains(&name)
 }
 
 /// 业务作用: 根据实际流监听器解析其准入工作区，不从客户端或插件请求中推断归属。
@@ -73,17 +80,22 @@ impl Registry<'_> {
                         .any(|(_, proxy, route)| proxy == "stream" && route == id),
                 "ambiguous or excessive stream plugin targets"
             );
+            let (method, phases) = match listener.protocol {
+                StreamProtocolCfg::Udp => ("UDP", UDP.as_slice()),
+                StreamProtocolCfg::Tcp => ("TCP", TCP.as_slice()),
+            };
             ensure!(
-                listener.protocol == StreamProtocolCfg::Udp
-                    && !references.is_empty()
-                    && references.keys().all(|name| phase(name)),
-                "invalid UDP listener hooks"
+                !references.is_empty()
+                    && references
+                        .keys()
+                        .all(|name| phases.contains(&name.as_str())),
+                "invalid listener hooks"
             );
             let mut used = BTreeSet::new();
             let mut steps = Vec::new();
             let mut records = Vec::new();
             let mut identities = Vec::new();
-            for name in UDP {
+            for &name in phases {
                 let Some(selections) = references.get(name) else {
                     continue;
                 };
@@ -102,7 +114,7 @@ impl Registry<'_> {
                             && bound.grant.scope.proxy == "stream"
                             && bound.grant.scope.routes.contains(id)
                             && bound.methods.len() == 1
-                            && bound.methods.contains("UDP"),
+                            && bound.methods.contains(method),
                         "binding outside approved listener, protocol or phase"
                     );
                     records.push(json!({"binding": selection.binding, "enabled": selection.enabled, "phase": name}));
@@ -111,6 +123,10 @@ impl Registry<'_> {
                         active.push(bound.clone());
                     }
                 }
+                ensure!(
+                    active.iter().filter(|b| b.contract.event_choice).count() <= 1,
+                    "multiple listener selectors"
+                );
                 active.sort_by_key(|bound| (bound.binding.order, bound.binding.id.clone()));
                 for binding in active {
                     steps.push(Step {
@@ -123,12 +139,20 @@ impl Registry<'_> {
                     });
                 }
             }
+            let pre = &listener.preread;
+            ensure!(
+                steps.iter().any(|s| s.binding.contract.prefix) == (pre.prefix_bytes > 0),
+                "TCP prefix requires explicit size and grant"
+            );
             let targets: Vec<_> = listener
                 .routes
                 .iter()
                 .map(|route| {
                     (
                         &route.id,
+                        &route.sni,
+                        &route.mqtt_client_id,
+                        route.terminate_tls,
                         &route.upstream,
                         route.default,
                         route
@@ -141,7 +165,14 @@ impl Registry<'_> {
                 .collect();
             let digest = digest(&serde_json::to_vec(&(
                 workspace,
-                "udp",
+                (
+                    method,
+                    pre.prefix_bytes,
+                    pre.ssl_preread,
+                    pre.mqtt_connect,
+                    pre.max_bytes,
+                    pre.timeout_ms,
+                ),
                 id,
                 &listener.listen,
                 &listener.upstream,

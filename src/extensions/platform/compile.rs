@@ -1164,6 +1164,9 @@ fn bind(
                 | "response_body_stream"
                 | "handle"
                 | "select_upstream"
+                | "connection_open"
+                | "stream_preread"
+                | "stream_route"
                 | "udp_session_open"
                 | "udp_datagram"
                 | "edge_subscribe"
@@ -1194,6 +1197,8 @@ fn bind(
                 | "on_error"
                 | "grpc_end"
                 | "stream_end"
+                | "connection_close"
+                | "stream_close"
                 | "udp_session_close"
                 | "ws_close"
         ) || binding.failure_mode == FailureMode::Open,

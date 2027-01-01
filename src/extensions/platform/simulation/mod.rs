@@ -104,6 +104,13 @@ impl Catalog {
             })
             .context("route missing")?;
         ensure!(plan.digest == digest, "plan changed");
+        ensure!(
+            !plan
+                .steps
+                .iter()
+                .any(|s| s.binding.contract.event.is_some()),
+            "live event required"
+        );
         for sample in &suite.samples {
             ensure!(
                 if plan.udp() {

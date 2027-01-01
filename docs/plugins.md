@@ -585,3 +585,16 @@ Lua 入口使用独立工作进程，准备时检查脚本工厂，调用时重�
 - `GET /api/changes` 按当前身份返回审批摘要。复核使用记录的 `candidate_etag` 作为 `If-Match`，向 `POST /api/changes/{id}/approve` 或 `POST /api/changes/{id}/reject` 发送明确决定。审批和实际业务命中分别观察。
 
 手写原文走 `PUT /api/config/current`，插件变化同样需要幂等键和独立复核。与其他业务变更分开提交。发布方信任根、审批及认证边界由本机部署方维护。具名模块、普通远程配置与整份历史归档不能通过这些通道改写插件执行计划。
+
+### TCP 监听器与释放观察
+
+在 `stream.listeners[].plugins` 显式引用绑定。授权用 `scope.proxy: stream`、监听器 ID 和 `methods: [TCP]`，Lua 声明 `protocols: [tcp]`。各阶段独立授予 `event.read`。准入、预读和选路使用 `failure_mode: closed`，可另授 `event.reject`。两个关闭阶段只读，使用 `failure_mode: open`。Admin 列出绑定和运行计数，HTTP 请求模拟不能代替连接事件。
+
+| 阶段 | 可见事实与动作 |
+|---|---|
+| `connection_open` | 处理可信 PROXY、工作区与 IP 准入后执行一次，只读协议和地址族 |
+| `stream_preread` | TLS 透传使用已解析的 SNI。普通 TCP 可同时配置 `preread.prefix_bytes` 和 `stream.prefix.read` 读取 `prefix_base64`。长度 1 至 1024，不能超过 `max_bytes`，超时 1 至 30000 毫秒。禁止与 SNI 或 MQTT 预读混用。宿主只回放一次 |
+| `stream_route` | 按 SNI、MQTT 或默认规则命中后提供 `route`、预读产生的 `label` 及 `candidates`。单目标为 `u0`，加权目标按声明顺序从 `u0` 编号，至多 64 个。选择仅影响本次目标，仍由宿主检查健康并预留 |
+| `stream_close`、`connection_close` | 依次提供 `reason`、已结算的 `sent`、`received`。原因包括 normal、rejected、timeout、failed、cancelled。未取得完整拷贝统计时字节数为零。观察队列有界，过载或撤权可丢弃 |
+
+预读和选路各只允许一个启用 `event.choose` 的绑定。前者可返回本连接的短标签，后者可返回当前候选 ID。省略选择保留宿主策略，越界选择直接终止连接。UDP 与 TCP 的授权、数据面和关闭事件相互隔离。

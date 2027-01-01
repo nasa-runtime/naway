@@ -123,6 +123,8 @@ pub struct Candidate {
 #[serde(deny_unknown_fields)]
 pub struct View {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub udp: Option<UdpView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge: Option<EdgeView>,
@@ -271,6 +273,8 @@ pub struct LocalResponse {
 #[serde(deny_unknown_fields)]
 pub struct Action {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_upstream: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_response: Option<LocalResponse>,
@@ -362,6 +366,12 @@ pub struct Contract {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub ws_protocols: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub event_choice: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prefix: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub udp_open: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub udp_datagram: bool,
@@ -429,6 +439,14 @@ impl Contract {
         let lookup = hook.phase == "cache_lookup";
         let store = hook.phase == "cache_store";
         let before_attempt = hook.phase == "before_attempt";
+        let event = matches!(
+            hook.phase.as_str(),
+            "connection_open"
+                | "stream_preread"
+                | "stream_route"
+                | "stream_close"
+                | "connection_close"
+        );
         let udp_open = hook.phase == "udp_session_open";
         let udp_datagram = hook.phase == "udp_datagram";
         let udp_close = hook.phase == "udp_session_close";
@@ -468,6 +486,7 @@ impl Contract {
         ensure!(
             matched
                 || grpc
+                || event
                 || udp
                 || edge
                 || sse
@@ -518,6 +537,10 @@ impl Contract {
                         | "request.body.reject"
                         | "response.body.read"
                         | "response.body.write"
+                        | "event.read"
+                        | "event.reject"
+                        | "event.choose"
+                        | "stream.prefix.read"
                         | "udp.open.read"
                         | "udp.datagram.read"
                         | "udp.close.read"
@@ -687,6 +710,18 @@ impl Contract {
             "invalid WebSocket capability or stage"
         );
         ensure!(
+            has("event.read") == event
+                && (!has("event.reject")
+                    || matches!(
+                        hook.phase.as_str(),
+                        "connection_open" | "stream_preread" | "stream_route"
+                    ))
+                && (!has("event.choose")
+                    || matches!(hook.phase.as_str(), "stream_preread" | "stream_route"))
+                && (!has("stream.prefix.read") || hook.phase == "stream_preread"),
+            "invalid event capabilities or phase"
+        );
+        ensure!(
             has("udp.open.read") == udp_open
                 && has("udp.datagram.read") == udp_datagram
                 && has("udp.close.read") == udp_close
@@ -715,7 +750,7 @@ impl Contract {
             || has("response.body.write")
             || has("grpc.message.write")
             || has("ws.message.write");
-        if grpc || ws || sse || edge || udp {
+        if grpc || ws || sse || edge || event || udp {
             // 消息权限不能转为普通 HTTP 头、主体或属性的可见性。两个方向的写权相互独立。
             let effect = if !write_body {
                 "read_only"
@@ -768,6 +803,7 @@ impl Contract {
         }
         if matched
             || grpc
+            || event
             || udp
             || edge
             || sse
@@ -857,6 +893,9 @@ impl Contract {
             grpc_start,
             grpc_end,
             ws_protocols: hook.ws_protocols.iter().cloned().collect(),
+            event: event.then(|| hook.phase.clone()),
+            event_choice: has("event.choose"),
+            prefix: has("stream.prefix.read"),
             udp_open,
             udp_datagram,
             udp_close,
@@ -879,7 +918,8 @@ impl Contract {
             select_upstream,
             read_zone: has("upstream.zone.read"),
             cache_partitions: hook.cache_partitions.iter().cloned().collect(),
-            reject: has("udp.reject")
+            reject: has("event.reject")
+                || has("udp.reject")
                 || has("edge.reject")
                 || has("sse.filter")
                 || has("ws.reject")
@@ -897,6 +937,16 @@ impl Contract {
     ///
     /// 返回：仅当视图符合声明、未夹带额外字段并且各头值有界时成功。
     pub fn validate_input(&self, view: &View) -> Result<()> {
+        ensure!(
+            match (&self.event, &view.event) {
+                (None, None) => true,
+                (Some(phase), Some(data)) =>
+                    data.get("phase").and_then(Value::as_str) == Some(phase.as_str())
+                        && (self.prefix || data.get("prefix_base64").is_none()),
+                _ => false,
+            },
+            "invalid event projection"
+        );
         let udp_valid = match view.udp {
             Some(UdpView::Open {
                 ..
@@ -1168,6 +1218,18 @@ impl Contract {
                 }
                 _ => anyhow::bail!("unsupported local response media type"),
             }
+        }
+        if let Some(choice) = &action.choice {
+            ensure!(
+                self.event_choice
+                    && !action.reject
+                    && !choice.is_empty()
+                    && choice.len() <= 128
+                    && choice
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+                "invalid event choice"
+            );
         }
         ensure!(!action.reject || self.reject, "reject action outside grant");
         ensure!(

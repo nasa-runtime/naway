@@ -717,6 +717,8 @@ impl Generation {
                             | "attempt_result"
                             | "grpc_end"
                             | "stream_end"
+                            | "stream_close"
+                            | "connection_close"
                             | "udp_session_close"
                             | "ws_close"
                             | "on_error"

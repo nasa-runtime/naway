@@ -24,6 +24,7 @@ mod attempt;
 pub(super) use attempt::AttemptHooks;
 pub(super) mod cache;
 pub(super) mod complete;
+pub(super) mod connection;
 #[cfg(feature = "grpc-edge")]
 pub(super) mod edge;
 #[cfg(feature = "lua-scripts")]
@@ -49,6 +50,7 @@ pub(super) struct InputFacts<'a> {
     pub(super) candidates: &'a [naway_plugin::headers::Candidate],
     pub(super) terminal: Option<TerminalView>,
     pub(super) rpc: Option<naway_plugin::headers::RpcView>,
+    pub(super) event: Option<serde_json::Value>,
     pub(super) udp: Option<naway_plugin::headers::UdpView>,
     pub(super) edge: Option<naway_plugin::headers::EdgeView>,
     pub(super) sse: Option<naway_plugin::headers::SseView>,
@@ -74,6 +76,8 @@ pub(crate) struct Call {
     attempt: Option<AttemptFacts>,
     candidates: Vec<naway_plugin::headers::Candidate>,
     selected: Option<usize>,
+    event: Option<serde_json::Value>,
+    choice: Option<String>,
     udp: Option<naway_plugin::headers::UdpView>,
     edge: Option<naway_plugin::headers::EdgeView>,
     sse: Option<naway_plugin::headers::SseView>,
@@ -137,6 +141,8 @@ impl Call {
             attempt: None,
             candidates: Vec::new(),
             selected: None,
+            choice: None,
+            event: None,
             udp: None,
             edge: None,
             sse: None,
@@ -355,6 +361,7 @@ impl Call {
                             .map(|target| (target, self.method.as_str())),
                         attempt: self.attempt.map(|facts| facts.ordinal),
                         candidates: &self.candidates,
+                        event: self.event.clone(),
                         udp: self.udp,
                         edge: self.edge.clone(),
                         sse: self.sse.clone(),
@@ -417,6 +424,7 @@ impl Call {
             };
             step.diagnostics(&reply, context);
             let Action {
+                choice,
                 selected_upstream,
                 local_response,
                 set_headers,
@@ -436,6 +444,22 @@ impl Call {
                 #[cfg(feature = "admin-grpc")]
                 trial.deny();
                 return Err(RequestRejected.into());
+            }
+            if let Some(choice) = choice {
+                // 预读只能生成连接内标签，其余选择必须属于本次宿主提供的候选。
+                if self.choice.is_some()
+                    || (phase != "stream_preread"
+                        && !self
+                            .event
+                            .as_ref()
+                            .and_then(|e| e["candidates"].as_array())
+                            .is_some_and(|list| list.iter().any(|item| item == &choice)))
+                {
+                    event.finish("invalid_selection");
+                    step.metrics.errors.fetch_add(1, Ordering::Relaxed);
+                    anyhow::bail!("invalid event choice")
+                }
+                self.choice = Some(choice);
             }
             if let Some(handle) = selected_upstream {
                 // 进程返回值不可信。只从本次请求副本的有序表取索引，未知句柄不能回落到默认负载均衡。
@@ -588,6 +612,14 @@ impl Step {
             } else {
                 Vec::new()
             },
+            event: facts.event.map(|mut data| {
+                if !entry.contract.prefix {
+                    data.as_object_mut()
+                        .expect("host event")
+                        .remove("prefix_base64");
+                }
+                data
+            }),
             udp: facts.udp,
             edge: facts.edge.filter(|_| entry.contract.edge).map(|mut edge| {
                 // 只允许在当前动作内查看有效目标，租户名和净载荷长度均须独立读取授权。

@@ -304,6 +304,14 @@ impl Hook {
     /// 返回：入口可由对应协议表达时成功；字段、阶段或权限缺失则拒绝登记。
     fn validate(&self, package: &Manifest) -> Result<()> {
         let phase = self.phase.as_str();
+        let event = matches!(
+            phase,
+            "connection_open"
+                | "stream_preread"
+                | "stream_route"
+                | "stream_close"
+                | "connection_close"
+        );
         let udp = matches!(
             phase,
             "udp_session_open" | "udp_datagram" | "udp_session_close"
@@ -336,6 +344,7 @@ impl Hook {
             } => {
                 headers
                     || grpc
+                    || event
                     || udp
                     || edge
                     || sse
@@ -378,6 +387,8 @@ impl Hook {
                 && self.protocols
                     == [if grpc {
                         "grpc"
+                    } else if event {
+                        "tcp"
                     } else if udp {
                         "udp"
                     } else if edge {

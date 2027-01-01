@@ -801,6 +801,7 @@ pub struct StreamRuntime {
 /// L4 stream preread 运行期配置。
 #[derive(Clone, PartialEq, Eq)]
 pub struct StreamPrereadRuntime {
+    pub prefix_bytes: usize,
     /// 是否启用 TLS ClientHello SNI preread。
     pub ssl_preread: bool,
     /// 是否解析 MQTT CONNECT client id。
@@ -2981,6 +2982,20 @@ fn build_stream_listeners(
                     listener.id, listener.listen
                 )
             })?;
+        let prefix = listener.preread.prefix_bytes;
+        anyhow::ensure!(
+            prefix == 0
+                || (listener.protocol == model::StreamProtocolCfg::Tcp
+                    && !listener.preread.ssl_preread
+                    && !listener.preread.mqtt_connect
+                    && prefix <= listener.preread.max_bytes.min(1024)
+                    && (1..=30000).contains(&listener.preread.timeout_ms)
+                    && listener
+                        .plugins
+                        .as_ref()
+                        .is_some_and(|refs| refs.contains_key("stream_preread"))),
+            "invalid TCP plugin prefix length, timeout or protocol"
+        );
         let protocol = match listener.protocol {
             model::StreamProtocolCfg::Tcp => StreamProtocolRuntime::Tcp,
             model::StreamProtocolCfg::Udp => StreamProtocolRuntime::Udp,
@@ -3188,6 +3203,7 @@ fn build_stream_listeners(
             upstream,
             preread: StreamPrereadRuntime {
                 ssl_preread: listener.preread.ssl_preread,
+                prefix_bytes: listener.preread.prefix_bytes,
                 mqtt_connect: listener.preread.mqtt_connect,
                 timeout_ms: listener.preread.timeout_ms,
                 max_bytes: listener.preread.max_bytes,

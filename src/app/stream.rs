@@ -21,7 +21,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::{info, warn};
 
 use gateway::config::{GatewaySnapshot, StreamRouteRuntime, StreamRuntime};
-use gateway::extensions::platform::{UdpReason, UdpSession};
+use gateway::extensions::platform::{ConnectionHooks, UdpReason, UdpSession};
 use gateway::observability::access_log::{AccessLogger, AccessMethod, AccessPath, AccessRecord};
 use gateway::observability::logging::scoped::Module;
 use gateway::observability::metrics::Metrics;
@@ -639,6 +639,7 @@ pub(super) fn create_udp_session(
             let reservation = match resolve_stream_upstream(
                 &snapshot,
                 &route,
+                None,
                 &state.lb,
                 &state.active_health,
                 peer.ip(),
@@ -770,6 +771,7 @@ pub(super) async fn run_udp_session(
     let traffic = observation.as_ref().map(|observation| observation.handle());
     let started = std::time::Instant::now();
     let log_ctx = StreamAccessLogCtx {
+        hooks: None,
         request_id,
         stream_id: Arc::from(format!("{}:{}", runtime.id, route.id)),
         upstream: reservation.log_target.clone(),
@@ -1101,6 +1103,7 @@ pub(super) fn spawn_stream_connection(
                 .local_addr()
                 .unwrap_or_else(|_| SocketAddr::new(peer.ip(), 0));
             let mut log_ctx = StreamAccessLogCtx {
+                hooks: None,
                 request_id: next_stream_request_id(),
                 stream_id: Arc::from(runtime.id.as_str()),
                 upstream: Arc::from(runtime.upstream.as_str()),
@@ -1199,8 +1202,36 @@ pub(super) fn spawn_stream_connection(
                 finish_stream_connection(state.active_connections.clone(), state.metrics.clone());
                 return;
             }
+            log_ctx.hooks = match ConnectionHooks::tcp(
+                &snapshot,
+                &runtime.id,
+                peer.is_ipv6(),
+                &log_ctx.request_id,
+            ) {
+                Ok(hooks) => hooks,
+                Err(_) => {
+                    state.metrics.inc_stream_error();
+                    log_stream_access(&state.access_log, &log_ctx, 503, 0, 0);
+                    finish_stream_connection(
+                        state.active_connections.clone(),
+                        state.metrics.clone(),
+                    );
+                    return;
+                }
+            };
+            let revoked = log_ctx.hooks.as_ref().map(ConnectionHooks::revoked);
             // 关闭信号覆盖 TLS、preread、业务拨号和协议转发，不能只在下一次有载荷时才撤权。
             let serving = async {
+                if let Some(hooks) = &mut log_ctx.hooks {
+                    if hooks.open().await.is_err() {
+                        log_stream_access(&state.access_log, &log_ctx, 403, 0, 0);
+                        finish_stream_connection(
+                            state.active_connections.clone(),
+                            state.metrics.clone(),
+                        );
+                        return;
+                    }
+                }
                 let mut downstream: BoxStreamIo = match tls.as_ref() {
                     Some(config) if !runtime.preread.ssl_preread => {
                         // 先剥可信 PROXY header，再开始 TLS；这与前置 L4 LB 的 wire 顺序一致。
@@ -1332,6 +1363,51 @@ pub(super) fn spawn_stream_connection(
                         bytes: Vec::new(),
                     }
                 };
+                // 固定长度预读沿用宿主回放路径，超时或短读都不把半个前缀交给插件。
+                let mut label = None;
+                if let Some(hooks) = &mut log_ctx.hooks {
+                    let size = runtime.preread.prefix_bytes;
+                    if size > 0 {
+                        preread.bytes.resize(size, 0);
+                        let read = tokio::time::timeout(
+                            Duration::from_millis(runtime.preread.timeout_ms),
+                            downstream.read_exact(&mut preread.bytes),
+                        )
+                        .await;
+                        if !matches!(read, Ok(Ok(_))) {
+                            log_stream_access(
+                                &state.access_log,
+                                &log_ctx,
+                                if read.is_err() {
+                                    408
+                                } else {
+                                    400
+                                },
+                                0,
+                                0,
+                            );
+                            finish_stream_connection(
+                                state.active_connections.clone(),
+                                state.metrics.clone(),
+                            );
+                            return;
+                        }
+                    }
+                    match hooks
+                        .preread(preread.sni.as_deref(), &preread.bytes[..size])
+                        .await
+                    {
+                        Ok(value) => label = value,
+                        Err(_) => {
+                            log_stream_access(&state.access_log, &log_ctx, 403, 0, 0);
+                            finish_stream_connection(
+                                state.active_connections.clone(),
+                                state.metrics.clone(),
+                            );
+                            return;
+                        }
+                    }
+                }
                 #[cfg(feature = "mqtt-governance")]
                 if let Some(policy) = runtime.mqtt.as_ref() {
                     let Some(client_id) = preread.mqtt_client_id.as_deref() else {
@@ -1419,6 +1495,24 @@ pub(super) fn spawn_stream_connection(
                     return;
                 };
                 log_ctx.stream_id = Arc::from(format!("{}:{}", runtime.id, route.id));
+                let preference = if let Some(hooks) = &mut log_ctx.hooks {
+                    match hooks
+                        .route(&route.id, label.as_deref(), route.weighted_upstreams.len())
+                        .await
+                    {
+                        Ok(index) => index,
+                        Err(_) => {
+                            log_stream_access(&state.access_log, &log_ctx, 403, 0, 0);
+                            finish_stream_connection(
+                                state.active_connections.clone(),
+                                state.metrics.clone(),
+                            );
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
                 if route.terminate_tls {
                     let Some(config) = tls.as_ref() else {
                         warn!(stream = %runtime.id, peer = %peer, "stream route TLS termination has no server identity");
@@ -1504,6 +1598,7 @@ pub(super) fn spawn_stream_connection(
                 let mut reservation = match resolve_stream_upstream(
                     &current_snap,
                     route,
+                    preference,
                     &state.lb,
                     &state.active_health,
                     peer.ip(),
@@ -1902,8 +1997,12 @@ pub(super) fn spawn_stream_connection(
             };
             tokio::select! {
                 biased;
+                _ = async {match revoked {Some(wait)=>wait.await,None=>std::future::pending().await}} => {
+                    log_stream_access(&state.access_log,&log_ctx,403,0,0);
+                    finish_stream_connection(state.active_connections.clone(),state.metrics.clone());
+                }
                 _ = connection.closed() => {
-                    log_stream_access(&state.access_log, &log_ctx, 403, 0, 0);
+                    log_stream_access(&state.access_log, &log_ctx, 499, 0, 0);
                     finish_stream_connection(state.active_connections.clone(), state.metrics.clone());
                 }
                 _ = serving => {}
@@ -2108,11 +2207,22 @@ pub(super) fn record_stream_upstream_failure(
 pub(super) fn resolve_stream_upstream(
     snap: &GatewaySnapshot,
     route: &StreamRouteRuntime,
+    preference: Option<usize>,
     stream_lb: &StreamLbState,
     active_health: &gateway::upstream::health::ActiveHealthChecker,
     peer: IpAddr,
 ) -> Result<StreamUpstreamReservation> {
-    let target = select_weighted_stream_upstream(route, stream_lb);
+    let target = match preference {
+        None => select_weighted_stream_upstream(route, stream_lb),
+        Some(0) if route.weighted_upstreams.is_empty() => route.upstream.as_str(),
+        Some(index) => route
+            .weighted_upstreams
+            .get(index)
+            .filter(|(_, weight)| *weight > 0)
+            .context("invalid stream choice")?
+            .0
+            .as_str(),
+    };
     if let Some(service) = target.strip_prefix("lb://") {
         if service.is_empty() || !snap.upstreams.has_service(service) {
             anyhow::bail!("unknown stream upstream service `{service}`");
@@ -2914,6 +3024,7 @@ pub(super) fn finish_stream_connection(active_connections: Arc<AtomicU64>, metri
 }
 
 pub(super) struct StreamAccessLogCtx {
+    hooks: Option<ConnectionHooks>,
     pub(super) request_id: String,
     pub(super) stream_id: Arc<str>,
     pub(super) upstream: Arc<str>,
@@ -2947,6 +3058,9 @@ pub(super) fn log_stream_access(
     downstream_to_upstream: u64,
     upstream_to_downstream: u64,
 ) {
+    if let Some(hooks) = &ctx.hooks {
+        hooks.finish(status, downstream_to_upstream, upstream_to_downstream);
+    }
     if let Some(observation) = &ctx.observation {
         observation.finish_from_status(status);
     }

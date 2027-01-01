@@ -34,6 +34,7 @@ use anyhow::{ensure, Result};
 pub(crate) use compile::{compile, Authority, Preparation};
 pub(crate) use execute::cache::CacheApproval;
 pub(crate) use execute::complete::{CompleteScope, SseProgress};
+pub use execute::connection::ConnectionHooks;
 #[cfg(feature = "grpc-edge")]
 pub(crate) use execute::edge::EdgePermit;
 #[cfg(feature = "lua-scripts")]

@@ -115,3 +115,7 @@ naway-plugin native run catalog.nwp --namespace team --public-key "$PUBLIC_KEY" 
 `native-local-v1` 仅接收 `aarch64-unknown-linux-gnu` 的小端 ELF64 共享对象。只允许平台安装的 `libc.so.6`、`libgcc_s.so.1`、`libm.so.6`、`libstdc++.so.6`、`ld-linux-aarch64.so.1`，按需从受信的 `/usr/lib/aarch64-linux-gnu` 核实。库需禁用可执行栈，不可设置 RPATH、RUNPATH、文本重定位或额外导出。实际符号版本还须由节点动态链接器立即解析。其他平台可以打包，不能据此取得执行资格。
 
 使用无特权且无附加能力的独立服务身份。节点须有可用的 procfs、支持封印的 memfd、Landlock ABI 3 或更高版本、seccomp 过滤器和父进程死亡通知。子进程先清空环境和多余句柄，禁用转储、派生进程和外部网络，限制文件访问，再通过匿名封存映像装载业务库。地址空间上限为 512 MiB，进程累计 CPU 上限为 120 秒，最多 16 个文件描述符，继承的更严上限继续生效。部署方还须限制节点进程组总资源。任一必要条件不满足时停止准备，不能改在网关或命令行主进程中装载。
+
+### 监听器事件
+
+TCP 的 `connection_open`、`stream_preread`、`stream_route`、`stream_close`、`connection_close` 使用 Lua、`protocols: [tcp]` 和 `effects: [read_only]`。必需 `event.read`，从 `ctx.event` 读取 `phase`、`protocol` 和 `ipv6`。允许拒绝的阶段另授 `event.reject` 后可返回 `{reject=true}`。预读另授 `event.choose` 后可返回 `{choice="blue"}`，选路可读取 `ctx.event.label` 并用同一能力返回 `{choice="u0"}`。选择值是最长 128 字节的 ASCII 字母、数字、点、下划线或连字符组成的标识。不能返回地址。关闭事件只做观察。各阶段额外字段见产品插件文档。
