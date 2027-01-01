@@ -406,9 +406,10 @@ pub(in crate::extensions::platform) fn check_resources<'a>(
     routes: &[RouteCfg],
     requirements: impl Iterator<Item = &'a RouteRequirement>,
 ) -> Result<()> {
-    for rule in
-        requirements.filter(|rule| rule.target.proxy == proxy && rule.authentication.is_some())
-    {
+    for rule in requirements.filter(|rule| {
+        rule.target.proxy == proxy
+            && (rule.authentication.is_some() || !rule.required_rates.is_empty())
+    }) {
         let Some(resource) = rule.resource.as_ref() else {
             anyhow::bail!("identity protection requires a resource range");
         };
@@ -515,30 +516,7 @@ impl Protection {
             "processor quota and traffic_limit quota cannot charge the same route"
         );
         // 身份在最终发送点写入。无法证明经过该边界的本地响应、镜像和多协议路径不可使用该策略。
-        ensure!(
-            route.layer.is_none()
-                && route.serve.is_none()
-                && route.cgi.is_none()
-                && route.webdav.is_none()
-                && route.media.is_none()
-                && route.gateway_redirect.is_none()
-                && route.hedge.is_none()
-                && route.filters.is_empty()
-                && route.upstream_credentials.is_empty()
-                && route.inference_pool.is_none()
-                && route.bff_aggregation.is_none()
-                && route.dubbo.is_none()
-                && route.mock_response.is_none()
-                && route.forward_proxy.is_none()
-                && route.ws_frame.is_none()
-                && route.webtransport.is_none()
-                && route.agent.is_none()
-                && route.grpc_edge.is_none()
-                && route.grpc_transcoding.is_none()
-                && route.llm.is_none()
-                && route.degraphql.is_none(),
-            "processor requires a direct HTTP route"
-        );
+        direct_route(route)?;
         let uri = route.uri.parse::<http::Uri>()?;
         ensure!(
             matches!(uri.scheme_str(), Some("http" | "https" | "lb"))
@@ -735,4 +713,38 @@ impl Protection {
             attempts: Arc::default(),
         }))
     }
+}
+
+/// 业务作用: 限制身份与计量保护只使用支持最终发送复验的转发形态。
+///
+/// 参数说明:
+/// - `route`：将附加保护要求的候选路由。
+///
+/// 返回: 普通固定回源满足约束时通过。改派、重试或协议组合无法证明时拒绝。
+pub(super) fn direct_route(route: &RouteCfg) -> Result<()> {
+    ensure!(
+        route.layer.is_none()
+            && route.serve.is_none()
+            && route.cgi.is_none()
+            && route.webdav.is_none()
+            && route.media.is_none()
+            && route.gateway_redirect.is_none()
+            && route.hedge.is_none()
+            && route.filters.is_empty()
+            && route.upstream_credentials.is_empty()
+            && route.inference_pool.is_none()
+            && route.bff_aggregation.is_none()
+            && route.dubbo.is_none()
+            && route.mock_response.is_none()
+            && route.forward_proxy.is_none()
+            && route.ws_frame.is_none()
+            && route.webtransport.is_none()
+            && route.agent.is_none()
+            && route.grpc_edge.is_none()
+            && route.grpc_transcoding.is_none()
+            && route.llm.is_none()
+            && route.degraphql.is_none(),
+        "processor requires a direct HTTP route"
+    );
+    Ok(())
 }

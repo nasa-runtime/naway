@@ -44,7 +44,7 @@ pub(crate) struct SendGuard {
     trace: Trace,
     lease: Arc<Lease>,
     used: Arc<[bool]>,
-    expires: Instant,
+    pub(super) expires: Instant,
     principal: Arc<str>,
     subject: Option<(HeaderName, HeaderValue)>,
     exports: Option<Arc<HeaderMap>>,
@@ -53,6 +53,16 @@ pub(crate) struct SendGuard {
 }
 
 impl SendGuard {
+    /// 业务作用: 确认身份受保护的发送许可也覆盖独立速率计量。
+    ///
+    /// 参数说明:
+    /// - `plan`：实际发送所属的路由计划。
+    ///
+    /// 返回: 身份许可已合并该计划全部计量步骤时返回真。
+    pub(crate) fn covers_rates(&self, plan: &Arc<Plan>) -> bool {
+        self.lease.covers_rates(plan, &self.used)
+    }
+
     /// 业务作用: 以受保护的本次业务身份发起选址，不向插件交付主体或实例地址。
     ///
     /// 参数说明:
@@ -860,7 +870,13 @@ impl Client {
     }
 }
 
-fn transport_fault(status: tonic::Status) -> Fault {
+/// 业务作用: 把远程失败归类为宿主可审计的执行故障。
+///
+/// 参数说明:
+/// - `status`：远端传输或 gRPC 返回的状态。
+///
+/// 返回: 返回固定故障类别，用于停止该次受保护操作并记录原因。
+pub(super) fn transport_fault(status: tonic::Status) -> Fault {
     match status.code() {
         tonic::Code::DataLoss | tonic::Code::OutOfRange => Fault::InvalidReply,
         tonic::Code::DeadlineExceeded => Fault::Timeout,
@@ -974,7 +990,7 @@ impl Step {
     /// - `context`：宿主分配的请求和步骤归属。
     ///
     /// 返回：累加计数，按开关限频输出固定字段，并终止受保护业务。
-    fn processor_fault(
+    pub(super) fn processor_fault(
         &self,
         fault: Fault,
         context: super::super::diagnostics::Context<'_>,

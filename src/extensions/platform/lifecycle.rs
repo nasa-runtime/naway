@@ -26,10 +26,14 @@ pub(super) enum Executor {
     Lua(super::worker::Pool),
     #[cfg(feature = "plugin-processor")]
     Processor(super::processor::Client),
+    #[cfg(feature = "plugin-processor")]
+    Builtin,
 }
 
 #[derive(Default)]
 pub(super) struct Generation {
+    #[cfg(feature = "plugin-processor")]
+    retired: std::sync::atomic::AtomicBool,
     registry: RwLock<Registry>,
 }
 
@@ -63,6 +67,8 @@ pub(super) struct Slot {
     access: Arc<Access>,
     #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
     pub(super) channels: Arc<Channels>,
+    #[cfg(all(feature = "plugin-processor", feature = "admin-grpc"))]
+    builtin: std::sync::atomic::AtomicBool,
 }
 
 struct Origin {
@@ -102,6 +108,11 @@ impl Slot {
                 self.channels.worker.store(Some(Arc::new(pool)));
             }
             #[cfg(feature = "plugin-processor")]
+            Executor::Builtin => {
+                #[cfg(feature = "admin-grpc")]
+                self.builtin.store(true, Ordering::Release);
+            }
+            #[cfg(feature = "plugin-processor")]
             Executor::Processor(client) => {
                 ensure!(
                     self.channels.processor.load().is_none(),
@@ -136,6 +147,14 @@ impl Slot {
         // 撤权先关闭接流，异步销毁前仍能看到句柄，不能凭句柄把接流状态改回可用。
         if self.access.blocked() {
             return unavailable;
+        }
+        #[cfg(feature = "plugin-processor")]
+        if self.builtin.load(Ordering::Acquire) {
+            return PoolMark {
+                created: 1,
+                retired: 0,
+                ready: true,
+            };
         }
         #[cfg(feature = "lua-scripts")]
         if let Some(worker) = self.channels.worker.load_full() {
@@ -252,6 +271,18 @@ impl std::ops::Deref for Granted {
 }
 
 impl Generation {
+    #[cfg(feature = "plugin-processor")]
+    /// 业务作用: 用活动代账本检查候选可否承接当前速率状态。
+    ///
+    /// 参数说明:
+    /// - `next`：待发布的插件目录及其状态合同。
+    ///
+    /// 返回: 兼容时通过。候选与仍存活状态不兼容时拒绝。
+    pub(super) fn validate_rates(&self, next: &Catalog) -> Result<()> {
+        let book = self.registry.read().book.clone();
+        book.validate_rates(next)
+    }
+
     /// 业务作用：确认当前代仍需初次准备，旧代与失权节点不再派发预热任务。
     ///
     /// 参数说明: 无。
@@ -320,6 +351,8 @@ impl Generation {
             slot.channels.worker.store(None);
             #[cfg(feature = "plugin-processor")]
             slot.channels.processor.store(None);
+            #[cfg(feature = "plugin-processor")]
+            slot.builtin.store(false, Ordering::Release);
         }
     }
 
@@ -597,6 +630,8 @@ impl Generation {
             authority,
             access: bound.access.clone(),
             channels: Arc::default(),
+            #[cfg(all(feature = "plugin-processor", feature = "admin-grpc"))]
+            builtin: false.into(),
         };
         slot.install(executor)?;
         // 预热完成后复验独立阻断信号，失权时不能把迟到的执行器装入候选。
@@ -892,6 +927,22 @@ impl Drop for Lease {
 }
 
 impl Lease {
+    #[cfg(feature = "plugin-processor")]
+    /// 业务作用: 确认当前发送源于同一不可变计划且所有计量步骤均已执行。
+    ///
+    /// 参数说明:
+    /// - `plan`：真实业务路由当前要求的计划。
+    /// - `used`：本次请求经过的步骤集合。
+    ///
+    /// 返回: 计划一致且没有缺失速率步骤时返回真。
+    pub(super) fn covers_rates(&self, plan: &Arc<Plan>, used: &[bool]) -> bool {
+        Arc::ptr_eq(&self.plan, plan)
+            && plan
+                .rates
+                .iter()
+                .all(|op| used.get(op.position) == Some(&true))
+    }
+
     /// 状态只在最终响应时确定。逐次移交复验全部潜在响应步骤，不能提前按某次状态放弃许可。
     #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
     pub(super) fn send_permissions(&self, used: &[bool]) -> Arc<[bool]> {
@@ -919,6 +970,11 @@ impl Lease {
             "invalid plugin permission mask"
         );
         let guard = self.commit.read();
+        #[cfg(feature = "plugin-processor")]
+        ensure!(
+            self.plan.rates.is_empty() || !self.plan.generation.retired.load(Ordering::Acquire),
+            "retired rate writer"
+        );
         for (slot, accessed) in self.slots.iter().zip(used) {
             if *accessed {
                 let slot = slot.as_ref().context("plugin grant revoked")?;
@@ -1162,6 +1218,8 @@ impl Catalog {
         }
         // 旧监听可能仍被连接持有。先停止签发新租约，既有请求用自己的资源句柄完成排空。
         old.closed = true;
+        #[cfg(feature = "plugin-processor")]
+        self.generation.retired.store(true, Ordering::Release);
         if !next.unified {
             new.commit = commit.clone();
         }

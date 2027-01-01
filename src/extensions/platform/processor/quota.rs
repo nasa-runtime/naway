@@ -26,6 +26,7 @@ use std::{
 
 #[derive(Default, Debug)]
 pub(in crate::extensions::platform) struct Book {
+    pub(super) rates: super::rate::Ledger,
     epoch: OnceLock<Instant>,
     windows: Mutex<Windows>,
 }
@@ -206,6 +207,23 @@ impl ReclaimExpired for Book {
 }
 
 impl Book {
+    /// 业务作用: 在现有账本上复核候选内各计量操作是否能承接。
+    ///
+    /// 参数说明:
+    /// - `next`：包含待发布操作的候选目录。
+    ///
+    /// 返回: 全部活动桶状态兼容时通过，否则停止候选。
+    pub(in crate::extensions::platform) fn validate_rates(&self, next: &Catalog) -> Result<()> {
+        ensure!(
+            next.routes
+                .iter()
+                .flat_map(|route| &route.plan.rates)
+                .all(|op| self.rates.compatible(op)),
+            "incompatible active rate state"
+        );
+        Ok(())
+    }
+
     /// 业务作用：在跨代共享的本地窗口中原子判限和扣减，不随单次建议上限创建新桶。
     ///
     /// 参数说明:

@@ -249,6 +249,7 @@ pub enum ErrorKind {
     AuthenticationRequired,
     AccessDenied,
     QuotaExhausted,
+    RateLimited,
     PolicyUnavailable,
     UpstreamFailure,
     UpstreamTimeout,
@@ -339,7 +340,7 @@ pub struct Reply {
 }
 
 /// 固定入口的最小权能。宿主和子进程分别根据同一合同核对返回值。
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Contract {
     #[serde(default, skip_serializing_if = "Option::is_none")]

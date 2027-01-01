@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 #[derive(PartialEq, Eq)]
 enum Rule<'a> {
     Flow(&'a SentinelFlowRuleCfg),
+    Managed(&'a crate::config::model::ManagedFlow),
     Degrade(&'a SentinelDegradeRuleCfg),
 }
 
@@ -39,6 +40,15 @@ fn index(rules: &SentinelFile) -> BTreeMap<(bool, &str), Entry<'_>> {
             Entry {
                 order,
                 rule: Rule::Flow(rule),
+            },
+        );
+    }
+    for rule in &rules.managed {
+        index.insert(
+            (false, rule.id.as_str()),
+            Entry {
+                order: None,
+                rule: Rule::Managed(rule),
             },
         );
     }

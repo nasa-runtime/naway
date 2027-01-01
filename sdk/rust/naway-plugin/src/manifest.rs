@@ -102,6 +102,8 @@ pub struct Diagnostic {
 #[serde(deny_unknown_fields)]
 pub struct Hook {
     pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate: Option<RateContract>,
     pub entry: String,
     pub protocols: Vec<String>,
     pub requires: Vec<String>,
@@ -122,6 +124,22 @@ pub struct Hook {
     pub inputs: BTreeMap<String, String>,
     #[serde(default)]
     pub outputs: BTreeMap<String, String>,
+}
+
+pub const RATE_PROTOCOL: &str = "naway.sentinel.v1.RatePolicy";
+pub const RATE_FEATURES: [&str; 3] = [
+    "rate.transition.v1",
+    "rate.validity.v1",
+    "rate.config_check.v1",
+];
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateContract {
+    pub mode: String,
+    pub state_format: String,
+    pub max_state_bytes: usize,
+    pub features: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -312,7 +330,9 @@ impl Manifest {
                 ensure!(
                     matches!(
                         protocol.as_str(),
-                        "naway.extensions.v1.Processor" | "naway.extensions.v1.HeaderProcessor"
+                        "naway.extensions.v1.Processor"
+                            | "naway.extensions.v1.HeaderProcessor"
+                            | RATE_PROTOCOL
                     ),
                     "unsupported gRPC contract"
                 );
@@ -466,6 +486,10 @@ impl Hook {
                 ..
             } if protocol.ends_with(".HeaderProcessor") => headers,
             Runtime::Grpc {
+                protocol,
+                ..
+            } if protocol == RATE_PROTOCOL => phase == "rate_limit",
+            Runtime::Grpc {
                 ..
             } => decision,
             Runtime::Native {
@@ -502,6 +526,43 @@ impl Hook {
                     }],
             "phase and runtime disagree"
         );
+        ensure!(
+            (phase == "rate_limit") == self.rate.is_some(),
+            "rate contract phase mismatch"
+        );
+        if let Some(rate) = &self.rate {
+            identifier(&rate.state_format)?;
+            let required = [
+                "config.read",
+                "rate.config.check",
+                "rate.decide",
+                "rate.state.propose",
+            ];
+            ensure!(
+                package.hooks.len() == 1
+                    && package.diagnostics.is_empty()
+                    && rate.mode == "managed"
+                    && (1..=65536).contains(&rate.max_state_bytes)
+                    && rate.features.len() == RATE_FEATURES.len()
+                    && RATE_FEATURES
+                        .iter()
+                        .all(|name| rate.features.iter().any(|f| f == name))
+                    && self.effects == ["read_only"]
+                    && self.requires.len() == required.len()
+                    && required
+                        .iter()
+                        .all(|name| self.requires.iter().any(|c| c == name))
+                    && self.reads.config.is_some()
+                    && self.reads.target.is_empty()
+                    && self.reads.principal.is_none()
+                    && self.reads.headers.is_empty()
+                    && self.writes.headers.is_empty()
+                    && self.inputs.is_empty()
+                    && self.outputs.is_empty()
+                    && self.reason_codes.is_empty(),
+                "invalid managed rate contract"
+            );
+        }
         if package.runtime.remote_headers() {
             ensure!(
                 !self.requires.iter().any(|name| name == "log.emit"),

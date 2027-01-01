@@ -105,6 +105,27 @@ pub(crate) struct HeaderPermit {
 
 #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
 impl HeaderPermit {
+    #[cfg(feature = "plugin-processor")]
+    /// 业务作用: 确认匿名和头部链携带本次速率计划全部必要授权。
+    ///
+    /// 参数说明:
+    /// - `plan`：当前回源必须受其约束的路由计划。
+    ///
+    /// 返回: 同一计划的全部策略均完成准入时返回真。
+    pub(crate) fn covers_rates(&self, plan: &Arc<Plan>) -> bool {
+        self.lease.covers_rates(plan, &self.send)
+    }
+
+    #[cfg(feature = "plugin-processor")]
+    /// 业务作用: 识别需要走可复验传输入口的受管速率请求。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 所属计划包含速率操作时返回真。
+    pub(crate) fn rate_limited(&self) -> bool {
+        self.lease.plan.rate_limited()
+    }
+
     pub(crate) async fn closed(&self) {
         use futures::{stream::FuturesUnordered, StreamExt};
         let mut events = FuturesUnordered::new();
@@ -265,6 +286,17 @@ impl Call {
             let _ = limiter;
             None
         };
+        #[cfg(feature = "plugin-processor")]
+        if plan.rate_limited() {
+            Box::pin(super::processor::rate::admit(
+                &call.lease,
+                &mut call.used,
+                parts,
+                request_id,
+                generation,
+            ))
+            .await?;
+        }
         call.phase_with_identity(
             "request_headers",
             None,
@@ -329,7 +361,7 @@ impl Call {
                 slot.is_some()
                     && matches!(
                         step.binding.binding.phase.as_str(),
-                        "request_headers" | "response_headers"
+                        "request_headers" | "response_headers" | "rate_limit"
                     )
             })
             && !self.plan.websocket()

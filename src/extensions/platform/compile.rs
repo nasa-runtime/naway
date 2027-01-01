@@ -57,6 +57,8 @@ struct Installed<'a> {
 }
 
 struct Registry<'a> {
+    #[cfg(feature = "plugin-processor")]
+    rates: super::processor::rate::Rules,
     packages: BTreeMap<String, Package>,
     grants: Index<Arc<Grant>>,
     revoked: BTreeSet<Key>,
@@ -77,11 +79,17 @@ struct Registry<'a> {
 /// 返回：已核对依赖的管理目录。静态候选关闭接流，批准内容漂移时在启动执行器前拒绝。
 pub(crate) fn compile(
     cfg: &mut GatewayConfig,
+    sentinel: &crate::config::model::SentinelFile,
     directory: &Path,
     ownership: &OwnershipCatalog,
     authority: Option<Authority<'_>>,
     audit_key: &str,
 ) -> Result<Arc<Catalog>> {
+    ensure!(
+        sentinel.managed.is_empty()
+            || (cfg.schema_version == Some(5) && cfg!(feature = "plugin-processor")),
+        "managed flow requires gateway schema v5 with plugin-processor"
+    );
     if cfg.schema_version != Some(5) {
         // 旧配置不具备持久撤权和接流门禁，不能接受带离线期限的节点身份。
         ensure!(
@@ -195,7 +203,16 @@ pub(crate) fn compile(
         #[cfg(feature = "admin-grpc")]
         deployment,
     )?;
+    ensure!(
+        spec.rate_domains.is_empty() || cfg!(feature = "plugin-processor"),
+        "rate domains require plugin-processor"
+    );
+    for domain in &spec.rate_domains {
+        check_owner(ownership, &domain.workspace)?;
+    }
     let mut registry = Registry {
+        #[cfg(feature = "plugin-processor")]
+        rates: super::processor::rate::Rules::new(spec, sentinel)?,
         packages: BTreeMap::new(),
         grants: BTreeMap::new(),
         revoked: BTreeSet::new(),
@@ -226,7 +243,7 @@ pub(crate) fn compile(
         .catalog
         .generation
         .revocations(&registry.revoked, &registry.catalog.control);
-    registry.prepare(spec, ownership, directory)?;
+    registry.prepare(spec, ownership, directory, cfg)?;
     if cfg.proxies.is_empty() {
         ensure!(
             cfg.routes.iter().all(|r| r.entry_group.is_none()),
@@ -255,6 +272,8 @@ pub(crate) fn compile(
             )?;
         }
     }
+    #[cfg(feature = "plugin-processor")]
+    registry.rates.finish()?;
     registry.listeners(&cfg.stream.listeners, ownership)?;
     registry.connections(&cfg.proxies, ownership)?;
     registry.ingress(&cfg.proxies, ownership)?;
@@ -304,6 +323,8 @@ pub(crate) fn compile(
     if let Some(Authority::Active(active, _)) = authority {
         // 新增或扩大原生权限自身尚待审批，不能借候选握手先运行库的构造函数。
         registry.catalog.validate_preparation(active)?;
+        #[cfg(feature = "plugin-processor")]
+        active.generation.validate_rates(&registry.catalog)?;
     }
     #[cfg(feature = "plugin-processor")]
     super::processor::validate_quotas(&registry.catalog, &cfg.runtime_state.rate_limiter)?;
@@ -584,7 +605,7 @@ impl<'a> Registry<'a> {
                 "services":grant.services,"prepare":grant.prepare,"target_fields":grant.target_fields,
                 "audiences":grant.audiences,"principal":grant.principal,"principal_read":grant.principal_read,"principal_output":grant.principal_output,
                 "admission":grant.admission,"native":grant.native,
-                "max_retry_delay_ms":grant.max_retry_delay_ms,
+                "rate":grant.rate,"max_retry_delay_ms":grant.max_retry_delay_ms,
                 "signing_templates":grant.signing_templates,
                 "inputs":grant.inputs,"outputs":grant.outputs,"log_templates":grant.log_templates
             }));
@@ -593,8 +614,16 @@ impl<'a> Registry<'a> {
         for rule in &spec.route_requirements {
             identifier(&rule.id)?;
             unique(&rule.required_bindings, MAX_REFERENCES)?;
+            unique(&rule.required_rates, MAX_REFERENCES)?;
             ensure!(
-                (!rule.required_bindings.is_empty() || rule.authentication.is_some())
+                rule.required_rates.is_empty()
+                    || (cfg!(feature = "plugin-processor") && rule.resource.is_some()),
+                "rate policy needs an independent resource requirement"
+            );
+            ensure!(
+                (!rule.required_bindings.is_empty()
+                    || rule.authentication.is_some()
+                    || !rule.required_rates.is_empty())
                     && ids.insert((&rule.workspace, &rule.id)),
                 "empty or duplicate route requirement"
             );
@@ -605,7 +634,7 @@ impl<'a> Registry<'a> {
                         && rule.authorization.is_none()
                         && rule.quota.is_none()
                         && rule.signing.is_none()
-                        && rule.resource.is_none()),
+                        && (rule.resource.is_none() || !rule.required_rates.is_empty())),
                 "identity policies require plugin-processor and authentication"
             );
             let target = &rule.target;
@@ -636,6 +665,7 @@ impl<'a> Registry<'a> {
         spec: &Extensions,
         ownership: &OwnershipCatalog,
         directory: &Path,
+        _cfg: &GatewayConfig,
     ) -> Result<()> {
         #[cfg(feature = "plugin-processor")]
         let deployments = super::processor::Deployments::load(spec, directory)?;
@@ -780,6 +810,40 @@ impl<'a> Registry<'a> {
         }
         for binding in &spec.bindings {
             identifier(&binding.id)?;
+            if binding.builtin.is_some() {
+                #[cfg(not(feature = "plugin-processor"))]
+                anyhow::bail!("builtin rate requires plugin-processor");
+                #[cfg(feature = "plugin-processor")]
+                {
+                    check_owner(ownership, &binding.workspace)?;
+                    let bound = self.rates.builtin(
+                        binding,
+                        _cfg,
+                        &self.catalog,
+                        ownership,
+                        spec.diagnostics.warn_on_err,
+                    )?;
+                    self.catalog.accesses.insert(
+                        (binding.workspace.clone(), bound.grant.id.clone()),
+                        bound.access.clone(),
+                    );
+                    self.catalog.bindings.push(json!({"id":binding.id,"workspace":binding.workspace,"grant":bound.grant.id,
+                        "builtin":binding.builtin,"phase":binding.phase,"entry":binding.entry,"methods":bound.methods,
+                        "order":binding.order,"failure_mode":binding.failure_mode,"timeout_ms":binding.timeout_ms,
+                        "config_fields":bound.config.as_object().map(|o|o.keys().collect::<Vec<_>>()),"warn_on_err":bound.warn_on_err,
+                        "revoked":bound.blocked()}));
+                    ensure!(
+                        self.bindings
+                            .insert(
+                                (binding.workspace.clone(), binding.id.clone()),
+                                Arc::new(bound)
+                            )
+                            .is_none(),
+                        "duplicate binding id"
+                    );
+                    continue;
+                }
+            }
             let installed = installations
                 .get(&(binding.workspace.clone(), binding.installation.clone()))
                 .context("missing installation in binding workspace")?;
@@ -893,6 +957,9 @@ impl<'a> Registry<'a> {
             )
             .with_context(|| format!("route {proxy}/{} plugin plan", route.id))?;
             plan.path_limits = limits;
+            #[cfg(feature = "plugin-processor")]
+            self.rates
+                .link(workspace, proxy, route, required, &mut plan)?;
             if plan.decides_retry() {
                 let service = route
                     .uri
@@ -1035,7 +1102,10 @@ impl<'a> Registry<'a> {
                     continue;
                 }
                 #[cfg(feature = "plugin-processor")]
-                if bound.decision.is_some() || bound.remote_headers.is_some() {
+                if bound.decision.is_some()
+                    || bound.remote_headers.is_some()
+                    || bound.rate.is_some()
+                {
                     continue;
                 }
                 capacity += bound.grant.limits.max_in_flight;
@@ -1086,7 +1156,11 @@ fn check_owner(catalog: &OwnershipCatalog, workspace: &str) -> Result<()> {
 /// - `route`：固定路由名。
 ///
 /// 返回：权威工作区名；开启归属管理后找不到路由即拒绝。
-fn owner<'a>(catalog: &'a OwnershipCatalog, proxy: &str, route: &str) -> Result<&'a str> {
+pub(super) fn owner<'a>(
+    catalog: &'a OwnershipCatalog,
+    proxy: &str,
+    route: &str,
+) -> Result<&'a str> {
     if !catalog.enabled() {
         return Ok(PLATFORM);
     }
@@ -1241,7 +1315,17 @@ fn check_grant(grant: &Grant, package: &Package, entry: &Hook) -> Result<()> {
             identifier(name)?;
         }
     }
-    if (remote && !package.manifest.runtime.remote_headers()) || native {
+    ensure!(
+        grant.rate.is_some() == entry.rate.is_some()
+            && grant.prepare.as_ref().is_some_and(|p| p.allow_rate_check) == entry.rate.is_some(),
+        "rate check and provider authority must be explicit"
+    );
+    if entry.rate.is_some() {
+        #[cfg(feature = "plugin-processor")]
+        super::processor::rate::validate_grant(grant)?;
+        #[cfg(not(feature = "plugin-processor"))]
+        anyhow::bail!("rate policy requires plugin-processor");
+    } else if (remote && !package.manifest.runtime.remote_headers()) || native {
         #[cfg(feature = "plugin-processor")]
         super::processor::check_grant(grant, package, entry)?;
         #[cfg(not(feature = "plugin-processor"))]
@@ -1363,6 +1447,7 @@ fn bind(
                 | "handle"
                 | "select_upstream"
                 | "retry_decide"
+                | "rate_limit"
                 | "discover"
                 | "validate_config"
                 | "ingress"
@@ -1448,10 +1533,16 @@ fn bind(
         None
     };
     #[cfg(feature = "plugin-processor")]
+    let rate = entry
+        .rate
+        .as_ref()
+        .map(|rate| super::processor::rate::Binding::new(installed.deployment.clone(), rate))
+        .transpose()?;
+    #[cfg(feature = "plugin-processor")]
     let provider = match &manifest.runtime {
         Runtime::Grpc {
             ..
-        } if remote_headers.is_some() => None,
+        } if remote_headers.is_some() || rate.is_some() => None,
         Runtime::Grpc {
             ..
         } => Some(super::processor::Provider::Grpc(
@@ -1489,7 +1580,7 @@ fn bind(
         .transpose()?;
     let header_contract = || Contract::compile(manifest, entry, &grant.log_templates);
     #[cfg(feature = "plugin-processor")]
-    let contract = if decision.is_some() {
+    let contract = if decision.is_some() || rate.is_some() {
         super::processor::diagnostic_contract(manifest, entry, grant)?
     } else {
         header_contract()?
@@ -1543,6 +1634,8 @@ fn bind(
         decision,
         #[cfg(feature = "plugin-processor")]
         remote_headers,
+        #[cfg(feature = "plugin-processor")]
+        rate,
         input_contracts: entry.inputs.clone(),
         output_contracts: entry.outputs.clone(),
         warn_on_err,
@@ -2087,6 +2180,8 @@ fn plan(
         before_attempt,
         attempt_result,
         retry: None,
+        #[cfg(feature = "plugin-processor")]
+        rates: Vec::new(),
         on_error,
         complete,
         request_entity,

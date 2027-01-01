@@ -106,6 +106,11 @@ impl Catalog {
             })
             .context("route missing")?;
         ensure!(plan.digest == digest, "plan changed");
+        #[cfg(feature = "plugin-processor")]
+        ensure!(
+            plan.rates.is_empty(),
+            "rate_limit requires an isolated rate simulation"
+        );
         if let Some(reason) = self.catalog_denial(proxy, route) {
             anyhow::bail!(reason);
         }

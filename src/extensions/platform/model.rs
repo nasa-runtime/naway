@@ -15,6 +15,8 @@ pub struct Extensions {
     pub artifacts: Vec<Artifact>,
     pub installations: Vec<Installation>,
     pub grants: Vec<Grant>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rate_domains: Vec<RateDomain>,
     pub bindings: Vec<Binding>,
     pub route_requirements: Vec<RouteRequirement>,
     pub revocations: Vec<Revocation>,
@@ -77,7 +79,7 @@ pub struct Installation {
     pub warn_on_err: Option<bool>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Grant {
     pub id: String,
@@ -153,12 +155,20 @@ pub struct Grant {
         skip_serializing_if = "Option::is_none"
     )]
     pub max_retry_delay_ms: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub rate: Option<RateGrant>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Preparation {
     pub allow_describe: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_rate_check: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -231,7 +241,7 @@ pub struct ResumeGrant {
     pub max_exchange_bytes: usize,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Scope {
     pub proxy: String,
@@ -239,7 +249,7 @@ pub struct Scope {
     pub methods: Vec<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
     pub timeout_ms: u64,
@@ -257,7 +267,15 @@ pub struct Limits {
 pub struct Binding {
     pub id: String,
     pub workspace: String,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub builtin: Option<Builtin>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub installation: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub grant: String,
     #[serde(default)]
     pub methods: Vec<String>,
@@ -339,6 +357,8 @@ pub struct RouteRequirement {
     pub target: Target,
     #[serde(default)]
     pub required_bindings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_rates: Vec<String>,
     #[serde(default)]
     pub resource: Option<Resource>,
     #[serde(default)]
@@ -436,4 +456,44 @@ pub(crate) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
 ) -> Result<Option<T>, D::Error> {
     T::deserialize(deserializer).map(Some)
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Builtin {
+    pub id: String,
+    pub api: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RateDomain {
+    pub id: String,
+    pub workspace: String,
+    pub scope: String,
+    pub max_active_keys: usize,
+    pub max_state_bytes: usize,
+    pub max_pending: usize,
+    pub max_receipts: usize,
+    pub max_receipt_bytes: usize,
+    pub receipt_ttl_ms: u64,
+    pub max_snapshot_age_ms: u64,
+    pub max_retry_ms: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateGrant {
+    pub targets: Vec<RateTarget>,
+    pub max_state_bytes: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateTarget {
+    pub route: String,
+    pub method: String,
+    pub domain: String,
+    pub policy: String,
+    pub mode: String,
 }

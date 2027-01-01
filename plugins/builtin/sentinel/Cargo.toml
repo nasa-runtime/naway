@@ -1,0 +1,11 @@
+[package]
+name = "naway-builtin-sentinel"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0 OR MIT"
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+naway-plugin = { path = "../../../sdk/rust/naway-plugin", default-features = false }

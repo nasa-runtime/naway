@@ -215,7 +215,10 @@ impl Catalog {
             if access.blocked() {
                 // 已失权的授权 ID 不得指向新的制品或扩大任何可读取字段。
                 anyhow::ensure!(
-                    unchanged(Kind::Grant, workspace, id),
+                    match id.strip_prefix("@builtin.") {
+                        Some(binding) => unchanged(Kind::Binding, workspace, binding),
+                        None => unchanged(Kind::Grant, workspace, id),
+                    },
                     "blocked_plugin_change"
                 );
                 denied.insert((workspace.as_str(), id.as_str()));

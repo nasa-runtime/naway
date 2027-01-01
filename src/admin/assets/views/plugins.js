@@ -1519,6 +1519,11 @@ export function mount(root, session, openReviews, focus = {}) {
         ),
       );
     }
+    if (item.rates?.length) {
+      parent.append(element("p", "限流执行顺序 · " + item.rates.map(
+        (rate) => `${rate.policy}（${rate.provider === "builtin" ? "内置" : "gRPC"} · ${rate.binding} · 本机域 ${rate.domain}）`,
+      ).join(" → ")));
+    }
     const steps = element("ol", "", "plugin-steps");
     for (const step of item.steps) {
       const row = element("li");
@@ -1532,7 +1537,7 @@ export function mount(root, session, openReviews, focus = {}) {
         ),
         element(
           "p",
-          `${step.installation} / ${step.entry} · ${step.methods.join("、")} · ${step.required ? "必需" : "可选"} · ${step.revoked ? "已撤权" : "已启用"}`,
+          `${step.builtin ? "内置" : step.installation} / ${step.entry} · ${step.methods.join("、")} · ${step.required ? "必需" : "可选"} · ${step.revoked ? "已撤权" : "已启用"}`,
         ),
         element(
           "p",
@@ -2024,7 +2029,7 @@ export function mount(root, session, openReviews, focus = {}) {
       parent.append(
         element(
           "p",
-          `${item.installation} · ${item.phase} / ${item.entry} · ${item.grant}`,
+          item.builtin ? `内置 ${item.builtin.id} · ${item.phase} / ${item.entry}` : `${item.installation} · ${item.phase} / ${item.entry} · ${item.grant}`,
         ),
         element(
           "p",
@@ -2056,7 +2061,7 @@ export function mount(root, session, openReviews, focus = {}) {
           parent.append(line);
         }
       }
-      if (canEdit) {
+      if (canEdit && !item.builtin) {
         if (grant?.overridable_paths?.length && artifact) {
           actions.append(
             button("修改路由参数", () =>

@@ -1385,8 +1385,14 @@ fn build_snapshot_from_config(
     // 在任一插件取得预热资格前复验独立撤权记录，重启或旧配置不能恢复已撤销的签发域。
     let admin_audit = build_admin_audit(&cfg.admin, config_dir).context("build admin audit")?;
     // 所有来源和归属均已固定。路由计划、制品锁与管理目录须同代构建，不能跨代拼装。
+    let (sentinel, sentinel_sources) = load_sentinel_rules(
+        cfg_path,
+        &cfg.sentinel_rules_file,
+        documents.sidecars.map(|paths| paths.sentinel),
+    )?;
     let plugins = crate::extensions::platform::compile(
         &mut cfg,
+        &sentinel.rules,
         config_dir,
         &ownership,
         active_plugins,
@@ -1597,11 +1603,6 @@ fn build_snapshot_from_config(
         cfg_path,
         &cfg.interface_guard_file,
         documents.sidecars.map(|paths| paths.guard),
-    )?;
-    let (sentinel, sentinel_sources) = load_sentinel_rules(
-        cfg_path,
-        &cfg.sentinel_rules_file,
-        documents.sidecars.map(|paths| paths.sentinel),
     )?;
     let config_watch = ConfigWatchPlan::new(
         sources,

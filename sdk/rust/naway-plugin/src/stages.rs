@@ -79,7 +79,7 @@ pub const STAGES: &[Stage] = &[
     stage(12, "select_route", Route, Lua, "branch"),
     stage(13, "authorize", Route, Processor, "route"),
     stage(14, "admit", Route, Processor, "route"),
-    stage(54, "rate_limit", Route, Planned, "logical_request"),
+    stage(54, "rate_limit", Route, Processor, "logical_request"),
     stage(55, "queue_schedule", Route, Planned, "logical_request"),
     stage(
         15,

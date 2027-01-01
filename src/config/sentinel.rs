@@ -61,8 +61,14 @@ pub(super) fn load_sentinel_rules(
         .load_tracked()
         .with_context(|| format!("load sentinel rules {}", path.display()))?;
     let mut rules = loaded.value;
-    resolve_schema_version(rules.schema_version, "sentinel-rules.yml")?;
+    let version = resolve_schema_version_with_limit(rules.schema_version, "sentinel-rules.yml", 2)?;
     let mut ids = HashSet::new();
+    for rule in &rules.managed {
+        anyhow::ensure!(
+            version == 2 && cfg!(feature = "plugin-processor") && ids.insert(rule.id.as_str()),
+            "managed flow requires Sentinel v2, a processor and a unique id"
+        );
+    }
     for rule in &mut rules.flow {
         validate_sentinel_token("sentinel flow id", &rule.id)?;
         // 禁用规则也占有稳定管理身份，否则重新启用时可能覆盖另一条已审批规则。

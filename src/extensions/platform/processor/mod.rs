@@ -10,6 +10,7 @@ mod lookup;
 pub(in crate::extensions::platform) mod native;
 mod policy;
 mod quota;
+pub(in crate::extensions::platform) mod rate;
 mod remote;
 mod signing;
 

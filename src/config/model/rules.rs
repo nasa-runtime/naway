@@ -17,17 +17,89 @@ pub struct GuardFile {
 }
 
 /// `sentinel-rules.yml` 的顶层限流与熔断规则文档。
-#[derive(Debug, Deserialize, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct SentinelFile {
-    /// 配置 schema 版本;按文件分别记录,缺省按 v1 处理并告警。
-    #[serde(default)]
     pub schema_version: Option<u32>,
-    /// Sentinel FlowRule 列表，编译为 `limit_req` / `limit_conn` 两种原生动作。
-    #[serde(default)]
     pub flow: Vec<SentinelFlowRuleCfg>,
-    /// Sentinel DegradeRule 列表。编译为 route 资源级 circuit breaker。
-    #[serde(default)]
+    pub managed: Vec<ManagedFlow>,
     pub degrade: Vec<SentinelDegradeRuleCfg>,
+}
+
+/// 插件规则单独解码，避免默认值掩盖显式指定的内置参数。
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+pub struct ManagedFlow {
+    pub id: String,
+    pub proxy: String,
+    pub route: String,
+    pub key: String,
+    pub provider: FlowProvider,
+    pub state: FlowState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(flatten)]
+    pub parameters: std::collections::BTreeMap<String, serde_json::Value>,
+}
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FlowProvider {
+    pub kind: String,
+    pub binding: String,
+}
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FlowState {
+    pub domain: String,
+    pub scope: String,
+    pub max_active_keys: usize,
+    pub max_state_bytes: usize,
+    pub idle_ttl_ms: u64,
+    pub max_conflict_retries: u32,
+}
+
+impl<'de> Deserialize<'de> for SentinelFile {
+    /// 业务作用: 在补默认值前区分旧规则和受管提供者，保留两种调用合同。
+    ///
+    /// 参数说明:
+    /// - `deserializer`：独立 Sentinel 规则的序列化输入。
+    ///
+    /// 返回: 返回按来源拆分的规则。新规则文件含未知顶层字段时拒绝。
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Flow {
+            Builtin(SentinelFlowRuleCfg),
+            Managed(ManagedFlow),
+        }
+        #[derive(Deserialize)]
+        struct Document {
+            #[serde(default)]
+            schema_version: Option<u32>,
+            #[serde(default)]
+            flow: Vec<Flow>,
+            #[serde(default)]
+            degrade: Vec<SentinelDegradeRuleCfg>,
+            #[serde(flatten)]
+            extra: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
+        }
+        let doc = Document::deserialize(deserializer)?;
+        if doc.schema_version == Some(2) && !doc.extra.is_empty() {
+            return Err(serde::de::Error::custom("unknown Sentinel v2 field"));
+        }
+        let mut rules = Self {
+            schema_version: doc.schema_version,
+            degrade: doc.degrade,
+            ..Self::default()
+        };
+        for flow in doc.flow {
+            match flow {
+                Flow::Builtin(rule) => rules.flow.push(rule),
+                Flow::Managed(rule) => rules.managed.push(rule),
+            }
+        }
+        Ok(rules)
+    }
 }
 
 /// 一条编译为 `limit_req` 或 `limit_conn` 的 Sentinel 流控规则。

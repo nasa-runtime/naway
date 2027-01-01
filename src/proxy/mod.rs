@@ -2089,6 +2089,21 @@ impl GatewayProxy {
                 .as_ref()
                 .filter(|plan| plan.enabled_for_request())
             {
+                #[cfg(feature = "plugin-processor")]
+                if plan.rate_limited() {
+                    // 重放和专用协议尚无对应的提交与移交合同，必须在账本受理前阻断。
+                    if early_data_request {
+                        break 'dispatch text_status(425, "too early");
+                    }
+                    if websocket_upgrade
+                        || grpc_request
+                        || connect_request
+                        || sse_request
+                        || webtransport_request
+                    {
+                        break 'dispatch text_status(400, "rate limit requires ordinary HTTP");
+                    }
+                }
                 if plan.conditional_http()
                     && (websocket_upgrade || grpc_request || connect_request || sse_request)
                 {
@@ -2166,6 +2181,18 @@ impl GatewayProxy {
                         );
                     }
                     Err(StatusCode::TOO_MANY_REQUESTS) => {
+                        #[cfg(feature = "plugin-processor")]
+                        if let Some(rejected) = parts
+                            .extensions
+                            .remove::<crate::extensions::platform::RateRejection>(
+                        ) {
+                            let mut response = text_status(429, "rate limit exceeded");
+                            response.extensions_mut().insert(rejected);
+                            break 'dispatch ErrorScope::classified(
+                                response,
+                                ErrorKind::RateLimited,
+                            );
+                        }
                         break 'dispatch ErrorScope::classified(
                             text_status(429, "principal quota exhausted"),
                             ErrorKind::QuotaExhausted,
@@ -2929,6 +2956,24 @@ impl GatewayProxy {
                 );
             }
         }
+        // 宿主保留速率拒绝的状态和重试期限，即使没有错误映射许可也要阻止改派。
+        #[cfg(feature = "plugin-processor")]
+        let rate_denial = if matched_route
+            .as_ref()
+            .and_then(|r| r.plugin_plan.as_ref())
+            .is_some_and(|p| p.rate_limited())
+            && matches!(
+                resp.extensions().get::<ErrorKind>(),
+                Some(ErrorKind::RateLimited | ErrorKind::PolicyUnavailable)
+            ) {
+            Some((
+                resp.status(),
+                resp.extensions_mut()
+                    .remove::<crate::extensions::platform::RateRejection>(),
+            ))
+        } else {
+            None
+        };
         // 保留入口路由作为写失效和策略归属。只有内部跳转成功才持有另一份响应路由。
         let mut redirected_route = None;
         if let Some(route) = matched_route.as_ref() {
@@ -2966,6 +3011,10 @@ impl GatewayProxy {
         }
         for _ in 0..MAX_INTERNAL_REROUTES {
             // 受管拒绝只允许替换表示。插件或静态错误页都不能把拒绝重新路由为业务成功。
+            #[cfg(feature = "plugin-processor")]
+            if rate_denial.is_some() {
+                break;
+            }
             if plugin_error.is_some() && ErrorScope::protects(&resp) {
                 break;
             }
@@ -3449,6 +3498,28 @@ impl GatewayProxy {
             .cloned()
         {
             forward::apply_session_affinity(&mut resp, snap, &trace);
+        }
+        #[cfg(feature = "plugin-processor")]
+        if let Some((status, denied)) = rate_denial {
+            if resp.status() != status {
+                resp = text_status(
+                    status.as_u16(),
+                    if denied.is_some() {
+                        "rate limit exceeded"
+                    } else {
+                        "plugin execution unavailable"
+                    },
+                );
+            }
+            let headers = resp.headers_mut();
+            headers.insert(
+                http::header::CACHE_CONTROL,
+                http::HeaderValue::from_static("no-store"),
+            );
+            headers.remove(http::header::RETRY_AFTER);
+            if let Some(seconds) = denied.and_then(|r| r.retry_seconds()) {
+                headers.insert(http::header::RETRY_AFTER, http::HeaderValue::from(seconds));
+            }
         }
         let status = resp.status();
         if let Some(scope) = &mut plugin_trace {

@@ -258,6 +258,7 @@ pub(in crate::extensions::platform) struct Remote {
     pub(super) input: usize,
     pub(super) output: usize,
     pub(super) diagnostics: bool,
+    pub(super) rate: Option<super::rate::Checked>,
     service: String,
     release: String,
     replicas: Vec<String>,
@@ -286,6 +287,9 @@ impl Remote {
         if let Some(lookup) = &self.lookup {
             report["lookup"] = lookup.describe();
         }
+        if let Some(rate) = &self.rate {
+            report["rate"] = rate.describe();
+        }
         if !self.replicas.is_empty() {
             report["replicas"] = serde_json::json!(self.replicas);
         }
@@ -309,6 +313,44 @@ impl Remote {
     ///
     /// 返回：仅当 TLS、版本、特性、阶段、预算均有效时取得可调用通道。
     async fn prepare(bound: &Bound) -> Result<Self> {
+        if let Some(rate) = bound.rate.as_ref().and_then(|r| r.remote()) {
+            let record = &rate.deployment;
+            let mut clients = Vec::new();
+            let mut checked = None;
+            let mut input = bound.grant.limits.max_input_bytes;
+            let mut output = bound.grant.limits.max_output_bytes;
+            for address in record.members() {
+                let client = Processor::new(
+                    record
+                        .endpoint(address)?
+                        .connect()
+                        .await
+                        .context("rate TLS failed")?,
+                );
+                let (member, i, o) = rate.negotiate(bound, &client, &record.release).await?;
+                ensure!(
+                    checked.as_ref().is_none_or(|c| c == &member),
+                    "rate replica contract differs"
+                );
+                checked = Some(member);
+                input = input.min(i);
+                output = output.min(o);
+                clients.push(Member::Grpc(client));
+            }
+            return Ok(Self {
+                clients,
+                rate: checked,
+                input,
+                output,
+                diagnostics: false,
+                next: AtomicUsize::new(0),
+                #[cfg(feature = "redis-runtime")]
+                lookup: None,
+                service: record.id.clone(),
+                release: record.release.clone(),
+                replicas: record.replicas.keys().cloned().collect(),
+            });
+        }
         let record = match &bound.remote_headers {
             Some(headers) => &*headers.deployment,
             None => bound
@@ -348,6 +390,7 @@ impl Remote {
                 None
             },
             clients,
+            rate: None,
             next: AtomicUsize::new(0),
             input,
             output,
@@ -500,17 +543,28 @@ static DRIVER: LazyLock<std::io::Result<TokioRuntime>> = LazyLock::new(|| {
 /// 返回：静态审阅仅确认容量，正式准备要求全部握手成功后才登记各入口。
 pub(in crate::extensions::platform) fn prepare(catalog: &Catalog, start: bool) -> Result<()> {
     let mut seen = BTreeSet::new();
-    let mut pending: Vec<_> = catalog
+    let pending: Vec<_> = catalog
         .routes
         .iter()
         .flat_map(|route| &route.plan.steps)
         .map(|step| step.binding.clone())
         .filter(|bound| {
-            (bound.decision.is_some() || bound.remote_headers.is_some())
+            (bound.decision.is_some() || bound.remote_headers.is_some() || bound.rate.is_some())
                 && !bound.blocked()
                 && seen.insert((bound.binding.workspace.clone(), bound.binding.id.clone()))
         })
         .collect();
+    let mut external = Vec::new();
+    for bound in pending {
+        if matches!(&bound.rate, Some(super::rate::Binding::Builtin(_))) {
+            if start {
+                catalog.generation.register(&bound, Executor::Builtin)?;
+            }
+        } else {
+            external.push(bound);
+        }
+    }
+    let mut pending = external;
     if pending.is_empty() {
         return Ok(());
     }
@@ -519,6 +573,11 @@ pub(in crate::extensions::platform) fn prepare(catalog: &Catalog, start: bool) -
         .map(
             |bound| match bound.decision.as_ref().map(|decision| &decision.provider) {
                 Some(Provider::Grpc(record)) => record.replicas.len().max(1),
+                _ if bound.rate.is_some() => bound
+                    .rate
+                    .as_ref()
+                    .and_then(|r| r.remote())
+                    .map_or(1, |r| r.deployment.replicas.len().max(1)),
                 _ => bound
                     .remote_headers
                     .as_ref()

@@ -65,6 +65,8 @@ pub use naway_plugin::headers::UdpReason;
 #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
 pub(crate) use observation::Samples;
 #[cfg(feature = "plugin-processor")]
+pub(crate) use processor::rate::Rejection as RateRejection;
+#[cfg(feature = "plugin-processor")]
 pub(crate) use processor::{signing_dependencies, Attempt, SendGuard};
 use selection::{Condition, PathLimits, Selection};
 use serde_json::{json, Value};
@@ -72,6 +74,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+// 发行版唯一的内置速率插件装配点。外部制品不能注册进程内执行器。
+#[cfg(feature = "plugin-processor")]
+const BUILTIN_RATES: &[naway_plugin::rate::Descriptor] = &[naway_builtin_sentinel::RATE];
 const MAX_REFERENCES: usize = 16;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 
@@ -197,6 +202,8 @@ pub(crate) struct Plan {
     before_attempt: bool,
     attempt_result: bool,
     retry: Option<Box<crate::upstream::NextUpstreamPolicy>>,
+    #[cfg(feature = "plugin-processor")]
+    rates: Vec<processor::rate::Operation>,
     on_error: bool,
     complete: bool,
     request_entity: bool,
@@ -254,6 +261,8 @@ struct Bound {
     decision: Option<processor::Decision>,
     #[cfg(feature = "plugin-processor")]
     remote_headers: Option<processor::Headers>,
+    #[cfg(feature = "plugin-processor")]
+    rate: Option<processor::rate::Binding>,
     input_contracts: BTreeMap<String, String>,
     output_contracts: BTreeMap<String, String>,
     warn_on_err: bool,
@@ -313,6 +322,8 @@ impl Plan {
             before_attempt: false,
             attempt_result: false,
             retry: None,
+            #[cfg(feature = "plugin-processor")]
+            rates: Vec::new(),
             on_error: false,
             complete: false,
             request_entity: false,
@@ -328,6 +339,16 @@ impl Plan {
             #[cfg(feature = "plugin-processor")]
             protection: None,
         }
+    }
+
+    #[cfg(feature = "plugin-processor")]
+    /// 业务作用: 让适配器识别需要完成受管计量并复验发送资格的计划。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回: 计划包含速率操作时返回真。
+    pub(crate) fn rate_limited(&self) -> bool {
+        !self.rates.is_empty()
     }
 
     pub(crate) fn conditional_http(&self) -> bool {
@@ -604,6 +625,7 @@ impl Catalog {
                         json!({
                             "binding":entry.binding.id,
                             "grant":entry.grant.id,
+                            "builtin":entry.binding.builtin,
                             "installation":entry.binding.installation,
                             "entry":entry.binding.entry,
                             "phase":entry.binding.phase,
@@ -642,6 +664,15 @@ impl Catalog {
                 #[cfg(not(feature = "plugin-processor"))]
                 let quota = Option::<Value>::None;
                 #[cfg(feature = "plugin-processor")]
+                let rates = route
+                    .plan
+                    .rates
+                    .iter()
+                    .map(processor::rate::Operation::describe)
+                    .collect::<Vec<_>>();
+                #[cfg(not(feature = "plugin-processor"))]
+                let rates = Vec::<Value>::new();
+                #[cfg(feature = "plugin-processor")]
                 let attempts = route
                     .plan
                     .protection
@@ -656,6 +687,7 @@ impl Catalog {
                     "plan_digest":route.plan.digest,
                     "principal_traffic":route.principal_traffic,
                     "quota":quota,
+                    "rates":rates,
                     "attempts":attempts,
                     "references":route.plan.references,
                     "steps":steps
@@ -676,6 +708,11 @@ impl Catalog {
         let revocation_sync = self.sync_status();
         #[cfg(not(feature = "admin-grpc"))]
         let revocation_sync = Value::Null;
+        #[cfg(feature="plugin-processor")]
+        let builtin_rates=BUILTIN_RATES.iter().map(|d|json!({"id":d.id,"api":d.api,"phase":"rate_limit",
+            "entry":d.entry,"schema":(d.schema)(),"artifact":naway_plugin::digest(d.implementation)})).collect::<Vec<_>>();
+        #[cfg(not(feature = "plugin-processor"))]
+        let builtin_rates = Vec::<Value>::new();
         json!({
             "generation":generation,
             "scope":"local",
@@ -687,7 +724,10 @@ impl Catalog {
                       "transport":"https","feature":"headers.text.v1","read_status":"optional","target_fields":["workspace","proxy","route","method"],
                       "actions":["proceed","replace","failure"],"max_values":32,"max_bytes":131072}
                 })}else{json!({})},
+                "builtin_rates":builtin_rates,
                 "grpc_protocols":if cfg!(feature="plugin-processor") {json!({
+                    "naway.sentinel.v1.RatePolicy":{"phases":["rate_limit"],"features":naway_plugin::RATE_FEATURES,
+                    "mode":"managed","scope":"local","key":"route"},
                     "naway.extensions.v1.Processor":{"phases":["authenticate","authorize","admit","sign_attempt"],
                       "authenticate_features":if cfg!(feature="redis-runtime"){json!(["redis.lookup.v1","redis.lookup.resume.v1"])}else{json!([])}},
                     "naway.extensions.v1.HeaderProcessor":{"phases":["request_headers","response_headers"],

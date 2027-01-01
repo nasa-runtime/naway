@@ -4374,6 +4374,7 @@ dependencies = [
  "nasa",
  "nasaga-backend",
  "nasaga-runtime-core",
+ "naway-builtin-sentinel",
  "naway-plugin",
  "naway-processor",
  "notify",
@@ -4425,6 +4426,15 @@ dependencies = [
  "xattr",
  "xmltree",
  "zeroize",
+]
+
+[[package]]
+name = "naway-builtin-sentinel"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "naway-plugin",
+ "serde_json",
 ]
 
 [[package]]

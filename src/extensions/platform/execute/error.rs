@@ -103,6 +103,7 @@ impl ErrorScope {
                 ErrorKind::AuthenticationRequired
                     | ErrorKind::AccessDenied
                     | ErrorKind::QuotaExhausted
+                    | ErrorKind::RateLimited
                     | ErrorKind::PolicyUnavailable
             )
         )

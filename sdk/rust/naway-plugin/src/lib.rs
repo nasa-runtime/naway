@@ -7,6 +7,7 @@ mod manifest;
 #[cfg(feature = "native")]
 pub mod native;
 mod package;
+pub mod rate;
 pub mod schema;
 pub mod stages;
 

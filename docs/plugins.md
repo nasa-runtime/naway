@@ -680,12 +680,87 @@ Lua 入口使用独立工作进程，准备时检查脚本工厂，调用时重�
 
 如需限定执行许可的有效期或独立于配置立即停止某个工作区、发布域、制品、授权或服务，参见[授权到期、紧急撤权及跨节点确认](plugin-revocations.md)。紧急记录跨重启保留，审批期间水位变化需重新预检。
 
+#### 受管速率限制
+
+启用构建特性 `plugin-processor` 后，路由可显式选择第 54 项 `rate_limit`。随网关编译的 [naway.sentinel](../plugins/builtin/sentinel/src/lib.rs) 提供连续令牌桶，使用它无需安装包或启动远端进程。外部实现使用签名插件包和独立的 [RatePolicy 协议](../sdk/rust/naway-processor/proto/sentinel-rate-v1.proto)。两者都在 14 之后、15 之前按逻辑请求计量。未选择该插件的路由不进入这一阶段。
+
+主配置示例中，`near` 是绑定名，`alpha-rate` 是策略 ID，`alpha-local` 是本机状态域。`required_rates` 让预检拒绝缺失该策略的计划。
+
+```yaml
+schema_version: 5
+sentinel_rules_file: sentinel-rules.yml
+extensions:
+  rate_domains:
+    - id: alpha-local
+      workspace: platform
+      scope: local
+      max_active_keys: 1
+      max_state_bytes: 64
+      max_pending: 32
+      max_receipts: 20000
+      max_receipt_bytes: 5120000
+      receipt_ttl_ms: 60000
+      max_snapshot_age_ms: 100
+      max_retry_ms: 60000
+  bindings:
+    - id: near
+      workspace: platform
+      builtin: { id: naway.sentinel, api: 1 }
+      phase: rate_limit
+      entry: rate
+      failure_mode: closed
+      timeout_ms: 20
+  route_requirements:
+    - id: alpha-guard
+      workspace: platform
+      target: { proxy: public, route: alpha }
+      resource: { proxy: public, methods: [GET], path_prefix: /alpha }
+      required_rates: [alpha-rate]
+proxies:
+  - id: public
+    listen: 127.0.0.1:18080
+    routes:
+      - id: alpha
+        uri: http://127.0.0.1:18081
+        predicates: [Method=GET, PathExact=/alpha]
+        plugins:
+          rate_limit: [{ binding: near, enabled: true }]
+```
+
+对应的 `sentinel-rules.yml` 如下。原有流控和熔断规则仍按原有路径运行，迁移同一条保护时移除原规则，避免重复计量。
+
+```yaml
+schema_version: 2
+flow:
+  - id: alpha-rate
+    proxy: public
+    route: alpha
+    provider: { kind: builtin, binding: near }
+    key: route
+    rate: 100r/s
+    burst: 0
+    behavior: reject
+    state:
+      domain: alpha-local
+      scope: local
+      max_active_keys: 1
+      max_state_bytes: 64
+      idle_ttl_ms: 60000
+      max_conflict_retries: 2
+```
+
+* 当前支持明确方法和 `PathExact` 的普通 HTTP 路由，目标为固定 HTTP(S) 源站，使用单节点、单路由键。集群共享、服务选址、改写、条件分派、预热和排队不在本入口当前范围内。早期数据和专用协议在速率计量前拒绝。通用模拟器拒绝执行含 54 的计划，避免消耗线上令牌。
+* 内置桶容量为速率数值加 `burst`，按毫秒补充。状态至少 40 字节，空闲保留时间须覆盖从空桶到满桶的时间。例如 `1r/m` 加 `burst: 1` 需要至少 120000 毫秒。进程内热重载沿用原账本，修改内置参数时按新单位换算并裁剪剩余令牌。进程重启后本机状态重新开始。
+* 每项策略独占一个域。多策略在各自规则上用 `after: [前序策略ID]` 声明唯一顺序。依赖缺失、成环或顺序不唯一均拒绝发布。遇到拒绝或故障立即停止，保留此前已提交的计量。允许和拒绝均占用回执，应按峰值请求数和保留时长配置，字节预算至少为槽数的 128 倍。
+* 外部实现把 `provider.kind` 换成 `plugin`，引用带 `installation` 和 `grant` 的绑定。算法参数由安装配置和获准的覆盖提供，移除规则中的 `rate`、`burst` 和 `behavior`。清单声明 `naway.sentinel.v1.RatePolicy`、`rate.mode: managed`、状态格式与上限。授权显式允许 `prepare.allow_describe`、`prepare.allow_rate_check` 及每组路由、方法、域、策略和模式。准备时各副本的描述和配置检查必须一致。计算服务只提出状态变更，由网关核对响应关联、期限、版本和容量后提交。
+* 策略超限返回 429，错误映射收到 `rate_limited`。主体配额耗尽使用 `quota_exhausted`。计算、许可或账本故障返回 503，错误映射收到 `policy_unavailable`。速率拒绝与相关故障响应带 `Cache-Control: no-store`。有等待提示时，按最终交付时剩余时间向上取整写入 `Retry-After`，到期后省略。错误映射仅能替换获准的表示，不能开放回源或改变保护状态。发送前复查本次路由的许可，失权或退役的计划不能继续发出请求。Admin 的路由详情按执行顺序列出策略与绑定。
+
 #### 扩展点顺序与本机支持范围
 
 在插件中心的“路由执行链”展开“按依赖排序的插件链与本机支持范围”，或读取 `GET /api/plugins/capabilities` 的 `capabilities.stages`。编号由 [SDK 阶段表](../sdk/rust/naway-plugin/src/stages.rs) 固定。按生命周期和触发事件识别分支，同阶段先满足数据依赖，再按 `order` 和绑定名排序。只有显式启用、通过预检且实际到达的步骤会运行。
 
 * `compiled` 表示本机编译了相应模块，具体协议、制品、权限与路由组合仍需预检。`not_compiled` 表示本机缺少必要的构建特性。
-* `planned` 仅说明预留的执行位置，不能装配。当前 54–60、62–73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
+* `planned` 仅说明预留的执行位置，不能装配。当前 55–60、62–73、75 属于这一类。74 的 `included` 指它归入 66 的动作，不单独派发。
 * 普通 HTTP 每次回源在 23 之后、24 之前同步移交。重试重入 21。连接、会话、每次依赖调用及后台事件按各自触发条件执行，不能按表循环调用。
 
 <details>
@@ -709,7 +784,7 @@ Lua 入口使用独立工作进程，准备时检查脚本工厂，调用时重�
 | 12 | `select_route` | 路由 | `branch` | Lua |
 | 13 | `authorize` | 路由 | `route` | 裁决处理器 |
 | 14 | `admit` | 路由 | `route` | 裁决处理器 |
-| 54 | `rate_limit` | 路由 | `logical_request` | 预留 |
+| 54 | `rate_limit` | 路由 | `logical_request` | `plugin-processor` 内置或受管 gRPC |
 | 55 | `queue_schedule` | 路由 | `logical_request` | 预留 |
 | 15 | `request_headers` | 路由 | `request` | Lua 或头部处理器 |
 | 36 | `ws_upgrade` | 路由 | `upgrade` | Lua |

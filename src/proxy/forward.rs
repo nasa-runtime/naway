@@ -2282,6 +2282,30 @@ impl super::GatewayProxy {
         _forward_deadline: Option<TokioInstant>,
     ) -> Result<Response<BoxBody>, ForwardError> {
         #[cfg(feature = "plugin-processor")]
+        if let Some(plan) = ctx.route.plugin_plan.as_ref().filter(|p| p.rate_limited()) {
+            // 路由改派或缺少本请求的完整许可时停止，防止从未计量的入口发起受保护回源。
+            use crate::extensions::platform::{HeaderPermit, SendGuard};
+            let granted = if plan.protected() {
+                ctx.parts
+                    .extensions
+                    .get::<SendGuard>()
+                    .is_some_and(|g| g.covers_rates(plan))
+            } else {
+                ctx.parts
+                    .extensions
+                    .get::<HeaderPermit>()
+                    .is_some_and(|g| g.covers_rates(plan))
+            };
+            if !granted
+                || ctx.upstream_override.is_some()
+                || ctx.path_override.is_some()
+                || ctx.downstream_upgrade.is_some()
+                || ctx.route.upstream_template.static_literal().is_none()
+            {
+                return Err(ForwardError::PluginDecision);
+            }
+        }
+        #[cfg(feature = "plugin-processor")]
         if ctx
             .route
             .plugin_plan
@@ -3241,6 +3265,12 @@ impl super::GatewayProxy {
         let headers = parts
             .extensions
             .remove::<crate::extensions::platform::HeaderPermit>();
+        #[cfg(feature = "plugin-processor")]
+        if headers.as_ref().is_some_and(|p| p.rate_limited())
+            && (reservation.protocol.is_cgi() || reservation.protocol == UpstreamProtocol::H3)
+        {
+            return Err(ForwardError::PluginDecision);
+        }
         #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
         let submission = submission.or_else(|| {
             // 既有 HTTP/3 上游使用独立传输。组合计划在预检中限定为 HTTP/1 或 HTTP/2。
