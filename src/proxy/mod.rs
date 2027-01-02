@@ -8151,6 +8151,10 @@ impl GatewayProxy {
             // PublishStream 在此分流——增量解码逐条散出，不适用下方
             // "恰一条 + EOS"的 unary 读取契约( 四门执行语义)。
             if action == GrpcEdgeAction::PublishStream {
+                // 中心失联后不能把集群发布悄然降为只在本地成功。
+                if !self.edge_registry_available() {
+                    return grpc_edge_status("14", "edge-registry-membership-unavailable");
+                }
                 let Some(body) = forward_body.take() else {
                     return text_status(500, "edge request body already consumed");
                 };
@@ -8238,6 +8242,10 @@ impl GatewayProxy {
             } else {
                 None
             };
+            // 认证、正文和插件等待期间成员资格可能改变，实际散出前按当前完整证据复核。
+            if action != GrpcEdgeAction::Subscribe && !self.edge_registry_available() {
+                return grpc_edge_status("14", "edge-registry-membership-unavailable");
+            }
             match action {
                 GrpcEdgeAction::Subscribe => {
                     // SubReq payload 对网关 opaque;v1 订阅语义全在 metadata,
@@ -8455,6 +8463,24 @@ impl GatewayProxy {
         }
     }
 
+    /// 业务作用：确认具名成员模式可以开始当前集群散出，隔离节点缺席与合法本机运行。
+    /// 参数说明: 无。
+    ///
+    /// 返回：普通模式遵循原计划，具名模式须持有当前中继和完整成员证据。
+    #[cfg(feature = "grpc-edge")]
+    fn edge_registry_available(&self) -> bool {
+        self.snap
+            .load()
+            .grpc_edge_cluster
+            .as_ref()
+            .is_none_or(|plan| plan.registry_sources.is_empty())
+            || self
+                .edge_relay
+                .load()
+                .as_ref()
+                .is_some_and(|relay| relay.registry_ready())
+    }
+
     /// 业务作用：把一条 push 送到集群其余节点，并聚合 peer 接受、拒绝与未知结果。
     ///
     /// 参数说明：
@@ -8665,6 +8691,15 @@ impl GatewayProxy {
                         Ok(Ok(permit)) => permit,
                     },
                 };
+                // 只结束还没散出的后缀，防止客户端将已产生效果的消息前缀整流重试。
+                if !self.edge_registry_available() {
+                    let mut response =
+                        grpc_edge_status("14", "edge-registry-membership-unavailable");
+                    if messages != 0 {
+                        grpc_edge_stop_retry(&mut response);
+                    }
+                    return response;
+                }
                 let reassembled_total = decoder.reassembled_bytes();
                 let delta = reassembled_total - reported_reassembly;
                 reported_reassembly = reassembled_total;

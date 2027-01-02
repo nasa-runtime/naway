@@ -350,7 +350,10 @@ pub struct GrpcEdgeClusterCfg {
     /// peer 成员来源。
     #[serde(default)]
     pub membership: GrpcEdgeMembershipCfg,
-    /// `membership: static` 时的 peer relay endpoint 列表(host:port);nacos 模式必须留空。
+    /// `membership: registry` 使用的确切具名连接及服务。业务发现与 Admin 成员不参与合并。
+    #[serde(default)]
+    pub registry_sources: Vec<RegistryServiceRef>,
+    /// `membership: static` 时的 peer relay endpoint，动态成员来源必须留空。
     #[serde(default)]
     pub static_peers: Vec<String>,
     /// 内部 relay 监听地址(host:port),仅接受 peer 身份;relay 模式必填。
@@ -672,6 +675,8 @@ pub enum GrpcEdgeMembershipCfg {
     /// 复用  Nacos 自注册 watch 驱动运行时成员对账。
     #[default]
     Nacos,
+    /// 从显式批准的具名注册中心读取当前 Edge peer 成员。
+    Registry,
     /// 静态 peer 列表(all-in-one/无注册中心部署)。
     Static,
 }

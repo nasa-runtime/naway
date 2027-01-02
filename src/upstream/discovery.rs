@@ -40,6 +40,8 @@ pub struct NacosDiscoveryManager {
     registry_tasks: Mutex<HashMap<String, RegistryTask>>,
     managed_owner: OnceLock<nasa::discovery::runtime::DiscoveryOwner>,
     managed_tasks: Mutex<HashMap<String, ManagedWatchTask>>,
+    #[cfg(feature = "grpc-edge")]
+    edge_registry_relay: OnceLock<std::sync::Weak<crate::edge::relay::EdgeRelay>>,
     #[cfg(feature = "managed-registration")]
     managed_writer: AsyncMutex<Option<managed_registration::authority::Writer>>,
     log: ModuleLog,
@@ -705,14 +707,28 @@ impl NacosDiscoveryManager {
         source: &crate::config::model::RegistryServiceRef,
         deadline: tokio::time::Instant,
     ) -> anyhow::Result<nasa::discovery::runtime::Snapshot> {
+        let observation = self.observe_registry_membership(source, deadline).await?;
+        // 严格读取拒绝最近一次查询失败所留下的宽限快照，不把网络故障当成成员证据。
+        Ok(observation.snapshot(true)?)
+    }
+
+    /// 业务作用：保留确切具名中心和服务的共享观察，用于长期复验成员资格。
+    /// 参数说明:
+    /// - `source`：使用方单独批准的连接和服务引用。
+    /// - `deadline`：本轮建立观察的统一截止时刻。
+    ///
+    /// 返回：同一个具名 owner 中的只读观察，连接、服务或权限无效时拒绝。
+    pub(crate) async fn observe_registry_membership(
+        &self,
+        source: &crate::config::model::RegistryServiceRef,
+        deadline: tokio::time::Instant,
+    ) -> anyhow::Result<nasa::discovery::runtime::Observation> {
         let owner = self
             .managed_owner
             .get()
             .context("managed discovery unavailable")?;
         let client = owner.client(Some(&source.qualifier))?;
-        let observation = client.observe(&source.service, deadline).await?;
-        // 严格读取拒绝最近一次查询失败所留下的宽限快照，不把网络故障当成成员证据。
-        Ok(observation.snapshot(true)?)
+        Ok(client.observe(&source.service, deadline).await?)
     }
 
     /// 业务作用: 为摘流、既有业务排空及写权回收分配同一个停止期限。
@@ -743,10 +759,27 @@ impl NacosDiscoveryManager {
             registry_tasks: Mutex::new(HashMap::new()),
             managed_owner: OnceLock::new(),
             managed_tasks: Mutex::new(HashMap::new()),
+            #[cfg(feature = "grpc-edge")]
+            edge_registry_relay: OnceLock::new(),
             #[cfg(feature = "managed-registration")]
             managed_writer: AsyncMutex::new(None),
             log: ModuleLog::default(),
         })
+    }
+
+    /// 业务作用：把真实中继的证书与启动代接到受管注册，注册和观察仍由同一宿主隔离调度。
+    /// 参数说明:
+    /// - `relay`：已经绑定内部监听的具名成员中继。
+    ///
+    /// 返回：仅首次绑定有效；重复主体不能复用同一组注册写入。
+    #[cfg(feature = "grpc-edge")]
+    pub(crate) fn attach_edge_registry_relay(
+        &self,
+        relay: &Arc<crate::edge::relay::EdgeRelay>,
+    ) -> anyhow::Result<()> {
+        self.edge_registry_relay
+            .set(Arc::downgrade(relay))
+            .map_err(|_| anyhow::anyhow!("Edge registry relay already attached"))
     }
 
     /// 业务作用: 在网关首次接流前冻结具名中心的访问权，热更可复用这一共享运行态。
@@ -816,6 +849,20 @@ impl NacosDiscoveryManager {
         });
         let (mut plans, keys) = managed_registration::live_plan(&current, eligibility)?;
         let identity = managed_registration::authority::writer_identity()?;
+        #[cfg(feature = "grpc-edge")]
+        if current
+            .grpc_edge_cluster
+            .as_ref()
+            .is_some_and(|plan| !plan.registry_sources.is_empty())
+        {
+            // 仅实际活跃 relay 能产生证书和启动代；已退出的主体不能让引导配置代替发布身份。
+            self.edge_registry_relay
+                .get()
+                .context("Edge registry relay not attached")?
+                .upgrade()
+                .context("Edge registry relay unavailable")?
+                .prepare_registry_records(&mut plans, &identity)?;
+        }
         for target in &mut plans {
             target
                 .plan

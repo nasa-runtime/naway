@@ -916,6 +916,23 @@ async fn apply_reload_input(
                 old_edge_cluster.as_deref(),
                 new_snap.grpc_edge_cluster.as_deref(),
             );
+            #[cfg(feature = "grpc-edge")]
+            if edge_relay_changed
+                && old_edge_cluster
+                    .iter()
+                    .chain(new_snap.grpc_edge_cluster.iter())
+                    .any(|plan| !plan.registry_sources.is_empty())
+            {
+                // 旧注册记录绑定实际启动代和证书，热更不能用尚未取得写权的 relay 替换现役。
+                history.record_rejected(
+                    trigger,
+                    cfg_path,
+                    old_version,
+                    next,
+                    "Edge registry relay topology change requires restart",
+                );
+                return false;
+            }
             let acme_lock_runtime_changed = rate_limiter_config_signature(&new_snap.runtime_state)
                 != old_runtime_state
                 && old_topology

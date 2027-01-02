@@ -1840,11 +1840,9 @@ fn build_snapshot_from_config(
         guard.rule_count() != 0 || !sentinel.by_route.is_empty(),
     )?;
     // 边缘集群中继的值校验与 feature 门在构建期完成，坏配置保留旧快照。
-    // 必须在 cfg.discovery 被 move 前读取 nacos 启用位。
-    let nacos_enabled = cfg.discovery.nacos.enabled;
-    let grpc_edge_cluster = crate::edge::config::GrpcEdgeClusterPlan::build(
+    let grpc_edge_cluster = crate::edge::config::GrpcEdgeClusterPlan::build_with_discovery(
         cfg.grpc_edge_cluster.as_ref(),
-        nacos_enabled,
+        &cfg.discovery,
         config_dir,
     )
     .context("build grpc_edge_cluster")?

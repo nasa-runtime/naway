@@ -618,6 +618,9 @@ pub struct EdgeRelayTlsProfile {
     pub server_config: SharedServerConfig,
     /// 出站 relay 同时携带节点证书的客户端配置。
     pub client_config: Arc<ArcSwap<ClientConfig>>,
+    /// 本次双向握手实际使用的叶证书摘要。
+    #[cfg(feature = "grpc-edge")]
+    pub(crate) certificate_sha256: String,
     ca_file: Arc<PathBuf>,
     cert_file: Arc<PathBuf>,
     key_file: Arc<PathBuf>,
@@ -685,12 +688,19 @@ pub fn build_edge_relay_tls_profile(
                 ca_file.display()
             )
         })?;
+    let certificates = load_certs_from(cert_file)?;
+    let private_key = load_private_key_from(key_file)?;
+    #[cfg(feature = "grpc-edge")]
+    let certificate_sha256 = naway_plugin::digest(
+        certificates
+            .first()
+            .context("edge relay certificate chain is empty")?
+            .as_ref(),
+    );
+    // 双向握手共用一次读取结果，避免文件轮换刚好发生在客户端与服务端准备之间。
     let mut server_config = ServerConfig::builder()
         .with_client_cert_verifier(verifier)
-        .with_single_cert(
-            load_certs_from(cert_file)?,
-            load_private_key_from(key_file)?,
-        )
+        .with_single_cert(certificates.clone(), private_key.clone_key())
         .with_context(|| {
             format!(
                 "build edge relay server certificate cert={} key={}",
@@ -702,10 +712,7 @@ pub fn build_edge_relay_tls_profile(
 
     let mut client_config = ClientConfig::builder()
         .with_root_certificates(roots)
-        .with_client_auth_cert(
-            load_certs_from(cert_file)?,
-            load_private_key_from(key_file)?,
-        )
+        .with_client_auth_cert(certificates, private_key)
         .with_context(|| {
             format!(
                 "build edge relay client certificate cert={} key={}",
@@ -720,6 +727,8 @@ pub fn build_edge_relay_tls_profile(
         server_name,
         server_config: Arc::new(ArcSwap::from_pointee(server_config)),
         client_config: Arc::new(ArcSwap::from_pointee(client_config)),
+        #[cfg(feature = "grpc-edge")]
+        certificate_sha256,
         ca_file: Arc::new(ca_file.to_path_buf()),
         cert_file: Arc::new(cert_file.to_path_buf()),
         key_file: Arc::new(key_file.to_path_buf()),

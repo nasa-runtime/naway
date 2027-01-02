@@ -3585,6 +3585,39 @@ Naway 每次报告都复验本地接流资格，只有目标服务检查与所�
 才能按共享表中的确切目标键和写者身份处理保留记录。修改注册目标或承载监听需要重启。使用具名注册时
 关闭旧 `discovery.nacos.self_register`。
 
+#### Edge 中继的具名成员
+
+同时启用 `grpc-edge` 和 `managed-registration` 时，Edge 中继可从最多八条明确批准的 Nacos 或 Consul
+服务读取成员。每个节点至少向其中一个服务进行受管注册。为这些服务配置独立的写入 ACL，并为每个节点签发不同的
+双向 TLS 证书。所有证书覆盖同一中继服务名。业务上游发现、Admin 成员发现与 Edge 成员各自批准。
+
+```yaml
+grpc_edge_cluster:
+  mode: relay
+  cluster_id: notices
+  node_id: edge-a
+  membership: registry
+  registry_sources:
+    - { qualifier: east, service: gateway }
+    - { qualifier: west, service: gateway }
+  relay_listen: 192.0.2.10:8443
+  peer_auth: mtls
+  tls:
+    enabled: true
+    server_name: relay.example.net
+    ca_file: /etc/naway/relay-ca.pem
+    cert_file: /etc/naway/edge-a.pem
+    key_file: /etc/naway/edge-a.key
+```
+
+注册记录由实际中继和注册写者填写，`gateway.edge.*` 元数据由宿主保留。同一节点在多个中心的记录只有在
+写者、启动代、地址及证书摘要完全一致时才合并。握手将经过验证的叶证书与记录中的节点和启动代核对，发送与接收
+继续复验成员范围。任一来源失联、证据失效或成员发生身份冲突时，新的集群发布和推送返回 gRPC
+`UNAVAILABLE`，消息移交按实际回执结算。`gw_edge_relay_registry_membership_ready` 显示来源证据是否可用。
+
+此成员模式支持多端会话，以及 `ingress_fifo` 和 `best_effort` 投递顺序。中继监听要使用固定可达地址。
+修改成员来源、监听计划或中继证书时，按受管注册交接流程重启节点。
+
 ## 外部配置来源
 
 `config-providers` 是独立、默认关闭的控制面能力。HTTPS、Redis、Consul KV、etcd 和 ZooKeeper 中的完整声明先转成同一中间模型，

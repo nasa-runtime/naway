@@ -3688,6 +3688,14 @@ fn metrics(state: &AdminState) -> Response<BoxBody> {
     #[cfg(feature = "grpc-edge")]
     if let Some(relay) = state.edge_relay.get().and_then(|slot| slot.load_full()) {
         let snapshot = relay.metrics();
+        if let Some(ready) = relay.registry_membership_readiness() {
+            body.push_str("# HELP gw_edge_relay_registry_membership_ready All approved Edge member sources have current evidence.\n");
+            body.push_str("# TYPE gw_edge_relay_registry_membership_ready gauge\n");
+            body.push_str(&format!(
+                "gw_edge_relay_registry_membership_ready {}\n",
+                u8::from(ready)
+            ));
+        }
         body.push_str("# HELP gw_edge_relay_peers_connected Handshaked live relay peer links.\n");
         body.push_str("# TYPE gw_edge_relay_peers_connected gauge\n");
         body.push_str(&format!(

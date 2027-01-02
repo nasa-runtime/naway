@@ -11,15 +11,16 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Context, Result};
 use http::header::{HeaderName, HeaderValue};
 
 use crate::config::model::{
-    GrpcEdgeActionCfg, GrpcEdgeAuthCfg, GrpcEdgeCfg, GrpcEdgeClusterCfg, GrpcEdgeClusterModeCfg,
-    GrpcEdgeDeliveryCfg, GrpcEdgeEncodingCfg, GrpcEdgeIdentityCfg, GrpcEdgeInterestRouteCfg,
-    GrpcEdgeLimitsCfg, GrpcEdgeMembershipCfg, GrpcEdgeMethodsCfg, GrpcEdgeOrderingCfg,
-    GrpcEdgeOverflowCfg, GrpcEdgePeerAuthCfg, GrpcEdgePublishStreamCfg, GrpcEdgeRelayQueueCfg,
-    GrpcEdgeSendQueueCfg, GrpcEdgeSessionModeCfg, GrpcEdgeSessionRegistryCfg,
+    DiscoveryCfg, GrpcEdgeActionCfg, GrpcEdgeAuthCfg, GrpcEdgeCfg, GrpcEdgeClusterCfg,
+    GrpcEdgeClusterModeCfg, GrpcEdgeDeliveryCfg, GrpcEdgeEncodingCfg, GrpcEdgeIdentityCfg,
+    GrpcEdgeInterestRouteCfg, GrpcEdgeLimitsCfg, GrpcEdgeMembershipCfg, GrpcEdgeMethodsCfg,
+    GrpcEdgeOrderingCfg, GrpcEdgeOverflowCfg, GrpcEdgePeerAuthCfg, GrpcEdgePublishStreamCfg,
+    GrpcEdgeRelayQueueCfg, GrpcEdgeSendQueueCfg, GrpcEdgeSessionModeCfg,
+    GrpcEdgeSessionRegistryCfg, RegistryServiceRef,
 };
 
 /// 单队列消息数硬上限。配合 `max_bytes` 与节点级 payload/ref/job 预算,把
@@ -573,6 +574,8 @@ pub struct GrpcEdgeClusterPlan {
     pub node_id: Box<str>,
     /// peer 成员来源。
     pub membership: GrpcEdgeMembershipCfg,
+    /// Edge 独立批准的具名成员来源。
+    pub(crate) registry_sources: Vec<RegistryServiceRef>,
     /// `membership: static` 时已解析去重的 peer relay endpoint。
     pub static_peers: Vec<SocketAddr>,
     /// 内部 relay 监听地址；仅接受 peer 身份。
@@ -648,6 +651,7 @@ impl GrpcEdgeClusterPlan {
                 _ => false,
             }
             && self.membership == other.membership
+            && self.registry_sources == other.registry_sources
             && self.static_peers == other.static_peers
             && self.relay_listen == other.relay_listen
             && self.peer_auth == other.peer_auth
@@ -686,20 +690,40 @@ impl GrpcEdgeClusterPlan {
             && self.fanout_limits.same_budget(&other.fanout_limits)
     }
 
-    /// 业务作用：从顶层配置编译集群中继计划。
+    /// 业务作用：从静态成员或单一 Nacos 配置编译集群中继计划。
+    /// 参数说明:
+    /// - `cfg`：集群中继声明，省略时使用单机模式。
+    /// - `nacos_enabled`：旧 Nacos 发现入口是否可用。
+    /// - `config_dir`：证书和 SecretSource 的相对路径基准。
     ///
-    /// 参数说明：
-    /// - `cfg`: `grpc_edge_cluster` 段;None 或 `mode: none` 返回 `Ok(None)`(单机)。
-    /// - `nacos_enabled`: `discovery.nacos.enabled`,校验 `membership: nacos` 的前提。
-    /// - `config_dir`：证书与 SecretSource 相对路径的解析根。
+    /// 返回：单机模式不创建中继，其他模式须通过对应的传输和权限检查。
     pub fn build(
         cfg: Option<&GrpcEdgeClusterCfg>,
         nacos_enabled: bool,
         config_dir: &std::path::Path,
     ) -> Result<Option<Self>> {
+        let mut discovery = DiscoveryCfg::default();
+        discovery.nacos.enabled = nacos_enabled;
+        Self::build_with_discovery(cfg, &discovery, config_dir)
+    }
+
+    /// 业务作用：从完整的顶层发现授权和中继配置编译运行计划。
+    ///
+    /// 参数说明：
+    /// - `cfg`: `grpc_edge_cluster` 段;None 或 `mode: none` 返回 `Ok(None)`(单机)。
+    /// - `discovery`：限定 Edge 成员可引用的明确连接、服务和本机管理注册目标。
+    /// - `config_dir`：证书与 SecretSource 相对路径的解析根。
+    ///
+    /// 返回：配置完整的中继计划，归属、成员和传输互斥约束失效时拒绝候选。
+    pub(crate) fn build_with_discovery(
+        cfg: Option<&GrpcEdgeClusterCfg>,
+        discovery: &DiscoveryCfg,
+        config_dir: &std::path::Path,
+    ) -> Result<Option<Self>> {
         let Some(cfg) = cfg else {
             return Ok(None);
         };
+        let registry_sources = build_registry_sources(cfg, discovery)?;
         if cfg.mode == GrpcEdgeClusterModeCfg::None {
             // 显式单机:忽略其余字段(与整段缺省等价),不做值校验。
             return Ok(None);
@@ -787,6 +811,7 @@ impl GrpcEdgeClusterPlan {
                 cluster_id,
                 node_id,
                 membership: cfg.membership,
+                registry_sources,
                 static_peers: Vec::new(),
                 relay_listen: "127.0.0.1:0".parse().expect("literal socket address"),
                 peer_auth: cfg.peer_auth,
@@ -897,6 +922,7 @@ impl GrpcEdgeClusterPlan {
                 cluster_id,
                 node_id,
                 membership: cfg.membership,
+                registry_sources,
                 static_peers: Vec::new(),
                 relay_listen: "127.0.0.1:0".parse().expect("literal socket address"),
                 peer_auth: cfg.peer_auth,
@@ -928,7 +954,7 @@ impl GrpcEdgeClusterPlan {
         }
         let static_peers = match cfg.membership {
             GrpcEdgeMembershipCfg::Nacos => {
-                if !nacos_enabled {
+                if !discovery.nacos.enabled {
                     bail!(
                         "grpc_edge_cluster.membership=nacos requires discovery.nacos.enabled=true; \
                          edge relay reuses the self-registration watch for peer membership"
@@ -942,6 +968,7 @@ impl GrpcEdgeClusterPlan {
                 }
                 Vec::new()
             }
+            GrpcEdgeMembershipCfg::Registry => Vec::new(),
             GrpcEdgeMembershipCfg::Static => {
                 if cfg.static_peers.is_empty() {
                     bail!("grpc_edge_cluster.membership=static requires a non-empty static_peers list");
@@ -983,6 +1010,13 @@ impl GrpcEdgeClusterPlan {
                 cfg.relay_listen
             )
         })?;
+        ensure!(
+            registry_sources.is_empty()
+                || (!relay_listen.ip().is_unspecified()
+                    && !relay_listen.ip().is_multicast()
+                    && relay_listen.port() != 0),
+            "Edge registry membership needs a concrete relay_listen address and port"
+        );
         if static_peers.contains(&relay_listen) {
             bail!(
                 "grpc_edge_cluster.static_peers must not contain this node's relay_listen \
@@ -1140,6 +1174,7 @@ impl GrpcEdgeClusterPlan {
             cluster_id,
             node_id,
             membership: cfg.membership,
+            registry_sources,
             static_peers,
             relay_listen,
             peer_auth: cfg.peer_auth,
@@ -1157,6 +1192,78 @@ impl GrpcEdgeClusterPlan {
             fanout_limits,
         }))
     }
+}
+
+/// 业务作用：为 Edge 中继单独冻结具名成员读取范围，并保证本节点有同源注册身份。
+/// 参数说明:
+/// - `edge`：进程级 Edge 集群配置。
+/// - `discovery`：部署方定义的具名连接与实际发布目标。
+///
+/// 返回：去重的确切服务引用。其它传输模式、未知连接和无授权注册的配置拒绝启动。
+fn build_registry_sources(
+    edge: &GrpcEdgeClusterCfg,
+    discovery: &DiscoveryCfg,
+) -> Result<Vec<RegistryServiceRef>> {
+    if edge.membership != GrpcEdgeMembershipCfg::Registry {
+        ensure!(
+            edge.registry_sources.is_empty(),
+            "grpc_edge_cluster.registry_sources requires membership=registry"
+        );
+        return Ok(Vec::new());
+    }
+    // 当前观察可以证明成员资格，不能给换代中的跨节点排序或唯一会话签发集群写权。
+    ensure!(
+        edge.mode == GrpcEdgeClusterModeCfg::Relay
+            && edge.static_peers.is_empty()
+            && edge.tls.enabled
+            && edge.peer_auth == GrpcEdgePeerAuthCfg::Mtls
+            && edge.ordering != GrpcEdgeOrderingCfg::GroupOwner
+            && edge.session_mode == GrpcEdgeSessionModeCfg::MultiSession
+            && discovery.enabled
+            && cfg!(feature = "managed-registration")
+            && (1..=8).contains(&edge.registry_sources.len()),
+        "grpc_edge_cluster.membership=registry requires managed registry relay, mTLS, 1..=8 sources and no ordered ownership"
+    );
+    let mut names = HashSet::new();
+    let mut services = HashSet::new();
+    for source in &edge.registry_sources {
+        naway_plugin::identifier(source.resolved_alias())?;
+        let connection = discovery
+            .connections
+            .get(&source.qualifier)
+            .context("unknown Edge registry membership connection")?;
+        // 只认可此入口独立审批的服务，其他发现用途不能提供成员资格。
+        ensure!(
+            matches!(connection.connection.provider.as_str(), "nacos" | "consul")
+                && connection.connection.has_service(&source.service)
+                && names.insert(source.resolved_alias())
+                && services.insert((source.qualifier.as_str(), source.service.as_str())),
+            "invalid or duplicate Edge registry membership source"
+        );
+    }
+    ensure!(
+        discovery.registrations.values().any(|target| {
+            services.contains(&(
+                target.0.connection_ref.as_str(),
+                target.0.service_name.as_str(),
+            ))
+        }),
+        "Edge registry membership requires a local registration in the approved sources"
+    );
+    // 中继身份必须由监听和注册写权共同产生，部署元数据没有覆盖权限。
+    ensure!(
+        discovery.registrations.values().all(|target| {
+            target
+                .0
+                .metadata
+                .keys()
+                .all(|key| !key.starts_with("gateway.edge."))
+        }),
+        "Edge registry membership reserves gateway.edge metadata"
+    );
+    let mut sources = edge.registry_sources.clone();
+    sources.sort_by(|first, second| first.resolved_alias().cmp(second.resolved_alias()));
+    Ok(sources)
 }
 
 /// 业务作用：解析 `max_msg_bytes` 的新旧双位置:权威在 `limits.max_msg_bytes`,顶层旧字段是

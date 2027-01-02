@@ -453,6 +453,11 @@ pub(super) async fn run() -> Result<()> {
                             .start_nacos_membership(snap.load().discovery.nacos.clone())
                             .context("start grpc edge Nacos membership")?;
                     }
+                    if membership == gateway::config::model::GrpcEdgeMembershipCfg::Registry {
+                        relay
+                            .start_registry_membership(discovery.clone())
+                            .context("start Edge named registry membership")?;
+                    }
                     proxy.attach_edge_relay(relay.clone());
                     // SessionDirectory 只属于 relay 定向寻址；Redis bus 模式不启动它。
                     #[cfg(feature = "redis-runtime")]
