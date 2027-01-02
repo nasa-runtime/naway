@@ -1,4 +1,6 @@
-//! 受管 HTTPS 裁决与 gRPC 使用同一个宿主授权结果。JSON 传输只携带已经裁剪的调用视图。
+//! 受管 HTTPS 裁决与 gRPC 使用同一个宿主身份和权限合同。JSON 只携带已经裁剪的调用视图。
+
+mod credentials;
 
 use super::{super::supervision::Fault, http_transport, remote::Deployment};
 use anyhow::Result;
@@ -83,6 +85,7 @@ impl Http {
                 .map(|entry| v1::Entry {
                     name: entry.name,
                     phase: match entry.phase {
+                        Phase::Authenticate => v1::Phase::Authenticate.into(),
                         Phase::Authorize => v1::Phase::Authorize.into(),
                     },
                     max_input_bytes: entry.max_input_bytes,
@@ -93,10 +96,10 @@ impl Http {
         })
     }
 
-    /// 业务作用：向一个已经协商的副本发送一次授权裁决，传输失败不重新派发。
+    /// 业务作用：向一个已经协商的副本发送一次身份或授权裁决，传输失败不重新派发。
     ///
     /// 参数说明:
-    /// - `body`：同代许可下已编码并核对大小的只读授权输入。
+    /// - `body`：同代许可下已编码并核对大小的阶段输入。
     /// - `remaining_ms`：请求授予当前调用的剩余时间。
     /// - `output`：原始 JSON 回复预算。
     ///
@@ -146,6 +149,7 @@ struct Entry {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Phase {
+    Authenticate,
     Authorize,
 }
 
@@ -160,6 +164,13 @@ struct Reply {
 #[derive(Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 enum Verdict {
+    Principal {
+        kind: String,
+        subject: String,
+        valid_for_ms: u64,
+        data: Value,
+    },
+    Invalid {},
     Allow {},
     Deny {
         reason_code: String,
@@ -193,6 +204,13 @@ impl Reply {
             return Err(Fault::InvalidReply);
         }
         let result = match self.result {
+            Verdict::Principal {
+                kind,
+                subject,
+                valid_for_ms,
+                data,
+            } => Outcome::Principal(credentials::proposal(kind, subject, valid_for_ms, &data)?),
+            Verdict::Invalid {} => Outcome::Invalid(v1::Empty {}),
             Verdict::Allow {} => Outcome::Allow(v1::Empty {}),
             Verdict::Deny {
                 reason_code,
@@ -220,42 +238,22 @@ impl Reply {
     }
 }
 
-/// 业务作用：只转换宿主已裁剪的单次授权输入，转换器不会访问原请求或凭据。
+/// 业务作用：只转换宿主已冻结的单次身份裁决输入，转换器不读取原请求。
 ///
 /// 参数说明:
-/// - `request`：授权合同生成的阶段调用。
+/// - `request`：签名入口合同生成的阶段调用。
 ///
 /// 返回：无歧义的 JSON 投影，未协商的阶段或未知字段类型不会投递。
 pub(super) fn encode(request: &v1::InvokeRequest) -> Result<Vec<u8>, Fault> {
-    use v1::{identity_view::Identity, invoke_request::Input};
-    let Some(Input::Authorize(auth)) = &request.input else {
-        return Err(Fault::Unavailable);
-    };
-    let identity = match auth
-        .identity
-        .as_ref()
-        .and_then(|view| view.identity.as_ref())
-    {
-        Some(Identity::Anonymous(_)) => json!({"kind": "anonymous"}),
-        Some(Identity::Principal(view))
-            if view.issuer.is_empty() && view.kind.is_empty() && view.subject.is_empty() =>
-        {
-            json!({
-                "kind": "principal",
-                "data": crate::extensions::json::decode(&view.principal_json)
-                    .map_err(|_| Fault::InvalidReply)?,
-            })
-        }
-        // 此协议只授予业务字段投影。带有宿主身份元数据的输入不能传给授权服务。
-        _ => return Err(Fault::InvalidReply),
+    use v1::invoke_request::Input;
+    // 单一阶段决定唯一输入字段，Bearer 不能进入授权或未协商的入口。
+    let (phase, input) = match &request.input {
+        Some(Input::Authenticate(auth)) => ("authenticate", credentials::encode(auth)?),
+        Some(Input::Authorize(auth)) => ("authorize", authorization(auth)?),
+        _ => return Err(Fault::Unavailable),
     };
     let config =
         crate::extensions::json::decode(&request.config_json).map_err(|_| Fault::InvalidReply)?;
-    let resources = auth
-        .resource
-        .iter()
-        .map(attribute)
-        .collect::<Result<Vec<_>, _>>()?;
     let mut body = json!({
         "call_id": request.call_id,
         "request_id": request.request_id,
@@ -265,7 +263,7 @@ pub(super) fn encode(request: &v1::InvokeRequest) -> Result<Vec<u8>, Fault> {
         "entry": request.entry,
         "remaining_ms": request.remaining_ms,
         "config": config,
-        "authorize": {"identity": identity, "resource": resources},
+        (phase): input,
     });
     if let Some(t) = &request.target {
         let mut target = serde_json::Map::new();
@@ -284,6 +282,40 @@ pub(super) fn encode(request: &v1::InvokeRequest) -> Result<Vec<u8>, Fault> {
         body["target"] = Value::Object(target);
     }
     serde_json::to_vec(&body).map_err(|_| Fault::InvalidReply)
+}
+
+/// 业务作用：只把已认证或明确匿名的授权投影视图交给远端，不传递宿主的身份元数据。
+///
+/// 参数说明:
+/// - `input`：当前授权阶段经过独立批准的主体及资源投影。
+///
+/// 返回：资源和主体字段有确定表示时成功。缺少明确分支或意外出现宿主元数据时拒绝。
+fn authorization(input: &v1::AuthorizeInput) -> Result<Value, Fault> {
+    use v1::identity_view::Identity;
+    let identity = match input
+        .identity
+        .as_ref()
+        .and_then(|view| view.identity.as_ref())
+    {
+        Some(Identity::Anonymous(_)) => json!({"kind": "anonymous"}),
+        Some(Identity::Principal(view))
+            if view.issuer.is_empty() && view.kind.is_empty() && view.subject.is_empty() =>
+        {
+            json!({
+                "kind": "principal",
+                "data": crate::extensions::json::decode(&view.principal_json)
+                    .map_err(|_| Fault::InvalidReply)?,
+            })
+        }
+        // 此协议只授予业务字段投影。带有宿主身份元数据的输入不能传给授权服务。
+        _ => return Err(Fault::InvalidReply),
+    };
+    let resources = input
+        .resource
+        .iter()
+        .map(attribute)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(json!({"identity": identity, "resource": resources}))
 }
 
 /// 业务作用：保留资源属性的原始类型与整数精度，投递前仍遵从同一授权投影。
