@@ -155,6 +155,10 @@ pub(super) async fn dispatch(
         _ => return Err(Box::new(Closed)),
     };
     let mut request = request.map(DirectRequestBody::new);
+    #[cfg(feature = "rate-ledger-pgsql")]
+    let rate = request
+        .extensions_mut()
+        .remove::<crate::extensions::platform::RateSendPermit>();
     #[cfg(feature = "plugin-processor")]
     let receipt = request
         .extensions_mut()
@@ -177,7 +181,21 @@ pub(super) async fn dispatch(
         _ = attempt.closed() => return Err(Box::new(Closed)),
         result = ready(&client, &mut request, reservation) => result?,
     };
+    // 通道就绪后才复查数据库写权，避免用持锁时间等待连接或让撤权越过发送边界。
+    #[cfg(feature = "rate-ledger-pgsql")]
+    let rate_fence = match rate {
+        None => None,
+        Some(permit) => Some(tokio::select! {
+            biased;
+            _ = attempt.closed() => return Err(Box::new(Closed)),
+            result = permit.fence() => result.map_err(|_| Closed)?,
+        }),
+    };
     let valid = || {
+        #[cfg(feature = "rate-ledger-pgsql")]
+        if rate_fence.as_ref().is_some_and(|fence| !fence.valid()) {
+            return false;
+        }
         reservation
             .tls_profile
             .as_ref()
@@ -206,6 +224,9 @@ pub(super) async fn dispatch(
                     Ok::<_, Closed>(sender.tx.send_request(request))
                 })
                 .map_err(|_| Closed)??;
+            // 请求已同步入队，等待业务响应不再占用计量域的撤权锁。
+            #[cfg(feature = "rate-ledger-pgsql")]
+            drop(rate_fence);
             let response = waiting.await?;
             recycle(sender);
             response.map(UpstreamResponseBody::Pooled)
@@ -219,6 +240,9 @@ pub(super) async fn dispatch(
                     Ok::<_, Closed>(sender.send_request(request))
                 })
                 .map_err(|_| Closed)??;
+            // HTTP/2 的业务响应同样在共享域锁之外等待。
+            #[cfg(feature = "rate-ledger-pgsql")]
+            drop(rate_fence);
             // 直连 h2c 与普通流共用响应头积压采样，等待期间不持有授权锁。
             let _head_probe = match &client.inner {
                 UpstreamHttpTransport::Direct(client) => client.state.sample_head_wait(),

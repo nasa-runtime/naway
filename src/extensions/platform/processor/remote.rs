@@ -603,6 +603,10 @@ static DRIVER: LazyLock<std::io::Result<TokioRuntime>> = LazyLock::new(|| {
 ///
 /// 返回：静态审阅仅确认容量，正式准备要求全部握手成功后才登记各入口。
 pub(in crate::extensions::platform) fn prepare(catalog: &Catalog, start: bool) -> Result<()> {
+    #[cfg(feature = "rate-ledger-pgsql")]
+    if start {
+        super::rate::prepare_postgres(catalog, &DRIVER)?;
+    }
     let mut seen = BTreeSet::new();
     let pending: Vec<_> = catalog
         .routes

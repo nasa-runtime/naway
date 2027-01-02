@@ -2395,6 +2395,14 @@ impl super::GatewayProxy {
                     .get::<HeaderPermit>()
                     .is_some_and(|g| g.covers_rates(plan))
             };
+            // 共享计量只允许持有当前执行计划的原回执进入传输准备，禁止换代后借用旧凭据。
+            #[cfg(feature = "rate-ledger-pgsql")]
+            let granted = granted
+                && plan.accepts_rate_postgres_send(
+                    ctx.parts
+                        .extensions
+                        .get::<crate::extensions::platform::RateSendPermit>(),
+                );
             if !granted
                 || (plan.uses_circuit()
                     && ctx

@@ -885,6 +885,19 @@ pub struct RateDomain {
     pub receipt_ttl_ms: u64,
     pub max_snapshot_age_ms: u64,
     pub max_retry_ms: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub postgres: Option<RatePostgres>,
+}
+
+/// 共享计量的部署批准坐标。连接凭据从节点环境取得。
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RatePostgres {
+    pub authority: String,
+    pub database_env: String,
+    pub grant: String,
+    pub writer_epoch: i64,
+    pub grant_epoch: i64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

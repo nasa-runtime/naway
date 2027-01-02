@@ -108,6 +108,8 @@ pub(crate) use processor::pressure::pauses_new as pressure_pauses_new;
 pub use processor::protocol_operations::MqttOperationPermit;
 #[cfg(feature = "plugin-processor")]
 pub(crate) use processor::rate::Rejection as RateRejection;
+#[cfg(feature = "rate-ledger-pgsql")]
+pub(crate) use processor::rate::SendPermit as RateSendPermit;
 #[cfg(feature = "plugin-processor")]
 pub(crate) use processor::seals::{strip as strip_response_seal, Permit as ResponseSealPermit};
 #[cfg(feature = "plugin-processor")]
@@ -697,7 +699,74 @@ impl Plan {
     }
 }
 
+#[cfg(feature = "rate-ledger-pgsql")]
+impl Plan {
+    /// 业务作用：验证实际回源请求持有全部共享速率规则的原允许凭据。
+    /// 参数说明:
+    /// - `permit`：本次请求取得的共享账本回执。
+    ///
+    /// 返回：共享规则全部匹配时可进入预留发送端的阶段。
+    pub(crate) fn accepts_rate_postgres_send(&self, permit: Option<&RateSendPermit>) -> bool {
+        self.rates
+            .iter()
+            .all(|rate| rate.accepts_postgres_send(permit))
+    }
+}
+
 impl Catalog {
+    /// 业务作用：阻止热更在仍保留业务路由时撤掉已启用的共享账本或切回新桶。
+    /// 参数说明:
+    /// - `active`：持有现役计量规则的插件目录。
+    ///
+    /// 返回：仍在发布范围内的原共享计量都有同权威继任者时通过。
+    #[cfg(feature = "rate-ledger-pgsql")]
+    fn validate_rate_postgres_handoff(&self, active: &Self) -> Result<()> {
+        for previous in &active.routes {
+            let candidate = self
+                .routes
+                .iter()
+                .find(|route| route.proxy == previous.proxy && route.route == previous.route);
+            let rates = if let Some(candidate) = candidate {
+                candidate.plan.rates.as_slice()
+            } else if self
+                .unbound
+                .keys()
+                .any(|(_, proxy, route)| proxy == &previous.proxy && route == &previous.route)
+            {
+                &[]
+            } else {
+                continue;
+            };
+            // 业务路由仍开放时，跨权威切换需要独立的余额承接证据。
+            ensure!(
+                previous
+                    .plan
+                    .rates
+                    .iter()
+                    .all(|op| op.postgres_handoff(rates)),
+                "PostgreSQL rate authority handoff unavailable"
+            );
+        }
+        Ok(())
+    }
+
+    /// 业务作用：把候选中的共享账本部署坐标交给有权预检该配置的管理者。
+    /// 参数说明: 无。
+    ///
+    /// 返回：域与写入批准的摘要集合，无共享规则时返回空集合。
+    #[cfg(feature = "rate-ledger-pgsql")]
+    pub(crate) fn rate_postgres_approvals(&self) -> Vec<Value> {
+        self.routes
+            .iter()
+            .flat_map(|record| {
+                record
+                    .plan
+                    .rates
+                    .iter()
+                    .filter_map(processor::rate::Operation::postgres_approval)
+            })
+            .collect()
+    }
     /// 业务作用：向管理面提供当前配置合同，避免将旧配置显示为可编辑的统一安装目录。
     ///
     /// 参数说明: 无。

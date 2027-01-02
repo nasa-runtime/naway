@@ -53,8 +53,8 @@ pub(super) struct Pending<'a> {
     id: u64,
 }
 pub(super) struct Snapshot {
-    version: u64,
-    captured: Instant,
+    pub(super) version: u64,
+    pub(super) captured: Instant,
     pub(super) now_ms: u64,
     pub(super) value: Option<Arc<[u8]>>,
 }

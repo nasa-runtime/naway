@@ -9194,17 +9194,24 @@ fn dry_run_snapshot_response(state: &AdminState, candidate: GatewaySnapshot) -> 
             }),
         );
     }
-    json(
-        StatusCode::OK,
-        serde_json::json!({
-            "ok": true,
-            "summary": candidate.summary(),
-            "applied": false,
-            "plugin_inspection": "static",
-            "plugin_execution_verified": false,
-            "listener_prepare_required": listener_prepare_required,
-        }),
-    )
+    let response = serde_json::json!({
+        "ok": true,
+        "summary": candidate.summary(),
+        "applied": false,
+        "plugin_inspection": "static",
+        "plugin_execution_verified": false,
+        "listener_prepare_required": listener_prepare_required,
+    });
+    #[cfg(feature = "rate-ledger-pgsql")]
+    let response = {
+        let approvals = candidate.plugins.rate_postgres_approvals();
+        let mut response = response;
+        if !approvals.is_empty() {
+            response["rate_postgres_approvals"] = serde_json::json!(approvals);
+        }
+        response
+    };
+    json(StatusCode::OK, response)
 }
 
 /// 业务作用：执行已授权的连接治理动作，按指定 route、IP 或 consumer 关闭匹配长连接。

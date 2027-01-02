@@ -530,6 +530,8 @@ pub(crate) fn compile(
         registry.catalog.validate_preparation(active)?;
         #[cfg(feature = "plugin-processor")]
         active.generation.validate_rates(&registry.catalog)?;
+        #[cfg(feature = "rate-ledger-pgsql")]
+        registry.catalog.validate_rate_postgres_handoff(active)?;
         #[cfg(feature = "plugin-processor")]
         super::processor::claims::validate_handoff(active, &registry.catalog)?;
     }

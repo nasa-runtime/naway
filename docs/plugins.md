@@ -897,7 +897,7 @@ flow:
       max_conflict_retries: 2
 ```
 
-* 当前支持明确方法和 `PathExact` 的普通 HTTP 路由，目标为固定 HTTP(S) 源站，使用单节点的路由或已认证主体计量。早期数据和专用协议在速率计量前拒绝。通用模拟器拒绝执行含 54 的计划，避免消耗线上令牌。
+* 当前支持明确方法和 `PathExact` 的普通 HTTP 路由，目标为固定 HTTP(S) 源站。本机账本按路由或已认证主体计量，PostgreSQL 共享账本按固定路由计量。早期数据和专用协议在速率计量前拒绝。通用模拟器拒绝执行含 54 的计划，避免消耗线上令牌。
 * 内置桶容量为速率数值加 `burst`，按毫秒补充。状态至少 40 字节，空闲保留时间须覆盖从空桶到满桶的时间。例如 `1r/m` 加 `burst: 1` 需要至少 120000 毫秒。进程内热重载沿用原账本，修改内置参数时按新单位换算并裁剪剩余令牌。进程重启后本机状态重新开始。
 * 每项策略独占一个域。多策略在各自规则上用 `after: [前序策略ID]` 声明唯一顺序。依赖缺失、成环或顺序不唯一均拒绝发布。遇到拒绝或故障立即停止，保留此前已提交的计量。允许和拒绝均占用回执，应按峰值请求数和保留时长配置，字节预算至少为槽数的 128 倍。
 * 使用 `key: principal` 时，路由必须启用强制认证，并在 `required_rates` 锁定策略。远端算法还需在 Grant 的目标项中明确填写 `key: principal`。分桶只使用经网关验证的签发方、主体类别、受众和主体身份，并受工作区归属与路由隔离。规则的 `state.max_active_keys` 限制可同时活动的主体数，不能超过计量域的 `max_active_keys`。所有主体共用该域的在途及回执额度，回执保留时间不占活跃状态名额。候选缩小容量或变更主体合同前会核对现有状态。
@@ -999,6 +999,40 @@ flow:
 认证内部的[单节点 Redis 预读](processor.md#11-的单节点-redis-固定预读)属于 11。它和后续 21 选择的业务服务独立，重试业务请求不重做预读。表中 67、68 在每次取得依赖客户端或开始正文工作前触发，69、72、65、71 分别随建流、操作、续权和交付触发，73 属于后台窗口。它们不在 UDP 会话结束时集中调用。
 
 </details>
+
+#### PostgreSQL 共享速率账本
+
+启用 `rate-ledger-pgsql` 后，指向同一获准 PostgreSQL 主库的网关实例共用一份路由桶和裁决回执。内置 Sentinel 与外部 `RatePolicy` 均可使用该账本。外部实现仍只负责算法计算，由网关登记操作、写入状态和确认裁决。普通 HTTP 固定直连路由可绑定一个共享计量策略，必须在 `required_rates` 中锁定它。规则使用 `key: route`、`state.scope: cluster` 和 `state.max_active_keys: 1`。域也设置 `scope: cluster`、`max_active_keys: 1`。绑定的 `timeout_ms` 上限是 5000 毫秒，这段时间同时覆盖计算、账本交互和允许后发送前的复验。
+
+在该域中添加以下配置。所有共用同一桶的网关使用相同工作区、路由、策略、算法合同、批准引用和代号。各节点从 `database_env` 读取连接串。引用须以 `NAWAY_RATE_POSTGRES_` 开头并使用大写字母、数字和下划线。到回环地址或 Unix 套接字以外的数据库连接须使用 `sslmode=verify-full`。
+
+```yaml
+postgres:
+  authority: sentinel-primary
+  database_env: NAWAY_RATE_POSTGRES_PRIMARY
+  grant: public-alpha-write
+  writer_epoch: 1
+  grant_epoch: 1
+```
+
+1. 数据库管理员在目标数据库应用[共享账本初始化 SQL](../src/extensions/platform/processor/rate/cluster_authority.sql)。使用独立登录角色提供网关连接。示例中的 `naway_rate_writer` 是部署方预先创建的登录角色。
+
+   ```sql
+   GRANT USAGE ON SCHEMA public TO naway_rate_writer;
+   GRANT SELECT ON public.naway_rate_authority_domain,
+                   public.naway_rate_authority_operation TO naway_rate_writer;
+   GRANT UPDATE (state_version, state_sample_ms, state_expires_ms, state_bytes, committed_clock_ms)
+       ON public.naway_rate_authority_domain TO naway_rate_writer;
+   GRANT INSERT, DELETE ON public.naway_rate_authority_operation TO naway_rate_writer;
+   GRANT UPDATE (status, state_version, retry_at_ms)
+       ON public.naway_rate_authority_operation TO naway_rate_writer;
+   ```
+
+2. 通过 `POST /api/config/dry-run` 查看 `rate_postgres_approvals`。将其中的 `authority` 写为域表的 `authority_id`，按原值登记 `domain_key`、`state_contract`、`grant_ref`、`writer_epoch` 和 `grant_epoch`。将 `primary_started_at` 设为目标主库的 `pg_postmaster_start_time()`，设定有限的 `grant_until` 并启用 `enabled`。首次创建域时使用默认状态字段。候选实际准备时核验这条批准，静态预检只返回所需坐标。
+3. 跨节点共用 `max_pending` 和 `max_receipts`。网关在计算前登记原操作，提交时把桶状态和允许或拒绝回执置于同一个同步事务。提交结果未知且申请仍有效时，只查询该操作的原回执。限流返回 429，账本故障、撤权或无法确认回执时返回 503。网关在业务传输同步入队前再次核验允许回执和写权。回源失败或后续环节拒绝时，已提交的计量继续保留。
+4. 全局撤权由管理员更新域的 `enabled` 或缩短 `grant_until`。续期或重新启用须提高 `grant_epoch`，并重新发布对应网关配置。数据库重启或主库变化后，先核实原余额、回执、时钟和旧写者隔离，再登记新的主库启动时间、提高 `writer_epoch` 并发布对应配置。主库身份或代号过期时请求关闭；共享路由的热更也要求承接同一权威。余额迁移和自动主库接续需要独立安排。
+
+核对运行配置时，可在 Admin 的路由详情查看策略的 `postgres` 批准坐标。数据库域表的 `state_version` 和日志中的发布结果可用于核对续权前后的状态连续性。主体分桶继续使用本机域。
 
 #### 受管匀速排队
 

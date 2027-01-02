@@ -1,7 +1,11 @@
 //! 规则身份、实现与路由授权相交后才生成流量保护操作。
+#[cfg(feature = "rate-ledger-pgsql")]
+mod cluster;
 mod invoke;
 mod ledger;
 mod remote;
+#[cfg(feature = "rate-ledger-pgsql")]
+pub(crate) use cluster::SendPermit;
 pub(crate) use invoke::Rejection;
 pub(in crate::extensions::platform) use invoke::{acquire_concurrency, admit};
 pub(super) use ledger::Ledger;
@@ -111,6 +115,8 @@ pub(in crate::extensions::platform) struct Operation {
     contract: String,
     rule: ManagedFlow,
     domain: RateDomain,
+    #[cfg(feature = "rate-ledger-pgsql")]
+    postgres: Option<Arc<cluster::Backend>>,
 }
 /// 业务作用: 由规则的控制行为确定真正关联的阶段，避免同一规则同时扣减和排队。
 ///
@@ -161,14 +167,115 @@ impl Operation {
     ///
     /// 返回: 返回策略、提供者、绑定和域等可回显字段，不暴露算法状态。
     pub(in crate::extensions::platform) fn describe(&self) -> Value {
-        json!({"policy":self.rule.id,"provider":self.rule.provider.kind,"binding":self.rule.provider.binding,
-            "domain":self.domain.id,"scope":"local","key":self.rule.key,"phase":phase(&self.rule),"after":self.rule.after})
+        let result = json!({"policy":self.rule.id,"provider":self.rule.provider.kind,"binding":self.rule.provider.binding,
+            "domain":self.domain.id,"scope":self.domain.scope,"key":self.rule.key,"phase":phase(&self.rule),"after":self.rule.after});
+        #[cfg(feature = "rate-ledger-pgsql")]
+        let result = if let Some(approval) = self.postgres_approval() {
+            let mut result = result;
+            result["postgres"] = approval;
+            result
+        } else {
+            result
+        };
+        result
     }
+
+    /// 业务作用：给部署审批提供共享账本的精确域与批准引用。
+    /// 参数说明: 无。
+    ///
+    /// 返回：共享配置具有批准坐标，本机配置没有外部权威。
+    #[cfg(feature = "rate-ledger-pgsql")]
+    pub(in crate::extensions::platform) fn postgres_approval(&self) -> Option<Value> {
+        self.postgres.as_ref().map(|backend| backend.describe())
+    }
+
+    /// 业务作用：在发布候选前确认原共享计量仍由同一外部权威承担。
+    /// 参数说明:
+    /// - `next`：同一路由候选中的速率操作。
+    ///
+    /// 返回：无需接续共享状态，或者候选中仍存在原域与原权威时为真。
+    #[cfg(feature = "rate-ledger-pgsql")]
+    pub(in crate::extensions::platform) fn postgres_handoff(&self, next: &[Self]) -> bool {
+        self.postgres.as_ref().is_none_or(|current| {
+            next.iter()
+                .filter_map(|op| op.postgres.as_ref())
+                .any(|candidate| current.same_authority(candidate))
+        })
+    }
+
+    /// 业务作用：核对发送凭据是否由当前共享计量规则签发。
+    /// 参数说明:
+    /// - `permit`：同一个 HTTP 请求携带的持久允许凭据。
+    ///
+    /// 返回：本机规则无需数据库凭据，共享规则只接受本绑定签发的原凭据。
+    #[cfg(feature = "rate-ledger-pgsql")]
+    pub(in crate::extensions::platform) fn accepts_postgres_send(
+        &self,
+        permit: Option<&SendPermit>,
+    ) -> bool {
+        self.postgres
+            .as_ref()
+            .is_none_or(|backend| permit.is_some_and(|permit| permit.matches(backend)))
+    }
+}
+
+/// 业务作用：在候选正式准备时验证所有批准的权威，通过后才能登记可用业务执行器。
+/// 参数说明:
+/// - `catalog`：尚未开放请求的插件目录。
+/// - `driver`：按需启动的独立准备驱动，避免在宿主异步线程上阻塞数据库连接。
+///
+/// 返回：启用的共享计量均有有效域时通过，任一缺失时保持候选关闭。
+#[cfg(feature = "rate-ledger-pgsql")]
+pub(in crate::extensions::platform) fn prepare_postgres(
+    catalog: &super::super::Catalog,
+    driver: &std::sync::LazyLock<std::io::Result<tokio::runtime::Runtime>>,
+) -> Result<()> {
+    use futures::{stream, StreamExt, TryStreamExt};
+    use std::time::Duration;
+    let pending: Vec<_> = catalog
+        .routes
+        .iter()
+        .flat_map(|record| {
+            record.plan.rates.iter().filter_map(|op| {
+                let bound = &record.plan.steps[op.position].binding;
+                op.postgres
+                    .as_ref()
+                    .filter(|_| !bound.blocked())
+                    .map(|backend| (bound.clone(), backend.clone()))
+            })
+        })
+        .collect();
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let driver = driver
+        .as_ref()
+        .map_err(|_| anyhow::anyhow!("processor runtime unavailable"))?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let task =
+        driver.spawn(async move {
+            let jobs = stream::iter(pending).map(|(bound, backend)| async move {
+            let preparing = bound.access.preparing()?;
+            // 候选授权撤销可取消数据库握手，旧结果不能重新打开发布门。
+            tokio::select! {
+                biased;
+                _ = preparing.cancelled() => anyhow::bail!("PostgreSQL rate approval revoked"),
+                result = backend.prepare() => result?,
+            }
+            preparing.validate()
+        }).buffer_unordered(8).try_collect::<Vec<_>>();
+            let _ = tx.send(tokio::time::timeout(Duration::from_secs(8), jobs).await);
+        });
+    rx.recv_timeout(Duration::from_secs(9))
+        .inspect_err(|_| task.abort())???;
+    Ok(())
 }
 
 type Key = (String, String);
 pub(in crate::extensions::platform) struct Rules {
     domains: BTreeMap<Key, RateDomain>,
+    #[cfg(feature = "rate-ledger-pgsql")]
+    databases: BTreeMap<String, Arc<cluster::Database>>,
     flows: BTreeMap<Key, Vec<ManagedFlow>>,
     attached: BTreeSet<Key>,
     builtins: BTreeMap<String, ManagedFlow>,
@@ -321,8 +428,17 @@ impl Rules {
         );
         for d in &spec.rate_domains {
             identifier(&d.id)?;
+            let storage = match (d.scope.as_str(), &d.postgres) {
+                ("local", None) => true,
+                #[cfg(feature = "rate-ledger-pgsql")]
+                ("cluster", Some(settings)) => {
+                    cluster::validate(settings)?;
+                    d.max_active_keys == 1
+                }
+                _ => false,
+            };
             ensure!(
-                d.scope == "local"
+                storage
                     && (1..=ledger::MAX_BUCKETS).contains(&d.max_active_keys)
                     && (1..=65536).contains(&d.max_state_bytes)
                     && (1..=256).contains(&d.max_pending)
@@ -334,7 +450,7 @@ impl Rules {
                     && domains
                         .insert((d.workspace.clone(), d.id.clone()), d.clone())
                         .is_none(),
-                "invalid or duplicate local rate domain"
+                "invalid or duplicate rate domain"
             );
             total = total
                 .checked_add(d.max_receipt_bytes)
@@ -364,7 +480,11 @@ impl Rules {
             };
             ensure!(
                 valid_key
-                    && r.state.scope == "local"
+                    && (r.state.scope == "local"
+                        || (cfg!(feature = "rate-ledger-pgsql")
+                            && r.state.scope == "cluster"
+                            && r.key == "route"
+                            && phase(r) == "rate_limit"))
                     && (1..=65536).contains(&r.state.max_state_bytes)
                     && (1..=86_400_000).contains(&r.state.idle_ttl_ms)
                     && r.state.max_conflict_retries <= 8,
@@ -447,6 +567,8 @@ impl Rules {
         }
         Ok(Self {
             domains,
+            #[cfg(feature = "rate-ledger-pgsql")]
+            databases: BTreeMap::new(),
             flows,
             attached: BTreeSet::new(),
             builtins,
@@ -455,7 +577,7 @@ impl Rules {
         })
     }
 
-    // 内置入口只取得该条规则的本地状态权限，不创建制品安装或远端服务。
+    // 内置入口只提供该条规则的算法。状态写权由对应账本核验。
     /// 业务作用: 从发行注册表准备已绑定到实际路由的内置算法。
     ///
     /// 参数说明:
@@ -769,6 +891,7 @@ impl Rules {
                 .context("rate domain not in this workspace")?;
             ensure!(
                 self.attached.insert((workspace.to_owned(), d.id.clone()))
+                    && r.state.scope == d.scope
                     && r.state.max_active_keys <= d.max_active_keys
                     && r.state.max_state_bytes <= d.max_state_bytes
                     && bound.binding.order == 0
@@ -844,6 +967,55 @@ impl Rules {
                 &r.key,
                 principal_contract,
             ))?);
+            #[cfg(feature = "rate-ledger-pgsql")]
+            let postgres = if let Some(settings) = &d.postgres {
+                // 共享状态只能通过独立批准的固定业务入口接入，同一路由的回源持有确切账本凭据。
+                ensure!(
+                    required.contains(&r.id)
+                        && bound.binding.timeout_ms <= 5000
+                        && plan.rates.iter().all(|rate| rate.postgres.is_none()),
+                    "PostgreSQL rate requires one mandatory shared policy per route"
+                );
+                let database = self
+                    .databases
+                    .entry(settings.database_env.clone())
+                    .or_default()
+                    .clone();
+                let domain_key = digest(&serde_json::to_vec(&(&key, &d.id))?);
+                let state_contract = digest(&serde_json::to_vec(&(
+                    &contract,
+                    &bound.config,
+                    &r,
+                    &route.uri,
+                    &route.predicates,
+                    d.max_pending,
+                    d.max_receipts,
+                    d.max_receipt_bytes,
+                    d.receipt_ttl_ms,
+                    d.max_snapshot_age_ms,
+                    d.max_retry_ms,
+                    bound.binding.timeout_ms,
+                ))?);
+                let grant_ref = digest(&serde_json::to_vec(&(&bound.identity, &settings.grant))?);
+                Some(Arc::new(cluster::Backend::new(
+                    database,
+                    settings.clone(),
+                    domain_key,
+                    state_contract,
+                    grant_ref,
+                    cluster::Limits {
+                        pending: d.max_pending as i64,
+                        receipts: d.max_receipts as i64,
+                        state_bytes: r.state.max_state_bytes,
+                        snapshot_age_ms: d.max_snapshot_age_ms,
+                        idle_ms: r.state.idle_ttl_ms as i64,
+                        receipt_ms: d.receipt_ttl_ms as i64,
+                        retry_ms: d.max_retry_ms,
+                    },
+                )))
+            } else {
+                None
+            };
             plan.digest = digest(&serde_json::to_vec(&(
                 "rate.v1",
                 &plan.digest,
@@ -858,6 +1030,8 @@ impl Rules {
                 contract,
                 rule: r,
                 domain: d.clone(),
+                #[cfg(feature = "rate-ledger-pgsql")]
+                postgres,
             });
         }
         ensure!(
@@ -975,7 +1149,7 @@ impl Rules {
             .get(&(workspace.to_owned(), rule.state.domain.clone()))
             .context("circuit domain not in this workspace")?;
         ensure!(
-            domain.max_active_keys == 1,
+            domain.scope == "local" && domain.max_active_keys == 1,
             "circuit domain requires a single state"
         );
         let (acquire, a) = entries.next().context("missing circuit_acquire")?;

@@ -7,6 +7,8 @@ use crate::extensions::platform::{
 use crate::runtime::sentinel::queue::{self, local::QueueKey, Policy, Rejected};
 use crate::runtime::state::LocalConnLease;
 use http::{request::Parts, StatusCode};
+#[cfg(feature = "rate-ledger-pgsql")]
+use std::sync::Arc;
 use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
@@ -265,7 +267,7 @@ impl Operation {
         &self,
         lease: &Lease,
         used: &[bool],
-        parts: &Parts,
+        parts: &mut Parts,
         generation: u64,
         expires: Option<Instant>,
     ) -> Result<Decision, Fault> {
@@ -277,6 +279,12 @@ impl Operation {
         let budget = Instant::now() + Duration::from_millis(bound.binding.timeout_ms);
         let deadline = expires.map_or(budget, |d| d.min(budget));
         let _permit = slot.permit()?;
+        #[cfg(feature = "rate-ledger-pgsql")]
+        if let Some(backend) = &self.postgres {
+            return self
+                .decide_postgres(lease, used, parts, generation, deadline, backend)
+                .await;
+        }
         // 主体维度只从已经通过认证授权的发送许可中取得，读取头部不能获得分桶资格。
         let dimension = if self.rule.key == "principal" {
             Some(
@@ -300,55 +308,7 @@ impl Operation {
                 let _gate = lease.validate(used).map_err(|_| Fault::Unavailable)?;
                 operation.snapshot()?
             };
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(Fault::Timeout);
-            }
-            step.metrics.calls.fetch_add(1, Ordering::Relaxed);
-            let proposal = match bound.rate.as_ref().ok_or(Fault::Unavailable)? {
-                Binding::Builtin(policy) => {
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        policy.propose(snap.now_ms, snap.value.as_deref())
-                    }))
-                    .map_err(|_| {
-                        bound.access.block();
-                        Fault::Unavailable
-                    })?
-                    .map_err(|_| Fault::InvalidReply)?
-                }
-                Binding::Queue(_)
-                | Binding::Concurrency(_)
-                | Binding::Circuit(_)
-                | Binding::Fallback(_) => {
-                    return Err(Fault::Unavailable);
-                }
-                Binding::Remote(provider) => {
-                    let client = slot
-                        .channels
-                        .processor
-                        .load_full()
-                        .ok_or(Fault::Unavailable)?;
-                    #[cfg(not(feature = "native-plugins"))]
-                    let Client::Remote(remote) = client.as_ref();
-                    #[cfg(feature = "native-plugins")]
-                    let remote = match client.as_ref() {
-                        Client::Remote(remote) => remote,
-                        Client::Native(_) => return Err(Fault::Unavailable),
-                    };
-                    let job = provider.propose(
-                        remote,
-                        &bound.binding.entry,
-                        generation,
-                        &snap,
-                        remaining.as_millis().max(1) as u32,
-                    );
-                    tokio::select! {
-                        biased;
-                        _=slot.revoked()=>return Err(Fault::Unavailable),
-                        result=tokio::time::timeout_at(deadline.into(),job)=>result.map_err(|_|Fault::Timeout)??,
-                    }
-                }
-            };
+            let proposal = calculate(step, slot, generation, &snap, deadline).await?;
             // 计算等待期间原授权可能退役。即使账本允许重算，也必须先复验当前请求的前序许可。
             let _gate = lease.validate(used).map_err(|_| Fault::Unavailable)?;
             if let Some(verdict) = operation.commit(&snap, proposal, deadline)? {
@@ -357,4 +317,131 @@ impl Operation {
         }
         Err(Fault::Capacity)
     }
+    /// 业务作用：共享账本独立分配原操作，计算与持久提交消耗同一个请求预算。
+    /// 参数说明:
+    /// - `lease`：命中路由的当前执行许可。
+    /// - `used`：提交前需要共同复验的步骤。
+    /// - `parts`：保存原允许回执的实际请求。
+    /// - `generation`：投递给纯计算服务的配置代。
+    /// - `deadline`：原操作不可延长的单调截止。
+    /// - `backend`：本计量域冻结的 PostgreSQL 权威。
+    ///
+    /// 返回：持久确认的裁决。已允许时把原回执交给同一请求的传输层。
+    #[cfg(feature = "rate-ledger-pgsql")]
+    async fn decide_postgres(
+        &self,
+        lease: &Lease,
+        used: &[bool],
+        parts: &mut Parts,
+        generation: u64,
+        deadline: Instant,
+        backend: &Arc<super::cluster::Backend>,
+    ) -> Result<Decision, Fault> {
+        let step = &lease.plan.steps[self.position];
+        let slot = lease.slots[self.position]
+            .as_ref()
+            .ok_or(Fault::Unavailable)?;
+        let validate = || {
+            lease
+                .validate(used)
+                .map(drop)
+                .map_err(|_| Fault::Unavailable)
+        };
+        let run = async {
+            // 分配原号之前复核宿主许可。登记未知时请求立即收口，不会重新提交。
+            validate()?;
+            let ticket = backend.reserve(deadline).await?;
+            for _ in 0..=self.rule.state.max_conflict_retries {
+                validate()?;
+                let snap = ticket.snapshot().await?;
+                validate()?;
+                let proposal = calculate(step, slot, generation, &snap, deadline).await?;
+                validate()?;
+                match ticket.commit(&snap, proposal, validate).await? {
+                    super::cluster::Commit::Recompute => continue,
+                    super::cluster::Commit::Recorded(decision) => {
+                        // 事务异步确认后仍须核对原授权，只有持久允许能进入发送流程。
+                        validate()?;
+                        if matches!(decision, Decision::Allow) {
+                            parts.extensions.insert(ticket.into_permit());
+                        }
+                        return Ok(decision);
+                    }
+                }
+            }
+            Err(Fault::Capacity)
+        };
+        tokio::select! {
+            biased;
+            _ = slot.revoked() => Err(Fault::Unavailable),
+            outcome = tokio::time::timeout_at(deadline.into(), run) => outcome.map_err(|_| Fault::Timeout)?,
+        }
+    }
+}
+
+/// 业务作用：用当前宿主采样调用同一纯计算执行器。输入保持独立于账本实现。
+/// 参数说明:
+/// - `step`：本次计算使用的编译绑定。
+/// - `slot`：原请求独占的执行凭据。
+/// - `generation`：远端计算消息携带的配置代。
+/// - `snap`：账本权威确认的本次状态与时间。
+/// - `deadline`：该请求所有调用和重算的共同截止。
+///
+/// 返回：经过执行器边界检查的提案，超时、失权或执行故障时停止。
+async fn calculate(
+    step: &crate::extensions::platform::Step,
+    slot: &crate::extensions::platform::lifecycle::Granted,
+    generation: u64,
+    snap: &super::ledger::Snapshot,
+    deadline: Instant,
+) -> Result<naway_plugin::rate::Proposal, Fault> {
+    let bound = &step.binding;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(Fault::Timeout);
+    }
+    step.metrics.calls.fetch_add(1, Ordering::Relaxed);
+    let proposal = match bound.rate.as_ref().ok_or(Fault::Unavailable)? {
+        Binding::Builtin(policy) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            policy.propose(snap.now_ms, snap.value.as_deref())
+        }))
+        .map_err(|_| {
+            bound.access.block();
+            Fault::Unavailable
+        })?
+        .map_err(|_| Fault::InvalidReply)?,
+        Binding::Queue(_)
+        | Binding::Concurrency(_)
+        | Binding::Circuit(_)
+        | Binding::Fallback(_) => {
+            return Err(Fault::Unavailable);
+        }
+        Binding::Remote(provider) => {
+            let client = slot
+                .channels
+                .processor
+                .load_full()
+                .ok_or(Fault::Unavailable)?;
+            #[cfg(not(feature = "native-plugins"))]
+            let Client::Remote(remote) = client.as_ref();
+            #[cfg(feature = "native-plugins")]
+            let remote = match client.as_ref() {
+                Client::Remote(remote) => remote,
+                Client::Native(_) => return Err(Fault::Unavailable),
+            };
+            let job = provider.propose(
+                remote,
+                &bound.binding.entry,
+                generation,
+                snap,
+                remaining.as_millis().max(1) as u32,
+            );
+            tokio::select! {
+                biased;
+                _=slot.revoked()=>return Err(Fault::Unavailable),
+                result=tokio::time::timeout_at(deadline.into(),job)=>result.map_err(|_|Fault::Timeout)??,
+            }
+        }
+    };
+    Ok(proposal)
 }

@@ -22,6 +22,8 @@ admin-operations-pgsql = ["nasa/tx-pgsql", "nasa/idempotency-pgsql", "dep:sqlx"]
 admin-operations-workflow-pgsql = ["admin-operations-pgsql", "nasa/saga-runtime-pgsql", "dep:nasaga-backend", "dep:naoutbox-pgsql"]
 # 网关多目标注册采用 PostgreSQL 持久排他写权，不与 Admin 工作流绑定。
 managed-registration = ["dep:sqlx"]
+# 受管 Sentinel 计量可以把状态与回执提交到显式批准的 PostgreSQL 权威。
+rate-ledger-pgsql = ["plugin-processor", "dep:sqlx"]
 # 节点管理采用独立受管 mTLS gRPC，关闭时不编译生成协议或创建管理连接。
 admin-grpc = ["nasa/grpc", "dep:nagrpc", "dep:nagrpc-build"]
 # 节点持久动作目录的身份与独占 owner；不引入管理数据库。
