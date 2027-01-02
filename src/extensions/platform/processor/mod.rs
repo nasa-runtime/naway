@@ -13,6 +13,7 @@ pub(in crate::extensions::platform) mod fallback;
 pub(in crate::extensions::platform) mod fanouts;
 mod host_builtin;
 mod http_accounts;
+mod http_decisions;
 mod http_headers;
 mod http_transport;
 mod identity_lookup;
@@ -57,13 +58,13 @@ pub(super) const HTTPS_LOOKUP_SOURCES: &str = "http.lookup.sources.v1";
 pub(super) const LOOKUP_CONSUME: &str = "lookup.consume.v1";
 
 pub(super) enum Provider {
-    Grpc(std::sync::Arc<Deployment>),
+    Remote(std::sync::Arc<Deployment>),
     #[cfg(feature = "native-plugins")]
     Native(native::Program),
 }
 
 pub(super) enum Client {
-    Grpc(Box<Remote>),
+    Remote(Box<Remote>),
     #[cfg(feature = "native-plugins")]
     Native(native::Pool),
 }

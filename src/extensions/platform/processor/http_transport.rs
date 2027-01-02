@@ -92,6 +92,41 @@ pub(super) fn transport_fault(error: reqwest::Error) -> Fault {
     }
 }
 
+/// 业务作用：向部署固定的 HTTPS 协议端点发送一次请求，统一限制返回状态和实体。
+///
+/// 参数说明:
+/// - `client`：已锁定套接字、信任链及 TLS 名称的客户端。
+/// - `base`：宿主为当前协议固定的根路径。
+/// - `path`：协议内的静态操作名。
+/// - `body`：已核对预算的最小 JSON 输入。
+/// - `timeout`：当前调用剩余的绝对预算。
+/// - `limit`：允许读取的最大响应实体字节数。
+///
+/// 返回：收到完整的 200 JSON 表示时交付原始字节；不重定向、不重投。
+pub(super) async fn post_json(
+    client: &reqwest::Client,
+    base: &reqwest::Url,
+    path: &'static str,
+    body: Vec<u8>,
+    timeout: Duration,
+    limit: usize,
+) -> Result<Vec<u8>, Fault> {
+    let url = base.join(path).map_err(|_| Fault::Unavailable)?;
+    let response = client
+        .post(url)
+        .timeout(timeout)
+        .header("content-type", "application/json")
+        .header("accept", "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(transport_fault)?;
+    if response.status() != reqwest::StatusCode::OK {
+        return Err(Fault::InvalidReply);
+    }
+    read_json(response, limit).await
+}
+
 /// 业务作用：只接收有界的原始 UTF-8 JSON 表示。
 /// 参数说明:
 /// - `response`：调用方已经核对状态的实际 HTTPS 响应。

@@ -1,6 +1,8 @@
-# 用独立 gRPC 服务认证、授权和确定准入成本
+# 用独立服务认证、授权和确定准入成本
 
 通过 `plugin-processor` 构建特性，普通 HTTP 路由可把 Bearer 验证与业务授权交给独立的 gRPC 服务。网关掌握服务身份、调用范围、主体合同和实际写头权限。授权成功后，网关可以[按可信用户计量](admission.md)，允许独立入口在指定范围内提出成本。网关不启动处理器，处理器不会取得节点文件、网关配置或其他入口的原始输入。
+
+授权也可交给[受管 HTTPS JSON 服务](#https-json-授权裁决)，与同一路由的 gRPC 认证组合。
 
 ## 发布方声明
 
@@ -196,6 +198,39 @@ upstreams:
 - `authenticate` 必须唯一。原始 Bearer 与客户端自报的同名身份头都不会进入业务副本。没有单份有效格式的凭据或处理器明确判定无效时返回 401 并发出 Bearer 挑战。签发的主体受类型、字段、受众和剩余寿命约束。权限集合不满足或授权器返回已登记的拒绝原因时返回 403。
 - 处理器调用失败、回复不完整、主体不合规、过期、撤权或调用额度不足时返回 503。处理器已经收到令牌却回答 `missing` 也属于协议错误。入口不允许失败开放。业务上游重试不重新调用认证和授权，每次发送前重新检查主体期限和已使用的裁决授权，最后覆盖 `X-Shop-User`。
 - 绑定可申请 `log.emit` 并单独批准模板，此时服务必须支持 `diagnostics.batch.v1`。单次最多 8 条事件和 8192 字节诊断批次。畸形诊断会丢弃并计数，业务裁决独立核验。管理台按绑定显示已协商的部署、额度、诊断模式和分类计数。升级或回滚需重新指定目标摘要的服务与授权。
+
+## HTTPS JSON 授权裁决
+
+带 `plugin-processor` 的节点在 `GET /api/plugins/capabilities` 的 `http_protocols` 公布 `naway.processor/v1`。签名包声明 `authorize` 入口，使用普通 HTTP 路由的正向授权规则与失败关闭绑定。安装把精确制品摘要、发布版本与 `service_ref` 关联到[独立部署记录](#部署方锁定身份)。
+
+```yaml
+runtime: { kind: http, protocol: naway.processor/v1, release: catalog-authorization }
+hooks:
+  - phase: authorize
+    entry: check
+    protocols: [http]
+    effects: [read_only]
+    reason_codes: [PERMISSION_REQUIRED]
+    requires: [principal.read, request.target.read, authorization.decide]
+    reads:
+      principal: { mode: paths, paths: [/permissions] }
+      target: [method, service]
+```
+
+服务在部署记录的 TLS 名称和固定套接字上接受两个 `POST` 请求。正文使用 `application/json`，可带 `charset=utf-8`。每个成员使用部署方批准的信任根。协商与业务调用使用独立的期限，协议不使用重定向、环境代理、压缩或透明重投。
+
+- `/naway.processor/v1/describe` 接收 `plugin` 和 `required_features`。回复给出 `plugin`、`release`、`features` 与 `entries`，每个入口包含 `name`、`phase: authorize`、`max_input_bytes` 和 `max_output_bytes`。全部副本的包版本、发布版本、入口表与预算通过后才发布路由。
+- `/naway.processor/v1/invoke` 接收 `call_id`、`request_id`、`generation`、`binding`、`plugin`、`entry`、`remaining_ms`、`config`、`authorize` 和已批准的可选 `target`。 `authorize.identity` 为 `{"kind":"anonymous"}` 或 `{"kind":"principal","data":{"permissions":["read"]}}`。 `data` 只有当前入口获准的主体业务字段，`authorize.resource` 当前为空数组。
+
+成功的协议应答使用 HTTP 200 和同一 `call_id`、`generation`。后者是无前导零的十进制字符串。以下是三种可用的 `result` 对象。
+
+```json
+{"outcome":"allow"}
+{"outcome":"deny","reason_code":"PERMISSION_REQUIRED"}
+{"outcome":"failure","code":"unavailable"}
+```
+
+`deny` 只能使用签名入口列出的原因。 `failure.code` 可用 `unavailable`、`invalid_reply` 或 `capacity`。业务拒绝返回 403。授权撤销、连接异常、重复 JSON 字段、未知动作、响应超预算和关联不符均不能形成允许结果，受保护业务上游不会收到请求。此入口的原始 JSON 请求与响应以实际字节核算，无需接收原始凭据、主体元数据或主动诊断。
 
 ## 11 的受管 HTTPS 账户查询
 

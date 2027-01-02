@@ -868,10 +868,10 @@ impl Request<'_> {
                 return Err(Fault::Unavailable);
             };
             #[cfg(not(feature = "native-plugins"))]
-            let Client::Grpc(remote) = client.as_ref();
+            let Client::Remote(remote) = client.as_ref();
             #[cfg(feature = "native-plugins")]
             let remote = match client.as_ref() {
-                Client::Grpc(remote) => remote,
+                Client::Remote(remote) => remote,
                 // 身份查询要求远端握手已锁定部署代际；原生入口无法证明具备本次查询权限。
                 Client::Native(_) => return Err(Fault::Unavailable),
             };
@@ -959,11 +959,11 @@ impl Request<'_> {
             return Err(Fault::Timeout);
         }
         let limit = match client.as_ref() {
-            Client::Grpc(remote) => remote.input,
+            Client::Remote(remote) => remote.input,
             #[cfg(feature = "native-plugins")]
             Client::Native(pool) => pool.input(),
         };
-        if request.encoded_len() > limit {
+        if !entry.https && request.encoded_len() > limit {
             return Err(Fault::Capacity);
         }
         super::dependencies::validate_lookup_permit(dependency.as_deref())?;
@@ -1029,10 +1029,7 @@ impl Request<'_> {
             _ = slot.revoked() => return Err(Fault::Unavailable),
             _ = lookup_revoked => return Err(Fault::Unavailable),
             _ = shared_revoked => return Err(Fault::Unavailable),
-            result = tokio::time::timeout_at(deadline.into(),async {
-                invocation.event.dispatched();
-                client.invoke(step,request).await
-            }) => result.map_err(|_|Fault::Timeout)?,
+            result = tokio::time::timeout_at(deadline.into(),client.invoke(step, request, invocation.event)) => result.map_err(|_|Fault::Timeout)?,
         };
         if Instant::now() >= deadline {
             return Err(Fault::Timeout);
@@ -1062,20 +1059,20 @@ impl Client {
     /// 参数说明:
     /// - `step`：本路由上的执行计划和计数归属。
     /// - `request`：已核验预算的最小输入。
+    /// - `event`：实际向执行器投递时更新的调用轨迹。
     ///
     /// 返回：独立的裁决和受限诊断，底层调用失败不更换执行器。
     async fn invoke(
         &self,
         step: &Step,
         request: v1::InvokeRequest,
+        event: &Span,
     ) -> Result<(v1::InvokeReply, Reply), Fault> {
         match self {
-            Self::Grpc(remote) => {
-                step.metrics.calls.fetch_add(1, Ordering::Relaxed);
-                remote.invoke(step, request).await
-            }
+            Self::Remote(remote) => remote.invoke(step, request, event).await,
             #[cfg(feature = "native-plugins")]
             Self::Native(pool) => {
+                event.dispatched();
                 let (reply, batch) = pool
                     .invoke(request, &step.metrics.calls, &step.enabled_templates())
                     .await?;
@@ -1113,17 +1110,36 @@ impl Remote {
     /// 参数说明:
     /// - `step`：提供允许的诊断模板和调用计数的步骤。
     /// - `request`：已完成关联和预算校验的单次输入。
+    /// - `event`：只有定稿输入获得发送资格后才登记投递。
     ///
     /// 返回：严格解码的裁决以及相互独立的事件列表，不转发远端错误文本。
     async fn invoke(
         &self,
         step: &Step,
         request: v1::InvokeRequest,
+        event: &Span,
     ) -> Result<(v1::InvokeReply, Reply), Fault> {
-        // 逻辑授权对应本次唯一 RPC。成员失败后不得把已提交的裁决交给其它副本重做。
-        let super::remote::Member::Grpc(client) = self.member() else {
-            return Err(Fault::Unavailable);
+        use super::remote::Member;
+        // 单次授权只移交一个成员，未知结果不能交给其他副本重做。
+        let client = match self.member() {
+            Member::Grpc(client) => client,
+            Member::HttpDecision(client) => {
+                let body = super::http_decisions::encode(&request)?;
+                // HTTP 按实际 JSON 字节计量，不能拿较小的 Protobuf 估值充当发送许可。
+                if body.len() > self.input {
+                    return Err(Fault::Capacity);
+                }
+                event.dispatched();
+                step.metrics.calls.fetch_add(1, Ordering::Relaxed);
+                let verdict = client
+                    .invoke(body, request.remaining_ms, self.output)
+                    .await?;
+                return Ok((verdict, diagnostics(&[])));
+            }
+            Member::HttpHeaders(_) => return Err(Fault::Unavailable),
         };
+        event.dispatched();
+        step.metrics.calls.fetch_add(1, Ordering::Relaxed);
         if !self.diagnostics {
             let verdict = client
                 .invoke(request, self.input, self.output)

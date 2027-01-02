@@ -196,7 +196,11 @@ impl Deployments {
         );
         if matches!(&package.manifest.runtime, Runtime::Http { .. }) {
             for address in record.members() {
-                super::http_headers::Http::base(record, address)?;
+                if package.manifest.runtime.https_decision() {
+                    super::http_decisions::Http::base(record, address)?;
+                } else {
+                    super::http_headers::Http::base(record, address)?;
+                }
             }
         }
         Ok(Some(record.clone()))
@@ -260,7 +264,8 @@ impl Deployment {
 
 pub(super) enum Member {
     Grpc(Processor),
-    Http(super::http_headers::Http),
+    HttpHeaders(super::http_headers::Http),
+    HttpDecision(super::http_decisions::Http),
 }
 
 pub(in crate::extensions::platform) struct Remote {
@@ -294,7 +299,7 @@ impl Remote {
             "max_output_bytes": self.output, "diagnostics": self.diagnostics,
         });
         report["transport"] = serde_json::json!(match self.clients.first() {
-            Some(Member::Http(_)) => "https",
+            Some(Member::HttpHeaders(_) | Member::HttpDecision(_)) => "https",
             _ => "grpc",
         });
         #[cfg(feature = "redis-runtime")]
@@ -440,7 +445,6 @@ impl Remote {
     ///
     /// 参数说明:
     /// - `bound`：已获准的绑定与制品。
-    /// - `decision`：签名合同要求的完整入口与最小预算。
     /// - `record`：确定服务身份与共享信任边界的部署记录。
     /// - `address`：本次协商的具体成员。
     /// - `diagnostics`：当前绑定是否强制要求主动诊断。
@@ -453,7 +457,7 @@ impl Remote {
         diagnostics: bool,
     ) -> Result<(Member, usize, usize)> {
         if let Some(headers) = bound.remote_headers.as_ref().filter(|h| h.http) {
-            let member = Member::Http(super::http_headers::Http::new(record, address)?);
+            let member = Member::HttpHeaders(super::http_headers::Http::new(record, address)?);
             let (input, output) = headers.negotiate(bound, &member, &record.release).await?;
             return Ok((member, input, output));
         }
@@ -487,15 +491,19 @@ impl Remote {
                 }
             }
         }
-        let client = Processor::new(
-            record
-                .endpoint(address)?
-                .connect()
-                .await
-                .context("processor TLS connection failed")?,
-        );
+        let https = bound.decision.as_ref().is_some_and(|entry| entry.https);
+        let member = if https {
+            Member::HttpDecision(super::http_decisions::Http::new(record, address)?)
+        } else {
+            Member::Grpc(Processor::new(
+                record
+                    .endpoint(address)?
+                    .connect()
+                    .await
+                    .context("processor TLS connection failed")?,
+            ))
+        };
         if let Some(headers) = &bound.remote_headers {
-            let member = Member::Grpc(client);
             let (input, output) = headers.negotiate(bound, &member, &record.release).await?;
             return Ok((member, input, output));
         }
@@ -503,16 +511,18 @@ impl Remote {
             .decision
             .as_ref()
             .context("processor decision missing")?;
-        let reply = client
-            .describe(
-                DescribeRequest {
-                    plugin: bound.plugin.clone(),
-                    required_features: features.clone(),
-                },
-                Duration::from_secs(2),
-            )
-            .await
-            .map_err(|_| anyhow::anyhow!("processor negotiation failed"))?;
+        let request = DescribeRequest {
+            plugin: bound.plugin.clone(),
+            required_features: features.clone(),
+        };
+        let reply = match &member {
+            Member::Grpc(client) => client
+                .describe(request, Duration::from_secs(2))
+                .await
+                .map_err(|_| anyhow::anyhow!("processor negotiation failed"))?,
+            Member::HttpDecision(client) => client.describe(request).await?,
+            Member::HttpHeaders(_) => anyhow::bail!("decision requires a decision transport"),
+        };
         unique(&reply.features, 32)?;
         for feature in &reply.features {
             identifier(feature)?;
@@ -565,12 +575,14 @@ impl Remote {
                 && output
                     >= if resume {
                         192
+                    } else if https {
+                        128
                     } else {
                         64
                     },
             "insufficient negotiated processor budget"
         );
-        Ok((Member::Grpc(client), input, output))
+        Ok((member, input, output))
     }
 }
 
@@ -625,7 +637,7 @@ pub(in crate::extensions::platform) fn prepare(catalog: &Catalog, start: bool) -
         .iter()
         .map(
             |bound| match bound.decision.as_ref().map(|decision| &decision.provider) {
-                Some(Provider::Grpc(record)) => record.replicas.len().max(1),
+                Some(Provider::Remote(record)) => record.replicas.len().max(1),
                 _ if bound.rate.is_some() => bound
                     .rate
                     .as_ref()
@@ -668,7 +680,7 @@ pub(in crate::extensions::platform) fn prepare(catalog: &Catalog, start: bool) -
                                 .await.map(Client::Native);
                         }
                     }
-                    Remote::prepare(&bound).await.map(Box::new).map(Client::Grpc)
+                    Remote::prepare(&bound).await.map(Box::new).map(Client::Remote)
                 };
                 let client = tokio::select! {
                     biased;

@@ -52,21 +52,8 @@ impl Http {
         timeout: Duration,
         limit: usize,
     ) -> Result<R, Fault> {
-        let url = self.base.join(path).map_err(|_| Fault::Unavailable)?;
-        let response = self
-            .client
-            .post(url)
-            .timeout(timeout)
-            .header("content-type", "application/json")
-            .header("accept", "application/json")
-            .body(body)
-            .send()
-            .await
-            .map_err(http_transport::transport_fault)?;
-        if response.status() != reqwest::StatusCode::OK {
-            return Err(Fault::InvalidReply);
-        }
-        let bytes = http_transport::read_json(response, limit).await?;
+        let bytes =
+            http_transport::post_json(&self.client, &self.base, path, body, timeout, limit).await?;
         // Serde 还接受按字段次序排列的元组。先限制对象形状，再对原始字节做强类型解码以拒绝重复键。
         let shape = serde_json::from_slice::<Value>(&bytes).map_err(|_| Fault::InvalidReply)?;
         if !shape.is_object() || !valid_shape(&shape) {

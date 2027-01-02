@@ -1434,7 +1434,7 @@ upstreams:
 
 Unix 节点启用 `wasm-plugins` 后，签名包可以交付[独立 Wasm 头部入口](docs/plugins.md#签名-wasm-头部入口)。模块在独立进程中编译和执行，按路由授权取得最小数据视图，每次调用重建线性内存并限制指令与等待时间。
 
-启用 `plugin-processor` 可在同一套安装与审批流程中接入[独立 gRPC 认证和授权服务](docs/processor.md)。网关分别锁定制品与服务身份，按入口投影业务主体，在每次业务发送前复核有效期和撤权状态。[处理器 SDK](sdk/rust/naway-processor/README.md)提供可生成跨语言接口的协议与 Rust 服务端。
+启用 `plugin-processor` 可在同一套安装与审批流程中接入 gRPC 认证及授权服务，普通 HTTP 路由也可绑定 HTTPS JSON 授权。网关分别锁定制品与服务身份，按入口投影业务主体，在每次业务发送前复核有效期和撤权状态。[处理器配置](docs/processor.md) · [HTTPS 授权合同](docs/processor.md#https-json-授权裁决) · [跨语言接口与 Rust 服务端](sdk/rust/naway-processor/README.md)
 
 启用 `native-plugins` 后，业务团队可将 Rust、C 或 C++ 编写的[原生授权入口](docs/native-plugins.md)随签名包交付。支持的 Linux AArch64 节点使用独立的 `naway-plugin-runner` 运行动态库，网关按工作区、安装与授权分配进程，换版和撤权无需重启网关。
 

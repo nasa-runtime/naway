@@ -133,7 +133,8 @@ impl Headers {
                 .describe_headers(request, Duration::from_secs(2))
                 .await
                 .map_err(|_| anyhow::anyhow!("header negotiation failed"))?,
-            Member::Http(client) => client.describe(request).await?,
+            Member::HttpHeaders(client) => client.describe(request).await?,
+            Member::HttpDecision(_) => anyhow::bail!("header contract requires a header transport"),
         };
         unique(&reply.features, 32)?;
         for feature in &reply.features {
@@ -264,10 +265,10 @@ impl Headers {
             .load_full()
             .ok_or(Fault::Unavailable)?;
         #[cfg(not(feature = "native-plugins"))]
-        let Client::Grpc(remote) = client.as_ref();
+        let Client::Remote(remote) = client.as_ref();
         #[cfg(feature = "native-plugins")]
         let remote = match client.as_ref() {
-            Client::Grpc(remote) => remote,
+            Client::Remote(remote) => remote,
             #[cfg(feature = "native-plugins")]
             Client::Native(_) => return Err(Fault::Unavailable),
         };
@@ -283,7 +284,7 @@ impl Headers {
             return Err(Fault::Capacity);
         }
         let reply = match remote.member() {
-            Member::Http(client) => {
+            Member::HttpHeaders(client) => {
                 client
                     .invoke(&request, remote.input, remote.output, event)
                     .await?
@@ -300,6 +301,7 @@ impl Headers {
                         _ => Fault::Transport,
                     })?
             }
+            Member::HttpDecision(_) => return Err(Fault::Unavailable),
         };
         if Instant::now() >= deadline {
             return Err(Fault::Timeout);

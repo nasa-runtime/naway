@@ -185,7 +185,7 @@ impl Slot {
         if let Some(client) = self.channels.processor.load_full() {
             return match client.as_ref() {
                 // 这里只证明已完成协商并持有客户端，远端即时健康由调用结果单独表达。
-                super::processor::Client::Grpc(_) => PoolMark {
+                super::processor::Client::Remote(_) => PoolMark {
                     created: 1,
                     retired: 0,
                     ready: true,
@@ -531,7 +531,7 @@ impl Generation {
         let state = self.registry.read();
         let slot = state.active.get(*bound.slot.get()?)?;
         match slot.channels.processor.load_full().as_deref()? {
-            super::processor::Client::Grpc(remote) => Some(remote.budgets()),
+            super::processor::Client::Remote(remote) => Some(remote.budgets()),
             #[cfg(feature = "native-plugins")]
             super::processor::Client::Native(_) => None,
         }
@@ -552,7 +552,7 @@ impl Generation {
         let pool = Option::<serde_json::Value>::None;
         #[cfg(feature = "plugin-processor")]
         let (remote, native) = match slot.channels.processor.load_full().as_deref() {
-            Some(super::processor::Client::Grpc(remote)) => {
+            Some(super::processor::Client::Remote(remote)) => {
                 (Some(remote.describe()), None::<serde_json::Value>)
             }
             #[cfg(feature = "native-plugins")]

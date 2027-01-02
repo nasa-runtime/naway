@@ -314,10 +314,10 @@ impl Operation {
                         .load_full()
                         .ok_or(Fault::Unavailable)?;
                     #[cfg(not(feature = "native-plugins"))]
-                    let Client::Grpc(remote) = client.as_ref();
+                    let Client::Remote(remote) = client.as_ref();
                     #[cfg(feature = "native-plugins")]
                     let remote = match client.as_ref() {
-                        Client::Grpc(remote) => remote,
+                        Client::Remote(remote) => remote,
                         Client::Native(_) => return Err(Fault::Unavailable),
                     };
                     let job = provider.propose(

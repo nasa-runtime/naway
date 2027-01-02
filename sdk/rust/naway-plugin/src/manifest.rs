@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// 受管 HTTPS JSON 一元授权协议。
+pub const HTTPS_DECISION_PROTOCOL: &str = "naway.processor/v1";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -219,6 +222,15 @@ impl Runtime {
         matches!(self,Self::Http{protocol,..} if protocol=="naway.headers/v1")
             || matches!(self, Self::Grpc {protocol,..} if protocol=="naway.extensions.v1.HeaderProcessor")
     }
+
+    /// 业务作用：识别签名清单明确请求的 HTTPS 裁决合同。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：只有精确协议与 HTTP 运行方式同时匹配时为真。
+    pub fn https_decision(&self) -> bool {
+        matches!(self, Self::Http {protocol, ..} if protocol == HTTPS_DECISION_PROTOCOL)
+    }
 }
 
 impl Manifest {
@@ -356,7 +368,13 @@ impl Manifest {
                 release,
             } => {
                 identifier(release)?;
-                ensure!(protocol == "naway.headers/v1", "unsupported HTTP contract");
+                ensure!(
+                    matches!(
+                        protocol.as_str(),
+                        "naway.headers/v1" | HTTPS_DECISION_PROTOCOL
+                    ),
+                    "unsupported HTTP contract"
+                );
             }
             Runtime::Native {
                 abi,
@@ -505,6 +523,16 @@ impl Hook {
                             "log.emit" | "principal.read" | "principal.export"
                         )
                     })
+            }
+            Runtime::Http {
+                protocol,
+                ..
+            } if protocol == HTTPS_DECISION_PROTOCOL => {
+                phase == "authorize"
+                    && !self
+                        .requires
+                        .iter()
+                        .any(|name| matches!(name.as_str(), "log.emit" | "lookup.consume"))
             }
             Runtime::Http {
                 ..

@@ -2029,15 +2029,17 @@ fn bind(
     let provider = match &manifest.runtime {
         Runtime::Grpc {
             ..
-        } if remote_headers.is_some() || rate.is_some() => None,
-        Runtime::Grpc {
+        }
+        | Runtime::Http {
             ..
-        } => Some(super::processor::Provider::Grpc(
-            installed
-                .deployment
-                .clone()
-                .context("processor deployment missing")?,
-        )),
+        } if remote_headers.is_none() && rate.is_none() => {
+            Some(super::processor::Provider::Remote(
+                installed
+                    .deployment
+                    .clone()
+                    .context("processor deployment missing")?,
+            ))
+        }
         #[cfg(feature = "native-plugins")]
         Runtime::Native {
             release,

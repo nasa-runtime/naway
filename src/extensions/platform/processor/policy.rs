@@ -19,6 +19,7 @@ pub(in crate::extensions::platform) struct Decision {
     pub(super) entries: BTreeMap<String, Phase>,
     pub(super) hook: Hook,
     pub(super) minimum_input: usize,
+    pub(super) https: bool,
     audience: Option<String>,
 }
 
@@ -124,8 +125,10 @@ pub(in crate::extensions::platform) fn check_grant(
     entry: &Hook,
 ) -> Result<()> {
     let native = matches!(package.manifest.runtime, Runtime::Native { .. });
+    let https = package.manifest.runtime.https_decision();
     ensure!(
         (native
+            || https
             || matches!(&package.manifest.runtime,Runtime::Grpc{protocol,..} if protocol=="naway.extensions.v1.Processor"))
             && entry.effects == ["read_only"]
             && entry.inputs.is_empty()
@@ -135,6 +138,14 @@ pub(in crate::extensions::platform) fn check_grant(
             && grant.limits.max_memory_bytes.is_none()
             && grant.limits.max_instructions.is_none(),
         "unsupported processor effect, field or budget"
+    );
+    // HTTPS 裁决只能读取常规授权投影，不能继承需要独立协商的诊断或账户事实消费能力。
+    ensure!(
+        !https
+            || (entry.phase == "authorize"
+                && grant.principal_lookup.is_none()
+                && grant.log_templates.is_empty()),
+        "unsupported HTTPS decision grant"
     );
     unique(&grant.services, 16)?;
     unique(&grant.target_fields, 6)?;
@@ -332,10 +343,10 @@ impl Decision {
     ///
     /// 参数说明: 无。
     ///
-    /// 返回：只对具名 gRPC 通道提供同代部署记录，其他执行方式拒绝。
+    /// 返回：只对具名远端通道提供同代部署记录，其他执行方式拒绝。
     pub(super) fn deployment(&self) -> Result<&Deployment> {
         match &self.provider {
-            Provider::Grpc(record) => Ok(record),
+            Provider::Remote(record) => Ok(record),
             #[cfg(feature = "native-plugins")]
             Provider::Native(_) => anyhow::bail!("remote processor required"),
         }
@@ -389,7 +400,8 @@ impl Decision {
             entries.insert(hook.entry.clone(), phase);
         }
         let lookup = grant.principal.as_ref().and_then(|g| g.lookup.as_ref());
-        let minimum_input = if lookup.is_some_and(|g| g.resume.is_some()) {
+        let https = manifest.runtime.https_decision();
+        let minimum_input = if https || lookup.is_some_and(|g| g.resume.is_some()) {
             256
         } else {
             64
@@ -403,15 +415,21 @@ impl Decision {
                 nodes.max(sources)
             });
         ensure!(
-            grant.limits.max_input_bytes >= minimum_input && grant.limits.max_output_bytes >= 64,
+            grant.limits.max_input_bytes >= minimum_input
+                && grant.limits.max_output_bytes
+                    >= if https {
+                        128
+                    } else {
+                        64
+                    },
             "processor grant cannot carry required fields"
         );
         if let Some(issuer) = grant.principal.as_ref().filter(|g| g.lookup.is_some()) {
             #[cfg(not(feature = "native-plugins"))]
-            let Provider::Grpc(record) = &provider;
+            let Provider::Remote(record) = &provider;
             #[cfg(feature = "native-plugins")]
             let record = match &provider {
-                Provider::Grpc(record) => record,
+                Provider::Remote(record) => record,
                 // 查询许可必须绑定远端部署的资源版本，原生执行方式没有相应的部署记录。
                 Provider::Native(_) => anyhow::bail!("lookup requires gRPC"),
             };
@@ -445,6 +463,7 @@ impl Decision {
             provider,
             entries,
             minimum_input,
+            https,
             hook: entry.clone(),
             audience,
         })
