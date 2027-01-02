@@ -6,7 +6,7 @@ use super::{super::supervision::Fault, http_transport, remote::Deployment};
 use anyhow::Result;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use naway_processor::v1;
-use serde::Deserialize;
+use serde::{de::Error as _, Deserialize, Deserializer};
 use serde_json::{json, Value};
 use std::{net::SocketAddr, time::Duration};
 
@@ -87,6 +87,7 @@ impl Http {
                     phase: match entry.phase {
                         Phase::Authenticate => v1::Phase::Authenticate.into(),
                         Phase::Authorize => v1::Phase::Authorize.into(),
+                        Phase::Admit => v1::Phase::Admit.into(),
                     },
                     max_input_bytes: entry.max_input_bytes,
                     max_output_bytes: entry.max_output_bytes,
@@ -151,6 +152,7 @@ struct Entry {
 enum Phase {
     Authenticate,
     Authorize,
+    Admit,
 }
 
 #[derive(Deserialize)]
@@ -175,6 +177,12 @@ enum Verdict {
     Deny {
         reason_code: String,
     },
+    Admission {
+        policy_id: String,
+        cost: u32,
+        #[serde(default, deserialize_with = "tighter_limit")]
+        tighter_limit: Option<u64>,
+    },
     Failure {
         code: Failure,
     },
@@ -196,13 +204,7 @@ impl Reply {
     /// 返回：关联代和裁决可精确表示时交付原宿主结构，非规范代号直接拒绝。
     fn into_wire(self) -> Result<v1::InvokeReply, Fault> {
         use v1::invoke_reply::Result as Outcome;
-        let generation = self
-            .generation
-            .parse::<u64>()
-            .map_err(|_| Fault::InvalidReply)?;
-        if generation.to_string() != self.generation {
-            return Err(Fault::InvalidReply);
-        }
+        let generation = decimal(&self.generation).ok_or(Fault::InvalidReply)?;
         let result = match self.result {
             Verdict::Principal {
                 kind,
@@ -216,6 +218,15 @@ impl Reply {
                 reason_code,
             } => Outcome::Deny(v1::Denial {
                 reason_code,
+            }),
+            Verdict::Admission {
+                policy_id,
+                cost,
+                tighter_limit,
+            } => Outcome::Admission(v1::Admission {
+                policy_id,
+                cost,
+                tighter_limit,
             }),
             Verdict::Failure {
                 code,
@@ -238,6 +249,29 @@ impl Reply {
     }
 }
 
+/// 业务作用：以唯一十进制编码传递配置代及账本上限，保持任意语言的无符号整数精度。
+///
+/// 参数说明:
+/// - `raw`：对端提交的无符号十进制字符串。
+///
+/// 返回：数值和标准编码同时有效时返回整数，否则拒绝使用。
+fn decimal(raw: &str) -> Option<u64> {
+    let value = raw.parse::<u64>().ok()?;
+    (value.to_string() == raw).then_some(value)
+}
+
+/// 业务作用：严格辨认显式准入上限，避免 null 或其他类型解除更严额度。
+///
+/// 参数说明:
+/// - `decoder`：准入回包中已经出现的上限字段。
+///
+/// 返回：规范字符串解码为明确上限。字段缺席由外层默认规则处理，出现时非法表示使回复失败。
+fn tighter_limit<'de, D: Deserializer<'de>>(decoder: D) -> Result<Option<u64>, D::Error> {
+    let raw = String::deserialize(decoder)?;
+    let limit = decimal(&raw).ok_or_else(|| D::Error::custom("invalid admission limit"))?;
+    Ok(Some(limit))
+}
+
 /// 业务作用：只转换宿主已冻结的单次身份裁决输入，转换器不读取原请求。
 ///
 /// 参数说明:
@@ -250,6 +284,13 @@ pub(super) fn encode(request: &v1::InvokeRequest) -> Result<Vec<u8>, Fault> {
     let (phase, input) = match &request.input {
         Some(Input::Authenticate(auth)) => ("authenticate", credentials::encode(auth)?),
         Some(Input::Authorize(auth)) => ("authorize", authorization(auth)?),
+        Some(Input::Admit(admit)) => (
+            "admit",
+            json!({
+                "identity": identity(admit.identity.as_ref())?,
+                "permitted_policy_ids": admit.permitted_policy_ids,
+            }),
+        ),
         _ => return Err(Fault::Unavailable),
     };
     let config =
@@ -284,38 +325,44 @@ pub(super) fn encode(request: &v1::InvokeRequest) -> Result<Vec<u8>, Fault> {
     serde_json::to_vec(&body).map_err(|_| Fault::InvalidReply)
 }
 
-/// 业务作用：只把已认证或明确匿名的授权投影视图交给远端，不传递宿主的身份元数据。
+/// 业务作用：把授权入口单独批准的主体和资源投影组织为确定的输入。
 ///
 /// 参数说明:
 /// - `input`：当前授权阶段经过独立批准的主体及资源投影。
 ///
-/// 返回：资源和主体字段有确定表示时成功。缺少明确分支或意外出现宿主元数据时拒绝。
+/// 返回：资源及主体投影均有确定表示时成功，任何字段异常使整份输入关闭。
 fn authorization(input: &v1::AuthorizeInput) -> Result<Value, Fault> {
-    use v1::identity_view::Identity;
-    let identity = match input
-        .identity
-        .as_ref()
-        .and_then(|view| view.identity.as_ref())
-    {
-        Some(Identity::Anonymous(_)) => json!({"kind": "anonymous"}),
-        Some(Identity::Principal(view))
-            if view.issuer.is_empty() && view.kind.is_empty() && view.subject.is_empty() =>
-        {
-            json!({
-                "kind": "principal",
-                "data": crate::extensions::json::decode(&view.principal_json)
-                    .map_err(|_| Fault::InvalidReply)?,
-            })
-        }
-        // 此协议只授予业务字段投影。带有宿主身份元数据的输入不能传给授权服务。
-        _ => return Err(Fault::InvalidReply),
-    };
+    let identity = identity(input.identity.as_ref())?;
     let resources = input
         .resource
         .iter()
         .map(attribute)
         .collect::<Result<Vec<_>, _>>()?;
     Ok(json!({"identity": identity, "resource": resources}))
+}
+
+/// 业务作用：为读取主体的裁决入口提供与独立授权相符的业务视图。
+///
+/// 参数说明:
+/// - `input`：宿主按当前入口合同投影的主体。
+///
+/// 返回：明确的匿名或业务字段对象。缺少身份分支及携带宿主身份元数据均拒绝。
+fn identity(input: Option<&v1::IdentityView>) -> Result<Value, Fault> {
+    use v1::identity_view::Identity;
+    match input.and_then(|view| view.identity.as_ref()) {
+        Some(Identity::Anonymous(_)) => Ok(json!({"kind": "anonymous"})),
+        Some(Identity::Principal(view))
+            if view.issuer.is_empty() && view.kind.is_empty() && view.subject.is_empty() =>
+        {
+            Ok(json!({
+                "kind": "principal",
+                "data": crate::extensions::json::decode(&view.principal_json)
+                    .map_err(|_| Fault::InvalidReply)?,
+            }))
+        }
+        // 此协议只授予业务字段投影。带有宿主身份元数据的输入不能传给授权服务。
+        _ => Err(Fault::InvalidReply),
+    }
 }
 
 /// 业务作用：保留资源属性的原始类型与整数精度，投递前仍遵从同一授权投影。

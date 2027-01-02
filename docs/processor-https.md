@@ -1,6 +1,6 @@
 # 受管 HTTPS JSON 处理器
 
-为编入 `plugin-processor` 的普通 HTTP 路由提供直接 Bearer 认证和授权。部署方为每个入口独立批准制品、目标和投影。签名清单的参数、授权与路由配置沿用公共处理器合同。[处理器配置](processor.md)
+为编入 `plugin-processor` 的普通 HTTP 路由提供直接 Bearer 认证、授权和主体准入成本建议。部署方为每个入口独立批准制品、目标和投影。签名清单的参数、授权与路由配置沿用公共处理器合同。[处理器配置](processor.md)
 
 ## HTTPS JSON 授权裁决
 
@@ -22,7 +22,7 @@ hooks:
 
 服务在部署记录的 TLS 名称和固定套接字上接受两个 `POST` 请求。正文使用 `application/json`，可带 `charset=utf-8`。每个成员使用部署方批准的信任根。协商与业务调用使用独立的期限，协议不使用重定向、环境代理、压缩或透明重投。
 
-- `/naway.processor/v1/describe` 接收 `plugin` 和 `required_features`。回复给出 `plugin`、`release`、`features` 与 `entries`，每个入口包含 `name`、`phase`、`max_input_bytes` 和 `max_output_bytes`。 `phase` 与各自清单中的 `authenticate` 或 `authorize` 一致。全部副本的包版本、发布版本、入口表与预算通过后才发布路由。
+- `/naway.processor/v1/describe` 接收 `plugin` 和 `required_features`。回复给出 `plugin`、`release`、`features` 与 `entries`，每个入口包含 `name`、`phase`、`max_input_bytes` 和 `max_output_bytes`。 `phase` 与各自清单中的 `authenticate`、`authorize` 或 `admit` 一致。全部副本的包版本、发布版本、入口表与预算通过后才发布路由。
 - `/naway.processor/v1/invoke` 接收 `call_id`、`request_id`、`generation`、`binding`、`plugin`、`entry`、`remaining_ms`、`config`、`authorize` 和已批准的可选 `target`。 `authorize.identity` 为 `{"kind":"anonymous"}` 或 `{"kind":"principal","data":{"permissions":["read"]}}`。 `data` 只有当前入口获准的主体业务字段，`authorize.resource` 当前为空数组。
 
 成功的协议应答使用 HTTP 200 和同一 `call_id`、`generation`。后者是无前导零的十进制字符串。以下是三种可用的 `result` 对象。
@@ -48,3 +48,13 @@ hooks:
 ```
 
 `valid_for_ms` 为整数毫秒，从本次调用开始计时，最终期限取 Grant 与候选建议的较小值。网关校验主体类别、标识、业务 Schema、字段权限及剩余期限。 `{"outcome":"invalid"}` 返回 401。未经认证的请求不进入后续授权与业务发送。当前 HTTPS 认证提供直接 Bearer 验证，受管查询及主动诊断使用对应的 gRPC 合同。
+
+## HTTPS JSON 准入成本
+
+签名包声明 `admit` 和 `admission.propose`。Grant 独立绑定准入策略和允许的成本范围。宿主完成认证与授权后，当前阶段的 `invoke` 请求携带 `admit`，其中 `identity` 只包含获准投影，`permitted_policy_ids` 列出这一入口可建议成本的策略。[主体准入配置](admission.md#按请求建议成本)
+
+```json
+{"outcome":"admission","policy_id":"catalog","cost":2,"tighter_limit":"20"}
+```
+
+`cost` 是正整数。`tighter_limit` 可省略，存在时使用规范十进制字符串，且为不超过部署上限的正数。合法建议由宿主计量一次，业务回源重试复用同一次扣减。服务也可用 `deny` 返回清单批准的原因，或用 `failure` 报告固定故障。服务给出允许范围外的策略、成本或上限时，宿主关闭请求入口，既不扣减也不回源。

@@ -83,6 +83,8 @@ runtime_state:
 
 将 `price` 加到保护条目的 `required_bindings`，在路由的 `plugins` 下增加 `admit: [{ binding: price, enabled: true }]`。一条路由最多一个成本入口。它只能返回已登记的拒绝原因或一份 `Admission`，其中 `policy_id` 必须为授权的策略，`cost` 在授权区间内，`tighter_limit` 若出现必须为正数且不得大于策略上限。授权的最大成本不能超过 1000000 或策略上限。
 
+成本建议也可由受管 HTTPS JSON 入口返回，沿用相同的独立 Grant、主体投影和宿主计量。[HTTPS JSON 准入成本](processor-https.md#https-json-准入成本)
+
 ## 结果与观测
 
 - 认证或授权未通过不扣减。准入成功后，业务重试不再计量，回源失败或取消也不退款。用户另发的请求单独计量。网关不会处理业务扣款、退款或财务对账。

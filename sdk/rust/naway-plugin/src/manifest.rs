@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// 受管 HTTPS JSON 一元身份裁决协议。
+/// 受管 HTTPS JSON 一元裁决协议。
 pub const HTTPS_DECISION_PROTOCOL: &str = "naway.processor/v1";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -528,7 +528,7 @@ impl Hook {
                 protocol,
                 ..
             } if protocol == HTTPS_DECISION_PROTOCOL => {
-                matches!(phase, "authenticate" | "authorize")
+                matches!(phase, "authenticate" | "authorize" | "admit")
                     && !self
                         .requires
                         .iter()
