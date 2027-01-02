@@ -694,6 +694,27 @@ async fn register_gateway_spec(
 }
 
 impl NacosDiscoveryManager {
+    /// 业务作用：读取已批准管理来源的当前发现证据，管理查询不取得注册、本地拨号或发布资格。
+    /// 参数说明：
+    /// - `source`：管理面同代配置明确批准的连接和服务引用。
+    /// - `deadline`：所有来源共用的完整观测截止时刻。
+    ///
+    /// 返回：当前后端确认且仍有效的确切来源快照。失联、失权或未就绪时不返回旧成员。
+    pub(crate) async fn registry_membership(
+        &self,
+        source: &crate::config::model::RegistryServiceRef,
+        deadline: tokio::time::Instant,
+    ) -> anyhow::Result<nasa::discovery::runtime::Snapshot> {
+        let owner = self
+            .managed_owner
+            .get()
+            .context("managed discovery unavailable")?;
+        let client = owner.client(Some(&source.qualifier))?;
+        let observation = client.observe(&source.service, deadline).await?;
+        // 严格读取拒绝最近一次查询失败所留下的宽限快照，不把网络故障当成成员证据。
+        Ok(observation.snapshot(true)?)
+    }
+
     /// 业务作用: 为摘流、既有业务排空及写权回收分配同一个停止期限。
     ///
     /// 参数说明:

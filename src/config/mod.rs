@@ -56,9 +56,9 @@ use crate::upstream::{DynamicUpstreamStore, UpstreamDirectory};
 use model::{
     AcmeCfg, AdminAction, AdminApprovalCfg, AdminCfg, AdminResource, AdminRole, AdminRolloutCfg,
     ConfigSourceCfg, ControlPlaneCfg, ControlPlaneModeCfg, DiscoveryCfg, GatewayConfig, GuardFile,
-    Http3Cfg, ProxyCfg, ProxyProtocolCfg, ReusableSnippetCfg, RuntimeStateCfg, SentinelFile,
-    ServerCfg, ServerLimitsCfg, SnippetsCfg, StreamCfg, TimeoutCfg, XdsResourceOwnerCfg,
-    XdsStartupPolicyCfg,
+    Http3Cfg, ProxyCfg, ProxyProtocolCfg, RegistryServiceRef, ReusableSnippetCfg, RuntimeStateCfg,
+    SentinelFile, ServerCfg, ServerLimitsCfg, SnippetsCfg, StreamCfg, TimeoutCfg,
+    XdsResourceOwnerCfg, XdsStartupPolicyCfg,
 };
 
 /// 业务作用：承载一次成功候选的本地来源事实和附加依赖，禁止 watcher 自行猜测 profile 或观察目标。
@@ -159,6 +159,7 @@ pub struct GatewaySnapshot {
     pub expose_metrics: bool,
     /// 同代监控采样与有限静态成员计划，关闭后不发起监控外连。
     pub(crate) admin_monitor: Arc<monitor::Plan>,
+    pub(crate) admin_registry_membership: Arc<[RegistryServiceRef]>,
     /// 独立持久管理权威；数据请求不读取或等待此计划。
     pub admin_operations: Option<Arc<operations::Plan>>,
     /// 仅已验证的管理身份与目标可以进入接收和主动报告任务。
@@ -1851,6 +1852,8 @@ fn build_snapshot_from_config(
     let document_paths = candidate::Paths::new(cfg_path, &cfg);
     let discovery = crate::upstream::discovery::build_runtime_config(cfg.discovery, config_dir)
         .context("build discovery runtime config")?;
+    let admin_registry_membership =
+        monitor::build_registry_membership(cfg.admin.registry_membership, &discovery, &admin_auth)?;
     Ok(GatewaySnapshot {
         ip_policy,
         sentinel_rules: sentinel.rules,
@@ -1891,6 +1894,7 @@ fn build_snapshot_from_config(
         admin_listen: cfg.admin.listen,
         expose_metrics: cfg.admin.expose_metrics,
         admin_monitor,
+        admin_registry_membership,
         admin_operations,
         #[cfg(feature = "admin-grpc")]
         admin_management,

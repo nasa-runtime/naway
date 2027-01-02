@@ -14,6 +14,9 @@ pub struct AdminCfg {
     /// 内置实时监控，与Prometheus独立，不保留历史采样。
     #[serde(default)]
     pub monitor: AdminMonitorCfg,
+    /// 按具名注册来源读取管理成员证据，与业务选址及管理操作目标分别审批。
+    #[serde(default)]
+    pub registry_membership: Vec<RegistryServiceRef>,
     /// 独立节点管理连接；不依赖注册中心、配置中心或实时指标采样开关。
     #[serde(default)]
     pub management: crate::config::management::Config,
@@ -47,6 +50,7 @@ impl Default for AdminCfg {
             listen: default_admin_listen(),
             expose_metrics: true,
             monitor: AdminMonitorCfg::default(),
+            registry_membership: Vec::new(),
             management: crate::config::management::Config::default(),
             operations: crate::config::operations::Config::default(),
             auth: AdminAuthCfg::default(),

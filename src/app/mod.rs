@@ -379,6 +379,9 @@ pub(super) async fn run() -> Result<()> {
     if let Some(source) = &named_nacos {
         admin_state.attach_named_nacos(source.clone())?;
     }
+    if run_mode.runs_data() {
+        admin_state.attach_registry_membership(discovery.clone())?;
+    }
     #[cfg(feature = "node-actions")]
     admin_state.bind_node_action_boot()?;
     #[cfg(feature = "admin-grpc")]

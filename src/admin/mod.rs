@@ -189,6 +189,8 @@ pub struct AdminState {
     cluster: cluster::Runtime,
     /// 所有集群读面共用惰性有界成员查询，不随请求重建SDK运行时。
     member_discovery: cluster::discovery::Runtime,
+    /// 管理成员只读观测的共享执行预算及进程发现句柄。
+    registry_membership: cluster::registry_membership::Runtime,
     /// 与上报共享当前配置对象目录；不进入普通请求执行链。
     catalog: catalog::Runtime,
     consumers: consumers::Runtime,
@@ -234,6 +236,18 @@ pub struct AdminRuntimeState {
 }
 
 impl AdminState {
+    /// 业务作用：把当前进程持有的只读发现能力提供给显式批准的管理观察入口。
+    /// 参数说明：
+    /// - `discovery`：启动期准备好的共享注册发现管理器。
+    ///
+    /// 返回：注入唯一执行者。重复注入时保留原执行者并返回错误。
+    pub fn attach_registry_membership(
+        &self,
+        discovery: Arc<crate::upstream::discovery::NacosDiscoveryManager>,
+    ) -> anyhow::Result<()> {
+        self.registry_membership.attach(discovery)
+    }
+
     /// 业务作用：把进程实际订阅的 Nacos 权威挂接到具名模块的 Admin 发布链。
     /// 参数说明：
     /// - `source`：启动完成并持有唯一物化目录的配置来源。
@@ -396,6 +410,7 @@ impl AdminState {
             monitor: monitor::Runtime::new(),
             cluster: cluster::Runtime::new(),
             member_discovery: Default::default(),
+            registry_membership: Default::default(),
             catalog: catalog::Runtime::default(),
             consumers: consumers::Runtime::default(),
             certificates: certificates::Runtime::default(),
@@ -953,6 +968,9 @@ async fn dispatch_request(req: AdminRequest, state: Arc<AdminState>) -> Response
         }
         // 集群配置版本收敛视图:从 Nacos 反查本网关成员,聚合各节点已注册的 gateway.version。
         (&Method::GET, "/admin/cluster/consistency") => cluster_consistency(&state).await,
+        (&Method::GET, "/admin/cluster/registry-membership") => {
+            cluster::registry_membership::read(&state).await
+        }
         (&Method::GET, "/api/cluster/metrics") | (&Method::GET, "/admin/cluster/metrics") => {
             cluster_metrics(&state).await
         }
@@ -1197,7 +1215,8 @@ fn admin_permission(method: &Method, path: &str) -> Option<(AdminResource, Admin
         (&Method::POST, "/admin/config/rollback") => {
             Some((AdminResource::Config, AdminAction::Rollback))
         }
-        (&Method::GET, "/admin/cluster/consistency") => {
+        (&Method::GET, "/admin/cluster/consistency")
+        | (&Method::GET, "/admin/cluster/registry-membership") => {
             Some((AdminResource::Cluster, AdminAction::Read))
         }
         (&Method::GET, "/api/cluster/metrics") | (&Method::GET, "/admin/cluster/metrics") => {

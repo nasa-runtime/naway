@@ -5,6 +5,7 @@ pub(super) mod directory;
 pub(super) mod discovery;
 pub(crate) mod facts;
 mod overview;
+pub(super) mod registry_membership;
 pub(super) mod transport;
 
 pub(super) use overview::current;

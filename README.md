@@ -700,6 +700,19 @@ Sentinel 与接口守卫比较实际生效的规则字段及执行顺序；响�
 时延分布、活动连接、进程 CPU/RSS、限流与熔断拒绝，以及已编译功能的固定指标来自现有运行事实。
 没有独立事实源的指标不生成估算值；响应头时延不表示流式响应结束耗时。
 
+### 具名注册中心的成员观测
+
+在同时运行网关与管理端口的进程中，`admin.registry_membership` 可以单独批准最多 8 个 Nacos 或 Consul 来源。`qualifier` 和 `service` 分别引用 `discovery.connections` 的连接名和该连接内的服务别名。
+
+```yaml
+admin:
+  registry_membership:
+    - {qualifier: east, service: gateway}
+    - {qualifier: west, service: gateway}
+```
+
+具备 `cluster/read` 权限的主体可用 `GET /admin/cluster/registry-membership` 查询当前证据。托管注册的 `metadata.gateway.node_id` 标识稳定节点。中心里同一节点和同一注册写者的登记合并为一个成员，并列出各自的观察来源。来源失联、证据过期、身份冲突或规模超限时，`complete` 为 `false`，各来源仍报告自己的可用性。接口仅用于观察当前注册证据，管理命令和远端连接权限仍按独立的管理配置授予。
+
 HTTP 正文另有入站/出站字节、响应在途量、EOF/正文错误/提前丢弃/协议升级终态和正文结束耗时。
 `gw_http_body_bytes_total` 的 `request` 是管线实际消费的原始编码 DATA，`response` 是最终编码后
 交给 HTTP adapter 的 DATA；它们不含头、trailers、协议或加密开销，也不代表对端确认接收。
