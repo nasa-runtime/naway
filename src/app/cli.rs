@@ -15,6 +15,9 @@ pub(super) struct Args {
     /// 配置入口路径（默认 `/etc/naway/application.yml`）；支持 `NAWAY_CONFIG` 和 `GW_CONFIG`。
     #[arg(long)]
     pub(super) config: Option<String>,
+    /// 显式登记已签名的 Nacos 参数初始修订后退出，不打开监听。
+    #[arg(long, conflicts_with_all = ["signal", "node_journal", "catalog_state", "operations_maintenance", "domain_maintenance"])]
+    pub(super) nacos_parameter_state_init: bool,
     /// 向运行中的进程发信号:`reload` = SIGHUP 热更(nginx `-s reload` 风格)。
     #[arg(short = 's', long = "signal")]
     pub(super) signal: Option<String>,

@@ -10,7 +10,7 @@ use std::path::{Component, Path};
 pub(super) const IDENTITY: &str = "identity";
 pub(super) const INITIALIZING: &str = ".initializing";
 
-pub(super) struct Root {
+pub(crate) struct Root {
     pub(super) dir: Dir,
 }
 
@@ -21,7 +21,7 @@ impl Root {
     /// - `path`：部署者预先创建的journal目录，不创建任何祖先。
     ///
     /// 返回：仅能操作该目录的句柄；平台、路径、类型或权限不满足时拒绝。
-    pub(super) fn open(path: &Path) -> Result<Self> {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
         ensure!(
             !path.as_os_str().is_empty(),
             "node journal directory is empty"
@@ -61,7 +61,7 @@ impl Root {
     /// 参数说明: 无。
     ///
     /// 返回：成功时返回必须持有的锁句柄，已有owner时为空；其它锁错误拒绝，不伪称忙碌。
-    pub(super) fn try_lock(&self) -> Result<Option<File>> {
+    pub(crate) fn try_lock(&self) -> Result<Option<File>> {
         let file = self.dir.try_clone()?.into_std_file();
         match file.try_lock() {
             Ok(()) => Ok(Some(file)),
@@ -111,7 +111,7 @@ impl Root {
     /// - `limit`：该类记录允许的最大字节数。
     ///
     /// 返回：缺失为空，存在时读取至EOF；类型、权限、共享链接或长度异常拒绝。
-    pub(super) fn read_raw(&self, name: &str, limit: usize) -> Result<Option<Vec<u8>>> {
+    pub(crate) fn read_raw(&self, name: &str, limit: usize) -> Result<Option<Vec<u8>>> {
         let Some(file) = self.open_record(name, limit)? else {
             return Ok(None);
         };
@@ -175,7 +175,7 @@ impl Root {
     /// - `bytes`：完成有界编码的原始记录。
     ///
     /// 返回：正文和目录都同步后成功；失败保留精确残留供下一次协议复验。
-    pub(super) fn create(&self, name: &str, bytes: &[u8]) -> Result<()> {
+    pub(crate) fn create(&self, name: &str, bytes: &[u8]) -> Result<()> {
         let mut file = self.create_file(name)?;
         file.write_all(bytes)?;
         file.sync_all()?;
@@ -228,7 +228,7 @@ impl Root {
     /// - `to`：协议确定的提交记录名。
     ///
     /// 返回：rename及目录同步完成；失败可能已提交，调用方必须回读原事实。
-    pub(super) fn publish_record(&self, from: &str, to: &str) -> Result<()> {
+    pub(crate) fn publish_record(&self, from: &str, to: &str) -> Result<()> {
         self.dir.rename(from, &self.dir, to)?;
         self.sync()
     }
@@ -239,7 +239,7 @@ impl Root {
     /// - `name`：已验证可以回收的精确文件名。
     ///
     /// 返回：删除与同步完成；失败不得当作空间已释放。
-    pub(super) fn remove(&self, name: &str) -> Result<()> {
+    pub(crate) fn remove(&self, name: &str) -> Result<()> {
         self.dir.remove_file(name)?;
         self.sync()
     }
@@ -251,7 +251,7 @@ impl Root {
     /// - `limit`：该类记录的长度上限。
     ///
     /// 返回：当前私有普通文件及目录同步完成；缺失、替换或I/O异常拒绝确认。
-    pub(super) fn sync_record(&self, name: &str, limit: usize) -> Result<()> {
+    pub(crate) fn sync_record(&self, name: &str, limit: usize) -> Result<()> {
         let file = self.dir.open_with(name, &options(false)?)?;
         regular(&file.metadata()?, limit)?;
         file.sync_all()?;

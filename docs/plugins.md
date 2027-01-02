@@ -238,6 +238,14 @@ return { reject = true }
 
 发布方先写参数原文和对应证明，再写完整提交标记。部署方在本地引导同步批准摘要。宿主复验原文、签名与整组提交标记，验证失败时拒绝该候选，正在服务的节点保留上一有效代。入口仍按工作区、导出路径和 Grant 取得投影。
 
+#### 自动发布签名修订
+
+启用 `nacos-sdk,node-journal` 的节点可为自动发布声明省略 `sha256`，保留 `publisher_proof` 和整组提交标记，并在本地 Nacos 引导配置 `parameter_state_directory`。目录须由部署方预先创建并设为私有。首次登记使用 `naway --config /etc/naway/application.yml --nacos-parameter-state-init`。命令只记录当前已签名且完整提交的远端修订，不启动监听，也不会覆盖已有记录。
+
+自动模式的证明 JSON 包含 `revision`、`sha256` 和 `signature`。`revision` 是大于零的无符号整数。签名消息使用前缀 `naway/nacos-parameter-revision` 加一个零字节，按固定摘要模式相同的顺序编码字段。摘要之后再追加十进制修订号的带长度字符串。摘要须对应同批实际参数原文。
+
+节点在物化前持久确认已签名并在 Nacos 提交的最高修订。相同修订只接受同一作用域和同一原文摘要，重启也拒绝回退。若新修订随后未通过业务配置校验，活动节点仍使用上一有效代，发布方可签发更高修订继续更新。恢复旧业务内容也需要更高修订的有效证明。状态目录不可用、记录丢失或指向另一配置权威时拒绝启动。自动模式沿用原文、投影、目录和网关模块的发布门禁，签发者只能授权其业务参数文档。
+
 ### 在发布候选前检查生效参数
 
 用隔离 Lua `prepare` 在正式准备阶段检查插件配置。入口声明 `effects: [read_only]` 和 `prepare.check`，绑定使用 `failure_mode: closed`。授予 `config.read` 后，`ctx.config` 提供本入口获准的生效参数。将绑定加入路由的 `plugins.prepare`，共享同一绑定的路由共用这次候选检查。

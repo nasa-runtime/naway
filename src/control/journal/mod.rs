@@ -3,7 +3,7 @@
 #[cfg(feature = "node-actions")]
 mod actions;
 pub(crate) mod catalog;
-mod filesystem;
+pub(crate) mod filesystem;
 mod identity;
 mod local;
 #[cfg(feature = "node-actions")]

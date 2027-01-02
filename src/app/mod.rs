@@ -48,6 +48,11 @@ pub(super) async fn run() -> Result<()> {
     }
 
     let cfg_path = config_path(&args);
+    if args.nacos_parameter_state_init {
+        // 初始下限从已提交的远端签名原文取得，维护模式不打开监听，也不自举业务文档。
+        return gateway::config::named_nacos::NamedNacos::initialize_parameter_state(&cfg_path)
+            .await;
+    }
     // 离线域维护不进入自举、journal占用或任何监听；配置缺失与未知写入都不能转为普通启动。
     if domains::prepare(&args, &cfg_path).await? {
         return Ok(());

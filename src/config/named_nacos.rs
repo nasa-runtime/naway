@@ -21,6 +21,8 @@ use crate::config::{bootstrap::module_template, document, loader, GatewaySnapsho
 use crate::control::history::ConfigHistory;
 use crate::control::reload::{nacos_config_props, ReloadHandle};
 
+#[cfg(feature = "node-journal")]
+mod parameter_state;
 mod parameters;
 mod rollback;
 
@@ -60,6 +62,12 @@ struct Plan {
     schema_version: Option<u32>,
     revision: Option<String>,
     parameter_documents: parameters::Documents,
+    parameter_state_directory: Option<PathBuf>,
+}
+
+struct ApprovedBundle {
+    raw: ConfigBundle,
+    parameters: parameters::Verified,
 }
 
 #[derive(Deserialize, Eq, PartialEq, Serialize)]
@@ -109,6 +117,8 @@ pub struct NamedNacos {
     entry: PathBuf,
     active_plan: ArcSwap<Plan>,
     storage: Arc<Storage>,
+    #[cfg(feature = "node-journal")]
+    parameter_state: Option<parameter_state::Store>,
 }
 
 /// 最近读取并复验的远端单文档比较交换条件。
@@ -148,6 +158,43 @@ struct Storage {
 }
 
 impl NamedNacos {
+    /// 业务作用：显式登记自动发布的远端签名起点，普通启动不得重新创建或清空已经取得的下限。
+    /// 参数说明：
+    /// - `entry`：部署方在本机批准的 Nacos 引导入口。
+    ///
+    /// 返回：已签名且完整提交的业务修订持久登记后成功，此入口不物化业务配置或开放监听。
+    pub async fn initialize_parameter_state(entry: &Path) -> Result<()> {
+        #[cfg(feature = "node-journal")]
+        {
+            ensure!(
+                cfg!(feature = "nacos-sdk"),
+                "Nacos parameter revision initialization requires nacos-sdk"
+            );
+            let plan = Plan::load(&entry.canonicalize()?)?
+                .context("Nacos parameter revision initialization requires a named bootstrap")?;
+            let directory = plan
+                .parameter_state_directory
+                .as_deref()
+                .context("Nacos parameter_state_directory is required")?;
+            ensure!(
+                plan.parameter_documents.has_automatic(),
+                "no automatic Nacos parameters to initialize"
+            );
+            let bundle = fetch(&connect(&plan).await?, &plan).await?;
+            parameter_state::Store::open(
+                directory,
+                plan.parameter_state_identity()?,
+                Some(bundle.parameters.revisions),
+            )?;
+            Ok(())
+        }
+        #[cfg(not(feature = "node-journal"))]
+        {
+            let _ = entry;
+            anyhow::bail!("Nacos parameter revision initialization requires node-journal")
+        }
+    }
+
     /// 业务作用：在打开业务监听前读取、补齐并物化完整具名 Nacos 配置。
     ///
     /// 参数说明：
@@ -163,17 +210,32 @@ impl NamedNacos {
             cfg!(feature = "nacos-sdk"),
             "named Nacos imports require the nacos-sdk feature"
         );
+        #[cfg(feature = "node-journal")]
+        let parameter_state = plan
+            .parameter_state_directory
+            .as_deref()
+            .map(|directory| {
+                parameter_state::Store::open(directory, plan.parameter_state_identity()?, None)
+            })
+            .transpose()?;
         let client = connect(&plan).await?;
         tokio::time::timeout(READ_TIMEOUT, seed(&client, &plan))
             .await
             .context("Nacos module initialization deadline exceeded")??;
         let bundle = fetch(&client, &plan).await?;
+        #[cfg(feature = "node-journal")]
+        if let Some(state) = &parameter_state {
+            // 首次接流前确认已签名提交的下限，重启不能用远端旧版本重新建立发布资格。
+            state.confirm(&bundle.parameters.revisions, &bundle.parameters.pinned)?;
+        }
         let storage = Arc::new(Storage::create(&entry)?);
         storage.stage(&plan, &bundle)?;
         Ok(Some(Self {
             entry,
             active_plan: ArcSwap::from_pointee(plan),
             storage,
+            #[cfg(feature = "node-journal")]
+            parameter_state,
         }))
     }
 
@@ -416,13 +478,13 @@ impl NamedNacos {
     async fn publish(
         &self,
         plan: &Plan,
-        bundle: &ConfigBundle,
+        bundle: &ApprovedBundle,
         reload: &ReloadHandle,
         history: &ConfigHistory,
         snapshot: &ArcSwap<GatewaySnapshot>,
         rejected: &mut Option<(PathBuf, std::time::Instant)>,
     ) -> Result<bool> {
-        let desired = self.storage.generation(plan, bundle);
+        let desired = self.storage.generation(plan, &bundle.raw);
         let previous_active = self.storage.active_directory(snapshot);
         if previous_active.as_ref() == Some(&desired) {
             return Ok(true);
@@ -432,6 +494,17 @@ impl NamedNacos {
             .is_some_and(|(path, last)| path == &desired && last.elapsed() < RECHECK * 4)
         {
             return Ok(false);
+        }
+        #[cfg(feature = "node-journal")]
+        if let Some(state) = &self.parameter_state {
+            // 持久记录的是发布方已签名且远端已提交的读取事实。候选稍后拒绝时，旧代继续服务而下限不会回落。
+            if let Err(error) =
+                state.confirm(&bundle.parameters.revisions, &bundle.parameters.pinned)
+            {
+                tracing::warn!(%error, "Nacos parameter revision is unavailable for publication");
+                *rejected = Some((desired, std::time::Instant::now()));
+                return Ok(false);
+            }
         }
         let previous = history.with_exclusive_local_files(|| {
             let previous = fs::read_to_string(&self.storage.selector)?;
@@ -713,6 +786,17 @@ impl Plan {
             .map(serde_json::from_value::<String>)
             .transpose()?;
         let parameter_input = root.remove(PARAMETER_DOCUMENTS);
+        let parameter_state_directory = root
+            .remove("parameter_state_directory")
+            .map(serde_json::from_value::<PathBuf>)
+            .transpose()?;
+        ensure!(
+            parameter_state_directory
+                .as_ref()
+                .is_none_or(|path| !path.as_os_str().is_empty()),
+            "Nacos parameter_state_directory cannot be empty"
+        );
+        let parameter_state_directory = parameter_state_directory.map(|path| base.join(path));
         let connection: crate::config::model::NacosConfigSourceCfg =
             serde_json::from_value(config)?;
         ensure!(
@@ -783,6 +867,15 @@ impl Plan {
             revision.as_deref(),
         )?;
         ensure!(
+            !parameter_documents.has_automatic() || parameter_state_directory.is_some(),
+            "automatic Nacos parameters require parameter_state_directory"
+        );
+        ensure!(
+            parameter_state_directory.is_none()
+                || (cfg!(feature = "node-journal") && revision.is_some()),
+            "Nacos parameter revision state requires node-journal and revision_data_id"
+        );
+        ensure!(
             parameter_documents.identity.is_none() || schema_version == Some(5),
             "Nacos plugin parameter documents require bootstrap schema_version: 5"
         );
@@ -795,7 +888,23 @@ impl Plan {
             schema_version,
             revision,
             parameter_documents,
+            parameter_state_directory,
         }))
+    }
+
+    /// 业务作用：将永久下限绑定到固定配置权威，防止其它应用或提交分组沿用其受理进度。
+    /// 参数说明: 无。
+    /// 返回：受信地址、应用、命名空间和提交标记的完整身份摘要，不包含认证凭据。
+    #[cfg(feature = "node-journal")]
+    fn parameter_state_identity(&self) -> Result<String> {
+        let authority = serde_json::to_vec(&(
+            &self.connection.server_addr,
+            &self.connection.namespace,
+            &self.connection.group,
+            &self.revision,
+            &self.application,
+        ))?;
+        Ok(format!("{:x}", Sha256::digest(authority)))
     }
 
     /// 业务作用：重新读取共享清单，同时固定本次启动已验证的远端身份。
@@ -815,6 +924,12 @@ impl Plan {
         ensure!(
             self.revision == next.revision,
             "Nacos revision authority changed and requires restart"
+        );
+        ensure!(
+            self.parameter_state_directory == next.parameter_state_directory
+                && (self.parameter_state_directory.is_none()
+                    || self.application == next.application),
+            "Nacos parameter revision authority changed and requires restart"
         );
         // 仍在清单中的业务 Data ID 不得因移除批准声明而取得合并网关模块的权限。
         ensure!(
@@ -1146,9 +1261,9 @@ async fn seed(client: &NacosConfigClient, plan: &Plan) -> Result<()> {
 /// - `plan`：完整文档清单与可选提交标记。
 ///
 /// 返回：两次观测一致且满足参数文档审批的完整集合。失联、未提交或未获批准的批次拒绝。
-async fn fetch(client: &NacosConfigClient, plan: &Plan) -> Result<ConfigBundle> {
+async fn fetch(client: &NacosConfigClient, plan: &Plan) -> Result<ApprovedBundle> {
     let bundle = fetch_bundle(client, &plan.refs).await?;
-    plan.parameter_documents.verify(&bundle)?;
+    let parameters = plan.parameter_documents.verify(&bundle)?;
     if let Some(id) = &plan.revision {
         let (head, _) = read_revision(client, id, &plan.connection.group).await?;
         // 未完成写入只保留之前已经提交的摘要集合。候选在提交标记完成前不能进活动代。
@@ -1158,7 +1273,10 @@ async fn fetch(client: &NacosConfigClient, plan: &Plan) -> Result<ConfigBundle> 
             );
         }
     }
-    Ok(bundle)
+    Ok(ApprovedBundle {
+        raw: bundle,
+        parameters,
+    })
 }
 
 /// 业务作用：重新读取同一业务清单并确认字节预算及两次观测的一致性。
@@ -1384,13 +1502,14 @@ impl Storage {
     /// - `bundle`：本轮完整的原文。
     ///
     /// 返回：选择器已原子指向完整目录时成功，失败保留原选择器。
-    fn stage(&self, plan: &Plan, bundle: &ConfigBundle) -> Result<()> {
-        plan.parameter_documents.verify(bundle)?;
-        let current = self.generation(plan, bundle);
-        let parameter_sources = plan.parameter_documents.sources(&current)?;
+    fn stage(&self, plan: &Plan, bundle: &ApprovedBundle) -> Result<()> {
+        let current = self.generation(plan, &bundle.raw);
+        let parameter_sources = plan
+            .parameter_documents
+            .sources(&current, &bundle.parameters)?;
         if !current.exists() {
             DirBuilder::new().mode(0o700).create(&current)?;
-            for doc in &bundle.documents {
+            for doc in &bundle.raw.documents {
                 let result = private_write(&current.join(&doc.source.data_id), &doc.content);
                 if let Err(error) = result {
                     // 未发布的目录完全属于本进程，移除半写内容后不能成为下轮有效缓存。
@@ -1400,6 +1519,7 @@ impl Storage {
             }
         }
         let imports = bundle
+            .raw
             .documents
             .iter()
             .filter(|doc| !plan.parameter_documents.includes(&doc.source.data_id))

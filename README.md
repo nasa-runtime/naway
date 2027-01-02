@@ -88,6 +88,8 @@ yml:
 
 需要同时核对发布方时，在相应参数项配置 `publisher_proof.data_id` 和标准 Base64 编码的 Ed25519 `public_key`。证明 Data ID 也须列入必需的 `yml.imports`，并与业务原文一同纳入 `nacos.revision_data_id`。本地仍按 `sha256` 审批原文。证明无效时保留当前代。签名生成方式见[业务参数发布证明](docs/plugins.md#业务参数发布证明)。
 
+需要自动推进业务修订时，可在启用 `node-journal` 特性的节点配置 `nacos.parameter_state_directory`，以已批准发布方的签名修订替代该参数项的固定 `sha256`。节点持久保存修订下限，重启后也会拒绝回放。参见[自动发布签名修订](docs/plugins.md#自动发布签名修订)。
+
 完整控制面可通过 `GET /api/config/modules` 查询当前具名模块，通过
 `GET /api/config/modules/{name}` 读取活动模块的 YAML 原文、来源、配置代和 ETag。
 Sentinel 和接口守卫分别使用对应业务权限。其它模块使用配置读取权限。响应保留模块基础文档
