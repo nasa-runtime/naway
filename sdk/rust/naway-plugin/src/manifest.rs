@@ -609,7 +609,8 @@ impl Hook {
         );
         ensure!(
             (!has("redis.lookup.resume") || has("redis.lookup"))
-                && (!has("service.call.resume") || has("service.call")),
+                && (!has("service.call.resume") || has("service.call"))
+                && (!has("service.choose") || has("service.call.resume")),
             "resumable lookup requires the matching managed lookup capability"
         );
         if let Some(alias) = &self.reads.lookup {

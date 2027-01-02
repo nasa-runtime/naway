@@ -173,6 +173,26 @@ impl Request<'_> {
         };
         let operation_ref = reference()?;
         let input_ref = reference()?;
+        let candidates = if let Some(scope) = grant.choose.as_ref() {
+            let origin = invocation
+                .lookup_admission
+                .as_ref()
+                .ok_or(Fault::Unavailable)?
+                .origin;
+            let lookup = remote.http_lookup.as_ref().ok_or(Fault::Unavailable)?;
+            let nodes = lookup.candidates(origin, scope.max_nodes)?;
+            // 候选收集期间授权可能撤回。投影和本轮句柄生成与同一个权威次序关联。
+            let _gate = origin
+                .lease
+                .validate_active(origin.used)
+                .map_err(|_| Fault::Unavailable)?;
+            nodes
+                .into_iter()
+                .map(|node| Candidate::prepare(node, &scope.attributes))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
         let first = session.turn(Turn::Start(v1::LookupStart {
             request_id: self.request_id.to_owned(),
             binding: binding.binding.id.clone(),
@@ -194,16 +214,33 @@ impl Request<'_> {
             } else {
                 0
             },
+            candidates: candidates
+                .iter()
+                .map(|candidate| candidate.visible.clone())
+                .collect(),
         }))?;
         // 传输层可能稍后才拉取输入，实际交付前再核对一次租约和期限。
         let (tx, rx) = oneshot::channel::<(v1::LookupTurn, Instant, Option<Arc<Permit>>)>();
         let guard = slot.clone();
+        let discovery_authority = grant.choose.as_ref().and_then(|_| {
+            invocation
+                .lookup_admission
+                .as_ref()
+                .map(|admission| (admission.lease.clone(), admission.origin.used.to_vec()))
+        });
         let turns = stream::iter([Some((first, deadline, None))])
             .chain(stream::once(async move { rx.await.ok() }))
             .filter_map(move |item| {
                 futures::future::ready(item.and_then(|(turn, end, dependency)| {
                     current(&guard, end).ok()?;
                     validate_lookup_permit(dependency.as_deref()).ok()?;
+                    // 首轮拓扑可能稍后才移交给处理器，前置授权已停用时不能披露候选。
+                    if let (Some(Turn::Start(_)), Some((lease, used))) =
+                        (&turn.input, &discovery_authority)
+                    {
+                        let _gate = lease.validate_active(used).ok()?;
+                        return Some(turn);
+                    }
                     Some(turn)
                 }))
             });
@@ -234,6 +271,18 @@ impl Request<'_> {
                 if need.operation_ref != operation_ref || need.input_ref != input_ref {
                     return Err(Fault::InvalidReply);
                 }
+                // 显式句柄属于本次首轮候选集合。陌生、过期或未授权的提议不落回宿主默认节点。
+                let chosen = need
+                    .node_ref
+                    .as_ref()
+                    .map(|reference| {
+                        candidates
+                            .iter()
+                            .find(|candidate| &candidate.visible.node_ref == reference)
+                            .map(|candidate| &candidate.node)
+                            .ok_or(Fault::InvalidReply)
+                    })
+                    .transpose()?;
                 // 至少保留两轮的调用号、操作号和结果引用，预算不足时不访问依赖。
                 if session.remaining < 192 {
                     return Err(Fault::Capacity);
@@ -254,6 +303,7 @@ impl Request<'_> {
                         .lookup_admission
                         .as_ref()
                         .map(|entry| entry.origin),
+                    chosen,
                 };
                 let view = tokio::select! {
                     biased;
@@ -323,5 +373,38 @@ impl Request<'_> {
             DecisionResult::Failure(reason) => Verdict::Failure(reason),
         };
         Ok((verdict, diagnostics(&result.diagnostic_batch)))
+    }
+}
+
+struct Candidate {
+    node: crate::proxy::AccountEndpoint,
+    visible: v1::LookupCandidate,
+}
+
+impl Candidate {
+    /// 业务作用：把私有账户端点映射到一次会话句柄及经过独立批准的拓扑投影。
+    /// 参数说明:
+    /// - `node`：本轮账户来源确认的私有端点。
+    /// - `attributes`：签发给当前认证入口的拓扑字段许可。
+    ///
+    /// 返回：带原端点证据的可投影视图，随机源失败时停止认证。
+    fn prepare(node: crate::proxy::AccountEndpoint, attributes: &[String]) -> Result<Self, Fault> {
+        let value = |key: &str| {
+            attributes
+                .iter()
+                .any(|attribute| attribute == key)
+                .then(|| node.attribute(key).map(str::to_owned))
+                .flatten()
+        };
+        let visible = v1::LookupCandidate {
+            node_ref: reference()?,
+            region: value("region"),
+            zone: value("zone"),
+            subzone: value("subzone"),
+        };
+        Ok(Self {
+            node,
+            visible,
+        })
     }
 }

@@ -275,6 +275,22 @@ resume:
 挂起预算和独立依赖准入后才将凭据交给账户服务。结果仅恢复同一条流。命中时允许提交与投影一致的主体，
 未命中时无法发行主体。恢复与最终裁决共用本次认证期限，流不完整、引用不匹配或撤权时关闭认证。
 
+#### 处理器选择具名来源内的账户节点
+
+在 HTTPS 按需查询的签名清单和 Grant 中同时加入 `service.choose`，并在具名 `http_lookup` 资源中设置
+`"allow_choose": true`。该能力需要前述按需查询的全部许可。资源固定的 `registry.source` 决定可见范围。
+`principal.lookup.choose` 限定候选数及可见拓扑字段。可用字段为 `region`、`zone` 和 `subzone`，省略时仅交付句柄。
+
+```yaml
+choose:
+  max_nodes: 8
+  attributes: [zone]
+```
+
+所有副本还须声明 `http.lookup.choose.v1`。Start 中的 `candidates` 只包含本次句柄及获准的字段。处理器可在 Need
+中原样回填 `node_ref` 指定一个节点，也可省略该字段，由宿主在同一来源选点。超出投影数量时交付空候选表。
+未知、跨请求或已失效的节点句柄使认证失败。网关只向该节点发送一次，响应仍在原 gRPC 流内恢复。
+
 ## 11 的单节点 Redis 固定预读
 
 需要独立关闭或收紧认证查询时，可按[Redis 认证查询准入](plugins.md#redis-认证查询准入)绑定获准的 Redis 资源及修订。固定预读和按需查询都在实际查询之前取得许可，缺少凭据以及按需入口直接给出拒绝时不会发起 Redis 查询。

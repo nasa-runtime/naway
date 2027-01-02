@@ -894,6 +894,7 @@ impl Request<'_> {
                             .lookup_admission
                             .as_ref()
                             .map(|entry| entry.origin),
+                        chosen: None,
                     },
                     bytes,
                 )

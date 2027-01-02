@@ -163,7 +163,7 @@ pub(in crate::extensions::platform) fn check_grant(
             "native.execute" => native && entry.phase == "authorize",
             "config.read" | "request.target.read" | "log.emit" => true,
             "credential.bearer.read" | "principal.propose" => authenticate,
-            "service.call" | "service.call.resume" => authenticate,
+            "service.call" | "service.call.resume" | "service.choose" => authenticate,
             "redis.lookup" | "redis.lookup.resume" =>
                 authenticate && cfg!(feature = "redis-runtime"),
             "principal.read" =>
@@ -214,11 +214,25 @@ pub(in crate::extensions::platform) fn check_grant(
             entry.reads.lookup.as_ref() == issuance.lookup.as_ref().map(|g| &g.alias)
                 && (!has("service.call.resume") || has("service.call"))
                 && (!has("redis.lookup.resume") || has("redis.lookup"))
+                && (!has("service.choose") || has("service.call.resume"))
+                && has("service.choose")
+                    == issuance.lookup.as_ref().is_some_and(|g| g.choose.is_some())
                 && (has("redis.lookup.resume") || has("service.call.resume"))
                     == issuance.lookup.as_ref().is_some_and(|g| g.resume.is_some()),
             "lookup input and grant disagree"
         );
         if let Some(read) = &issuance.lookup {
+            if let Some(choice) = &read.choose {
+                unique(&choice.attributes, 3)?;
+                ensure!(
+                    (1..=32).contains(&choice.max_nodes)
+                        && choice
+                            .attributes
+                            .iter()
+                            .all(|name| { matches!(name.as_str(), "region" | "zone" | "subzone") }),
+                    "invalid HTTPS account choice scope"
+                );
+            }
             if let Some(resume) = &read.resume {
                 ensure!(
                     (1..=grant.limits.max_in_flight).contains(&resume.max_suspended)
@@ -340,19 +354,18 @@ impl Decision {
             };
             entries.insert(hook.entry.clone(), phase);
         }
-        let minimum_input = if grant
-            .principal
-            .as_ref()
-            .and_then(|g| g.lookup.as_ref())
-            .is_some_and(|g| g.resume.is_some())
-        {
+        let lookup = grant.principal.as_ref().and_then(|g| g.lookup.as_ref());
+        let minimum_input = if lookup.is_some_and(|g| g.resume.is_some()) {
             256
         } else {
             64
         } + serde_json::to_vec(config)?.len()
             + binding.id.len()
             + binding.entry.len()
-            + manifest.plugin().len();
+            + manifest.plugin().len()
+            + lookup.and_then(|g| g.choose.as_ref()).map_or(0, |scope| {
+                scope.max_nodes * (40 + 68 * scope.attributes.len())
+            });
         ensure!(
             grant.limits.max_input_bytes >= minimum_input && grant.limits.max_output_bytes >= 64,
             "processor grant cannot carry required fields"

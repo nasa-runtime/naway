@@ -52,6 +52,56 @@ impl GatewayProxy {
         if !nodes.iter().any(|prior| Arc::ptr_eq(prior, &node)) {
             return None;
         }
+        Endpoint::issue(snapshot, service, source, node, policy)
+    }
+
+    /// 业务作用：提供获准账户来源的整层候选，超出当前授权的有界集合时关闭候选投影。
+    /// 参数说明:
+    /// - `snapshot`：与认证入口同代的目录。
+    /// - `service`：部署方独立批准的账户服务。
+    /// - `source`：当前账户资源独立绑定的具名来源。
+    /// - `limit`：入口被批准查看的最多候选数量。
+    ///
+    /// 返回：每一端点都携带原来源提交资格，证据不一致、空集或超额时拒绝请求。
+    pub(crate) fn account_candidates(
+        &self,
+        snapshot: &GatewaySnapshot,
+        service: &str,
+        source: &str,
+        limit: usize,
+    ) -> Option<Vec<Endpoint>> {
+        let policy = snapshot.upstreams.service_snapshot(service)?;
+        let nodes = self
+            .business_candidates(snapshot, service, Some(source), true, &[])
+            .ok()?;
+        // 拒绝不完整的候选层，防止同一授权因排序或截断变化而投影不同范围。
+        if policy.source != ServiceSource::Registry || nodes.is_empty() || nodes.len() > limit {
+            return None;
+        }
+        nodes
+            .into_iter()
+            .map(|node| Endpoint::issue(snapshot, service, source, node, policy))
+            .collect()
+    }
+}
+
+impl Endpoint {
+    /// 业务作用：将账户候选锁定到的端点与实际提交时复验使用的健康和来源事实关联。
+    /// 参数说明:
+    /// - `snapshot`：当前请求冻结的服务目录。
+    /// - `service`：本次账户查询独立批准的逻辑服务。
+    /// - `source`：实际获取候选的来源别名。
+    /// - `node`：通过本次候选层筛选的端点。
+    /// - `policy`：同一服务与配置代际的健康策略。
+    ///
+    /// 返回：仍受来源观察承认的端点提交条件，不使用其它来源填补失效证据。
+    fn issue(
+        snapshot: &GatewaySnapshot,
+        service: &str,
+        source: &str,
+        node: Arc<UpstreamInstance>,
+        policy: &crate::upstream::ServiceSnapshot,
+    ) -> Option<Self> {
         let endpoint = snapshot
             .upstreams
             .registry_endpoint_permit(service, Some(source), &node)?;
@@ -59,7 +109,7 @@ impl GatewayProxy {
             .active_health
             .as_ref()
             .map(|check| (Arc::from(service), check.identity(policy.protocol)));
-        Some(Endpoint {
+        Some(Self {
             node,
             permit: RegistryDispatchPermit {
                 endpoint,
@@ -67,9 +117,24 @@ impl GatewayProxy {
             },
         })
     }
-}
 
-impl Endpoint {
+    /// 业务作用：只从宿主认可的拓扑属性获取账户节点提示，避免暴露其它发现元数据。
+    /// 参数说明:
+    /// - `attribute`：已获准投影的拓扑键。
+    ///
+    /// 返回：有限且可公开给处理器的属性；缺席、超长或其它键返回空。
+    pub(crate) fn attribute(&self, attribute: &str) -> Option<&str> {
+        let value = match attribute {
+            "region" => self.node.region.as_deref(),
+            "zone" => self.node.zone.as_deref(),
+            "subzone" => self.node.subzone.as_deref(),
+            _ => None,
+        }?;
+        (value.len() <= 64
+            && !value.is_empty()
+            && value.bytes().all(|byte| byte.is_ascii_graphic()))
+        .then_some(value)
+    }
     /// 业务作用：允许账户传输核对已选端点的物理地址，地址仅在宿主内使用。
     /// 参数说明: 无。
     ///

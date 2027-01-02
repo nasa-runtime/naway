@@ -23,6 +23,7 @@ pub(super) struct Call<'a> {
     pub(super) deadline: Instant,
     pub(super) dependency: Option<&'a Permit>,
     pub(super) origin: Option<Origin<'a>>,
+    pub(super) chosen: Option<&'a crate::proxy::AccountEndpoint>,
 }
 
 #[derive(Clone, Copy)]

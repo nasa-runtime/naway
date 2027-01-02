@@ -101,6 +101,30 @@ pub(super) struct Payload<'a> {
 }
 
 impl Client {
+    /// 业务作用：使用同代目录为单一批准来源提供本次合法投影的完整候选层。
+    /// 参数说明:
+    /// - `runtime`：宿主固定的目录及健康权威。
+    /// - `limit`：认证入口取得的最大候选数量。
+    ///
+    /// 返回：合格候选，集合无法完整证明时为空。
+    pub(super) fn candidates(
+        &self,
+        runtime: super::super::identity_lookup::Runtime<'_>,
+        limit: usize,
+    ) -> Vec<crate::proxy::AccountEndpoint> {
+        runtime
+            .proxy
+            .account_candidates(
+                runtime.snapshot,
+                &self.target.service,
+                &self.target.source,
+                limit,
+            )
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|node| socket_address(node.origin()).is_some())
+            .collect()
+    }
     /// 业务作用：为具名账户来源构造独立的 TLS 验证配置，连接只在实际获批后建立。
     /// 参数说明:
     /// - `resource`：用于校验证书及固定路径的本机部署合同。
@@ -140,16 +164,22 @@ impl Client {
     ) -> Result<Option<Vec<u8>>, Fault> {
         let origin = call.origin.ok_or(Fault::Unavailable)?;
         let runtime = origin.runtime;
-        let ordinal = self.next.fetch_add(1, Ordering::Relaxed);
-        let node: crate::proxy::AccountEndpoint = runtime
-            .proxy
-            .account_endpoint(
-                runtime.snapshot,
-                &self.target.service,
-                &self.target.source,
-                ordinal,
-            )
-            .ok_or(Fault::Unavailable)?;
+        let default;
+        let node = if let Some(node) = call.chosen {
+            node
+        } else {
+            let ordinal = self.next.fetch_add(1, Ordering::Relaxed);
+            default = runtime
+                .proxy
+                .account_endpoint(
+                    runtime.snapshot,
+                    &self.target.service,
+                    &self.target.source,
+                    ordinal,
+                )
+                .ok_or(Fault::Unavailable)?;
+            &default
+        };
         let address = socket_address(node.origin()).ok_or(Fault::Unavailable)?;
         let authority = format!("{}:{}", self.name.to_str(), address.port());
         let request = Request::post(self.path.clone())
@@ -161,7 +191,8 @@ impl Client {
             .body(Full::new(Bytes::from(payload.body)))
             .map_err(|_| Fault::Unavailable)?;
         // 仅 TCP 和 TLS 可以在最终提交权限前进行，握手期间不会移交凭据。
-        call.validate(deadline)?;
+        node.with_current(runtime.proxy, || call.validate(deadline))
+            .ok_or(Fault::Unavailable)??;
         let socket = TcpStream::connect(address)
             .await
             .map_err(|_| Fault::Transport)?;

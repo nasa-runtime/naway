@@ -389,6 +389,9 @@ export function grantEditor(ui, version, hook) {
             ["redis.lookup.resume", "service.call.resume"].includes(capability))
             ? { resume: { max_suspended: 1, max_exchange_bytes: 32768 } }
             : {}),
+          ...(hook.requires.includes("service.choose")
+            ? { choose: { max_nodes: 8, attributes: [] } }
+            : {}),
           alias: hook.reads.lookup,
           resource: "",
           revision: "",

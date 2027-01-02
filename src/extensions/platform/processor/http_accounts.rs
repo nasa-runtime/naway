@@ -62,6 +62,8 @@ pub(super) struct Resource {
     timeout_ms: u64,
     #[serde(default)]
     allow_resume: bool,
+    #[serde(default)]
+    allow_choose: bool,
 }
 
 impl Resource {
@@ -81,6 +83,7 @@ impl Resource {
         }
         ensure!(
             self.address.is_some() != self.registry.is_some()
+                && (!self.allow_choose || (self.registry.is_some() && self.allow_resume))
                 && self.address.is_none_or(|address| {
                     address.port() != 0
                         && !address.ip().is_unspecified()
@@ -132,6 +135,7 @@ impl Resource {
             && Some(self.audience.as_str()) == audience
             && issuer.kinds.first() == Some(&self.kind)
             && (grant.resume.is_none() || self.allow_resume)
+            && (grant.choose.is_none() || self.allow_choose)
             && grant.max_bytes <= self.max_bytes
             && grant.timeout_ms <= self.timeout_ms
     }
@@ -200,6 +204,22 @@ struct AccountReply {
 }
 
 impl Prepared {
+    /// 业务作用：从部署方批准的账户来源取得本次可投影候选，不申请连接容量。
+    /// 参数说明:
+    /// - `origin`：原认证所在节点和同代发现快照。
+    /// - `limit`：该入口独立获准的候选投影上限。
+    ///
+    /// 返回：当前能够提供完整证据的候选层。来源无新鲜候选或投影超额时返回空集合。
+    pub(super) fn candidates(
+        &self,
+        origin: super::identity_lookup::Origin<'_>,
+        limit: usize,
+    ) -> Result<Vec<crate::proxy::AccountEndpoint>, Fault> {
+        let Transport::Registry(client) = &self.transport else {
+            return Err(Fault::Unavailable);
+        };
+        Ok(client.candidates(origin.runtime, limit))
+    }
     /// 业务作用：将已验证的账户服务锁定为独立 TLS 客户端及唯一寻址合同。
     /// 参数说明:
     /// - `resource`：与认证许可核对一致的本机服务配置。

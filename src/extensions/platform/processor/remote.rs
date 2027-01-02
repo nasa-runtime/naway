@@ -477,6 +477,9 @@ impl Remote {
             if resume {
                 features.push(continuation.to_owned());
             }
+            if lookup.is_some_and(|grant| grant.choose.is_some()) {
+                features.push(super::HTTPS_LOOKUP_CHOOSE.to_owned());
+            }
         }
         let client = Processor::new(
             record

@@ -1097,7 +1097,11 @@ impl Catalog {
         let builtin_delivery_policies = Vec::<Value>::new();
         #[cfg(feature = "plugin-processor")]
         let authenticate_features = {
-            let mut features = vec![processor::HTTPS_LOOKUP, processor::HTTPS_LOOKUP_RESUME];
+            let mut features = vec![
+                processor::HTTPS_LOOKUP,
+                processor::HTTPS_LOOKUP_RESUME,
+                processor::HTTPS_LOOKUP_CHOOSE,
+            ];
             if cfg!(feature = "redis-runtime") {
                 features.extend(["redis.lookup.v1", "redis.lookup.resume.v1"]);
             }

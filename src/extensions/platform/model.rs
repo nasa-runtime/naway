@@ -324,11 +324,25 @@ pub struct LookupGrant {
         skip_serializing_if = "Option::is_none"
     )]
     pub resume: Option<ResumeGrant>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub choose: Option<LookupChoiceGrant>,
     pub alias: String,
     pub resource: String,
     pub revision: String,
     pub max_bytes: usize,
     pub timeout_ms: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LookupChoiceGrant {
+    pub max_nodes: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attributes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

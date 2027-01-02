@@ -24,6 +24,15 @@ message LookupStart {
   repeated string enabled_templates = 10;
   uint32 max_events = 11;
   uint32 max_batch_bytes = 12;
+  // 只在独立协商选址时出现。句柄只能用于本次启动轮。
+  repeated LookupCandidate candidates = 13;
+}
+
+message LookupCandidate {
+  string node_ref = 1;
+  optional string region = 2;
+  optional string zone = 3;
+  optional string subzone = 4;
 }
 
 message LookupResume {
@@ -45,6 +54,8 @@ message LookupTurn {
 message LookupNeed {
   string operation_ref = 1;
   string input_ref = 2;
+  // 缺席时由宿主在批准来源内选点。存在时只接受 Start 交付的本次句柄。
+  optional string node_ref = 3;
 }
 
 message LookupFinal {
