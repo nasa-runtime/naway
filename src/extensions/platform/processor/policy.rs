@@ -163,6 +163,7 @@ pub(in crate::extensions::platform) fn check_grant(
             "native.execute" => native && entry.phase == "authorize",
             "config.read" | "request.target.read" | "log.emit" => true,
             "credential.bearer.read" | "principal.propose" => authenticate,
+            "service.call" => authenticate,
             "redis.lookup" | "redis.lookup.resume" =>
                 authenticate && cfg!(feature = "redis-runtime"),
             "principal.read" =>
@@ -197,7 +198,10 @@ pub(in crate::extensions::platform) fn check_grant(
     }
     if authenticate {
         ensure!(
-            (has("credential.bearer.read") ^ has("redis.lookup"))
+            u8::from(has("credential.bearer.read"))
+                + u8::from(has("redis.lookup"))
+                + u8::from(has("service.call"))
+                == 1
                 && has("principal.propose")
                 && grant.principal_read.is_none(),
             "authentication requires a dedicated bearer and principal grant"
@@ -224,8 +228,7 @@ pub(in crate::extensions::platform) fn check_grant(
             identifier(&read.resource)?;
             identifier(&read.revision)?;
             ensure!(
-                cfg!(feature = "redis-runtime")
-                    && has("redis.lookup")
+                (has("redis.lookup") || has("service.call"))
                     && issuance.kinds.len() == 1
                     && grant.audiences.len() == 1
                     && (1..=65536).contains(&read.max_bytes)
@@ -352,21 +355,38 @@ impl Decision {
             grant.limits.max_input_bytes >= minimum_input && grant.limits.max_output_bytes >= 64,
             "processor grant cannot carry required fields"
         );
-        #[cfg(feature = "redis-runtime")]
         if let Some(issuer) = grant.principal.as_ref().filter(|g| g.lookup.is_some()) {
+            #[cfg(not(feature = "native-plugins"))]
+            let Provider::Grpc(record) = &provider;
+            #[cfg(feature = "native-plugins")]
             let record = match &provider {
                 Provider::Grpc(record) => record,
-                #[cfg(feature = "native-plugins")]
-                _ => anyhow::bail!("lookup requires gRPC"),
+                // 查询许可必须绑定远端部署的资源版本，原生执行方式没有相应的部署记录。
+                Provider::Native(_) => anyhow::bail!("lookup requires gRPC"),
             };
-            let resource = record
-                .lookup
-                .as_ref()
-                .context("managed lookup resource missing")?;
             let read = issuer.lookup.as_ref().context("missing lookup grant")?;
+            let approved = if super::http_accounts::selected(grant) {
+                record
+                    .http_lookup
+                    .as_ref()
+                    .context("managed HTTPS lookup resource missing")?
+                    .accepts(read, issuer, audience.as_deref())
+            } else {
+                #[cfg(feature = "redis-runtime")]
+                {
+                    record
+                        .lookup
+                        .as_ref()
+                        .context("managed Redis lookup resource missing")?
+                        .accepts(read, issuer, audience.as_deref())
+                }
+                #[cfg(not(feature = "redis-runtime"))]
+                {
+                    anyhow::bail!("managed Redis lookup requires redis-runtime")
+                }
+            };
             ensure!(
-                resource.accepts(read, issuer, audience.as_deref())
-                    && read.timeout_ms <= binding.timeout_ms,
+                approved && read.timeout_ms <= binding.timeout_ms,
                 "managed lookup outside grant"
             );
         }

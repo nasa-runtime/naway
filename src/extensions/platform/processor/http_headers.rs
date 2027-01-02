@@ -1,6 +1,6 @@
 //! HTTPS 仅承担受管处理器的一次请求与一次应答。协议版本、方法、路径由宿主锁定。
-use super::{super::supervision::Fault, remote::Deployment};
-use anyhow::{ensure, Context, Result};
+use super::{super::supervision::Fault, http_transport, remote::Deployment};
+use anyhow::Result;
 use naway_processor::v1::{self, header_entry::Phase};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
@@ -12,60 +12,39 @@ pub(super) struct Http {
 }
 
 impl Http {
+    /// 业务作用：在固定 HTTPS 部署上定位头部处理器的协议根路径。
+    /// 参数说明:
+    /// - `record`：本节点独立批准的处理器部署。
+    /// - `address`：部署中的确切节点套接字地址。
+    ///
+    /// 返回：具有固定身份和路径的 HTTPS 目标，无法规范化时拒绝准备。
     pub(super) fn base(record: &Deployment, address: SocketAddr) -> Result<reqwest::Url> {
-        // DNS 名称仅用于 TLS 和 Host。拒绝 URI 语法、数值主机和 URL 规范化后指向其它主机的输入。
-        let name = &record.server_name;
-        ensure!(
-            name.is_ascii()
-                && !name.is_empty()
-                && name.split('.').all(|s| !s.is_empty()
-                    && s.len() <= 63
-                    && !s.starts_with('-')
-                    && !s.ends_with('-')
-                    && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')),
-            "invalid header processor name"
-        );
-        let base = reqwest::Url::parse(&format!(
-            "https://{name}:{}/naway.headers/v1/",
-            address.port()
-        ))?;
-        ensure!(
-            base.domain().is_some_and(|s| s.eq_ignore_ascii_case(name)),
-            "header processor requires DNS identity"
-        );
-        Ok(base)
+        http_transport::endpoint(&record.server_name, address, "/naway.headers/v1/")
     }
+
+    /// 业务作用：准备独立的头部处理器客户端，绑定确切地址和批准的证书。
+    /// 参数说明:
+    /// - `record`：包含证书根和 DNS 身份的部署记录。
+    /// - `address`：本客户端连接的唯一节点地址。
+    ///
+    /// 返回：可用于协商的固定 HTTPS 通道，信任根或目标无效时失败。
     pub(super) fn new(record: &Deployment, address: SocketAddr) -> Result<Self> {
         let base = Self::base(record, address)?;
-        let domain = base
-            .domain()
-            .context("header processor requires DNS identity")?;
-        let roots = reqwest::Certificate::from_pem_bundle(record.ca_pem.as_bytes())
-            .context("invalid header processor trust root")?;
-        ensure!(!roots.is_empty(), "missing header processor trust root");
-        let client = reqwest::Client::builder()
-            .https_only(true)
-            .http1_only()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .tls_certs_only(roots)
-            .resolve(domain, address)
-            .no_gzip()
-            .no_deflate()
-            .no_brotli()
-            .no_zstd()
-            .pool_max_idle_per_host(8)
-            .pool_idle_timeout(Duration::from_secs(45))
-            .connect_timeout(Duration::from_secs(2))
-            .build()
-            .context("header client construction failed")?;
+        let client = http_transport::client(&base, address, &record.ca_pem, 8)?;
         Ok(Self {
             client,
             base,
         })
     }
 
+    /// 业务作用：执行固定协议中的一次交互，按预算接收具有严格形状的头部处理器回复。
+    /// 参数说明:
+    /// - `path`：宿主协议定义的操作名。
+    /// - `body`：已编码的最小请求视图。
+    /// - `timeout`：从发送开始到读完响应的剩余时限。
+    /// - `limit`：原始响应的允许字节数。
+    ///
+    /// 返回：完整强类型的回复，仅 HTTPS 成功及有效 JSON 对象进入业务处理。
     async fn post<R: DeserializeOwned>(
         &self,
         path: &'static str,
@@ -74,14 +53,7 @@ impl Http {
         limit: usize,
     ) -> Result<R, Fault> {
         let url = self.base.join(path).map_err(|_| Fault::Unavailable)?;
-        let failure = |error: reqwest::Error| {
-            if error.is_timeout() {
-                Fault::Timeout
-            } else {
-                Fault::Transport
-            }
-        };
-        let mut response = self
+        let response = self
             .client
             .post(url)
             .timeout(timeout)
@@ -90,36 +62,11 @@ impl Http {
             .body(body)
             .send()
             .await
-            .map_err(failure)?;
-        let content = response.headers().get_all("content-type");
-        if response.status() != reqwest::StatusCode::OK
-            || content.iter().count() != 1
-            || !content
-                .iter()
-                .next()
-                .and_then(|s| s.to_str().ok())
-                .is_some_and(|s| {
-                    let mut parts = s.split(';');
-                    parts
-                        .next()
-                        .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/json"))
-                        && parts
-                            .next()
-                            .is_none_or(|t| t.trim().eq_ignore_ascii_case("charset=utf-8"))
-                        && parts.next().is_none()
-                })
-            || response.headers().contains_key("content-encoding")
-            || response.content_length().is_some_and(|n| n > limit as u64)
-        {
+            .map_err(http_transport::transport_fault)?;
+        if response.status() != reqwest::StatusCode::OK {
             return Err(Fault::InvalidReply);
         }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(failure)? {
-            if chunk.len() > limit - bytes.len() {
-                return Err(Fault::InvalidReply);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = http_transport::read_json(response, limit).await?;
         // Serde 还接受按字段次序排列的元组。先限制对象形状，再对原始字节做强类型解码以拒绝重复键。
         let shape = serde_json::from_slice::<Value>(&bytes).map_err(|_| Fault::InvalidReply)?;
         if !shape.is_object() || !valid_shape(&shape) {

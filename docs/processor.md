@@ -197,6 +197,43 @@ upstreams:
 - 处理器调用失败、回复不完整、主体不合规、过期、撤权或调用额度不足时返回 503。处理器已经收到令牌却回答 `missing` 也属于协议错误。入口不允许失败开放。业务上游重试不重新调用认证和授权，每次发送前重新检查主体期限和已使用的裁决授权，最后覆盖 `X-Shop-User`。
 - 绑定可申请 `log.emit` 并单独批准模板，此时服务必须支持 `diagnostics.batch.v1`。单次最多 8 条事件和 8192 字节诊断批次。畸形诊断会丢弃并计数，业务裁决独立核验。管理台按绑定显示已协商的部署、额度、诊断模式和分类计数。升级或回滚需重新指定目标摘要的服务与授权。
 
+## 11 的受管 HTTPS 账户查询
+
+在 `plugin-processor` 构建中，`authenticate` 入口可以由宿主调用一次获准的 HTTPS 账户服务。制品清单使用
+`requires: [service.call, principal.propose, config.read]`，并声明 `reads.lookup: login` 和受众配置投影。可按需增加目标字段读取。
+Grant 须批准同一个别名及具体资源、修订和查询预算。处理器协商 `http.lookup.v1`，然后用收到的记录视图提交主体。
+原始凭据只交给部署方批准的账户服务。
+
+在对应的 `naway-processors.json` 部署记录中增加 `http_lookup`，例如下列资源。认证 Grant 的
+`principal.lookup` 引用 `resource: accounts`、`revision: primary`、`alias: login`，并声明 `max_bytes`
+和 `timeout_ms`。部署方须设定同一发布者、主体类型和受众。HTTPS 账户查询使用固定预读。
+
+```json
+{
+  "id": "accounts",
+  "revision": "primary",
+  "issuer": "accounts",
+  "audience": "catalog",
+  "kind": "user",
+  "address": "192.0.2.25:8443",
+  "server_name": "accounts.example.net",
+  "path": "/private/introspect",
+  "ca_pem": "<账户服务 CA 的 PEM 内容>",
+  "connections": 4,
+  "max_bytes": 2048,
+  "timeout_ms": 180
+}
+```
+
+宿主向固定地址发起一次 HTTPS POST。请求以 `Authorization: Bearer …` 携带凭据，JSON 只包含 `audience`
+与本次调用的 `call_ref`。账户服务应在 200 JSON 响应中交还同一个 `call_ref`、正数 `ttl_ms` 和 `record`。
+`record` 包含 `version: 1`、`issuer`、`audience`、`kind`、`subject` 和 `data`。401 表示未找到有效会话。
+目标使用声明的 DNS 身份和 CA 验证 TLS。代理、重定向、自动重试和压缩响应均关闭。
+
+网关独立核对响应大小、调用关联和主体范围，按合同投影字段，并以账户记录及本地许可中较短的期限接收身份提案。
+异常状态、无效记录和查询超时都会阻断身份发行。为该路由配置独立依赖准入后，准入拒绝发生在访问账户服务之前。
+[HTTP 认证查询准入](plugins.md#http-认证查询准入)
+
 ## 11 的单节点 Redis 固定预读
 
 需要独立关闭或收紧认证查询时，可按[Redis 认证查询准入](plugins.md#redis-认证查询准入)绑定获准的 Redis 资源及修订。固定预读和按需查询都在实际查询之前取得许可，缺少凭据以及按需入口直接给出拒绝时不会发起 Redis 查询。

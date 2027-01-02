@@ -48,6 +48,12 @@ pub(in crate::extensions::platform) struct Deployment {
         skip_serializing_if = "Option::is_none"
     )]
     pub(super) lookup: Option<super::lookup::Resource>,
+    #[serde(
+        default,
+        deserialize_with = "super::super::model::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(super) http_lookup: Option<super::http_accounts::Resource>,
     #[serde(default)]
     pub(super) signing_templates: Vec<super::signing::Template>,
 }
@@ -143,6 +149,13 @@ impl Deployments {
             entry.validate_members()?;
             #[cfg(feature = "redis-runtime")]
             if let Some(resource) = &entry.lookup {
+                ensure!(
+                    entry.http_lookup.is_none(),
+                    "processor lookup transport is ambiguous"
+                );
+                resource.validate()?;
+            }
+            if let Some(resource) = &entry.http_lookup {
                 resource.validate()?;
             }
             super::signing::prepare(&mut entry.signing_templates, directory)?;
@@ -254,6 +267,7 @@ pub(in crate::extensions::platform) struct Remote {
     clients: Vec<Member>,
     #[cfg(feature = "redis-runtime")]
     pub(super) lookup: Option<super::lookup::Prepared>,
+    pub(super) http_lookup: Option<super::http_accounts::Prepared>,
     next: AtomicUsize,
     pub(super) input: usize,
     pub(super) output: usize,
@@ -285,6 +299,9 @@ impl Remote {
         });
         #[cfg(feature = "redis-runtime")]
         if let Some(lookup) = &self.lookup {
+            report["lookup"] = lookup.describe();
+        }
+        if let Some(lookup) = &self.http_lookup {
             report["lookup"] = lookup.describe();
         }
         if let Some(rate) = &self.rate {
@@ -346,6 +363,7 @@ impl Remote {
                 next: AtomicUsize::new(0),
                 #[cfg(feature = "redis-runtime")]
                 lookup: None,
+                http_lookup: None,
                 service: record.id.clone(),
                 release: record.release.clone(),
                 replicas: record.replicas.keys().cloned().collect(),
@@ -378,6 +396,7 @@ impl Remote {
                 .principal
                 .as_ref()
                 .is_some_and(|g| g.lookup.is_some())
+                && !super::http_accounts::selected(&bound.grant)
             {
                 Some(
                     super::lookup::Prepared::prepare(
@@ -386,6 +405,16 @@ impl Remote {
                     )
                     .await?,
                 )
+            } else {
+                None
+            },
+            http_lookup: if super::http_accounts::selected(&bound.grant) {
+                Some(super::http_accounts::Prepared::prepare(
+                    record
+                        .http_lookup
+                        .as_ref()
+                        .context("managed HTTPS lookup missing")?,
+                )?)
             } else {
                 None
             },
@@ -433,7 +462,12 @@ impl Remote {
             .and_then(|g| g.lookup.as_ref());
         let resume = lookup.is_some_and(|g| g.resume.is_some());
         if lookup.is_some() {
-            features.push("redis.lookup.v1".to_owned());
+            let feature = if super::http_accounts::selected(&bound.grant) {
+                "http.lookup.v1"
+            } else {
+                "redis.lookup.v1"
+            };
+            features.push(feature.to_owned());
         }
         if resume {
             features.push("redis.lookup.resume.v1".to_owned());
@@ -619,7 +653,7 @@ pub(in crate::extensions::platform) fn prepare(catalog: &Catalog, start: bool) -
                                 .await.map(Client::Native);
                         }
                     }
-                    Remote::prepare(&bound).await.map(Client::Grpc)
+                    Remote::prepare(&bound).await.map(Box::new).map(Client::Grpc)
                 };
                 let client = tokio::select! {
                     biased;

@@ -297,11 +297,9 @@ impl SendGuard {
 struct Invocation<'a> {
     started: Instant,
     event: &'a Span,
-    #[cfg(feature = "redis-runtime")]
     lookup_admission: Option<LookupAdmission<'a>>,
 }
 
-#[cfg(feature = "redis-runtime")]
 struct LookupAdmission<'a> {
     plan: &'a Arc<Plan>,
     lease: &'a Arc<Lease>,
@@ -309,16 +307,17 @@ struct LookupAdmission<'a> {
     used: &'a std::sync::atomic::AtomicBool,
 }
 
-#[cfg(feature = "redis-runtime")]
 impl Invocation<'_> {
     /// 业务作用：为这一次实际选中的认证查询申请独立依赖许可，记录请求使用的权限。
     /// 参数说明:
+    /// - `kind`：本次读取采用的受管传输。
     /// - `grant`：认证入口即将使用的精确查询授权。
     /// - `deadline`：原认证请求的绝对截止时刻。
     ///
     /// 返回：配置覆盖本次实际查询时返回经裁决的许可，拒绝或失权时停止访问。
     fn admit_lookup(
         &self,
+        kind: super::dependencies::LookupKind,
         grant: &super::super::model::LookupGrant,
         deadline: Instant,
     ) -> Result<Option<Arc<super::dependencies::Permit>>, Fault> {
@@ -329,6 +328,7 @@ impl Invocation<'_> {
             admission.plan,
             admission.lease,
             admission.trace,
+            kind,
             grant,
             deadline.saturating_duration_since(Instant::now()),
         )
@@ -632,7 +632,6 @@ pub(in crate::extensions::platform) async fn authorize(
             }
         };
         let started = Instant::now();
-        #[cfg(feature = "redis-runtime")]
         let lookup_used = std::sync::atomic::AtomicBool::new(false);
         #[cfg(feature = "admin-grpc")]
         let trial = step.metrics.recent.start();
@@ -646,7 +645,6 @@ pub(in crate::extensions::platform) async fn authorize(
                 Invocation {
                     started,
                     event: &event,
-                    #[cfg(feature = "redis-runtime")]
                     lookup_admission: Some(LookupAdmission {
                         plan,
                         lease,
@@ -656,7 +654,6 @@ pub(in crate::extensions::platform) async fn authorize(
                 },
             )
             .await;
-        #[cfg(feature = "redis-runtime")]
         if lookup_used.load(Ordering::Relaxed) {
             let position = plan
                 .dependencies
@@ -834,7 +831,6 @@ impl Request<'_> {
         let binding = &step.binding;
         let budget = invocation.started + Duration::from_millis(binding.binding.timeout_ms);
         let deadline = self.deadline.map_or(budget, |limit| limit.min(budget));
-        #[cfg(feature = "redis-runtime")]
         let (input, lookup, deadline, dependency) = if entry.hook.reads.lookup.is_some() {
             use v1::authenticate_input::Credential;
             let Input::Authenticate(v1::AuthenticateInput {
@@ -843,10 +839,13 @@ impl Request<'_> {
             else {
                 return Err(Fault::Unavailable);
             };
+            #[cfg(not(feature = "native-plugins"))]
+            let Client::Grpc(remote) = client.as_ref();
+            #[cfg(feature = "native-plugins")]
             let remote = match client.as_ref() {
                 Client::Grpc(remote) => remote,
-                #[cfg(feature = "native-plugins")]
-                _ => return Err(Fault::Unavailable),
+                // 身份查询要求远端握手已锁定部署代际；原生入口无法证明具备本次查询权限。
+                Client::Native(_) => return Err(Fault::Unavailable),
             };
             let grant = binding
                 .grant
@@ -855,32 +854,65 @@ impl Request<'_> {
                 .and_then(|issuer| issuer.lookup.as_ref())
                 .ok_or(Fault::Unavailable)?;
             if grant.resume.is_some() {
-                return Box::pin(self.resume(
-                    resume::Exchange {
-                        step,
-                        slot,
-                        entry,
-                        remote,
-                        invocation,
-                        deadline,
-                    },
-                    bytes,
-                ))
-                .await;
+                #[cfg(feature = "redis-runtime")]
+                {
+                    return Box::pin(self.resume(
+                        resume::Exchange {
+                            step,
+                            slot,
+                            entry,
+                            remote,
+                            invocation,
+                            deadline,
+                        },
+                        bytes,
+                    ))
+                    .await;
+                }
+                #[cfg(not(feature = "redis-runtime"))]
+                return Err(Fault::Unavailable);
             }
-            let resource = remote.lookup.as_ref().ok_or(Fault::Unavailable)?;
-            // 先取得独立依赖许可，再进入 Redis 连接池；拒绝时不会发送查询。
-            let dependency = invocation.admit_lookup(grant, deadline)?;
-            let lookup = resource
-                .read(
-                    slot,
-                    step,
-                    entry,
-                    bytes,
-                    invocation.started,
-                    dependency.as_deref(),
-                )
-                .await?;
+            let https = super::http_accounts::selected(&binding.grant);
+            let kind = if https {
+                super::dependencies::LookupKind::Https
+            } else {
+                super::dependencies::LookupKind::Redis
+            };
+            // HTTP 与 Redis 的依赖许可各自绑定实际传输。失败时不交出凭据，也不替换资源。
+            let dependency = invocation.admit_lookup(kind, grant, deadline)?;
+            let lookup = if https {
+                let resource = remote.http_lookup.as_ref().ok_or(Fault::Unavailable)?;
+                resource
+                    .read(
+                        super::http_accounts::Call {
+                            slot,
+                            step,
+                            entry,
+                            started: invocation.started,
+                            deadline,
+                            dependency: dependency.as_deref(),
+                        },
+                        bytes,
+                    )
+                    .await?
+            } else {
+                #[cfg(feature = "redis-runtime")]
+                {
+                    let resource = remote.lookup.as_ref().ok_or(Fault::Unavailable)?;
+                    resource
+                        .read(
+                            slot,
+                            step,
+                            entry,
+                            bytes,
+                            invocation.started,
+                            dependency.as_deref(),
+                        )
+                        .await?
+                }
+                #[cfg(not(feature = "redis-runtime"))]
+                return Err(Fault::Unavailable);
+            };
             let deadline = match &lookup.result {
                 Some(v1::lookup_input::Result::Hit(hit)) => {
                     deadline.min(invocation.started + Duration::from_millis(hit.ttl_ms))
@@ -928,16 +960,12 @@ impl Request<'_> {
         if request.encoded_len() > limit {
             return Err(Fault::Capacity);
         }
-        #[cfg(feature = "redis-runtime")]
         super::dependencies::validate_lookup_permit(dependency.as_deref())?;
         // 传输层按整毫秒计时，有可能比宿主的精确期限更早以取消结束。用实际发送的预算判定，
         // 不依赖对端错误文本，也不把期限内的主动断流误报成超时。
         let transmitted = Duration::from_millis(u64::from(request.remaining_ms));
         let deadline = deadline.min(Instant::now() + transmitted);
-        #[cfg(feature = "redis-runtime")]
         let lookup_revoked = super::dependencies::lookup_revoked(dependency.as_deref());
-        #[cfg(not(feature = "redis-runtime"))]
-        let lookup_revoked = std::future::pending::<()>();
         let result = tokio::select! {
             biased;
             _ = slot.revoked() => return Err(Fault::Unavailable),
@@ -951,17 +979,16 @@ impl Request<'_> {
             return Err(Fault::Timeout);
         }
         let (reply, logs) = result?;
-        #[cfg(feature = "redis-runtime")]
         super::dependencies::validate_lookup_permit(dependency.as_deref())?;
         // 处理器只能完成当前调用，不能以旧代、其他入口或其他重试的答复占用当前提交点。
         if reply.call_id != call_id || reply.generation != self.generation {
             return Err(Fault::InvalidReply);
         }
         let verdict = reply.result.ok_or(Fault::InvalidReply)?;
-        #[cfg(feature = "redis-runtime")]
         let verdict = match (lookup, verdict) {
             (Some(input), Verdict::Principal(mut proposal)) => {
-                super::lookup::constrain(&input, &mut proposal).map_err(|_| Fault::InvalidReply)?;
+                super::identity_lookup::constrain(&input, &mut proposal)
+                    .map_err(|_| Fault::InvalidReply)?;
                 Verdict::Principal(proposal)
             }
             (_, verdict) => verdict,

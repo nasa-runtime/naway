@@ -28,6 +28,28 @@ pub(in crate::extensions::platform) struct Operation {
     policy: model::DependencyPolicy,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LookupKind {
+    Redis,
+    Https,
+}
+
+/// 业务作用：将认证依赖的读取许可绑定到其具体传输合同。
+/// 参数说明:
+/// - `rule`：独立批准的依赖策略。
+///
+/// 返回：声明 Redis 或 HTTPS 时返回相应目标，OPA 使用自己的目的地址合同。
+fn lookup_target(rule: &model::DependencyPolicy) -> Option<(LookupKind, &model::DependencyLookup)> {
+    rule.redis_lookup
+        .as_ref()
+        .map(|target| (LookupKind::Redis, target))
+        .or_else(|| {
+            rule.http_lookup
+                .as_ref()
+                .map(|target| (LookupKind::Https, target))
+        })
+}
+
 impl Rules {
     /// 业务作用: 冻结由部署方独立批准的依赖作用域及预算。
     ///
@@ -46,14 +68,19 @@ impl Rules {
                 identifier(id)?;
             }
             // 每份许可只认一个依赖用途，不能借另一个阶段的目的地址取得读取资格。
-            match (&item.uri, &item.path, &item.redis_lookup) {
-                (Some(_), Some(_), None) => {}
-                (None, None, Some(target)) if cfg!(feature = "redis-runtime") => {
+            match (&item.uri, &item.path, &item.redis_lookup, &item.http_lookup) {
+                (Some(_), Some(_), None, None) => {}
+                (None, None, Some(target), None) if cfg!(feature = "redis-runtime") => {
                     for value in [&target.alias, &target.resource, &target.revision] {
                         identifier(value)?;
                     }
                 }
-                _ => anyhow::bail!("dependency admission requires one OPA or managed Redis target"),
+                (None, None, None, Some(target)) => {
+                    for value in [&target.alias, &target.resource, &target.revision] {
+                        identifier(value)?;
+                    }
+                }
+                _ => anyhow::bail!("dependency admission requires one managed target"),
             }
             ensure!(
                 (10..=30_000).contains(&item.timeout_ms)
@@ -97,7 +124,7 @@ impl Rules {
         .issue(binding, policy, catalog, ownership)
     }
 
-    /// 业务作用: 将依赖准入绑定到路由中获准的单一外部 OPA 或 Redis 认证读取。
+    /// 业务作用: 将依赖准入绑定到路由中获准的单一 OPA 求值或认证读取。
     ///
     /// 参数说明:
     /// - `route`：一个公开 HTTP 路由。
@@ -136,7 +163,7 @@ impl Rules {
             .context("dependency admission requires exact path")?;
         let backend: http::Uri = route.uri.parse()?;
         let fixed_backend = matches!(backend.scheme_str(), Some("http" | "https"))
-            || (rule.redis_lookup.is_some() && backend.scheme_str() == Some("lb"));
+            || (lookup_target(&rule).is_some() && backend.scheme_str() == Some("lb"));
         // 执行目标必须是静态确定的保护路由，候选不能把依赖资格借给其他路由或业务终端。
         ensure!(
             binding.builtin.is_some()
@@ -173,11 +200,11 @@ impl Rules {
             "dependency admission requires an approved exact direct HTTP route"
         );
         let id = binding.id.clone();
-        if let Some(target) = &rule.redis_lookup {
-            let grant = route_lookup(plan, route)?;
+        if let Some((kind, target)) = lookup_target(&rule) {
+            let (actual, grant) = route_lookup(plan, route)?;
             ensure!(
-                lookup_matches(target, grant),
-                "managed Redis lookup outside dependency policy"
+                kind == actual && lookup_matches(target, grant),
+                "authentication lookup outside dependency policy"
             );
             plan.digest = digest(&serde_json::to_vec(&(
                 &plan.digest,
@@ -247,39 +274,48 @@ fn approve_opa(rule: &mut model::DependencyPolicy, route: &RouteCfg) -> Result<u
     Ok(opa.timeout_ms)
 }
 
-/// 业务作用：限定 Redis 依赖只能服务同一路由内实际安装的唯一认证入口。
+/// 业务作用：限定受管读取依赖只能服务同一路由内实际安装的唯一认证入口。
 /// 参数说明:
 /// - `plan`：已校验的路由执行计划。
 /// - `route`：声明依赖和业务目标的路由。
 ///
 /// 返回：唯一认证者持有的查询许可，匿名、多个查询目标或同时要求 OPA 时拒绝候选。
-fn route_lookup<'a>(plan: &'a Plan, route: &RouteCfg) -> Result<&'a model::LookupGrant> {
+fn route_lookup<'a>(
+    plan: &'a Plan,
+    route: &RouteCfg,
+) -> Result<(LookupKind, &'a model::LookupGrant)> {
     ensure!(
         plan.protection.is_some() && route.opa_authorization.is_none(),
-        "managed Redis dependency requires a protected route with one dependency"
+        "authentication lookup requires a protected route with one dependency"
     );
     let mut issuers = plan.steps.iter().filter(|step| {
         step.binding.binding.phase == "authenticate" && step.binding.decision.is_some()
     });
     let entry = issuers
         .next()
-        .context("managed Redis authentication missing")?;
+        .context("managed lookup authentication missing")?;
     ensure!(
         issuers.next().is_none(),
-        "ambiguous Redis authentication dependency"
+        "ambiguous authentication dependency"
     );
-    entry
+    let grant = entry
         .binding
         .grant
         .principal
         .as_ref()
         .and_then(|issuer| issuer.lookup.as_ref())
-        .context("managed Redis lookup missing")
+        .context("managed lookup grant missing")?;
+    let kind = if super::http_accounts::selected(&entry.binding.grant) {
+        LookupKind::Https
+    } else {
+        LookupKind::Redis
+    };
+    Ok((kind, grant))
 }
 
 /// 业务作用：把独立依赖许可和认证查询约束在相同的逻辑资源和修订上。
 /// 参数说明:
-/// - `target`：部署方独立批准的 Redis 依赖。
+/// - `target`：部署方独立批准的认证依赖。
 /// - `grant`：当前实际认证入口持有的查询许可。
 ///
 /// 返回：别名、资源和修订完全一致时为真。
@@ -292,7 +328,6 @@ fn lookup_matches(target: &model::DependencyLookup, grant: &model::LookupGrant) 
 pub(crate) struct Permit {
     pub header: HeaderPermit,
     pub timeout: Duration,
-    #[cfg(feature = "redis-runtime")]
     position: usize,
 }
 
@@ -306,11 +341,10 @@ impl Permit {
         self.header.lease.validate_active(&self.header.send).is_ok()
     }
 
-    /// 业务作用：在等待 Redis 容量或传输时响应独立依赖权限的撤销。
+    /// 业务作用：在等待认证依赖容量或传输时响应独立依赖权限的撤销。
     /// 参数说明: 无。
     ///
     /// 返回：权限失效时完成，调用方立即取消未完成的读操作。
-    #[cfg(feature = "redis-runtime")]
     pub(super) async fn revoked(&self) {
         if let Some(slot) = self.header.lease.slots[self.position].as_ref() {
             slot.revoked().await;
@@ -357,7 +391,6 @@ impl Operation {
                     send: Arc::from(used),
                 },
                 timeout,
-                #[cfg(feature = "redis-runtime")]
                 position: self.position,
             })
         })();
@@ -374,34 +407,34 @@ impl Operation {
     /// 业务作用：识别由认证查询消费的计划位置，只有实际进入查询时才附加到请求使用集合。
     /// 参数说明: 无。
     ///
-    /// 返回：Redis 查询依赖的位置，OPA 依赖由自己的派发路径管理。
-    #[cfg(feature = "redis-runtime")]
+    /// 返回：认证读取依赖的位置，OPA 依赖由自己的派发路径管理。
     pub(super) fn lookup_position(&self) -> Option<usize> {
-        self.policy.redis_lookup.as_ref().map(|_| self.position)
+        lookup_target(&self.policy).map(|_| self.position)
     }
 }
 
-/// 业务作用：在受管认证查询真正申请 Redis 调用时，复验独立批准和实际查询资源。
+/// 业务作用：在受管认证真正申请依赖调用时，复验独立批准和实际查询资源。
 /// 参数说明:
 /// - `plan`：同一请求的编译计划。
 /// - `lease`：认证请求正在使用的授权槽位。
 /// - `trace`：承载依赖裁决的请求跟踪。
+/// - `kind`：将采用的确切依赖传输合同。
 /// - `grant`：本次查询使用的认证入口授权。
 /// - `remaining`：原认证调用剩余期限。
 ///
-/// 返回：已签发且有界的 Redis 读取许可，未配置独立阶段时沿用原查询行为。
-#[cfg(feature = "redis-runtime")]
+/// 返回：已签发且有界的读取许可，未配置独立阶段时沿用原查询行为。
 pub(super) fn admit_lookup(
     plan: &Arc<Plan>,
     lease: &Arc<Lease>,
     trace: &Trace,
+    kind: LookupKind,
     grant: &model::LookupGrant,
     remaining: Duration,
 ) -> Result<Option<Permit>> {
     let Some(op) = &plan.dependencies else {
         return Ok(None);
     };
-    let Some(target) = &op.policy.redis_lookup else {
+    let Some((expected, target)) = lookup_target(&op.policy) else {
         return Ok(None);
     };
     op.issue(
@@ -413,7 +446,7 @@ pub(super) fn admit_lookup(
             approved_path: &target.revision,
             actual_uri: &grant.resource,
             actual_path: &grant.revision,
-            denied: op.policy.deny || target.alias != grant.alias,
+            denied: op.policy.deny || expected != kind || target.alias != grant.alias,
             approved_timeout: Duration::from_millis(op.policy.timeout_ms),
             remaining,
         },
@@ -421,12 +454,11 @@ pub(super) fn admit_lookup(
     .map(Some)
 }
 
-/// 业务作用：在读取和使用 Redis 结果前复核独立依赖的现役权限。
+/// 业务作用：在读取和使用认证结果前复核独立依赖的现役权限。
 /// 参数说明:
 /// - `permit`：本次查询取得的可选依赖许可。
 ///
 /// 返回：未配置独立准入或原许可仍有效时通过，撤权后的查询与结果全部拒绝。
-#[cfg(feature = "redis-runtime")]
 pub(super) fn validate_lookup_permit(
     permit: Option<&Permit>,
 ) -> Result<(), super::super::supervision::Fault> {
@@ -437,12 +469,11 @@ pub(super) fn validate_lookup_permit(
     }
 }
 
-/// 业务作用：使 Redis 查询及依赖结果的交付等待可响应独立撤权。
+/// 业务作用：使认证查询和依赖结果的交付等待可响应独立撤权。
 /// 参数说明:
 /// - `permit`：本次查询取得的独立许可，未启用时由原认证许可负责取消。
 ///
 /// 返回：依赖授权已经失效时完成；未配置独立依赖时保持等待。
-#[cfg(feature = "redis-runtime")]
 pub(super) async fn lookup_revoked(permit: Option<&Permit>) {
     match permit {
         Some(permit) => permit.revoked().await,
@@ -462,7 +493,7 @@ pub(crate) fn admit(plan: &Arc<Plan>, parts: &Parts, opa: &OpaPolicy) -> Result<
     let Some(op) = &plan.dependencies else {
         return Ok(None);
     };
-    if op.policy.redis_lookup.is_some() {
+    if lookup_target(&op.policy).is_some() {
         return Ok(None);
     }
     let trace = parts.extensions.get::<Trace>().cloned().unwrap_or_default();

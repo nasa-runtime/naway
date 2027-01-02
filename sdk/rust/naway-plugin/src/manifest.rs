@@ -598,7 +598,8 @@ impl Hook {
         ensure!(!self.effects.is_empty(), "effects must be explicit");
         let has = |cap: &str| self.requires.iter().any(|item| item == cap);
         ensure!(
-            has("redis.lookup") == self.reads.lookup.is_some(),
+            u8::from(has("redis.lookup")) + u8::from(has("service.call"))
+                == u8::from(self.reads.lookup.is_some()),
             "lookup capability and input disagree"
         );
         ensure!(

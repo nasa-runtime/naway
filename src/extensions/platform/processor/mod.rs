@@ -12,7 +12,10 @@ pub(in crate::extensions::platform) mod fallback;
 #[cfg(feature = "grpc-edge")]
 pub(in crate::extensions::platform) mod fanouts;
 mod host_builtin;
+mod http_accounts;
 mod http_headers;
+mod http_transport;
+mod identity_lookup;
 mod invoke;
 #[cfg(feature = "redis-runtime")]
 mod lookup;
@@ -53,7 +56,7 @@ pub(super) enum Provider {
 }
 
 pub(super) enum Client {
-    Grpc(Remote),
+    Grpc(Box<Remote>),
     #[cfg(feature = "native-plugins")]
     Native(native::Pool),
 }

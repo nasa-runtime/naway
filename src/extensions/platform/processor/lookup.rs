@@ -7,11 +7,12 @@ use super::super::{
 };
 use super::{
     dependencies::{lookup_revoked, validate_lookup_permit, Permit},
+    identity_lookup::Record,
     Decision, Step,
 };
 use anyhow::{ensure, Context, Result};
 use nasa::redis::RedisCommand;
-use naway_plugin::{identifier, schema};
+use naway_plugin::identifier;
 use naway_processor::v1::{self, lookup_input::Result as LookupResult};
 use parking_lot::Mutex;
 use redis::{aio::MultiplexedConnection, AsyncConnectionConfig, RedisConnectionInfo};
@@ -269,17 +270,6 @@ impl Prepared {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Record {
-    version: u8,
-    issuer: String,
-    audience: String,
-    kind: String,
-    subject: String,
-    data: Value,
-}
-
 pub(super) fn current(slot: &Granted, deadline: Instant) -> Result<(), Fault> {
     if !slot.valid() {
         return Err(Fault::Unavailable);
@@ -369,46 +359,21 @@ impl Pool {
         Ok(result)
     }
 
+    /// 业务作用：按共享身份合同校验 Redis 会话读出的原始记录。
+    /// 参数说明:
+    /// - `entry`：只允许获取受限身份投影的认证入口。
+    /// - `bytes`：已核验大小的 Redis 会话记录。
+    /// - `ttl_ms`：Redis 同次查询确认的剩余寿命。
+    ///
+    /// 返回：合格的查询视图，记录格式或身份范围异常时失败。
     fn project(&self, entry: &Decision, bytes: &[u8], ttl_ms: u64) -> Result<v1::LookupHit> {
         let record: Record = serde_json::from_value(crate::extensions::json::decode(bytes)?)?;
-        ensure!(
-            record.version == 1
-                && record.issuer == self.resource.issuer
-                && record.audience == self.resource.audience
-                && record.kind == self.resource.kind
-                && super::invoke::valid_subject(&record.subject)
-                && record.data.is_object(),
-            "invalid lookup envelope"
-        );
-        let proposal = entry.hook.proposes.as_ref().context("missing projection")?;
-        let data = proposal.data.project(&record.data)?;
-        schema::validate(&proposal.schema, &data, false)?;
-        Ok(v1::LookupHit {
-            subject: record.subject,
+        record.project(
+            entry,
+            &self.resource.issuer,
+            &self.resource.audience,
+            &self.resource.kind,
             ttl_ms,
-            data_json: serde_json::to_vec(&data)?,
-        })
+        )
     }
-}
-
-// 预读只给予提交当前主体的权利，不能从未命中、替换过的主体或额外字段发行身份。
-pub(super) fn constrain(
-    input: &v1::LookupInput,
-    proposal: &mut v1::PrincipalProposal,
-) -> Result<()> {
-    let Some(LookupResult::Hit(hit)) = &input.result else {
-        anyhow::bail!("principal without record");
-    };
-    ensure!(
-        proposal.subject == hit.subject
-            && crate::extensions::json::decode(&proposal.principal_json)?
-                == serde_json::from_slice::<Value>(&hit.data_json)?,
-        "lookup result mismatch"
-    );
-    ensure!(
-        (1..=86400000).contains(&proposal.valid_for_ms),
-        "invalid identity lifetime"
-    );
-    proposal.valid_for_ms = proposal.valid_for_ms.min(hit.ttl_ms);
-    Ok(())
 }

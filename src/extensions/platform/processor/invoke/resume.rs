@@ -2,7 +2,7 @@
 //! 网关保留原始凭据和所有资源权限，等待依赖期间以独立的挂起预算代替执行席位。
 
 use super::super::{
-    dependencies::{lookup_revoked, validate_lookup_permit, Permit},
+    dependencies::{lookup_revoked, validate_lookup_permit, LookupKind, Permit},
     lookup::current,
     remote::Member,
 };
@@ -213,7 +213,7 @@ impl Request<'_> {
                 let waiting = slot.suspend()?;
                 drop(permit);
                 // 首轮可以直接拒绝。只有处理器请求受管查询并通过相关性检查后才申请依赖权限。
-                let dependency = invocation.admit_lookup(grant, deadline)?;
+                let dependency = invocation.admit_lookup(LookupKind::Redis, grant, deadline)?;
                 let view = tokio::select! {
                     biased;
                     _=stream.message()=>return Err(Fault::InvalidReply),
@@ -269,7 +269,7 @@ impl Request<'_> {
         validate_lookup_permit(dependency.as_deref())?;
         let verdict = match result.result.ok_or(Fault::InvalidReply)? {
             DecisionResult::Principal(mut proposal) => {
-                super::super::lookup::constrain(
+                super::super::identity_lookup::constrain(
                     view.as_ref().ok_or(Fault::InvalidReply)?,
                     &mut proposal,
                 )

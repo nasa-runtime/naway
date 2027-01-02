@@ -1042,6 +1042,13 @@ fallback:
 
 固定预读在凭据格式校验后申请许可。按需模式在处理器请求该查询、宿主确认关联信息后申请许可。超时取认证剩余预算、查询上限和独立准入上限的交集。拒绝在取得 Redis 查询容量前结束，等待时撤权会取消查询，失效结果不能作为身份或业务请求的发送依据。
 
+#### HTTP 认证查询准入
+
+受管 HTTPS 账户查询使用同一阶段和路由保护声明。独立策略设置
+`http_lookup: {alias: login, resource: accounts, revision: primary}`。别名、资源、修订和传输合同必须与
+认证 Grant 及部署记录一致。许可在提交真实 HTTPS 请求前核对，连接及响应使用认证、授权和准入共同允许的最短期限。
+[账户服务合同与配置](processor.md#11-的受管-https-账户查询)
+
 #### 请求正文解码准入
 
 在精确匹配 POST 的固定 HTTP(S) 路由上配置 `request_decompression`，通过 `plugins.body_work_admit` 启用 `builtin: {id: naway.body, api: 1}`、`entry: admit` 和 `failure_mode: closed`。使用 `extensions.route_requirements.body_work_policy` 和精确 POST 资源保留独立保护。对应的 `extensions.body_work_policies` 条目声明 `id`、`workspace`、`proxy`、`route`、`binding`、`max_encoded_bytes`、`max_decoded_bytes` 和 `timeout_ms`。 `deny: true` 关闭受管解码工作。
