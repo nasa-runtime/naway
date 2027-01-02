@@ -678,7 +678,17 @@ export function mount(root, session, openReviews, focus = {}) {
         if (canPublish()) {
           channels.push("集群提案");
         }
-        status.textContent = `本机配置代 ${data.generation} · Lua 进程${data.capabilities.lua ? "可用" : "未编译"} · gRPC 处理器${data.capabilities.grpc ? "可用" : "未编译"} · ${nativeStatus} · ${channels.join(" · ") || "当前仅查看"}`;
+        const wasm = Object.keys(data.capabilities.wasm_protocols ?? {}).length > 0;
+        const https = Boolean(data.capabilities.http_protocols?.["naway.processor/v1"]);
+        status.textContent = [
+          `本机配置代 ${data.generation}`,
+          `Lua 进程${data.capabilities.lua ? "可用" : "未编译"}`,
+          `Wasm 进程${wasm ? "已编译" : "未编译"}`,
+          `gRPC 处理器${data.capabilities.grpc ? "可用" : "未编译"}`,
+          `HTTPS 裁决${https ? "已编译" : "未编译"}`,
+          nativeStatus,
+          channels.join(" · ") || "当前仅查看",
+        ].join(" · ");
       }
       if (data.revocation_watermark) {
         status.textContent += " · 本机撤权水位 " + data.revocation_watermark;
@@ -1029,6 +1039,26 @@ export function mount(root, session, openReviews, focus = {}) {
   }
 
   /**
+   * 业务作用：以当前节点报告的运行能力限制本地安装以及候选换版入口。
+   * 参数说明:
+   * - `version`：管理目录中实际选择的签名制品。
+   * 返回：本地原生平台或确切 Wasm 协议具备时开放入口，具体授权仍由预检核实。
+   */
+  function supportsInstallation(version) {
+    const runtime = version.runtime;
+    if (runtime.kind === "native") {
+      return report.capabilities.native;
+    }
+    if (runtime.kind === "wasm") {
+      return Object.hasOwn(
+        report.capabilities.wasm_protocols ?? {},
+        runtime.protocol,
+      );
+    }
+    return true;
+  }
+
+  /**
    * 业务作用：对已登记包选择安装参数和同一版本的授权，不接受文件路径。
    * 参数说明:
    * - `version`：已验签的完整制品锁和字段约束。
@@ -1173,15 +1203,17 @@ export function mount(root, session, openReviews, focus = {}) {
       timeout.min = "1";
       timeout.max = String(grant.limits.timeout_ms);
       timeout.value = timeout.max;
+      const optionalFailure =
+        ["lua", "wasm"].includes(artifact.runtime.kind) ||
+        ["naway.extensions.v1.HeaderProcessor", "naway.headers/v1"].includes(
+          artifact.runtime.protocol,
+        );
       const failure = field(
         container,
         "执行故障处置",
         choose([
           ["closed", "拒绝请求"],
-          ...(artifact.runtime.kind === "lua" ||
-          ["naway.extensions.v1.HeaderProcessor", "naway.headers/v1"].includes(artifact.runtime.protocol)
-            ? [["open", "跳过可选步骤"]]
-            : []),
+          ...(optionalFailure ? [["open", "跳过可选步骤"]] : []),
         ]),
       );
       const hook = artifact.hooks.find(
@@ -1354,7 +1386,7 @@ export function mount(root, session, openReviews, focus = {}) {
           (row) =>
             row.namespace === installation.namespace &&
             row.plugin.split("@")[0] === installation.plugin.split("@")[0] &&
-            (row.runtime.kind !== "native" || report.capabilities.native) &&
+            supportsInstallation(row) &&
             rows("grants").some(
               (item) =>
                 item.artifact === row.artifact &&
@@ -1942,10 +1974,7 @@ export function mount(root, session, openReviews, focus = {}) {
         ),
       );
       parent.append(schema);
-      if (
-        canEdit &&
-        (item.runtime.kind !== "native" || report.capabilities.native)
-      ) {
+      if (canEdit && supportsInstallation(item)) {
         actions.append(button("安装", () => install(item)));
       }
     } else if (tab === "grants") {
@@ -2187,7 +2216,7 @@ export function mount(root, session, openReviews, focus = {}) {
         for (const version of rows("artifacts").filter(
           (row) =>
             row.namespace === item.namespace &&
-            (row.runtime.kind !== "native" || report.capabilities.native) &&
+            supportsInstallation(row) &&
             row.plugin.split("@")[0] === item.plugin.split("@")[0] &&
             row.artifact !== item.artifact,
         )) {

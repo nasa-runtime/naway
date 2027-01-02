@@ -304,6 +304,7 @@ export function grantEditor(ui, version, hook) {
   ui.edit("申请授权 · " + version.plugin + " / " + hook.entry, (box) => {
     const native = version.runtime.kind === "native";
     const remote = ["grpc", "http"].includes(version.runtime.kind);
+    const wasm = version.runtime.kind === "wasm";
     const capabilities = [
       ...(native ? ["native.execute"] : []),
       ...hook.requires,
@@ -329,24 +330,34 @@ export function grantEditor(ui, version, hook) {
     offline.max = "60";
     offline.step = "1";
     offline.placeholder = "同步模式默认 15，范围 3 至 60";
-    const defaults = {
-      timeout_ms: 100,
-      max_in_flight: 1,
-      max_input_bytes: 8192,
-      max_output_bytes: 4096,
-    };
+    const budgetFields = [
+      ["timeout_ms", "调用期限上限（毫秒）", 100],
+      ["max_in_flight", "最大在途调用", 1],
+      ["max_input_bytes", "输入字节上限", 8192],
+      ["max_output_bytes", "输出字节上限", 4096],
+    ];
+    if (wasm) {
+      budgetFields.push(
+        [
+          "max_memory_bytes",
+          "线性内存上限（字节）",
+          2 * 1024 * 1024,
+          256 * 1024,
+          16 * 1024 * 1024,
+        ],
+        ["max_instructions", "指令额度", 100000, 100, 10000000],
+      );
+    }
     const limits = {};
-    for (const [key, title] of Object.entries({
-      timeout_ms: "调用期限上限（毫秒）",
-      max_in_flight: "最大在途调用",
-      max_input_bytes: "输入字节上限",
-      max_output_bytes: "输出字节上限",
-    })) {
+    for (const [key, title, defaultValue, minimum = 1, maximum] of budgetFields) {
       const input = ui.field(box, title, element("input"));
       input.type = "number";
-      input.min = "1";
+      input.min = String(minimum);
+      if (maximum !== undefined) {
+        input.max = String(maximum);
+      }
       input.step = "1";
-      input.value = String(defaults[key]);
+      input.value = String(defaultValue);
       limits[key] = input;
     }
     const data = {
@@ -471,8 +482,12 @@ export function grantEditor(ui, version, hook) {
       const budget = {};
       for (const [key, input] of Object.entries(limits)) {
         budget[key] = Number(input.value);
-        if (!Number.isSafeInteger(budget[key]) || budget[key] <= 0) {
-          throw new Error("请输入有效的正整数限额。");
+        if (
+          !input.validity.valid ||
+          !Number.isSafeInteger(budget[key]) ||
+          budget[key] <= 0
+        ) {
+          throw new Error("请在允许范围内填写正整数限额。");
         }
       }
       if (!id.value.trim() || !proxy.value.trim()) {
