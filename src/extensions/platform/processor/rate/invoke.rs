@@ -259,7 +259,7 @@ impl Operation {
     /// - `generation`：投递给计算服务的配置版本。
     /// - `expires`：前序身份等保护赋予的请求级截止。
     ///
-    /// 返回: 返回已提交裁决。只在证实版本冲突且未写入时限次重算，失权、超时或容量不足时停止。
+    /// 返回: 返回已提交裁决。只在证实原提案未写入且请求仍可受理时按原操作限次重算。
     async fn decide(
         &self,
         lease: &Lease,
@@ -334,6 +334,7 @@ impl Operation {
                     }
                 }
             };
+            // 计算等待期间原授权可能退役。即使账本允许重算，也必须先复验当前请求的前序许可。
             let _gate = lease.validate(used).map_err(|_| Fault::Unavailable)?;
             if let Some(verdict) = operation.commit(&snap, proposal, deadline)? {
                 return Ok(verdict);

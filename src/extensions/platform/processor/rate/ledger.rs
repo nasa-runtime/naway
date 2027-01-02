@@ -183,7 +183,6 @@ impl Pending<'_> {
         Ok(snapshot)
     }
 
-    // None 仅表示确定没有写入的版本冲突。时间过界和无效回复不可按冲突重试。
     /// 业务作用: 在有效租约和原子账本边界内一并保存状态与裁决回执。
     ///
     /// 参数说明:
@@ -191,7 +190,7 @@ impl Pending<'_> {
     /// - `p`：经过关联检查的状态与裁决提案。
     /// - `deadline`：本次操作不可延长的受理截止。
     ///
-    /// 返回: 成功或去重时返回裁决。明确未写入的版本冲突返回空，失效或越界返回故障。
+    /// 返回: 成功或去重时返回裁决。仅在原操作尚可受理且已确认提案不会写入时返回空。
     pub(super) fn commit(
         &self,
         snap: &Snapshot,
@@ -202,6 +201,7 @@ impl Pending<'_> {
         if p.state.is_empty()
             || p.state.len() > op.rule.state.max_state_bytes
             || matches!(p.verdict,Verdict::Limited{retry_ms:Some(ms)} if ms==0 || ms>op.domain.max_retry_ms)
+            || p.valid_before_ms.is_some_and(|end| end <= snap.now_ms)
         {
             return Err(Fault::InvalidReply);
         }
@@ -218,17 +218,20 @@ impl Pending<'_> {
         let b = buckets.get_mut(&op.key).ok_or(Fault::Unavailable)?;
         *receipts -= b.reclaim(now);
         let now = Instant::now();
-        if now >= deadline
-            || now.duration_since(snap.captured)
-                >= Duration::from_millis(op.domain.max_snapshot_age_ms)
-            || p.valid_before_ms.is_some_and(|end| millis(now) >= end)
-        {
+        // 原操作的受理期限到达后，已有回执也不能恢复本次请求的交付资格。
+        if now >= deadline {
             return Err(Fault::Timeout);
         }
         if let Some(verdict) = b.receipts.get(&self.id) {
             return Ok(Some(*verdict));
         }
-        if b.version != snap.version || b.state.is_some() != snap.value.is_some() {
+        // 在同一账本锁内确认提案未提交。时间或版本失效只允许由原操作重新读取并计算。
+        if b.version != snap.version
+            || b.state.is_some() != snap.value.is_some()
+            || now.duration_since(snap.captured)
+                >= Duration::from_millis(op.domain.max_snapshot_age_ms)
+            || p.valid_before_ms.is_some_and(|end| millis(now) >= end)
+        {
             return Ok(None);
         }
         if b.receipts.len() >= op.domain.max_receipts || *receipts >= MAX_RECEIPTS {
