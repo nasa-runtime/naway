@@ -1036,6 +1036,12 @@ fallback:
 
 本地决策缓存命中时无需取得依赖许可。实际外呼在选定用途与受众后核对许可，期限采用 OPA 原限制与依赖配置的较小值，共同限制连接、响应头和正文。传输就绪后复验同代授权，受影响的拒绝返回 503。只有同一有效许可的完整决定可进入业务授权或缓存。受管路由使用固定 HTTP(S) 直连的外部 OPA、关闭 `fail_open`、共享决策缓存和请求正文投影。
 
+#### Redis 认证查询准入
+
+使用[受管 Redis 认证查询](processor.md#11-的单节点-redis-固定预读)的受保护 GET 路由也可启用 `dependency_admit`。该路由的依赖策略声明 `redis_lookup: {alias: login, resource: sessions, revision: primary}`，以认证 Grant 中的真实值填写这三项。每份许可选择一个依赖目标。
+
+固定预读在凭据格式校验后申请许可。按需模式在处理器请求该查询、宿主确认关联信息后申请许可。超时取认证剩余预算、查询上限和独立准入上限的交集。拒绝在取得 Redis 查询容量前结束，等待时撤权会取消查询，失效结果不能作为身份或业务请求的发送依据。
+
 #### 请求正文解码准入
 
 在精确匹配 POST 的固定 HTTP(S) 路由上配置 `request_decompression`，通过 `plugins.body_work_admit` 启用 `builtin: {id: naway.body, api: 1}`、`entry: admit` 和 `failure_mode: closed`。使用 `extensions.route_requirements.body_work_policy` 和精确 POST 资源保留独立保护。对应的 `extensions.body_work_policies` 条目声明 `id`、`workspace`、`proxy`、`route`、`binding`、`max_encoded_bytes`、`max_decoded_bytes` 和 `timeout_ms`。 `deny: true` 关闭受管解码工作。

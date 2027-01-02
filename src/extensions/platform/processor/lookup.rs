@@ -5,7 +5,10 @@ use super::super::{
     model::{Issuance, LookupGrant},
     supervision::Fault,
 };
-use super::{Decision, Step};
+use super::{
+    dependencies::{lookup_revoked, validate_lookup_permit, Permit},
+    Decision, Step,
+};
 use anyhow::{ensure, Context, Result};
 use nasa::redis::RedisCommand;
 use naway_plugin::{identifier, schema};
@@ -199,6 +202,16 @@ impl Prepared {
             "in_flight":p.resource.connections-p.active.available_permits(),"idle":p.idle.lock().len()})
     }
 
+    /// 业务作用：用同一授权范围和时限查询会话记录，投影认证入口获准的字段。
+    /// 参数说明:
+    /// - `slot`：本次认证已经取得的入口授权。
+    /// - `step`：保存查询许可及其预算的认证步骤。
+    /// - `entry`：约束回包投影的认证合同。
+    /// - `token`：仅用于形成单键查询引用的原始凭据。
+    /// - `started`：本次查询预算的开始时间。
+    /// - `dependency`：实际 Redis 尝试取得的可选独立许可。
+    ///
+    /// 返回：成功时仅交付合法投影或确切未命中，失权、超时或无效记录均停止认证。
     pub(super) async fn read(
         &self,
         slot: &Granted,
@@ -206,6 +219,7 @@ impl Prepared {
         entry: &Decision,
         token: Vec<u8>,
         started: Instant,
+        dependency: Option<&Permit>,
     ) -> Result<v1::LookupInput, Fault> {
         let issuer = step
             .binding
@@ -215,13 +229,18 @@ impl Prepared {
             .ok_or(Fault::Unavailable)?;
         let grant = issuer.lookup.as_ref().ok_or(Fault::Unavailable)?;
         let deadline = started + Duration::from_millis(grant.timeout_ms);
+        let deadline = dependency.map_or(deadline, |permit| {
+            deadline.min(Instant::now() + permit.timeout)
+        });
         let p = &self.0;
+        validate_lookup_permit(dependency)?;
         let key = format!("{}:{:x}", p.resource.key_prefix, Sha256::digest(token));
         p.queries.fetch_add(1, Ordering::Relaxed);
         let (ttl, bytes) = tokio::select! {
             biased;
             _=slot.revoked()=>return Err(Fault::Unavailable),
-            reply=tokio::time::timeout_at(deadline.into(),p.query(slot,deadline,key,grant.max_bytes)) =>
+            _=lookup_revoked(dependency)=>return Err(Fault::Unavailable),
+            reply=tokio::time::timeout_at(deadline.into(),p.query(slot,deadline,key,grant.max_bytes,dependency)) =>
                 reply.map_err(|_|Fault::Timeout)??,
         };
         let result = if ttl == -2 && bytes.is_empty() {
@@ -242,6 +261,7 @@ impl Prepared {
             LookupResult::Hit(hit)
         };
         current(slot, deadline)?;
+        validate_lookup_permit(dependency)?;
         Ok(v1::LookupInput {
             alias: grant.alias.clone(),
             result: Some(result),
@@ -293,12 +313,22 @@ impl Pool {
         })
     }
 
+    /// 业务作用：在受管的独占连接上发送一次有界只读查询，等待过程中持续保持依赖授权。
+    /// 参数说明:
+    /// - `slot`：查询发起者的认证许可。
+    /// - `deadline`：本次尝试的绝对期限。
+    /// - `key`：从当前凭据限定的单个 Redis 键。
+    /// - `max`：本次允许读取的字节上限。
+    /// - `dependency`：限制本次尝试的独立依赖许可。
+    ///
+    /// 返回：通过最终校验后交付结果并归还连接。超时、撤权与未知结果时丢弃连接。
     async fn query(
         &self,
         slot: &Granted,
         deadline: Instant,
         key: String,
         max: usize,
+        dependency: Option<&Permit>,
     ) -> Result<(i64, Vec<u8>), Fault> {
         let _seat = self.seats.try_acquire().map_err(|_| {
             self.rejected.fetch_add(1, Ordering::Relaxed);
@@ -310,15 +340,22 @@ impl Pool {
             .await
             .map_err(|_| Fault::Unavailable)?;
         current(slot, deadline)?;
+        validate_lookup_permit(dependency)?;
         let idle = self.idle.lock().pop();
         let mut conn = if let Some(conn) = idle {
             conn
         } else {
-            self.connect(|| current(slot, deadline)).await?
+            self.connect(|| {
+                current(slot, deadline)?;
+                validate_lookup_permit(dependency)
+            })
+            .await?
         };
         let mut command = RedisCommand::new();
         command.arg("EVAL_RO").arg(READ).arg(1).arg(key).arg(max);
+        // 等待容量与连接初始化可能跨越撤权，最后一次复验通过才提交 Redis 读命令。
         current(slot, deadline)?;
+        validate_lookup_permit(dependency)?;
         self.commands.fetch_add(1, Ordering::Relaxed);
         // 只在独占连接期间驱动 IO。没有后台待发送队列，丢弃此 future 同步关闭未完成的连接。
         let result = tokio::select! {
@@ -327,6 +364,7 @@ impl Pool {
             _=conn.driver.as_mut()=>return Err(Fault::Transport),
         };
         current(slot, deadline)?;
+        validate_lookup_permit(dependency)?;
         self.idle.lock().push(conn);
         Ok(result)
     }

@@ -397,6 +397,8 @@ impl Signer {
                 super::Invocation {
                     started,
                     event: &event,
+                    #[cfg(feature = "redis-runtime")]
+                    lookup_admission: None,
                 },
             )
             .await;

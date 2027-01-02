@@ -535,11 +535,36 @@ pub struct DependencyPolicy {
     pub proxy: String,
     pub route: String,
     pub binding: String,
-    pub uri: String,
-    pub path: String,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub uri: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub path: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub redis_lookup: Option<DependencyLookup>,
     pub timeout_ms: u64,
     #[serde(default)]
     pub deny: bool,
+}
+
+/// 独立依赖许可锁定认证入口实际采用的 Redis 资源和修订。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DependencyLookup {
+    pub alias: String,
+    pub resource: String,
+    pub revision: String,
 }
 
 /// 请求实体解码的独立工作预算。

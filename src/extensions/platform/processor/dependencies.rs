@@ -1,7 +1,7 @@
 //! 每次实际申请可信授权依赖前核对目的地址、用途和期限。
 
 use super::{
-    super::{model, trace::Trace, Bound, Catalog, HeaderPermit, Plan},
+    super::{lifecycle::Lease, model, trace::Trace, Bound, Catalog, HeaderPermit, Plan},
     host_builtin,
 };
 use crate::{
@@ -45,6 +45,16 @@ impl Rules {
             for id in [&item.id, &item.proxy, &item.route, &item.binding] {
                 identifier(id)?;
             }
+            // 每份许可只认一个依赖用途，不能借另一个阶段的目的地址取得读取资格。
+            match (&item.uri, &item.path, &item.redis_lookup) {
+                (Some(_), Some(_), None) => {}
+                (None, None, Some(target)) if cfg!(feature = "redis-runtime") => {
+                    for value in [&target.alias, &target.resource, &target.revision] {
+                        identifier(value)?;
+                    }
+                }
+                _ => anyhow::bail!("dependency admission requires one OPA or managed Redis target"),
+            }
             ensure!(
                 (10..=30_000).contains(&item.timeout_ms)
                     && items
@@ -87,7 +97,7 @@ impl Rules {
         .issue(binding, policy, catalog, ownership)
     }
 
-    /// 业务作用: 将依赖准入绑定到具有单一用途、尚未创建发送端的外部 OPA 决策路径。
+    /// 业务作用: 将依赖准入绑定到路由中获准的单一外部 OPA 或 Redis 认证读取。
     ///
     /// 参数说明:
     /// - `route`：一个公开 HTTP 路由。
@@ -124,14 +134,10 @@ impl Rules {
             .iter()
             .find_map(|value| value.strip_prefix("PathExact="))
             .context("dependency admission requires exact path")?;
-        let opa = route
-            .opa_authorization
-            .as_ref()
-            .context("required OPA dependency missing")?;
-        rule.uri.truncate(rule.uri.trim_end_matches('/').len());
-        let origin: http::Uri = rule.uri.parse()?;
         let backend: http::Uri = route.uri.parse()?;
-        // 依赖目标、多节点缓存及原始正文都有不同授权要求。当前预算只约束直接 OPA 求值。
+        let fixed_backend = matches!(backend.scheme_str(), Some("http" | "https"))
+            || (rule.redis_lookup.is_some() && backend.scheme_str() == Some("lb"));
+        // 执行目标必须是静态确定的保护路由，候选不能把依赖资格借给其他路由或业务终端。
         ensure!(
             binding.builtin.is_some()
                 && expected == Some(rule.id.as_str())
@@ -142,20 +148,7 @@ impl Rules {
                 && route.predicates.len() == 2
                 && route.predicates.iter().any(|item| item == "Method=GET")
                 && super::policy::literal(path)
-                && super::policy::literal(&rule.path)
-                && opa.engine == OpaEngineCfg::External
-                && !opa.fail_open
-                && !opa.input.include_body
-                && opa.cache.as_ref().is_none_or(|cache| !cache.distributed)
-                && opa.target.trim_end_matches('/') == rule.uri
-                && opa.path == rule.path
-                && matches!(origin.scheme_str(), Some("http" | "https"))
-                && origin
-                    .authority()
-                    .is_some_and(|authority| !authority.as_str().contains('@'))
-                && origin.path() == "/"
-                && origin.query().is_none()
-                && matches!(backend.scheme_str(), Some("http" | "https"))
+                && fixed_backend
                 && backend.authority().is_some()
                 && !route.uri.contains(['$', '{', '}'])
                 && route.layer.is_none()
@@ -177,15 +170,31 @@ impl Rules {
                         | "complete"
                         | "dependency_admit"
                 )),
-            "dependency admission requires an exact direct OPA route without fail-open"
+            "dependency admission requires an approved exact direct HTTP route"
         );
-        plan.digest = digest(&serde_json::to_vec(&(
-            &plan.digest,
-            &rule,
-            opa.timeout_ms,
-            &route.uri,
-        ))?);
-        plan.required.insert(binding.id.clone());
+        let id = binding.id.clone();
+        if let Some(target) = &rule.redis_lookup {
+            let grant = route_lookup(plan, route)?;
+            ensure!(
+                lookup_matches(target, grant),
+                "managed Redis lookup outside dependency policy"
+            );
+            plan.digest = digest(&serde_json::to_vec(&(
+                &plan.digest,
+                &rule,
+                grant.timeout_ms,
+                &route.uri,
+            ))?);
+        } else {
+            let timeout = approve_opa(&mut rule, route)?;
+            plan.digest = digest(&serde_json::to_vec(&(
+                &plan.digest,
+                &rule,
+                timeout,
+                &route.uri,
+            ))?);
+        }
+        plan.required.insert(id);
         plan.dependencies = Some(Operation {
             position,
             policy: rule,
@@ -204,9 +213,87 @@ impl Rules {
     }
 }
 
+/// 业务作用：核对 OPA 执行端和独立依赖批准，保证失败关闭及本机单飞语义。
+/// 参数说明:
+/// - `rule`：待规范化的独立依赖许可。
+/// - `route`：实际发起 OPA 求值的路由。
+///
+/// 返回：确认一致时返回路由 OPA 的原始预算，目的不一致或允许匿名放行时拒绝候选。
+fn approve_opa(rule: &mut model::DependencyPolicy, route: &RouteCfg) -> Result<u64> {
+    let opa = route
+        .opa_authorization
+        .as_ref()
+        .context("required OPA dependency missing")?;
+    let uri = rule.uri.as_mut().context("approved OPA origin missing")?;
+    let path = rule.path.as_deref().context("approved OPA path missing")?;
+    uri.truncate(uri.trim_end_matches('/').len());
+    let origin: http::Uri = uri.parse()?;
+    ensure!(
+        super::policy::literal(path)
+            && opa.engine == OpaEngineCfg::External
+            && !opa.fail_open
+            && !opa.input.include_body
+            && opa.cache.as_ref().is_none_or(|cache| !cache.distributed)
+            && opa.target.trim_end_matches('/') == uri.as_str()
+            && opa.path == path
+            && matches!(origin.scheme_str(), Some("http" | "https"))
+            && origin
+                .authority()
+                .is_some_and(|authority| !authority.as_str().contains('@'))
+            && origin.path() == "/"
+            && origin.query().is_none(),
+        "dependency admission requires an exact direct OPA route without fail-open"
+    );
+    Ok(opa.timeout_ms)
+}
+
+/// 业务作用：限定 Redis 依赖只能服务同一路由内实际安装的唯一认证入口。
+/// 参数说明:
+/// - `plan`：已校验的路由执行计划。
+/// - `route`：声明依赖和业务目标的路由。
+///
+/// 返回：唯一认证者持有的查询许可，匿名、多个查询目标或同时要求 OPA 时拒绝候选。
+fn route_lookup<'a>(plan: &'a Plan, route: &RouteCfg) -> Result<&'a model::LookupGrant> {
+    ensure!(
+        plan.protection.is_some() && route.opa_authorization.is_none(),
+        "managed Redis dependency requires a protected route with one dependency"
+    );
+    let mut issuers = plan.steps.iter().filter(|step| {
+        step.binding.binding.phase == "authenticate" && step.binding.decision.is_some()
+    });
+    let entry = issuers
+        .next()
+        .context("managed Redis authentication missing")?;
+    ensure!(
+        issuers.next().is_none(),
+        "ambiguous Redis authentication dependency"
+    );
+    entry
+        .binding
+        .grant
+        .principal
+        .as_ref()
+        .and_then(|issuer| issuer.lookup.as_ref())
+        .context("managed Redis lookup missing")
+}
+
+/// 业务作用：把独立依赖许可和认证查询约束在相同的逻辑资源和修订上。
+/// 参数说明:
+/// - `target`：部署方独立批准的 Redis 依赖。
+/// - `grant`：当前实际认证入口持有的查询许可。
+///
+/// 返回：别名、资源和修订完全一致时为真。
+fn lookup_matches(target: &model::DependencyLookup, grant: &model::LookupGrant) -> bool {
+    target.alias == grant.alias
+        && target.resource == grant.resource
+        && target.revision == grant.revision
+}
+
 pub(crate) struct Permit {
     pub header: HeaderPermit,
     pub timeout: Duration,
+    #[cfg(feature = "redis-runtime")]
+    position: usize,
 }
 
 impl Permit {
@@ -217,6 +304,149 @@ impl Permit {
     /// 返回: 原代授权连续时返回真，失权后的回复不能被作为业务放行。
     pub(crate) fn valid(&self) -> bool {
         self.header.lease.validate_active(&self.header.send).is_ok()
+    }
+
+    /// 业务作用：在等待 Redis 容量或传输时响应独立依赖权限的撤销。
+    /// 参数说明: 无。
+    ///
+    /// 返回：权限失效时完成，调用方立即取消未完成的读操作。
+    #[cfg(feature = "redis-runtime")]
+    pub(super) async fn revoked(&self) {
+        if let Some(slot) = self.header.lease.slots[self.position].as_ref() {
+            slot.revoked().await;
+        }
+    }
+}
+
+impl Operation {
+    /// 业务作用：在真实依赖申请处统一记录裁决，并固定作用域、限额和独立撤权许可。
+    /// 参数说明:
+    /// - `plan`：原请求持有的编译计划。
+    /// - `trace`：该请求的跟踪句柄。
+    /// - `open`：为本次依赖操作取得合格租约。
+    /// - `facts`：固定的批准目标、实际目标和剩余时限。
+    ///
+    /// 返回：裁决通过后交出单次依赖许可，失败时阻断实际调用。
+    fn issue(
+        &self,
+        plan: &Arc<Plan>,
+        trace: &Trace,
+        open: impl FnOnce() -> Result<Arc<Lease>>,
+        facts: Input<'_>,
+    ) -> Result<Permit> {
+        let step = &plan.steps[self.position];
+        trace.enter();
+        let span = trace.span("binding", Some(self.position), None);
+        step.metrics.calls.fetch_add(1, Ordering::Relaxed);
+        let result = (|| {
+            // 先复验同代权限再运行有限裁决，连接或队列等待后的实际移交另行复验。
+            let lease = open()?;
+            let mut used = vec![false; plan.steps.len()];
+            used[self.position] = true;
+            let _gate = lease.validate_active(&used)?;
+            let _capacity = lease.slots[self.position]
+                .as_ref()
+                .context("dependency grant missing")?
+                .permit()
+                .map_err(|_| anyhow::anyhow!("dependency admission capacity unavailable"))?;
+            span.dispatched();
+            let timeout = (DEPENDENCY.admit)(facts).context("dependency admission denied")?;
+            Ok(Permit {
+                header: HeaderPermit {
+                    lease: lease.clone(),
+                    send: Arc::from(used),
+                },
+                timeout,
+                #[cfg(feature = "redis-runtime")]
+                position: self.position,
+            })
+        })();
+        if result.is_ok() {
+            step.metrics.continued.fetch_add(1, Ordering::Relaxed);
+            span.finish("continued");
+        } else {
+            step.metrics.denied.fetch_add(1, Ordering::Relaxed);
+            span.finish("denied");
+        }
+        result
+    }
+
+    /// 业务作用：识别由认证查询消费的计划位置，只有实际进入查询时才附加到请求使用集合。
+    /// 参数说明: 无。
+    ///
+    /// 返回：Redis 查询依赖的位置，OPA 依赖由自己的派发路径管理。
+    #[cfg(feature = "redis-runtime")]
+    pub(super) fn lookup_position(&self) -> Option<usize> {
+        self.policy.redis_lookup.as_ref().map(|_| self.position)
+    }
+}
+
+/// 业务作用：在受管认证查询真正申请 Redis 调用时，复验独立批准和实际查询资源。
+/// 参数说明:
+/// - `plan`：同一请求的编译计划。
+/// - `lease`：认证请求正在使用的授权槽位。
+/// - `trace`：承载依赖裁决的请求跟踪。
+/// - `grant`：本次查询使用的认证入口授权。
+/// - `remaining`：原认证调用剩余期限。
+///
+/// 返回：已签发且有界的 Redis 读取许可，未配置独立阶段时沿用原查询行为。
+#[cfg(feature = "redis-runtime")]
+pub(super) fn admit_lookup(
+    plan: &Arc<Plan>,
+    lease: &Arc<Lease>,
+    trace: &Trace,
+    grant: &model::LookupGrant,
+    remaining: Duration,
+) -> Result<Option<Permit>> {
+    let Some(op) = &plan.dependencies else {
+        return Ok(None);
+    };
+    let Some(target) = &op.policy.redis_lookup else {
+        return Ok(None);
+    };
+    op.issue(
+        plan,
+        trace,
+        || Ok(lease.clone()),
+        Input {
+            approved_uri: &target.resource,
+            approved_path: &target.revision,
+            actual_uri: &grant.resource,
+            actual_path: &grant.revision,
+            denied: op.policy.deny || target.alias != grant.alias,
+            approved_timeout: Duration::from_millis(op.policy.timeout_ms),
+            remaining,
+        },
+    )
+    .map(Some)
+}
+
+/// 业务作用：在读取和使用 Redis 结果前复核独立依赖的现役权限。
+/// 参数说明:
+/// - `permit`：本次查询取得的可选依赖许可。
+///
+/// 返回：未配置独立准入或原许可仍有效时通过，撤权后的查询与结果全部拒绝。
+#[cfg(feature = "redis-runtime")]
+pub(super) fn validate_lookup_permit(
+    permit: Option<&Permit>,
+) -> Result<(), super::super::supervision::Fault> {
+    if permit.is_none_or(Permit::valid) {
+        Ok(())
+    } else {
+        Err(super::super::supervision::Fault::Unavailable)
+    }
+}
+
+/// 业务作用：使 Redis 查询及依赖结果的交付等待可响应独立撤权。
+/// 参数说明:
+/// - `permit`：本次查询取得的独立许可，未启用时由原认证许可负责取消。
+///
+/// 返回：依赖授权已经失效时完成；未配置独立依赖时保持等待。
+#[cfg(feature = "redis-runtime")]
+pub(super) async fn lookup_revoked(permit: Option<&Permit>) {
+    match permit {
+        Some(permit) => permit.revoked().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -232,51 +462,35 @@ pub(crate) fn admit(plan: &Arc<Plan>, parts: &Parts, opa: &OpaPolicy) -> Result<
     let Some(op) = &plan.dependencies else {
         return Ok(None);
     };
-    let step = &plan.steps[op.position];
+    if op.policy.redis_lookup.is_some() {
+        return Ok(None);
+    }
     let trace = parts.extensions.get::<Trace>().cloned().unwrap_or_default();
-    trace.enter();
-    let span = trace.span("binding", Some(op.position), None);
-    step.metrics.calls.fetch_add(1, Ordering::Relaxed);
-    let result = (|| {
-        // 先复验同代权限再运行有限裁决，连接就绪后由发送端同步复验。
-        let lease = Arc::new(plan.generation.acquire_for(
-            plan,
-            &parts.method,
-            Some("dependency_admit"),
-        )?);
-        let mut used = vec![false; plan.steps.len()];
-        used[op.position] = true;
-        let _gate = lease.validate_active(&used)?;
-        let _capacity = lease.slots[op.position]
-            .as_ref()
-            .context("dependency grant missing")?
-            .permit()
-            .map_err(|_| anyhow::anyhow!("dependency admission capacity unavailable"))?;
-        span.dispatched();
-        let timeout = (DEPENDENCY.admit)(Input {
-            approved_uri: &op.policy.uri,
-            approved_path: &op.policy.path,
+    op.issue(
+        plan,
+        &trace,
+        || {
+            plan.generation
+                .acquire_for(plan, &parts.method, Some("dependency_admit"))
+                .map(Arc::new)
+        },
+        Input {
+            approved_uri: op
+                .policy
+                .uri
+                .as_deref()
+                .context("approved OPA origin missing")?,
+            approved_path: op
+                .policy
+                .path
+                .as_deref()
+                .context("approved OPA path missing")?,
             actual_uri: &opa.upstream,
             actual_path: &opa.path,
             denied: op.policy.deny,
             approved_timeout: Duration::from_millis(op.policy.timeout_ms),
             remaining: opa.timeout(),
-        })
-        .context("dependency admission denied")?;
-        Ok(Some(Permit {
-            header: HeaderPermit {
-                lease: lease.clone(),
-                send: Arc::from(used),
-            },
-            timeout,
-        }))
-    })();
-    if result.is_ok() {
-        step.metrics.continued.fetch_add(1, Ordering::Relaxed);
-        span.finish("continued");
-    } else {
-        step.metrics.denied.fetch_add(1, Ordering::Relaxed);
-        span.finish("denied");
-    }
-    result
+        },
+    )
+    .map(Some)
 }

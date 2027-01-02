@@ -1,7 +1,11 @@
 //! 一条双向流只服务一次认证。仅持有当前流的处理器能获得本次随机引用。
 //! 网关保留原始凭据和所有资源权限，等待依赖期间以独立的挂起预算代替执行席位。
 
-use super::super::{lookup::current, remote::Member};
+use super::super::{
+    dependencies::{lookup_revoked, validate_lookup_permit, Permit},
+    lookup::current,
+    remote::Member,
+};
 use super::*;
 use futures::{channel::oneshot, stream, StreamExt};
 use v1::{
@@ -100,6 +104,12 @@ impl Request<'_> {
         }
     }
 
+    /// 业务作用：管理单次按需认证查询与恢复，始终使用原处理器流和同一份授权。
+    /// 参数说明:
+    /// - `exchange`：认证入口、真实处理器连接、原请求租约和截止时刻。
+    /// - `token`：只用于本次数值有界的受管查询的凭据。
+    ///
+    /// 返回：校验完整裁决和回复顺序后交付结果，依赖或授权失败时关闭此流程。
     async fn exchange(
         &self,
         exchange: Exchange<'_>,
@@ -159,14 +169,16 @@ impl Request<'_> {
             },
         }))?;
         // 传输层可能稍后才拉取输入，实际交付前再核对一次租约和期限。
-        let (tx, rx) = oneshot::channel::<(v1::LookupTurn, Instant)>();
+        let (tx, rx) = oneshot::channel::<(v1::LookupTurn, Instant, Option<Arc<Permit>>)>();
         let guard = slot.clone();
-        let turns = stream::iter([Some((first, deadline))])
+        let turns = stream::iter([Some((first, deadline, None))])
             .chain(stream::once(async move { rx.await.ok() }))
             .filter_map(move |item| {
-                futures::future::ready(
-                    item.and_then(|(turn, end)| current(&guard, end).ok().map(|_| turn)),
-                )
+                futures::future::ready(item.and_then(|(turn, end, dependency)| {
+                    current(&guard, end).ok()?;
+                    validate_lookup_permit(dependency.as_deref()).ok()?;
+                    Some(turn)
+                }))
             });
         current(slot, deadline)?;
         invocation.event.dispatched();
@@ -182,13 +194,13 @@ impl Request<'_> {
             .map_err(transport_fault)?;
         let action = session.answer(&mut stream).await?;
         current(slot, deadline)?;
-        let (result, view, _permit) = match action {
+        let (result, view, _permit, dependency) = match action {
             Action::FinalResult(result) => {
                 drop(tx);
                 if !result.result_ref.is_empty() {
                     return Err(Fault::InvalidReply);
                 }
-                (result, None, permit)
+                (result, None, permit, None)
             }
             Action::Need(need) => {
                 if need.operation_ref != operation_ref || need.input_ref != input_ref {
@@ -200,10 +212,12 @@ impl Request<'_> {
                 }
                 let waiting = slot.suspend()?;
                 drop(permit);
+                // 首轮可以直接拒绝。只有处理器请求受管查询并通过相关性检查后才申请依赖权限。
+                let dependency = invocation.admit_lookup(grant, deadline)?;
                 let view = tokio::select! {
                     biased;
                     _=stream.message()=>return Err(Fault::InvalidReply),
-                    answer=resource.read(slot,step,entry,token,Instant::now())=>answer?,
+                    answer=resource.read(slot,step,entry,token,Instant::now(),dependency.as_deref())=>answer?,
                 };
                 match &view.result {
                     Some(v1::lookup_input::Result::Hit(hit)) => {
@@ -221,20 +235,24 @@ impl Request<'_> {
                     view: Some(view.clone()),
                 }))?;
                 current(slot, session.deadline)?;
-                tx.send((next, session.deadline))
+                validate_lookup_permit(dependency.as_deref())?;
+                tx.send((next, session.deadline, dependency.clone()))
                     .map_err(|_| Fault::Transport)?;
                 step.metrics.calls.fetch_add(1, Ordering::Relaxed);
-                let Action::FinalResult(result) =
-                    tokio::time::timeout_at(session.deadline.into(), session.answer(&mut stream))
-                        .await
-                        .map_err(|_| Fault::Timeout)??
-                else {
+                let answer = tokio::select! {
+                    biased;
+                    _ = lookup_revoked(dependency.as_deref()) => return Err(Fault::Unavailable),
+                    answer = tokio::time::timeout_at(session.deadline.into(), session.answer(&mut stream)) => {
+                        answer.map_err(|_| Fault::Timeout)??
+                    }
+                };
+                let Action::FinalResult(result) = answer else {
                     return Err(Fault::InvalidReply);
                 };
                 if result.result_ref != result_ref {
                     return Err(Fault::InvalidReply);
                 }
-                (result, Some(view), permit)
+                (result, Some(view), permit, dependency)
             }
         };
         // 消费流尾，拒绝重复终态、失败 trailers 和截断。诊断仅在最终裁决中处理一次。
@@ -248,6 +266,7 @@ impl Request<'_> {
             return Err(Fault::InvalidReply);
         }
         current(slot, session.deadline)?;
+        validate_lookup_permit(dependency.as_deref())?;
         let verdict = match result.result.ok_or(Fault::InvalidReply)? {
             DecisionResult::Principal(mut proposal) => {
                 super::super::lookup::constrain(
