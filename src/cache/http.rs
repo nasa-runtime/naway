@@ -17,6 +17,8 @@ use crate::extensions::platform::{CacheApproval, Call};
 
 #[cfg(all(feature = "node-actions", feature = "redis-runtime"))]
 pub(crate) mod actions;
+#[cfg(feature = "redis-runtime")]
+mod fenced;
 mod generation;
 mod semantic;
 #[cfg(feature = "redis-runtime")]
@@ -63,6 +65,7 @@ const MAX_CACHE_HEADER_BYTES: usize = 64 * 1024;
 const CACHE_GENERATION_TTL: Duration = Duration::from_secs(8 * 24 * 60 * 60);
 #[cfg(feature = "redis-runtime")]
 const CACHE_ENTRY_GET_LUA: &str = include_str!("redis/entry_get.lua");
+const FENCED_STORAGE_SUFFIX: &str = ":fenced";
 /// LLM 语义索引写入：exact response 已先用 PSETEX 写好；这里原子推进最近候选列表、裁上限、续 TTL。
 #[cfg(feature = "redis-runtime")]
 const LLM_CACHE_INDEX_STORE_LUA: &str = include_str!("redis/llm_index_store.lua");
@@ -98,6 +101,8 @@ enum HttpCacheBackend {
         /// 跨节点同 key 回填锁；只在 L2 route cache miss 上访问。
         fill_lock: Arc<nasa::redis::DistributedLock>,
         prefix: Arc<str>,
+        http_prefix: Arc<str>,
+        fenced_fills: bool,
         invalidation_channel: Arc<str>,
     },
 }
@@ -152,6 +157,21 @@ impl HttpCacheRuntime {
                 ..
             } => true,
         }
+    }
+
+    /// 业务作用：判断共享 HTTP 表示是否属于受 Redis 持有权约束的独立缓存空间。
+    /// 参数说明: 无。
+    ///
+    /// 返回：已启用受保护回填的 Redis 实例为真。
+    #[cfg(feature = "redis-runtime")]
+    fn fenced_fills(&self) -> bool {
+        matches!(
+            self.backend,
+            HttpCacheBackend::Redis {
+                fenced_fills: true,
+                ..
+            }
+        )
     }
 
     /// 业务作用：读取归属隔离的 LLM Redis 精确缓存，不把 prompt 或 consumer 原值写入键。
@@ -414,10 +434,10 @@ impl HttpCacheRuntime {
             #[cfg(feature = "redis-runtime")]
             HttpCacheBackend::Redis {
                 client,
-                prefix,
+                http_prefix,
                 ..
             } => {
-                let key = generation_redis_key(prefix, scope);
+                let key = generation_redis_key(http_prefix, scope);
                 generation::load(client, &key, false).await
             }
         }
@@ -437,10 +457,10 @@ impl HttpCacheRuntime {
             #[cfg(feature = "redis-runtime")]
             HttpCacheBackend::Redis {
                 client,
-                prefix,
+                http_prefix,
                 ..
             } => {
-                let key = generation_redis_key(prefix, scope);
+                let key = generation_redis_key(http_prefix, scope);
                 generation::load(client, &key, true).await
             }
         }
@@ -467,10 +487,14 @@ impl HttpCacheRuntime {
             #[cfg(feature = "redis-runtime")]
             HttpCacheBackend::Redis {
                 client,
-                prefix,
+                http_prefix,
+                fenced_fills,
                 ..
             } => {
-                let original = data_redis_key(prefix, storage_key);
+                if *fenced_fills != storage_key.ends_with(FENCED_STORAGE_SUFFIX) {
+                    return Ok(None);
+                }
+                let original = data_redis_key(http_prefix, storage_key);
                 let key = budget.map_or_else(
                     || original.clone(),
                     |budget| {
@@ -497,9 +521,11 @@ impl HttpCacheRuntime {
                 ) {
                     Ok(entry) => Ok(Some(entry)),
                     Err(error) => {
-                        // 脏值若保留会让每个请求重复下载/解析；单 key DEL 是有界、幂等的自愈。
-                        if let Err(delete_error) = client.del(&[key.as_str()]).await {
-                            tracing::warn!(%delete_error, "delete malformed HTTP cache L2 entry failed");
+                        // 受保护空间只让持有者替换实体，旧解码故障不能随后删除已接续的表示。
+                        if !*fenced_fills {
+                            if let Err(delete_error) = client.del(&[key.as_str()]).await {
+                                tracing::warn!(%delete_error, "delete malformed HTTP cache L2 entry failed");
+                            }
                         }
                         Err(error)
                     }
@@ -508,37 +534,59 @@ impl HttpCacheRuntime {
         }
     }
 
-    /// 业务作用：在配置归属容量内写入有期限的共享 HTTP 表示，满载只取消缓存。
+    /// 业务作用：在配置归属容量内写入有期限的共享 HTTP 表示，受保护的空间在 Redis 核对原填充持有者。
     ///
     /// 参数说明：
     /// - `storage_key`：是请求摘要
     /// - `entry`：是完整表示
     /// - `budget`：为冻结工作区预算。
+    /// - `owner`：同一后端发放的实际填充租约，受保护的共享空间必须持有。
     ///
-    /// 返回：成功写入返回成功，容量或依赖错误返回失败，不影响已交付正文。
+    /// 返回：已确认写入为真，失权或受保护空间容量用尽为假，依赖结果不明返回错误。
     async fn store_l2(
         &self,
         storage_key: &str,
         entry: &CachedResponse,
         budget: Option<&crate::control::ownership::state::Budget>,
-    ) -> Result<()> {
+        #[cfg(feature = "redis-runtime")] owner: Option<&nasa::redis::LockGuard>,
+    ) -> Result<bool> {
         #[cfg(not(feature = "redis-runtime"))]
         let _ = (storage_key, entry, budget);
         match &self.backend {
-            HttpCacheBackend::Disabled => Ok(()),
+            HttpCacheBackend::Disabled => Ok(false),
             #[cfg(feature = "redis-runtime")]
             HttpCacheBackend::Redis {
                 client,
-                prefix,
+                http_prefix,
+                fenced_fills,
                 ..
             } => {
-                let key = data_redis_key(prefix, storage_key);
+                // 热换后旧请求的键不能越过模式边界。普通回填也不能写入受保护的键空间。
+                if *fenced_fills != storage_key.ends_with(FENCED_STORAGE_SUFFIX)
+                    || (*fenced_fills && owner.is_none())
+                {
+                    return Ok(false);
+                }
+                let key = data_redis_key(http_prefix, storage_key);
                 let remaining = entry.stale_until.saturating_duration_since(Instant::now());
                 anyhow::ensure!(
                     !remaining.is_zero(),
                     "HTTP cache entry expired before L2 store"
                 );
                 let encoded = encode_cached_response(entry)?;
+                if let Some(owner) = owner.filter(|_| *fenced_fills) {
+                    // 锁仍在宿主持有并不能证明 Redis 上的写权，最终决定须和实体写入同一步完成。
+                    return fenced::store(
+                        client,
+                        http_prefix,
+                        storage_key,
+                        owner,
+                        encoded.as_ref(),
+                        remaining,
+                        budget,
+                    )
+                    .await;
+                }
                 if let Some(budget) = budget {
                     anyhow::ensure!(
                         budget
@@ -546,14 +594,15 @@ impl HttpCacheRuntime {
                             .await?,
                         "HTTP cache workspace state capacity reached"
                     );
-                    return Ok(());
+                    return Ok(true);
                 }
                 // Redis string 必须是一段连续字节；这是 L2 opt-in 慢路径唯一额外完整 payload copy。
                 // L1 与下游仍共享原 `Bytes`，默认/命中热路径不为此付费。
                 client
                     .set_ttl(&key, encoded.as_ref(), remaining)
                     .await
-                    .context("write HTTP cache L2 entry")
+                    .context("write HTTP cache L2 entry")?;
+                Ok(true)
             }
         }
     }
@@ -606,6 +655,12 @@ impl HttpCacheRuntime {
     ///
     /// NASA 锁的等待覆盖 Redis subscribe/PTTL 且受绝对 timeout 约束；拿到锁后调用方必须
     /// double-check L2，因为前任 leader 很可能已经完成回填。
+    ///
+    /// 参数说明:
+    /// - `storage_key`：绑定当前共享失效域和表示的宿主数据键。
+    /// - `timeout`：允许等待当前持有者退出的上限。
+    ///
+    /// 返回：成功领取原后端租约或当前无需 Redis 时为空；等待及传输失败传播错误。
     #[cfg(feature = "redis-runtime")]
     async fn acquire_fill_lock(
         &self,
@@ -616,10 +671,15 @@ impl HttpCacheRuntime {
             HttpCacheBackend::Disabled => Ok(None),
             HttpCacheBackend::Redis {
                 fill_lock,
-                prefix,
+                http_prefix,
+                fenced_fills,
                 ..
             } => {
-                let key = format!("{prefix}:fill:{storage_key}");
+                // 回填准备期间改了共享模式时，旧键不能在当前后端领取资格。
+                if *fenced_fills != storage_key.ends_with(FENCED_STORAGE_SUFFIX) {
+                    return Ok(None);
+                }
+                let key = format!("{http_prefix}:fill:{storage_key}");
                 let guard = fill_lock
                     .lock(&key, Some(timeout))
                     .await
@@ -879,37 +939,75 @@ impl SwappableHttpCacheRuntime {
             .await
     }
 
-    /// 业务作用：把共享缓存回填交给当前后端，并保留原请求的工作区容量约束。
+    /// 业务作用：把共享缓存回填交给当前后端，受保护的请求必须继续使用发放租约的后端。
     ///
     /// 参数说明：
     /// - `storage_key`：为回填对象
     /// - `entry`：为回填对象
     /// - `budget`：为冻结归属预算。
+    /// - `owner`：同一表示在查找后取得的共享锁，未取得时只能使用获准的本地动作。
     ///
-    /// 返回：共享写入结果；不能把依赖故障转成缓存成功。
+    /// 返回：确已写入时为真，失权或后端更替拒绝写入时为假，依赖失败时返回错误。
     async fn store_l2(
         &self,
         storage_key: &str,
         entry: &CachedResponse,
         budget: Option<&crate::control::ownership::state::Budget>,
-    ) -> Result<()> {
-        self.active
-            .load_full()
-            .store_l2(storage_key, entry, budget)
+        #[cfg(feature = "redis-runtime")] owner: Option<&SharedFill>,
+    ) -> Result<bool> {
+        let active = self.active.load_full();
+        #[cfg(feature = "redis-runtime")]
+        if owner.is_some_and(|owner| {
+            (active.fenced_fills() || owner.runtime.fenced_fills())
+                && !Arc::ptr_eq(&active, &owner.runtime)
+        }) {
+            // 即使同一字符串前缀后来用于另一连接，旧租约也不能跟随当前运行时切换。
+            return Ok(false);
+        }
+        active
+            .store_l2(
+                storage_key,
+                entry,
+                budget,
+                #[cfg(feature = "redis-runtime")]
+                owner.map(|owner| &owner.guard),
+            )
             .await
     }
 
-    /// 业务作用：取得缓存回填的分布式互斥权，防止多个节点同时重建同一表示。
+    /// 业务作用：取得缓存回填的分布式互斥权，后续公开动作只能使用原后端。
+    /// 参数说明:
+    /// - `storage_key`：当前共享失效域的实体定位。
+    /// - `timeout`：回源前允许等待其它持有者的上限。
+    ///
+    /// 返回：已取得的实际租约和其后端，超过预算或依赖失败时不能签发新的共享写入证据。
     #[cfg(feature = "redis-runtime")]
     async fn acquire_fill_lock(
         &self,
         storage_key: &str,
         timeout: Duration,
-    ) -> Result<Option<nasa::redis::LockGuard>> {
-        self.active
-            .load_full()
-            .acquire_fill_lock(storage_key, timeout)
-            .await
+    ) -> Result<Option<SharedFill>> {
+        let runtime = self.active.load_full();
+        let guard = runtime.acquire_fill_lock(storage_key, timeout).await?;
+        Ok(guard.map(|guard| SharedFill {
+            runtime,
+            guard,
+        }))
+    }
+
+    /// 业务作用：为共享缓存查询标记本次表示属于受保护的后端模式。
+    /// 参数说明: 无。
+    ///
+    /// 返回：受保护后端为真，本地缓存或未开启该模式时为假。
+    fn fenced_fills(&self) -> bool {
+        #[cfg(feature = "redis-runtime")]
+        {
+            self.active.load().fenced_fills()
+        }
+        #[cfg(not(feature = "redis-runtime"))]
+        {
+            false
+        }
     }
 
     /// 业务作用：向当前共享后端读取同域精确推理响应，换代不丢失请求容量边界。
@@ -1020,7 +1118,13 @@ impl SwappableHttpCacheRuntime {
 ///
 /// 参数说明：
 /// - `cfg`: `runtime_state.http_cache` 配置。
+///
+/// 返回：后端、共享填充模式和对账范围均有效时成功，否则拒绝候选。
 pub fn validate_runtime_config(cfg: &HttpCacheBackendCfg) -> Result<()> {
+    anyhow::ensure!(
+        !cfg.fenced_fills || cfg.backend.trim().eq_ignore_ascii_case("redis"),
+        "runtime_state.http_cache.fenced_fills requires backend=redis"
+    );
     match cfg.backend.trim().to_ascii_lowercase().as_str() {
         "" | "local" | "off" | "disabled" => {}
         "redis" => {
@@ -1060,9 +1164,11 @@ pub fn validate_runtime_config(cfg: &HttpCacheBackendCfg) -> Result<()> {
 ///
 /// 参数说明：
 /// - `cfg`: `runtime_state.http_cache` 配置。
+///
+/// 返回：用于同进程判断连接与写入模式是否需要换代的完整配置身份。
 pub fn runtime_config_signature(cfg: &HttpCacheBackendCfg) -> String {
     format!(
-        "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+        "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
         cfg.backend.trim(),
         cfg.redis.url.trim(),
         cfg.redis.namespace.trim(),
@@ -1070,10 +1176,15 @@ pub fn runtime_config_signature(cfg: &HttpCacheBackendCfg) -> String {
         cfg.prefix.trim(),
         cfg.invalidation_channel.trim(),
         cfg.reconcile_interval_ms,
+        cfg.fenced_fills,
     )
 }
 
-/// 业务作用：按制品能力和固定配置构建缓存后端，未启用 Redis 能力时拒绝相关配置。
+/// 业务作用：准备固定 Redis 后端，为受保护的 HTTP 填充单独划定数据和失效域。
+/// 参数说明:
+/// - `cfg`：候选代的共享缓存配置。
+///
+/// 返回：真实连接通过并绑定配置后返回可用后端，依赖错误保留旧快照。
 #[cfg(feature = "redis-runtime")]
 async fn build_redis_backend(cfg: &HttpCacheBackendCfg) -> Result<HttpCacheBackend> {
     use nasa::redis::{CompatibilityProfile, RedisClient, RedisConfig};
@@ -1090,11 +1201,24 @@ async fn build_redis_backend(cfg: &HttpCacheBackendCfg) -> Result<HttpCacheBacke
     ))
     .await
     .context("connect Redis HTTP cache L2 through nasa::redis")?;
+    let prefix = cfg.prefix.trim();
+    let invalidation_channel = cfg.invalidation_channel.trim();
+    // 受保护的实体只从独立权威读取，普通缓存实例的旧值和通知不能进入这个空间。
+    let (http_prefix, invalidation_channel) = if cfg.fenced_fills {
+        (
+            Arc::from(format!("{prefix}:fenced-http")),
+            Arc::from(format!("{invalidation_channel}:fenced-http")),
+        )
+    } else {
+        (Arc::from(prefix), Arc::from(invalidation_channel))
+    };
     Ok(HttpCacheBackend::Redis {
         fill_lock: Arc::new(nasa::redis::DistributedLock::new(client.clone())),
         client,
-        prefix: Arc::from(cfg.prefix.trim()),
-        invalidation_channel: Arc::from(cfg.invalidation_channel.trim()),
+        prefix: Arc::from(prefix),
+        http_prefix,
+        fenced_fills: cfg.fenced_fills,
+        invalidation_channel,
     })
 }
 
@@ -1142,6 +1266,26 @@ struct CacheFlight {
     notify: Notify,
 }
 
+#[cfg(feature = "redis-runtime")]
+struct SharedFill {
+    runtime: Arc<HttpCacheRuntime>,
+    guard: nasa::redis::LockGuard,
+}
+
+#[cfg(feature = "redis-runtime")]
+impl SharedFill {
+    /// 业务作用：共享回填结束后归还原 Redis 租约并唤醒等待中的节点。
+    /// 参数说明: 无。
+    ///
+    /// 返回：原守卫确认归还时成功，结果未知时保留租约回收语义。
+    async fn unlock(self) -> Result<()> {
+        self.guard
+            .unlock()
+            .await
+            .context("release shared HTTP cache fill")
+    }
+}
+
 /// single-flight leader 的取消安全守卫。
 ///
 /// 正常 EOF、上游/body error、下游取消、ineligible response 和 task panic 都会 Drop；先从有界
@@ -1152,20 +1296,27 @@ struct CacheFlightLeader {
     state: Arc<CacheFlight>,
     /// Redis fill lock 随 leader 持有；正常完整回填时移交 L2 store task 后再显式解锁。
     #[cfg(feature = "redis-runtime")]
-    distributed: Option<nasa::redis::LockGuard>,
+    distributed: Option<SharedFill>,
 }
 
 impl CacheFlightLeader {
-    /// 业务作用：附上已经取得的跨节点锁。
+    /// 业务作用：把已确切取得的共享租约绑定到当前唯一回填请求。
+    /// 参数说明:
+    /// - `guard`：原失效域发放的 Redis 锁及连接归属。
+    ///
+    /// 返回：随后回填、取消或失权路径共同消费本次租约。
     #[cfg(feature = "redis-runtime")]
-    fn attach_distributed(&mut self, guard: nasa::redis::LockGuard) {
+    fn attach_distributed(&mut self, guard: SharedFill) {
         debug_assert!(self.distributed.is_none());
         self.distributed = Some(guard);
     }
 
-    /// 业务作用：把跨节点锁移交给 L2 store task；本地 L1 leader 可先完成并唤醒同节点 follower。
+    /// 业务作用：把共享锁移交给 L2 发布任务，本地等待者可独立处理已公开的本地表示。
+    /// 参数说明: 无。
+    ///
+    /// 返回：原共享租约仅能由一个路径取出，其余调用得到空值。
     #[cfg(feature = "redis-runtime")]
-    fn take_distributed(&mut self) -> Option<nasa::redis::LockGuard> {
+    fn take_distributed(&mut self) -> Option<SharedFill> {
         self.distributed.take()
     }
 }
@@ -1493,6 +1644,7 @@ impl HttpCachePolicy {
             &scope,
             generation.as_ref().and_then(|value| value.value.as_ref()),
             &digest,
+            self.l2_enabled && runtime.fenced_fills(),
         );
 
         if let Some(ready) = self
@@ -1865,6 +2017,39 @@ impl HttpCachePolicy {
         cache_control_lifetime(resp.headers(), self.ttl, self.stale_while_revalidate)
     }
 
+    /// 业务作用：把已允许公开的完整表示交给本节点等待者，同时复验插件对该表示的写入资格。
+    /// 参数说明:
+    /// - `key`：与查询冻结的失效域、路由及变体一致的数据键。
+    /// - `entry`：完整的缓存表示及原保留期限。
+    /// - `approval`：当前回填取到的原插件许可。
+    ///
+    /// 返回：证明仍有效时返回可共享实体，异步准备期间失权则撤下刚写入的表示。
+    async fn publish_local_fill(
+        &self,
+        key: String,
+        entry: CachedResponse,
+        approval: Option<&CacheApproval>,
+    ) -> Option<Arc<CachedResponse>> {
+        if approval.is_some_and(|grant| !grant.valid()) {
+            return None;
+        }
+        let expires = entry.stale_until;
+        #[cfg(feature = "plugin-processor")]
+        let guarded_key = entry.visible.as_ref().map(|_| key.clone());
+        let entry = self.store.insert(key, entry, expires).await;
+        #[cfg(feature = "plugin-processor")]
+        if let (Some(key), Some(visible), Some(approval)) =
+            (guarded_key, entry.visible.as_ref(), approval)
+        {
+            // 异步准备后在原授权门内公开，避免等待中的请求取得已撤回的表示。
+            if !approval.publish_fill(|| visible.store(true, Ordering::Release)) {
+                self.store.discard(&key, &entry).await;
+                return None;
+            }
+        }
+        Some(entry)
+    }
+
     /// 业务作用：为 stale 后台刷新准备本地/跨节点 leader，并在 Redis 锁内再次确认是否已有新 fresh entry。
     ///
     /// 当前 stale 响应在调用本函数前已经交还主链路；这里的 Redis 等锁只发生在派生任务，绝不
@@ -2139,9 +2324,9 @@ struct CacheFillBody {
     cacheable: bool,
     /// 内层 EOF 已处理。
     done: bool,
-    /// EOF 时启动的 moka insert；下游 EOF 等它完成，保证紧随其后的请求稳定命中。
+    /// EOF 时启动的回填任务。本机模式等实体可见，共享保护模式只等后台任务接管。
     commit_task: Option<tokio::task::JoinHandle<()>>,
-    /// leader 身份保持到 L1 insert 完成；任意 error/cancel Drop 都会释放并唤醒 follower。
+    /// leader 保持到本模式的发布决定结束，取消或失败由守卫释放并唤醒同键等待者。
     flight: Option<CacheFlightLeader>,
 }
 
@@ -2150,7 +2335,7 @@ impl CacheFillBody {
     ///
     /// 参数说明: 无。
     ///
-    /// 返回：可回填且名额足够时返回提交任务，EOF 等待 L1 可见；其它情况不缓存并保持正文交付。
+    /// 返回：名额与原写入资格有效时启动提交；受 Redis 保护的模式先交付业务 EOF，后台核对共享权威。
     fn start_commit(&mut self) -> Option<tokio::task::JoinHandle<()>> {
         if !self.cacheable {
             return None;
@@ -2224,17 +2409,41 @@ impl CacheFillBody {
             if approval.as_ref().is_some_and(|grant| !grant.valid()) {
                 return;
             }
-            let l2_key = key.clone();
-            let expires = entry.stale_until;
-            let entry = policy.store.insert(key, entry, expires).await;
-            #[cfg(feature = "plugin-processor")]
-            if let (Some(visible), Some(approval)) = (entry.visible.as_ref(), approval.as_ref()) {
-                // 异步准备阶段可能失权。读取方只有在最后的同步授权门开放后才可见此表示。
-                if !approval.publish_fill(|| visible.store(true, Ordering::Release)) {
-                    policy.store.discard(&l2_key, &entry).await;
-                    return;
-                }
+            if l2_enabled && key.ends_with(FENCED_STORAGE_SUFFIX) {
+                // 等待原 Redis 租约的原子决定不应延长业务 EOF。持有者已失权时，本机等待者也不能读取迟到实体。
+                tokio::spawn(async move {
+                    let written = if approval.as_ref().is_some_and(|grant| !grant.valid()) {
+                        false
+                    } else {
+                        let result = runtime
+                            .store_l2(
+                                &key,
+                                &entry,
+                                policy.workspace_budget.get().and_then(Option::as_ref),
+                                #[cfg(feature = "redis-runtime")]
+                                distributed.as_ref(),
+                            )
+                            .await;
+                        record_l2_store(&metrics, result)
+                    };
+                    if written {
+                        policy
+                            .publish_local_fill(key, entry, approval.as_ref())
+                            .await;
+                    }
+                    drop(flight);
+                    #[cfg(feature = "redis-runtime")]
+                    release_published_fill(distributed).await;
+                });
+                return;
             }
+            let l2_key = key.clone();
+            let Some(entry) = policy
+                .publish_local_fill(key, entry, approval.as_ref())
+                .await
+            else {
+                return;
+            };
             // L1 已可见后立即释放 leader；follower 醒来只 clone Arc/Bytes，不等待 Redis 网络。
             drop(flight);
             if l2_enabled {
@@ -2246,29 +2455,59 @@ impl CacheFillBody {
                     if approval.as_ref().is_some_and(|grant| !grant.valid()) {
                         return;
                     }
-                    match runtime
+                    let result = runtime
                         .store_l2(
                             &l2_key,
                             &entry,
                             policy.workspace_budget.get().and_then(Option::as_ref),
+                            #[cfg(feature = "redis-runtime")]
+                            distributed.as_ref(),
                         )
-                        .await
-                    {
-                        Ok(()) => metrics.inc_http_cache_l2_store_ok(),
-                        Err(error) => {
-                            metrics.inc_http_cache_l2_store_error();
-                            tracing::warn!(%error, "HTTP cache L2 fill failed; L1 remains valid");
-                        }
-                    }
+                        .await;
+                    record_l2_store(&metrics, result);
                     #[cfg(feature = "redis-runtime")]
-                    if let Some(guard) = distributed {
-                        if let Err(error) = guard.unlock().await {
-                            tracing::warn!(%error, "release HTTP cache distributed fill lock after store failed");
-                        }
-                    }
+                    release_published_fill(distributed).await;
                 });
             }
         }))
+    }
+}
+
+/// 业务作用：分开记录共享存储确认、失权或额度拒绝以及后端故障，避免将拒绝误报为成功缓存。
+/// 参数说明:
+/// - `metrics`：宿主的固定共享缓存指标。
+/// - `result`：原请求的单次共享提交决定。
+///
+/// 返回：只有共享写入收到肯定确认时为真。
+fn record_l2_store(metrics: &Metrics, result: Result<bool>) -> bool {
+    match result {
+        Ok(true) => {
+            metrics.inc_http_cache_l2_store_ok();
+            true
+        }
+        Ok(false) => {
+            tracing::debug!("HTTP cache L2 publication declined");
+            false
+        }
+        Err(error) => {
+            metrics.inc_http_cache_l2_store_error();
+            tracing::warn!(%error, "HTTP cache L2 publication failed");
+            false
+        }
+    }
+}
+
+/// 业务作用：在共享公开决定完成后结束原租约并通知跨节点等待者。
+/// 参数说明:
+/// - `owner`：本次回填关联的唯一 Redis 持有者。
+///
+/// 返回：显式归还原租约，已失权或归还结果未知时记录状态，剩余锁依期限回收。
+#[cfg(feature = "redis-runtime")]
+async fn release_published_fill(owner: Option<SharedFill>) {
+    if let Some(owner) = owner {
+        if let Err(error) = owner.unlock().await {
+            tracing::warn!(%error, "HTTP cache final fill lock release unconfirmed");
+        }
     }
 }
 
@@ -2425,13 +2664,20 @@ fn cache_scope(proxy_id: &str, route_id: &str, namespace: Option<&str>) -> Strin
 /// - `scope`：可信归属与固定路由摘要。
 /// - `generation`：共享缓存的完整权威，本地缓存为空。
 /// - `digest`：请求表示的固定摘要。
+/// - `fenced`：查询取得的是需要同一持有者发布的共享缓存空间。
 ///
 /// 返回：有界数据键；本地与共享表示使用独立编码，不需扫描或批量删除。
-fn storage_key(scope: &str, generation: Option<&Generation>, digest: &str) -> String {
+fn storage_key(scope: &str, generation: Option<&Generation>, digest: &str, fenced: bool) -> String {
     match generation {
         Some(generation) => format!(
-            "{scope}:{}:{}:{digest}",
-            generation.epoch, generation.sequence
+            "{scope}:{}:{}:{digest}{}",
+            generation.epoch,
+            generation.sequence,
+            if fenced {
+                FENCED_STORAGE_SUFFIX
+            } else {
+                ""
+            }
         ),
         None => format!("{scope}:local:{digest}"),
     }

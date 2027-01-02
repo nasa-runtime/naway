@@ -55,6 +55,9 @@ pub struct HttpCacheBackendCfg {
     /// Redis 连接参数。仅 `backend: redis` 时使用。
     #[serde(default)]
     pub redis: RedisRuntimeCfg,
+    /// 共享 HTTP 回填在同一 Redis 原子动作中检查失效代与锁持有者。
+    #[serde(default)]
+    pub fenced_fills: bool,
     /// Redis data/generation key 前缀。实际 key 只含 SHA-256 摘要，不暴露 Vary 原值。
     #[serde(default = "default_http_cache_redis_prefix")]
     pub prefix: String,
@@ -68,10 +71,14 @@ pub struct HttpCacheBackendCfg {
 
 impl Default for HttpCacheBackendCfg {
     /// 业务作用：构造 `HttpCacheBackendCfg` 的缺省配置，统一各字段的省略语义与显式默认值。
+    /// 参数说明: 无。
+    ///
+    /// 返回：仅依赖本机缓存的默认配置。
     fn default() -> Self {
         Self {
             backend: default_http_cache_backend(),
             redis: RedisRuntimeCfg::default(),
+            fenced_fills: false,
             prefix: default_http_cache_redis_prefix(),
             invalidation_channel: default_http_cache_invalidation_channel(),
             reconcile_interval_ms: default_http_cache_reconcile_interval_ms(),

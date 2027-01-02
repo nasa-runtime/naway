@@ -409,6 +409,12 @@ end
 
 本地处理器的公共缓存只接受 GET，不能启用陈旧响应刷新。命中时跳过处理器，未命中时根据宿主资格执行写入入口。最终响应仍通过响应出口。整链模拟无需上游样本，记录状态、媒体类型和字节数，隐藏本地正文。
 
+对同一 Redis 权威上的公共 HTTP 缓存，可设置 `runtime_state.http_cache.fenced_fills: true`。
+共享写入需在 Redis 的一次原子动作中确认随机失效域和计数、当前填充锁以及工作区容量。同一锁持有者只能
+公开一次表示。旧持有者失锁或失效代已推进时，响应仍按原业务流程交付，宿主丢弃迟到的缓存实体。
+本机等待者在共享提交确认后才可读取新填充。参与共享的节点须使用相同 Redis 权威、前缀和设置，
+并允许同一 Redis 原子执行处理相关键。路由使用 `l2=true`，实际取得 `singleflight` 共享锁后才可填充。
+
 ### 在获准来源内选择业务节点
 
 启用 `lua-scripts` 与 `plugin-processor` 后，已配置插件身份保护的普通 HTTP 路由可向一个隔离 Lua `select_upstream` 入口授予 `upstream.select`。路由必须固定为 `lb://服务名`。授权的 `services` 只列这个服务，入口声明 `effects: [upstream_selection]`，绑定使用 `failure_mode: closed`、覆盖全部路由方法并列入 `required_bindings`。业务选择不参与身份依赖、镜像和旁路请求。
