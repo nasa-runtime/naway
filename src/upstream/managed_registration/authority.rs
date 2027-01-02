@@ -1,7 +1,8 @@
 //! 共享持久写权在任何注册副作用之前占有，未知结果始终保留排他事实。
 
-use anyhow::{ensure, Context, Result};
-use nasa::discovery::runtime::{RegistrationState, RegistrationStatus};
+use anyhow::{bail, ensure, Context, Result};
+use nasa::discovery::runtime::{CloseReport, RegistrationState, RegistrationStatus};
+use serde::Serialize;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use std::{collections::BTreeMap, time::Duration};
@@ -10,6 +11,59 @@ pub(crate) struct Writer {
     pool: PgPool,
     identity: String,
     targets: BTreeMap<String, String>,
+}
+
+/// 原写者的退役证据用于排查交接，持久排他仍由原 PostgreSQL 注册键决定。
+#[derive(Clone, Serialize)]
+pub(crate) struct Withdrawal {
+    writer_id: String,
+    deadline_elapsed: Option<bool>,
+    provider_errors: BTreeMap<String, String>,
+    targets: Vec<WithdrawalTarget>,
+}
+
+#[derive(Clone, Serialize)]
+struct WithdrawalTarget {
+    id: String,
+    qualifier: Option<String>,
+    registration_state: Option<String>,
+    error_code: Option<String>,
+    authority: ReleaseEvidence,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ReleaseEvidence {
+    Retained,
+    OutcomeUnknown,
+    ConfirmedReleased,
+}
+
+impl Withdrawal {
+    /// 业务作用：在原 PostgreSQL 事务确认后合并各已摘除目标的写权归还事实。
+    /// 参数说明: 无。
+    ///
+    /// 返回：已确认删除的原键标为已归还，其他键仍保持保留。
+    pub(in crate::upstream) fn confirm_release(&mut self) {
+        for target in &mut self.targets {
+            if target.authority == ReleaseEvidence::OutcomeUnknown {
+                target.authority = ReleaseEvidence::ConfirmedReleased;
+            }
+        }
+    }
+
+    /// 业务作用：判断退役证据是否足以允许下一组申请同一实际注册身份。
+    /// 参数说明: 无。
+    ///
+    /// 返回：所有已保留键均证实归还且连接关闭报告完整时为真。
+    pub(in crate::upstream) fn fully_released(&self) -> bool {
+        self.deadline_elapsed == Some(false)
+            && self.provider_errors.is_empty()
+            && self
+                .targets
+                .iter()
+                .all(|target| target.authority == ReleaseEvidence::ConfirmedReleased)
+    }
 }
 
 /// 业务作用: 生成每次注册发布的独立写者引用，用于匹配持久排他记录与远端事实。
@@ -31,17 +85,53 @@ pub(crate) fn writer_identity() -> Result<String> {
 }
 
 impl Writer {
-    /// 业务作用：复核关闭报告覆盖该持久写者实际占有的全部注册目标。
+    /// 业务作用：按实际占有的目标整理退役证据，保留缺失或未知结果的独立含义。
     /// 参数说明:
-    /// - `statuses`：由本写者原 owner 交付的逐目标关闭结果。
+    /// - `report`：原 owner 交付的最终关闭结果，缺席时写权均未进入归还。
     ///
-    /// 返回：每个实际占用目标均确认摘除时为真，报告缺席或结果未知均保持阻断。
-    pub(crate) fn confirmed_removed(&self, statuses: &[RegistrationStatus]) -> bool {
-        self.targets.keys().all(|target| {
-            statuses
-                .iter()
-                .any(|item| item.id == *target && item.state == RegistrationState::Removed)
-        })
+    /// 返回：只使用本写者和受信状态的低敏证据，预计归还的键在事务确认前保持未知。
+    pub(in crate::upstream) fn withdrawal(&self, report: Option<&CloseReport>) -> Withdrawal {
+        let statuses = report
+            .map(|report| report.registrations.as_slice())
+            .unwrap_or_default();
+        let targets = self
+            .targets
+            .keys()
+            .map(|id| {
+                let status = statuses.iter().find(|status| status.id == *id);
+                WithdrawalTarget {
+                    id: id.clone(),
+                    qualifier: status.map(|status| status.connection.clone()),
+                    registration_state: status.map(|status| format!("{:?}", status.state)),
+                    error_code: status
+                        .and_then(|status| status.error.as_ref())
+                        .map(|error| format!("{:?}", error.code)),
+                    // 远端确认摘除仅允许尝试归还，不能在 PostgreSQL 确认前宣告占用消失。
+                    authority: if status
+                        .is_some_and(|status| status.state == RegistrationState::Removed)
+                    {
+                        ReleaseEvidence::OutcomeUnknown
+                    } else {
+                        ReleaseEvidence::Retained
+                    },
+                }
+            })
+            .collect();
+        let provider_errors = report
+            .map(|report| {
+                report
+                    .provider_errors
+                    .iter()
+                    .map(|(connection, error)| (connection.clone(), format!("{:?}", error.code)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Withdrawal {
+            writer_id: self.identity.clone(),
+            deadline_elapsed: report.map(|report| report.deadline_elapsed),
+            provider_errors,
+            targets,
+        }
     }
 
     /// 业务作用: 在任何远端注册写入前持久占有整组实际注册键，编排进程退出也不能自动接管。
@@ -88,10 +178,24 @@ impl Writer {
             .await
             .context("reserve registry writer key")?
             .rows_affected();
-            ensure!(
-                inserted == 1,
-                "managed registry target {target} is already reserved"
-            );
+            if inserted != 1 {
+                // 重启后仍按原持久记录定位争用。读回缺失不能把已经发生的争用解释为获得写权。
+                let writer: Option<String> = sqlx::query_scalar(
+                    "SELECT writer_id FROM naway_discovery_registration_writer WHERE registration_key = $1",
+                )
+                .bind(key)
+                .fetch_optional(&mut *tx)
+                .await
+                .context("read reserved registry writer identity")?;
+                if let Some(writer) = writer.filter(|writer| {
+                    writer.len() == 32 && writer.bytes().all(|byte| byte.is_ascii_hexdigit())
+                }) {
+                    bail!(
+                        "managed registry target {target} is already reserved by writer {writer}"
+                    );
+                }
+                bail!("managed registry target {target} is already reserved");
+            }
         }
         tx.commit().await.context("commit registry writer claim")?;
         Ok(Self {

@@ -1407,6 +1407,17 @@ impl UpstreamDirectory {
         Some(discovered)
     }
 
+    /// 业务作用：提供最近一组实际注册写者的退役证据，供管理端定位保留或未知键。
+    /// 参数说明: 无。
+    ///
+    /// 返回：当前进程发布的最近报告，尚未退役任何实际写者时为空。
+    #[cfg(feature = "managed-registration")]
+    pub(crate) fn managed_registration_withdrawal(
+        &self,
+    ) -> Option<Arc<managed_registration::authority::Withdrawal>> {
+        self.dynamic.registration_withdrawal.load_full()
+    }
+
     /// 业务作用：为各已批准来源的发现端点提供同一服务探测策略，实际探测仍沿用数据面传输身份。
     ///
     /// 参数说明: 无。

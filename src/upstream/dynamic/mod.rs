@@ -23,6 +23,10 @@ pub struct DynamicUpstreamStore {
     #[cfg(feature = "managed-registration")]
     pub(super) registration_observer:
         arc_swap::ArcSwapOption<super::managed_registration::Observation>,
+    /// 退役写者的结果只供管理查询，不参与活动计划就绪判断。
+    #[cfg(feature = "managed-registration")]
+    pub(super) registration_withdrawal:
+        arc_swap::ArcSwapOption<super::managed_registration::authority::Withdrawal>,
     /// 所有目录写入共用串行门，同时保存当前 EDS 整批发布者；不积累已退休身份。
     write_lock: Mutex<Option<Arc<()>>>,
 }
@@ -83,6 +87,8 @@ impl Default for DynamicUpstreamStore {
             managed_observer: OnceLock::new(),
             #[cfg(feature = "managed-registration")]
             registration_observer: arc_swap::ArcSwapOption::empty(),
+            #[cfg(feature = "managed-registration")]
+            registration_withdrawal: arc_swap::ArcSwapOption::empty(),
             write_lock: Mutex::new(None),
         }
     }

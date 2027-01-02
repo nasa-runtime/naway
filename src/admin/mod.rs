@@ -1334,7 +1334,7 @@ fn config_status(state: &AdminState) -> Response<BoxBody> {
 /// 参数说明:
 /// - `snapshot`：与当前状态响应一致的数据面快照。
 ///
-/// 返回: 当前 owner 的低敏摘要；节点没有相应运行态时为空。
+/// 返回: 活动 owner 和最近退役证据的低敏摘要；节点没有相应运行态时为空。
 fn managed_discovery_summary(snapshot: &GatewaySnapshot) -> Option<serde_json::Value> {
     let status = snapshot.upstreams.managed_registry_status(snapshot)?;
     let connections: Vec<_> = status
@@ -1365,9 +1365,17 @@ fn managed_discovery_summary(snapshot: &GatewaySnapshot) -> Option<serde_json::V
             })
         })
         .collect();
+    #[cfg(feature = "managed-registration")]
+    let withdrawal = serde_json::json!(snapshot
+        .upstreams
+        .managed_registration_withdrawal()
+        .as_deref());
+    #[cfg(not(feature = "managed-registration"))]
+    let withdrawal = serde_json::Value::Null;
     Some(serde_json::json!({
         "connections": connections,
-        "registrations": registrations
+        "registrations": registrations,
+        "last_registration_withdrawal": withdrawal
     }))
 }
 

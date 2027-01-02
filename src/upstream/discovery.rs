@@ -1267,6 +1267,12 @@ impl NacosDiscoveryManager {
         deadline: tokio::time::Instant,
         require_complete: bool,
     ) -> anyhow::Result<()> {
+        if let Some(writer) = &publication.writer {
+            // 关闭结果尚未返回时也记录原写者。取消等待或关闭失败不能丢失仍受保护的目标。
+            self.dynamic
+                .registration_withdrawal
+                .store(Some(Arc::new(writer.withdrawal(None))));
+        }
         let close = publication.owner.begin_close(deadline);
         let until = deadline.min(tokio::time::Instant::now() + MANAGED_CLOSE_BUDGET);
         let report = tokio::time::timeout_at(until, close.wait())
@@ -1274,15 +1280,22 @@ impl NacosDiscoveryManager {
             .context("managed registration shutdown deadline exceeded")??;
         // 仅保留原写者自己的证据，未知写入继续由 PostgreSQL 中的键阻止接管。
         if let Some(writer) = publication.writer.take() {
-            let fully_removed = writer.confirmed_removed(&report.registrations);
+            let mut withdrawal = writer.withdrawal(Some(&report));
+            // 事务可能已提交但回应中断，归还开始前先把这些目标发布为待查。
+            self.dynamic
+                .registration_withdrawal
+                .store(Some(Arc::new(withdrawal.clone())));
             tokio::time::timeout_at(
                 deadline.min(tokio::time::Instant::now() + MANAGED_RELEASE_BUDGET),
                 writer.release(&report.registrations),
             )
             .await
             .context("managed registration authority release timed out")??;
-            publication.release_confirmed =
-                fully_removed && !report.deadline_elapsed && report.provider_errors.is_empty();
+            withdrawal.confirm_release();
+            publication.release_confirmed = withdrawal.fully_released();
+            self.dynamic
+                .registration_withdrawal
+                .store(Some(Arc::new(withdrawal)));
         }
         for target in report
             .registrations
