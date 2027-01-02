@@ -587,7 +587,11 @@ pub(crate) fn compile(
                 .all(|grant| grant.max_offline_seconds.is_none()));
     #[cfg(all(
         feature = "admin-grpc",
-        any(feature = "lua-scripts", feature = "plugin-processor")
+        any(
+            feature = "lua-scripts",
+            all(unix, feature = "wasm-plugins"),
+            feature = "plugin-processor"
+        )
     ))]
     let deferred = start
         && registry
@@ -598,12 +602,20 @@ pub(crate) fn compile(
             .is_some_and(|replica| replica.clock.ticket().is_err());
     #[cfg(all(
         feature = "admin-grpc",
-        any(feature = "lua-scripts", feature = "plugin-processor")
+        any(
+            feature = "lua-scripts",
+            all(unix, feature = "wasm-plugins"),
+            feature = "plugin-processor"
+        )
     ))]
     let prepare = start && !deferred;
     #[cfg(all(
         not(feature = "admin-grpc"),
-        any(feature = "lua-scripts", feature = "plugin-processor")
+        any(
+            feature = "lua-scripts",
+            all(unix, feature = "wasm-plugins"),
+            feature = "plugin-processor"
+        )
     ))]
     let prepare = start;
     #[cfg(feature = "lua-scripts")]
@@ -626,8 +638,9 @@ pub(crate) fn compile(
         }) {
             registry.catalog.generation.observe_retirement();
         }
-        registry.prepare_workers(prepare)?;
     }
+    #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
+    registry.prepare_workers(prepare)?;
     #[cfg(feature = "plugin-processor")]
     super::processor::prepare(&registry.catalog, prepare)?;
     if !start {
@@ -637,7 +650,11 @@ pub(crate) fn compile(
     }
     #[cfg(all(
         feature = "admin-grpc",
-        any(feature = "lua-scripts", feature = "plugin-processor")
+        any(
+            feature = "lua-scripts",
+            all(unix, feature = "wasm-plugins"),
+            feature = "plugin-processor"
+        )
     ))]
     if deferred {
         ensure!(
@@ -1000,6 +1017,19 @@ impl<'a> Registry<'a> {
                     ensure!(
                         item.service_ref.is_none(),
                         "Lua cannot use a remote service"
+                    );
+                }
+                Runtime::Wasm {
+                    ..
+                } => {
+                    // 本地模块不能借远端配置取得未经入口合同批准的连接。
+                    ensure!(
+                        cfg!(all(unix, feature = "wasm-plugins")),
+                        "installation requires an available isolated Wasm worker (wasm-plugins)"
+                    );
+                    ensure!(
+                        item.service_ref.is_none(),
+                        "Wasm cannot use a remote service"
                     );
                 }
                 #[cfg(feature = "plugin-processor")]
@@ -1468,23 +1498,27 @@ impl<'a> Registry<'a> {
         Ok(())
     }
 
-    /// 业务作用：按已启用的唯一绑定核算 Lua 进程总量，只有取得准备资格的计划才建立受限进程。
+    /// 业务作用：按已启用的唯一绑定核算本地进程总量，只有取得准备资格的计划才建立受限进程。
     ///
     /// 参数说明:
     /// - `start`：本代是否取得执行资格，静态审阅只检查材料与容量。
     ///
     /// 返回：容量或材料不满足时拒绝，正式准备还要求全部工作进程就绪。
-    #[cfg(feature = "lua-scripts")]
+    #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
     fn prepare_workers(&mut self, start: bool) -> Result<()> {
         // 目录入口也占用独立的首进程，须纳入同一代的 128 个进程上限。
+        #[cfg(feature = "lua-scripts")]
         let mut capacity: usize = self
             .catalog
             .catalogs
             .values()
             .map(super::candidate::Release::capacity)
             .sum();
+        #[cfg(not(feature = "lua-scripts"))]
+        let mut capacity = 0;
         let mut seen = BTreeSet::new();
         // 先在完整授权的候选上运行控制面，再准备业务执行器。纯预览不会创建进程。
+        #[cfg(feature = "lua-scripts")]
         if start {
             self.catalog.evaluate_catalogs(&self.packages)?;
         }
@@ -1513,28 +1547,32 @@ impl<'a> Registry<'a> {
                 {
                     continue;
                 }
-                capacity += bound.grant.limits.max_in_flight;
-                ensure!(capacity <= 128, "Lua process capacity exceeded");
                 let package = self
                     .packages
                     .get(&bound.artifact)
-                    .context("Lua artifact unavailable")?;
-                let script = package.lua_source(&bound.binding.entry)?;
+                    .context("local plugin artifact unavailable")?;
+                let Some(source) =
+                    super::worker::Source::from_package(package, &bound.binding.entry)?
+                else {
+                    continue;
+                };
+                capacity += bound.grant.limits.max_in_flight;
+                ensure!(capacity <= 128, "local plugin process capacity exceeded");
                 // 正式池与隔离试跑都锁定签名制品和入口，不能借用同包另一个入口的字节。
                 self.catalog
                     .trial_sources
-                    .entry(bound.script_key())
-                    .or_insert_with(|| Arc::from(script));
+                    .entry(bound.worker_key())
+                    .or_insert_with(|| source.clone());
                 if !start {
                     continue;
                 }
                 // 在创建进程前取得本授权的准备许可，撤权可唤醒并终止尚未交付的进程。
                 let opening = bound.access.preparing()?;
-                let pool = super::worker::prepare(bound, script)?;
+                let pool = super::worker::prepare_source(bound, &source)?;
                 opening.validate()?;
                 self.catalog
                     .generation
-                    .register(bound, super::lifecycle::Executor::Lua(pool))?;
+                    .register(bound, super::lifecycle::Executor::Worker(pool))?;
             }
         }
         Ok(())

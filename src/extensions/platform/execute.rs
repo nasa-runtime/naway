@@ -98,14 +98,22 @@ pub(crate) struct Call {
 }
 
 /// 普通 HTTP 只传递许可，绝不借用认证主体。每个重试副本在其各自的传输就绪后再检查一次。
-#[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
+#[cfg(any(
+    feature = "lua-scripts",
+    all(unix, feature = "wasm-plugins"),
+    feature = "plugin-processor"
+))]
 #[derive(Clone)]
 pub(crate) struct HeaderPermit {
     pub(super) lease: Arc<Lease>,
     pub(super) send: Arc<[bool]>,
 }
 
-#[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
+#[cfg(any(
+    feature = "lua-scripts",
+    all(unix, feature = "wasm-plugins"),
+    feature = "plugin-processor"
+))]
 impl HeaderPermit {
     #[cfg(feature = "plugin-processor")]
     /// 业务作用: 确认匿名和头部链携带本次受管准入计划的全部必要授权。
@@ -374,7 +382,11 @@ impl Call {
                 call.used[position] = true;
             }
         }
-        #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
+        #[cfg(any(
+            feature = "lua-scripts",
+            all(unix, feature = "wasm-plugins"),
+            feature = "plugin-processor"
+        ))]
         call.include_send_permissions(parts);
         if plan.websocket() {
             Box::pin(call.websocket_offer(parts)).await?;
@@ -479,7 +491,11 @@ impl Call {
     /// - `parts`：携带本次受保护发送许可的请求视图。
     ///
     /// 返回: 使用最新的完整许可集合和逐次执行基础。
-    #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
+    #[cfg(any(
+        feature = "lua-scripts",
+        all(unix, feature = "wasm-plugins"),
+        feature = "plugin-processor"
+    ))]
     fn include_send_permissions(&self, parts: &mut http::request::Parts) {
         #[cfg(feature = "plugin-processor")]
         if let Some(guard) = parts.extensions.get_mut::<super::SendGuard>() {
@@ -1159,7 +1175,7 @@ impl Step {
     ) -> Result<Reply, Fault> {
         // 绑定专用池之外再获取共享上限，任务取消和超时均随借用自动释放。
         let _permit = slot.permit()?;
-        #[cfg(feature = "lua-scripts")]
+        #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
         {
             let entry = &self.binding;
             let worker = slot.channels.worker.load_full().ok_or(Fault::Unavailable)?;
@@ -1168,7 +1184,7 @@ impl Step {
                 .invoke(input, entry.grant.limits.max_output_bytes)
                 .await
         }
-        #[cfg(not(feature = "lua-scripts"))]
+        #[cfg(not(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins"))))]
         {
             let _ = (input, event);
             Err(Fault::Unavailable)

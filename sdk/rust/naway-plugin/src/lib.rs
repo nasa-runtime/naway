@@ -26,6 +26,7 @@ pub mod stages;
 pub mod subrequest;
 pub mod tunnel_stream_admit;
 pub mod usage_settle;
+pub mod worker_wire;
 
 pub use manifest::*;
 pub use package::*;

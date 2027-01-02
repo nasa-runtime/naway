@@ -11,8 +11,8 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct Deferred {
-    #[cfg(feature = "lua-scripts")]
-    scripts: BTreeMap<(String, String), Arc<[u8]>>,
+    #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
+    sources: BTreeMap<(String, String), super::worker::Source>,
     retry: Option<Instant>,
 }
 
@@ -24,30 +24,29 @@ impl Catalog {
     ///
     /// 返回：本代路由可以完成链接，但取得许可并完成全部预热之前不得签发请求。
     pub(super) fn reserve(&mut self, _packages: &BTreeMap<String, Package>) -> Result<()> {
-        #[cfg(feature = "lua-scripts")]
-        let mut scripts = BTreeMap::new();
+        #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
+        let mut sources = BTreeMap::new();
         for step in self.routes.iter().flat_map(|route| &route.plan.steps) {
             let bound = &step.binding;
             if bound.blocked() || bound.slot.get().is_some() {
                 continue;
             }
-            #[cfg(feature = "lua-scripts")]
+            #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
             if bound.binding.builtin.is_none() {
                 let package = _packages
                     .get(&bound.artifact)
                     .ok_or_else(|| anyhow::anyhow!("plugin warmup artifact unavailable"))?;
-                if matches!(package.manifest.runtime, naway_plugin::Runtime::Lua { .. }) {
-                    let source = package.lua_source(&bound.binding.entry)?;
-                    scripts
-                        .entry(bound.script_key())
-                        .or_insert_with(|| Arc::from(source));
+                if let Some(source) =
+                    super::worker::Source::from_package(package, &bound.binding.entry)?
+                {
+                    sources.entry(bound.worker_key()).or_insert(source);
                 }
             }
             self.generation.register(bound, Executor::Waiting)?;
         }
         self.deferred = Some(Arc::new(tokio::sync::Mutex::new(Deferred {
-            #[cfg(feature = "lua-scripts")]
-            scripts,
+            #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
+            sources,
             retry: None,
         })));
         Ok(())
@@ -84,8 +83,8 @@ impl Catalog {
                 job.retry = Some(Instant::now() + Duration::from_secs(3));
                 tracing::warn!("plugin preparation pending after revocation synchronization");
             } else {
-                #[cfg(feature = "lua-scripts")]
-                job.scripts.clear();
+                #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
+                job.sources.clear();
             }
         });
     }
@@ -100,7 +99,7 @@ impl Deferred {
     ///
     /// 返回：仅在原租约仍有效且所有未撤权的通道就绪时开放整代接流。
     fn prepare(&self, catalog: &Catalog, epoch: &super::revocation::clock::Epoch) -> Result<()> {
-        #[cfg(feature = "lua-scripts")]
+        #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
         {
             let mut visited = std::collections::BTreeSet::new();
             for step in catalog.routes.iter().flat_map(|route| &route.plan.steps) {
@@ -114,15 +113,15 @@ impl Deferred {
                 {
                     continue;
                 }
-                let Some(script) = self.scripts.get(&bound.script_key()) else {
+                let Some(source) = self.sources.get(&bound.worker_key()) else {
                     continue;
                 };
                 // 每批进程创建前重新核实原凭据，不能借后一次重新接流延长旧准备任务。
                 anyhow::ensure!(epoch.valid(), "plugin preparation lease expired");
                 let opening = bound.access.preparing()?;
-                let pool = super::worker::prepare(bound, script)?;
+                let pool = super::worker::prepare_source(bound, source)?;
                 opening.validate()?;
-                catalog.generation.register(bound, Executor::Lua(pool))?;
+                catalog.generation.register(bound, Executor::Worker(pool))?;
             }
         }
         #[cfg(feature = "plugin-processor")]

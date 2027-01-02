@@ -6,11 +6,10 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use mlua::{
     chunk::ChunkMode, Function, HookTriggers, Lua, LuaOptions, StdLib, Table, Value, VmState,
 };
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -64,9 +63,7 @@ fn parse_config_field_errors(value: Value) -> Result<Vec<ConfigFieldError>> {
     Ok(field_errors)
 }
 
-/// 工作进程准备帧的硬上限，包含源码转义和单入口能力表。
-pub const PREPARE_LIMIT: usize = 2 * 1024 * 1024;
-pub const FRAME_LIMIT: usize = 256 * 1024;
+pub use crate::worker_wire::{read_frame, write_frame, Outcome, FRAME_LIMIT, PREPARE_LIMIT};
 
 /// 将调用方选定的过滤级别与业务字段隔开，不能通过构造业务参数扩大模板授权。
 #[derive(Serialize, Deserialize)]
@@ -93,47 +90,6 @@ pub struct Program {
     pub timeout_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_input: Option<View>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Outcome {
-    pub reply: Option<Reply>,
-    pub failure: Option<String>,
-}
-
-/// 业务作用：读取一个完整的有界工作进程消息，长度与正文不同步时立即结束当前通道。
-///
-/// 参数说明:
-/// - `reader`：单个受控进程的专属输入。
-/// - `max`：此类消息最大编码字节数。
-///
-/// 返回：解码后的单个消息；部分消息、非法长度或无效结构均报错。
-pub fn read_frame<T: DeserializeOwned>(reader: &mut impl Read, max: usize) -> Result<T> {
-    let mut header = [0; 4];
-    reader.read_exact(&mut header)?;
-    let len = u32::from_be_bytes(header) as usize;
-    ensure!((1..=max).contains(&len), "invalid worker frame length");
-    let mut bytes = vec![0; len];
-    reader.read_exact(&mut bytes)?;
-    Ok(serde_json::from_slice(&bytes)?)
-}
-
-/// 业务作用：将一次准备或执行结果封成单帧，避免无边界的 stdout 文本影响下一次调用。
-///
-/// 参数说明:
-/// - `writer`：工作进程的专属输出通道。
-/// - `value`：待发送的结构化消息。
-/// - `max`：当前消息的编码上限。
-///
-/// 返回：完整帧写入且已刷新时成功，超限时不写入任何字节。
-pub fn write_frame(writer: &mut impl Write, value: &impl Serialize, max: usize) -> Result<()> {
-    let bytes = serde_json::to_vec(value)?;
-    ensure!(bytes.len() <= max, "worker frame exceeds budget");
-    writer.write_all(&u32::try_from(bytes.len())?.to_be_bytes())?;
-    writer.write_all(&bytes)?;
-    writer.flush()?;
-    Ok(())
 }
 
 impl Program {

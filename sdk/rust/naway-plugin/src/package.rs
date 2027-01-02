@@ -99,6 +99,31 @@ impl Package {
         self.file(path)
     }
 
+    /// 业务作用：按签名清单固定普通头部入口对应的唯一 Wasm 模块。
+    /// 参数说明:
+    /// - `entry`：当前安装已经验证的入口名。
+    ///
+    /// 返回：受清单保护且具有合法核心模块文件头的原始字节，其他内容不进入执行器。
+    pub fn wasm_source(&self, entry: &str) -> Result<&[u8]> {
+        let Runtime::Wasm {
+            file,
+            ..
+        } = &self.manifest.runtime
+        else {
+            anyhow::bail!("expected a declared Wasm entry");
+        };
+        ensure!(
+            self.manifest.hooks.len() == 1 && self.manifest.hooks[0].entry == entry,
+            "unknown Wasm entry"
+        );
+        let module = self.file(file)?;
+        ensure!(
+            (8..=256 * 1024).contains(&module.len()) && module.starts_with(b"\0asm\x01\0\0\0"),
+            "invalid core Wasm module"
+        );
+        Ok(module)
+    }
+
     /// 业务作用：按清单重新建立内容索引，静态校验参数、入口声明与全部交付文件。
     ///
     /// 参数说明:
@@ -315,6 +340,9 @@ impl Package {
             artifact: String::new(),
             files,
         };
+        if matches!(package.manifest.runtime, Runtime::Wasm { .. }) {
+            package.wasm_source(&package.manifest.hooks[0].entry)?;
+        }
         package.artifact = digest(&serde_json::to_vec(&package.index()?)?);
         Ok(package)
     }

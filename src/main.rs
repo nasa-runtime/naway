@@ -14,10 +14,14 @@ static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 ///
 /// 返回：正常停机返回成功；启动或运行失败返回非零退出状态。
 fn main() -> anyhow::Result<()> {
-    // 子进程只处理匿名管道内的脚本消息，不初始化网关监听、配置来源、凭据或日志出口。
+    // 本机插件子进程只处理匿名管道消息，不初始化网关监听、配置来源、凭据或日志出口。
     #[cfg(feature = "lua-scripts")]
     if std::env::args_os().skip(1).eq(["--naway-lua-worker"]) {
         return naway_plugin::lua::serve();
+    }
+    #[cfg(all(unix, feature = "wasm-plugins"))]
+    if std::env::args_os().skip(1).eq(["--naway-wasm-worker"]) {
+        return gateway::extensions::platform::serve_wasm_worker();
     }
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
     // 多路复用的长连接会持续唤醒就绪任务。缩短两次 I/O 检查之间的调度间隔，

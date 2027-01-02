@@ -16,7 +16,7 @@ impl Trial {
     /// - `control`：仅属于本次试跑的授权检查与取消信号。
     ///
     /// 返回：返回是否实际投递及执行结果。任务失效或进程退出未确认时停止继续分派。
-    pub(super) async fn lua(
+    pub(super) async fn local(
         &self,
         index: usize,
         input: &[u8],
@@ -28,7 +28,8 @@ impl Trial {
         };
         let timeout = entry.binding.timeout_ms;
         let limits = &entry.grant.limits;
-        let program = worker::program(source, &entry.contract, limits, timeout)
+        let program = source
+            .program(&entry.contract, limits, timeout)
             .map_err(|_| "invalid_program")?;
         let capacity = Arc::new(Semaphore::new(1));
         let permit = capacity.clone();

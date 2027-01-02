@@ -2,7 +2,7 @@
 
 插件团队在自己的仓库编写和签名。部署方登记发布方、精确制品、安装和授权。每条路由用绑定 ID 显式选择执行入口。仅登记一个版本或创建安装不会改变任何请求。
 
-普通 HTTP 路由可以同时选择[远端认证与授权处理器](processor.md)、[主体准入](admission.md)和 Lua 或远端头部入口。处理器使用 `plugin-processor`，共享主体准入还需 `redis-runtime`，Lua 使用 `lua-scripts`。认证、授权和配置的准入策略全部通过后才进入一般请求头处理。
+普通 HTTP 路由可以同时选择[远端认证与授权处理器](processor.md)、[主体准入](admission.md)和 Lua、Wasm 或远端头部入口。处理器使用 `plugin-processor`，共享主体准入还需 `redis-runtime`，Lua 使用 `lua-scripts`，Wasm 使用 `wasm-plugins`。认证、授权和配置的准入策略全部通过后才进入一般请求头处理。
 
 [原生授权插件](native-plugins.md)可作为同一受保护路由的附加裁决。启用 `native-plugins` 后，节点还需独立批准发布者和运行器，允许加载的原生库只在受限子进程中工作。
 
@@ -78,6 +78,31 @@ proxies:
 ```
 
 上游成功返回 200 时客户端会收到 `x-content-label: guide`。改为 `enabled: false` 后引用仍被检查，但不会再调用。可先移除路由引用，再移除绑定、安装和不再使用的授权。发布新版时登记新的内容锁和对应授权，可给个别路由新建安装与绑定，其余路由维持原版本。回滚同样需要可用制品和当前有效授权。
+
+## 签名 Wasm 头部入口
+
+在 Unix 节点使用 `wasm-plugins`。节点在 `GET /api/plugins/capabilities` 的 `wasm_protocols` 公布支持范围。签名包包含一个核心 Wasm 模块，最多 256 KiB，可绑定普通 HTTP 的请求头或响应头阶段。安装沿用精确制品摘要、入口 Grant 和显式路由引用，安装无需填写 `service_ref`。
+
+```yaml
+apiVersion: naway.extensions/v1
+kind: Plugin
+metadata: {name: wasm-label, version: 1.0.0}
+runtime: {kind: wasm, protocol: naway.wasm/v1, file: entry.wasm}
+hooks:
+  - entry: label
+    phase: response_headers
+    protocols: [http]
+    effects: [response_mutation]
+    requires: [response.header.write]
+    writes: {headers: [x-content-label]}
+```
+
+模块提供一个 32 位线性内存导出 `memory`，以及两个函数导出。
+
+- `naway_allocate(i32 len) -> i32` 返回可写入 `len` 字节的非负偏移。
+- `naway_invoke(i32 ptr, i32 len) -> i64` 读取 UTF-8 JSON 的 `naway_plugin::headers::View`，返回 UTF-8 JSON 的 `naway_plugin::headers::Action`。64 位结果高 32 位是回复偏移，低 32 位是回复长度。例如 `{"set_headers":{"x-content-label":"guide"}}`。
+
+模块不声明宿主导入，不使用 WASI、主体投影或主动日志。每次调用使用新实例，按 Grant 限制线性内存、指令、调用输入输出和并发，按绑定限制等待时间。指令额度包含模块初始化与实际调用。正式准备先在独立进程核验模块导出和初始化，握手失败时拒绝发布。运行中越界、超预算或返回未获准动作时整步丢弃，后续行为取决于绑定的 `failure_mode`。合成试跑使用自己的进程。紧急撤权会关闭准备及现役通道，已取出的动作仍须通过宿主提交前的许可检查。
 
 ## 同一安装提供多个 Lua 入口
 

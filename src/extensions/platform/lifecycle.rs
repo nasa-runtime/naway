@@ -3,7 +3,11 @@
 #[cfg(feature = "admin-grpc")]
 use super::revocation::clock::{Clock, Epoch};
 use super::revocation::Access;
-#[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
+#[cfg(any(
+    feature = "lua-scripts",
+    all(unix, feature = "wasm-plugins"),
+    feature = "plugin-processor"
+))]
 use super::revocation::Channels;
 use super::supervision::Fault;
 use super::{Bound, Catalog, Plan};
@@ -18,12 +22,16 @@ mod retirement;
 
 type Key = (String, String);
 
-#[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
+#[cfg(any(
+    feature = "lua-scripts",
+    all(unix, feature = "wasm-plugins"),
+    feature = "plugin-processor"
+))]
 pub(super) enum Executor {
     #[cfg(feature = "admin-grpc")]
     Waiting,
-    #[cfg(feature = "lua-scripts")]
-    Lua(super::worker::Pool),
+    #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
+    Worker(super::worker::Pool),
     #[cfg(feature = "plugin-processor")]
     Processor(super::processor::Client),
     #[cfg(feature = "plugin-processor")]
@@ -65,7 +73,11 @@ pub(super) struct Slot {
     limit: usize,
     authority: Arc<Authority>,
     access: Arc<Access>,
-    #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
+    #[cfg(any(
+        feature = "lua-scripts",
+        all(unix, feature = "wasm-plugins"),
+        feature = "plugin-processor"
+    ))]
     pub(super) channels: Arc<Channels>,
     #[cfg(all(feature = "plugin-processor", feature = "admin-grpc"))]
     builtin: std::sync::atomic::AtomicBool,
@@ -87,7 +99,11 @@ struct Authority {
 
 pub(super) struct Permit<'a>(&'a AtomicUsize);
 
-#[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
+#[cfg(any(
+    feature = "lua-scripts",
+    all(unix, feature = "wasm-plugins"),
+    feature = "plugin-processor"
+))]
 impl Slot {
     /// 业务作用：让首次装载和取得集群许可后的延迟装载共用同一组通道与容量。
     ///
@@ -99,8 +115,8 @@ impl Slot {
         match executor {
             #[cfg(feature = "admin-grpc")]
             Executor::Waiting => {}
-            #[cfg(feature = "lua-scripts")]
-            Executor::Lua(pool) => {
+            #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
+            Executor::Worker(pool) => {
                 ensure!(
                     self.channels.worker.load().is_none(),
                     "duplicate plugin worker"
@@ -156,7 +172,7 @@ impl Slot {
                 ready: true,
             };
         }
-        #[cfg(feature = "lua-scripts")]
+        #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
         if let Some(worker) = self.channels.worker.load_full() {
             let (created, ready) = worker.evidence();
             return PoolMark {
@@ -313,7 +329,11 @@ impl Generation {
     /// 返回：等待中的当前代只有取得新鲜租约后才能开始准备。
     #[cfg(all(
         feature = "admin-grpc",
-        any(feature = "lua-scripts", feature = "plugin-processor")
+        any(
+            feature = "lua-scripts",
+            all(unix, feature = "wasm-plugins"),
+            feature = "plugin-processor"
+        )
     ))]
     pub(super) fn pending(&self) -> Option<Arc<Epoch>> {
         let state = self.registry.read();
@@ -331,7 +351,11 @@ impl Generation {
     /// 返回：所有未撤权槽均有就绪执行器时允许后续发布确认，业务入口仍受首次发布门限制。
     #[cfg(all(
         feature = "admin-grpc",
-        any(feature = "lua-scripts", feature = "plugin-processor")
+        any(
+            feature = "lua-scripts",
+            all(unix, feature = "wasm-plugins"),
+            feature = "plugin-processor"
+        )
     ))]
     pub(super) fn activate(&self, epoch: &Epoch) -> Result<()> {
         let mut state = self.registry.write();
@@ -359,7 +383,11 @@ impl Generation {
     /// 返回：保持待准备状态；进程清理在准入锁之外完成。
     #[cfg(all(
         feature = "admin-grpc",
-        any(feature = "lua-scripts", feature = "plugin-processor")
+        any(
+            feature = "lua-scripts",
+            all(unix, feature = "wasm-plugins"),
+            feature = "plugin-processor"
+        )
     ))]
     pub(super) fn discard_pending(&self) {
         let slots = {
@@ -370,7 +398,7 @@ impl Generation {
             state.active.clone()
         };
         for slot in slots {
-            #[cfg(feature = "lua-scripts")]
+            #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
             slot.channels.worker.store(None);
             #[cfg(feature = "plugin-processor")]
             slot.channels.processor.store(None);
@@ -518,9 +546,9 @@ impl Generation {
     pub(super) fn describe(&self, bound: &Bound) -> Option<serde_json::Value> {
         let state = self.registry.read();
         let slot = state.active.get(*bound.slot.get()?)?;
-        #[cfg(feature = "lua-scripts")]
+        #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
         let pool = slot.channels.worker.load_full().map(|pool| pool.describe());
-        #[cfg(not(feature = "lua-scripts"))]
+        #[cfg(not(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins"))))]
         let pool = Option::<serde_json::Value>::None;
         #[cfg(feature = "plugin-processor")]
         let (remote, native) = match slot.channels.processor.load_full().as_deref() {
@@ -582,7 +610,11 @@ impl Generation {
     /// - `executor`：该绑定已通过准备检查的本地池或远端通道。
     ///
     /// 返回：计划取得稳定下标，重复登记或已停止接流时拒绝。
-    #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
+    #[cfg(any(
+        feature = "lua-scripts",
+        all(unix, feature = "wasm-plugins"),
+        feature = "plugin-processor"
+    ))]
     pub(super) fn register(&self, bound: &Bound, executor: Executor) -> Result<()> {
         let mut state = self.registry.write();
         ensure!(
@@ -1019,8 +1051,17 @@ impl Lease {
         Ok(guard)
     }
 
-    /// 状态只在最终响应时确定。逐次移交复验全部潜在响应步骤，不能提前按某次状态放弃许可。
-    #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
+    /// 业务作用：逐次移交时复验全部可能使用的响应授权，状态只按最终响应确定。
+    ///
+    /// 参数说明:
+    /// - `used`：本逻辑请求已使用的步骤掩码。
+    ///
+    /// 返回：合并已用步骤与潜在响应步骤的完整提交许可掩码。
+    #[cfg(any(
+        feature = "lua-scripts",
+        all(unix, feature = "wasm-plugins"),
+        feature = "plugin-processor"
+    ))]
     pub(super) fn send_permissions(&self, used: &[bool]) -> Arc<[bool]> {
         self.plan
             .steps
@@ -1039,7 +1080,11 @@ impl Lease {
     /// - `used`：从请求入口到当前发送点经过的授权。
     ///
     /// 返回: 许可有效且涉及准入的计划仍可提交时返回同步读门。已发送请求可单独结算及交付。
-    #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
+    #[cfg(any(
+        feature = "lua-scripts",
+        all(unix, feature = "wasm-plugins"),
+        feature = "plugin-processor"
+    ))]
     pub(super) fn validate_submission(
         &self,
         used: &[bool],

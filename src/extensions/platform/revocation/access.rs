@@ -1,7 +1,11 @@
 //! 许可与容量分开存续。普通换代共享并发预算，紧急停用同时覆盖预热、当前与排空中的执行器。
 
 use super::{now, Command, Grant};
-#[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
+#[cfg(any(
+    feature = "lua-scripts",
+    all(unix, feature = "wasm-plugins"),
+    feature = "plugin-processor"
+))]
 use anyhow::{ensure, Result};
 use parking_lot::{Mutex, RwLock};
 use std::{
@@ -16,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
 pub(in crate::extensions::platform) struct Channels {
-    #[cfg(feature = "lua-scripts")]
+    #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
     pub(in crate::extensions::platform) worker: arc_swap::ArcSwapOption<super::super::worker::Pool>,
     #[cfg(feature = "plugin-processor")]
     pub(in crate::extensions::platform) processor:
@@ -32,7 +36,11 @@ struct Deadline {
 pub(in crate::extensions::platform) struct Access {
     #[cfg(all(
         feature = "admin-grpc",
-        any(feature = "lua-scripts", feature = "plugin-processor")
+        any(
+            feature = "lua-scripts",
+            all(unix, feature = "wasm-plugins"),
+            feature = "plugin-processor"
+        )
     ))]
     clock: Option<Arc<super::clock::Clock>>,
     #[cfg(feature = "admin-grpc")]
@@ -48,14 +56,22 @@ pub(in crate::extensions::platform) struct Access {
     processes: Mutex<Vec<Weak<Semaphore>>>,
 }
 
-#[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
+#[cfg(any(
+    feature = "lua-scripts",
+    all(unix, feature = "wasm-plugins"),
+    feature = "plugin-processor"
+))]
 pub(in crate::extensions::platform) struct Preparing {
     access: Arc<Access>,
     #[cfg(feature = "admin-grpc")]
     epoch: Option<Arc<super::clock::Epoch>>,
 }
 
-#[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
+#[cfg(any(
+    feature = "lua-scripts",
+    all(unix, feature = "wasm-plugins"),
+    feature = "plugin-processor"
+))]
 impl Preparing {
     /// 业务作用：在准备结束时核对开始时取得的许可，跨失权间隙的握手不能进入执行槽。
     ///
@@ -113,7 +129,11 @@ impl Access {
         #[cfg(feature = "admin-grpc")] markers: Vec<String>,
         #[cfg(all(
             feature = "admin-grpc",
-            any(feature = "lua-scripts", feature = "plugin-processor")
+            any(
+                feature = "lua-scripts",
+                all(unix, feature = "wasm-plugins"),
+                feature = "plugin-processor"
+            )
         ))]
         clock: Option<Arc<super::clock::Clock>>,
     ) -> Arc<Self> {
@@ -132,7 +152,11 @@ impl Access {
         let access = Arc::new(Self {
             #[cfg(all(
                 feature = "admin-grpc",
-                any(feature = "lua-scripts", feature = "plugin-processor")
+                any(
+                    feature = "lua-scripts",
+                    all(unix, feature = "wasm-plugins"),
+                    feature = "plugin-processor"
+                )
             ))]
             clock,
             #[cfg(feature = "admin-grpc")]
@@ -250,7 +274,7 @@ impl Access {
             .drain(..)
             .filter_map(|entry| entry.upgrade())
         {
-            #[cfg(feature = "lua-scripts")]
+            #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
             _channel.worker.store(None);
             #[cfg(feature = "plugin-processor")]
             _channel.processor.store(None);
@@ -282,7 +306,11 @@ impl Access {
     /// 参数说明: 无。
     ///
     /// 返回：许可有效才可开始准备，守卫释放前不能声称所有资源均已退出。
-    #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
+    #[cfg(any(
+        feature = "lua-scripts",
+        all(unix, feature = "wasm-plugins"),
+        feature = "plugin-processor"
+    ))]
     pub(in crate::extensions::platform) fn preparing(self: &Arc<Self>) -> Result<Preparing> {
         #[cfg(feature = "admin-grpc")]
         let epoch = self
@@ -306,7 +334,11 @@ impl Access {
     /// - `capacity`：负责跟踪该池全部工作进程的独立信号量。
     ///
     /// 返回：登记后再次复验许可，已失权时不得使用这份容量。
-    #[cfg(any(feature = "lua-scripts", feature = "native-plugins"))]
+    #[cfg(any(
+        feature = "lua-scripts",
+        all(unix, feature = "wasm-plugins"),
+        feature = "native-plugins"
+    ))]
     pub(in crate::extensions::platform) fn watch(&self, capacity: &Arc<Semaphore>) -> Result<()> {
         self.processes.lock().push(Arc::downgrade(capacity));
         ensure!(!self.blocked(), "plugin grant revoked");
@@ -319,7 +351,11 @@ impl Access {
     /// - `channels`：新候选为当前授权建立的专属资源。
     ///
     /// 返回：许可仍有效时登记弱引用，否则拒绝交付并由调用方释放未采用的资源。
-    #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
+    #[cfg(any(
+        feature = "lua-scripts",
+        all(unix, feature = "wasm-plugins"),
+        feature = "plugin-processor"
+    ))]
     pub(in crate::extensions::platform) fn attach(&self, channels: &Arc<Channels>) -> Result<()> {
         let mut registrations = self.channels.lock();
         ensure!(!self.blocked(), "plugin grant revoked");
@@ -339,7 +375,11 @@ impl Drop for Access {
     }
 }
 
-#[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
+#[cfg(any(
+    feature = "lua-scripts",
+    all(unix, feature = "wasm-plugins"),
+    feature = "plugin-processor"
+))]
 impl Drop for Preparing {
     /// 业务作用：保证准备失败、取消和正常交付均归还该许可的准备计数。
     ///

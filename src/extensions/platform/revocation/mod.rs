@@ -10,7 +10,11 @@ pub(crate) mod stream;
 pub(crate) mod sync;
 
 pub(super) use access::Access;
-#[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
+#[cfg(any(
+    feature = "lua-scripts",
+    all(unix, feature = "wasm-plugins"),
+    feature = "plugin-processor"
+))]
 pub(super) use access::Channels;
 use journal::Journal;
 pub(crate) use journal::{Command, Receipt};
@@ -273,7 +277,11 @@ impl Control {
             markers,
             #[cfg(all(
                 feature = "admin-grpc",
-                any(feature = "lua-scripts", feature = "plugin-processor")
+                any(
+                    feature = "lua-scripts",
+                    all(unix, feature = "wasm-plugins"),
+                    feature = "plugin-processor"
+                )
             ))]
             self.replica.as_ref().map(|replica| replica.clock.clone()),
         );

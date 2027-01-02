@@ -52,6 +52,10 @@ pub enum Runtime {
         )]
         entries: Option<Vec<LuaEntry>>,
     },
+    Wasm {
+        protocol: String,
+        file: String,
+    },
     Grpc {
         protocol: String,
         release: String,
@@ -322,6 +326,16 @@ impl Manifest {
                 }
                 _ => bail!("invalid Lua protocol or source mapping"),
             },
+            Runtime::Wasm {
+                protocol,
+                file,
+            } => {
+                ensure!(
+                    protocol == "naway.wasm/v1" && self.hooks.len() == 1 && file.ends_with(".wasm"),
+                    "Wasm requires one ordinary header entry and one core module"
+                );
+                add(file, "wasm")?;
+            }
             Runtime::Grpc {
                 protocol,
                 release,
@@ -480,6 +494,17 @@ impl Hook {
                             | "retry_decide"
                             | "on_error"
                     )
+            }
+            Runtime::Wasm {
+                ..
+            } => {
+                headers
+                    && !self.requires.iter().any(|capability| {
+                        matches!(
+                            capability.as_str(),
+                            "log.emit" | "principal.read" | "principal.export"
+                        )
+                    })
             }
             Runtime::Http {
                 ..

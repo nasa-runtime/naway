@@ -76,7 +76,11 @@ pub(in crate::admin::management) async fn run(owner: Weak<AdminState>) {
                 } else {
                     Duration::from_millis(750)
                 };
-                #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
+                #[cfg(any(
+                    feature = "lua-scripts",
+                    all(unix, feature = "wasm-plugins"),
+                    feature = "plugin-processor"
+                ))]
                 if !more {
                     active.plugins.warm_if_waiting();
                 }

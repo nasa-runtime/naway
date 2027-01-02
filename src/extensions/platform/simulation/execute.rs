@@ -704,9 +704,9 @@ impl Run<'_> {
                         self.status = Some(StatusCode::SERVICE_UNAVAILABLE);
                         continue;
                     };
-                    #[cfg(feature = "lua-scripts")]
-                    let (sent, result) = trial.lua(index, &_input, control).await?;
-                    #[cfg(not(feature = "lua-scripts"))]
+                    #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
+                    let (sent, result) = trial.local(index, &_input, control).await?;
+                    #[cfg(not(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins"))))]
                     let (sent, result) =
                         (false, Err(super::super::supervision::Fault::Unavailable));
                     (sent, false, result.map(|reply| (reply, BTreeMap::new())))

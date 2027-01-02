@@ -1,8 +1,8 @@
 //! 合成样本使用冻结计划和独立进程。业务池、流量计数及真实上游不进入试跑执行路径。
 
 mod execute;
-#[cfg(feature = "lua-scripts")]
-mod lua;
+#[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
+mod local;
 mod sample;
 
 use super::{Catalog, Plan};
@@ -24,8 +24,8 @@ pub(crate) struct Trial {
     plan: Arc<Plan>,
     eligible: Vec<bool>,
     paths: Vec<Option<String>>,
-    #[cfg(feature = "lua-scripts")]
-    sources: Vec<Option<Arc<[u8]>>>,
+    #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
+    sources: Vec<Option<super::worker::Source>>,
     pub(crate) manifest: Value,
 }
 
@@ -60,7 +60,7 @@ impl Control {
     /// 参数说明: 无。
     ///
     /// 返回：需要终止执行的稳定原因，回收进程仍由调用者确认。
-    #[cfg(feature = "lua-scripts")]
+    #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
     async fn stopped(&self) -> &'static str {
         loop {
             if let Err(reason) = self.check() {
@@ -220,14 +220,14 @@ impl Catalog {
         );
         Ok(Trial {
             paths,
-            #[cfg(feature = "lua-scripts")]
+            #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
             sources: plan
                 .steps
                 .iter()
                 .zip(&eligible)
                 .map(|(step, needed)| {
                     if *needed {
-                        self.trial_sources.get(&step.binding.script_key()).cloned()
+                        self.trial_sources.get(&step.binding.worker_key()).cloned()
                     } else {
                         None
                     }

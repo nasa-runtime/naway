@@ -1432,6 +1432,8 @@ upstreams:
 
 业务团队可以用[独立插件工具](sdk/rust/naway-plugin/README.md)创建、试跑和签名发布 Lua 插件。使用 `schema_version: 5` 和 `lua-scripts` 构建特性时，管理员可[安装签名包并绑定普通 HTTP 路由](docs/plugins.md)。也可用[单机制品库](docs/plugin-library.md)验签入库、登记版本和申请授权。安装后默认零路由执行。入口通过显式授权共享请求内结果，脚本在独立工作进程运行。
 
+Unix 节点启用 `wasm-plugins` 后，签名包可以交付[独立 Wasm 头部入口](docs/plugins.md#签名-wasm-头部入口)。模块在独立进程中编译和执行，按路由授权取得最小数据视图，每次调用重建线性内存并限制指令与等待时间。
+
 启用 `plugin-processor` 可在同一套安装与审批流程中接入[独立 gRPC 认证和授权服务](docs/processor.md)。网关分别锁定制品与服务身份，按入口投影业务主体，在每次业务发送前复核有效期和撤权状态。[处理器 SDK](sdk/rust/naway-processor/README.md)提供可生成跨语言接口的协议与 Rust 服务端。
 
 启用 `native-plugins` 后，业务团队可将 Rust、C 或 C++ 编写的[原生授权入口](docs/native-plugins.md)随签名包交付。支持的 Linux AArch64 节点使用独立的 `naway-plugin-runner` 运行动态库，网关按工作区、安装与授权分配进程，换版和撤权无需重启网关。

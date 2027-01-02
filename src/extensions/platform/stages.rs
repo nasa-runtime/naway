@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 fn availability(stage: &Stage) -> &'static str {
     let lua = cfg!(feature = "lua-scripts");
     let processor = cfg!(feature = "plugin-processor");
+    let wasm = cfg!(all(unix, feature = "wasm-plugins"));
     let compiled = match stage.support {
         Support::Planned => return "planned",
         Support::IncludedIn(_) => return "included",
@@ -26,7 +27,7 @@ fn availability(stage: &Stage) -> &'static str {
             processor && cfg!(feature = "mqtt-governance")
         }
         Support::Processor | Support::Builtin => processor,
-        Support::LuaOrHeaderProcessor => lua || processor,
+        Support::LuaOrHeaderProcessor => lua || processor || wasm,
         Support::LuaWithProcessor => lua && processor,
         Support::LuaWithEdge => lua && cfg!(feature = "grpc-edge"),
         Support::Lua => lua,

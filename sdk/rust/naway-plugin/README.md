@@ -51,6 +51,10 @@ naway-plugin test ./paired
 ]
 ```
 
+### Wasm 头部入口
+
+按 [Wasm 运行合同](../../../docs/plugins.md#签名-wasm-头部入口)提供一个 `.wasm` 文件和普通 HTTP 头部入口。`check`、`pack` 和 `inspect` 可核对和交付该制品。模块的实际导出、初始化和动作经带 `wasm-plugins` 的网关在独立工作进程中核验。Wasm 的合成试跑通过网关管理接口执行，命令行的 `run`、`test` 和 `diff` 用于 Lua 样本。
+
 ### 其他入口的样本
 
 `route_matched` 的 Lua 样本在 `input.target` 提供 `reads.target` 声明的全部字段，业务入口通过 `ctx.target` 读取。具有 `route.reject` 的入口可以返回 `{ reject = true }`，并在样本的 `expected` 中核对该动作。路由匹配入口不能改写头、选择其它路由或放宽原保护。

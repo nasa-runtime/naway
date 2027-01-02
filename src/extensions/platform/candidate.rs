@@ -343,7 +343,7 @@ impl Catalog {
                 }
                 opening.validate()?;
                 self.generation
-                    .register(bound, super::lifecycle::Executor::Lua(worker))?;
+                    .register(bound, super::lifecycle::Executor::Worker(worker))?;
             }
             release.active = allowed;
         }

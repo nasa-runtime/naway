@@ -463,7 +463,11 @@ impl Span {
     /// 参数说明: 无。
     ///
     /// 返回：事件仍属于本请求时更新状态，已归档则忽略迟到的观察。
-    #[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
+    #[cfg(any(
+        feature = "lua-scripts",
+        all(unix, feature = "wasm-plugins"),
+        feature = "plugin-processor"
+    ))]
     pub(super) fn dispatched(&self) {
         if let Some((live, index, _)) = &self.event {
             if let Some(event) = live.progress.lock().events.get_mut(*index) {

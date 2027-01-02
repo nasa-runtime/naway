@@ -35,6 +35,7 @@ pub(crate) struct Installed {
 #[serde(rename_all = "snake_case")]
 enum Runtime {
     Lua,
+    Wasm,
     Grpc,
     Http,
     Native,
@@ -275,21 +276,19 @@ impl Catalog {
                     id: id.to_owned(),
                 })
                 .context("installation lock missing")?;
-            let runtime = if !row["native"].is_null() {
-                Runtime::Native
-            } else if !row["service_ref"].is_null() {
-                let artifact = self
-                    .artifacts
-                    .iter()
-                    .find(|item| item["artifact"] == row["artifact"])
-                    .context("missing remote artifact")?;
-                match artifact["runtime"]["kind"].as_str() {
-                    Some("http") => Runtime::Http,
-                    Some("grpc") => Runtime::Grpc,
-                    _ => anyhow::bail!("invalid remote runtime"),
-                }
-            } else {
-                Runtime::Lua
+            let artifact = self
+                .artifacts
+                .iter()
+                .find(|item| item["artifact"] == row["artifact"])
+                .context("missing installation artifact")?;
+            // 失去完整的制品材料时拒绝交付明细，避免将未知本地运行时误报为 Lua。
+            let runtime = match artifact["runtime"]["kind"].as_str() {
+                Some("lua") => Runtime::Lua,
+                Some("wasm") => Runtime::Wasm,
+                Some("http") => Runtime::Http,
+                Some("grpc") => Runtime::Grpc,
+                Some("native") => Runtime::Native,
+                _ => anyhow::bail!("invalid installation runtime"),
             };
             items.insert(
                 id,

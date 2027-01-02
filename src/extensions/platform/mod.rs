@@ -30,11 +30,25 @@ pub(crate) mod templates;
 mod trace;
 #[cfg(all(
     feature = "admin-grpc",
-    any(feature = "lua-scripts", feature = "plugin-processor")
+    any(
+        feature = "lua-scripts",
+        all(unix, feature = "wasm-plugins"),
+        feature = "plugin-processor"
+    )
 ))]
 mod warmup;
-#[cfg(feature = "lua-scripts")]
+#[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
 mod worker;
+
+/// 业务作用：只启动匿名管道中的隔离 Wasm 执行器，跳过网关配置与监听初始化。
+///
+/// 参数说明: 无。
+///
+/// 返回：输入正常结束时退出，无效握手或通道失效时返回错误。
+#[cfg(all(unix, feature = "wasm-plugins"))]
+pub fn serve_wasm_worker() -> anyhow::Result<()> {
+    worker::serve_wasm()
+}
 
 use anyhow::{ensure, Result};
 pub(crate) use compile::{compile, Authority, Preparation};
@@ -51,7 +65,11 @@ pub(crate) use execute::stream::StreamEntity;
 pub use execute::udp::UdpSession;
 pub(crate) use execute::websocket::{WebSocketOffer, WebSocketSession};
 pub(crate) use execute::Call;
-#[cfg(any(feature = "lua-scripts", feature = "plugin-processor"))]
+#[cfg(any(
+    feature = "lua-scripts",
+    all(unix, feature = "wasm-plugins"),
+    feature = "plugin-processor"
+))]
 pub(crate) use execute::HeaderPermit;
 #[cfg(feature = "node-actions")]
 pub(crate) use fleet::revision;
@@ -192,8 +210,8 @@ pub(crate) fn compilation_error(error: anyhow::Error) -> anyhow::Error {
 pub(crate) struct Catalog {
     layers: explanation::Layers,
     unbound: BTreeMap<(String, String, String), String>,
-    #[cfg(feature = "lua-scripts")]
-    trial_sources: BTreeMap<(String, String), Arc<[u8]>>,
+    #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
+    trial_sources: BTreeMap<(String, String), worker::Source>,
     traces: std::sync::OnceLock<Arc<trace::Book>>,
     #[cfg(feature = "lua-scripts")]
     activated: std::sync::atomic::AtomicBool,
@@ -205,7 +223,11 @@ pub(crate) struct Catalog {
     abandoned_startup: std::sync::atomic::AtomicBool,
     #[cfg(all(
         feature = "admin-grpc",
-        any(feature = "lua-scripts", feature = "plugin-processor")
+        any(
+            feature = "lua-scripts",
+            all(unix, feature = "wasm-plugins"),
+            feature = "plugin-processor"
+        )
     ))]
     deferred: Option<Arc<tokio::sync::Mutex<warmup::Deferred>>>,
     #[cfg(feature = "admin-grpc")]
@@ -358,8 +380,13 @@ struct Bound {
 }
 
 impl Bound {
-    #[cfg(feature = "lua-scripts")]
-    fn script_key(&self) -> (String, String) {
+    /// 业务作用：按制品摘要和精确入口共享冻结的执行材料，绑定权限仍各自独立。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：预热及试跑都能使用的入口索引。
+    #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
+    fn worker_key(&self) -> (String, String) {
         (self.artifact.clone(), self.binding.entry.clone())
     }
 
@@ -1153,6 +1180,10 @@ impl Catalog {
                 "principal_export":cfg!(all(feature="lua-scripts", feature="plugin-processor")),
                 "lua_protocols":if cfg!(feature="lua-scripts") {json!({"naway.lua/v1":{"max_entries":1},
                     "naway.lua/v2":{"max_entries":32,"phases":["request_headers","response_headers"]}})} else {json!({})},
+                "wasm_protocols":if cfg!(all(unix, feature="wasm-plugins")) {json!({
+                    "naway.wasm/v1":{"max_entries":1,"phases":["request_headers","response_headers"],
+                    "max_module_bytes":262144,"host_imports":false}
+                })} else {json!({})},
                 "native":native,"native_compiled":cfg!(feature="native-plugins")},
             "artifacts":self.artifacts,
             "installations":self.installations,

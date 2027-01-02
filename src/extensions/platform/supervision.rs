@@ -6,15 +6,27 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub(super) enum Fault {
     Capacity,
     Timeout,
-    #[cfg(feature = "lua-scripts")]
+    #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
     Callback,
-    #[cfg(any(feature = "lua-scripts", feature = "native-plugins"))]
+    #[cfg(any(
+        feature = "lua-scripts",
+        all(unix, feature = "wasm-plugins"),
+        feature = "native-plugins"
+    ))]
     WorkerExit,
-    #[cfg(any(feature = "lua-scripts", feature = "native-plugins"))]
+    #[cfg(any(
+        feature = "lua-scripts",
+        all(unix, feature = "wasm-plugins"),
+        feature = "native-plugins"
+    ))]
     Channel,
-    #[cfg(feature = "lua-scripts")]
+    #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
     Restart,
-    #[cfg(any(feature = "lua-scripts", feature = "native-plugins"))]
+    #[cfg(any(
+        feature = "lua-scripts",
+        all(unix, feature = "wasm-plugins"),
+        feature = "native-plugins"
+    ))]
     Backoff,
     #[cfg(feature = "plugin-processor")]
     Transport,
@@ -32,15 +44,27 @@ impl Fault {
         match self {
             Self::Capacity => "capacity",
             Self::Timeout => "timeout",
-            #[cfg(feature = "lua-scripts")]
+            #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
             Self::Callback => "callback_failed",
-            #[cfg(any(feature = "lua-scripts", feature = "native-plugins"))]
+            #[cfg(any(
+                feature = "lua-scripts",
+                all(unix, feature = "wasm-plugins"),
+                feature = "native-plugins"
+            ))]
             Self::WorkerExit => "worker_exit",
-            #[cfg(any(feature = "lua-scripts", feature = "native-plugins"))]
+            #[cfg(any(
+                feature = "lua-scripts",
+                all(unix, feature = "wasm-plugins"),
+                feature = "native-plugins"
+            ))]
             Self::Channel => "worker_channel",
-            #[cfg(feature = "lua-scripts")]
+            #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
             Self::Restart => "worker_start",
-            #[cfg(any(feature = "lua-scripts", feature = "native-plugins"))]
+            #[cfg(any(
+                feature = "lua-scripts",
+                all(unix, feature = "wasm-plugins"),
+                feature = "native-plugins"
+            ))]
             Self::Backoff => "restart_backoff",
             #[cfg(feature = "plugin-processor")]
             Self::Transport => "remote_transport",
@@ -57,7 +81,7 @@ impl Fault {
     pub(super) fn recoverable(self) -> bool {
         match self {
             Self::Timeout | Self::Capacity => true,
-            #[cfg(feature = "lua-scripts")]
+            #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
             Self::Callback => true,
             _ => false,
         }
@@ -89,15 +113,27 @@ impl Counters {
         let field = match fault {
             Fault::Timeout => &self.timeout,
             Fault::Capacity => &self.capacity,
-            #[cfg(feature = "lua-scripts")]
+            #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
             Fault::Callback => &self.callback,
-            #[cfg(any(feature = "lua-scripts", feature = "native-plugins"))]
+            #[cfg(any(
+                feature = "lua-scripts",
+                all(unix, feature = "wasm-plugins"),
+                feature = "native-plugins"
+            ))]
             Fault::WorkerExit => &self.exits,
-            #[cfg(any(feature = "lua-scripts", feature = "native-plugins"))]
+            #[cfg(any(
+                feature = "lua-scripts",
+                all(unix, feature = "wasm-plugins"),
+                feature = "native-plugins"
+            ))]
             Fault::Channel => &self.channel,
-            #[cfg(feature = "lua-scripts")]
+            #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
             Fault::Restart => &self.start,
-            #[cfg(any(feature = "lua-scripts", feature = "native-plugins"))]
+            #[cfg(any(
+                feature = "lua-scripts",
+                all(unix, feature = "wasm-plugins"),
+                feature = "native-plugins"
+            ))]
             Fault::Backoff => &self.backoff,
             #[cfg(feature = "plugin-processor")]
             Fault::Transport => &self.transport,

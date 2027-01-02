@@ -1,9 +1,9 @@
-//! 每份 Lua 绑定拥有独立的进程池。租约独占通道，取消和超时直接退役进程。
+//! 每份本地执行绑定拥有独立的进程池。租约独占通道，取消和超时直接退役进程。
 
 use super::{supervision::Fault, Bound};
 use anyhow::{ensure, Context, Result};
 use naway_plugin::headers::{Contract, Reply};
-use naway_plugin::lua::{read_frame, write_frame, Outcome, Program, FRAME_LIMIT, PREPARE_LIMIT};
+use naway_plugin::worker_wire::{read_frame, write_frame, Outcome, FRAME_LIMIT, PREPARE_LIMIT};
 use parking_lot::Mutex;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
@@ -13,10 +13,123 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[cfg(feature = "lua-scripts")]
 mod preparation;
+#[cfg(feature = "wasm-plugins")]
+mod wasm;
+
+#[derive(Clone)]
+pub(super) enum Source {
+    #[cfg(feature = "lua-scripts")]
+    Lua(Arc<[u8]>),
+    #[cfg(feature = "wasm-plugins")]
+    Wasm(Arc<[u8]>),
+}
+
+#[derive(Clone)]
+pub(super) enum Program {
+    #[cfg(feature = "lua-scripts")]
+    Lua(Arc<naway_plugin::lua::Program>),
+    #[cfg(feature = "wasm-plugins")]
+    Wasm(Arc<wasm::Program>),
+}
+
+impl Source {
+    /// 业务作用：从已核验的签名包取得本机执行入口，独立保留语言与原字节的对应关系。
+    /// 参数说明:
+    /// - `package`：已经核对发布身份和完整内容的插件包。
+    /// - `entry`：当前入口已批准的精确名称。
+    ///
+    /// 返回：可由已编入执行器处理的入口材料，远端入口无需创建本机程序。
+    pub(super) fn from_package(
+        package: &naway_plugin::Package,
+        entry: &str,
+    ) -> Result<Option<Self>> {
+        match &package.manifest.runtime {
+            #[cfg(feature = "lua-scripts")]
+            naway_plugin::Runtime::Lua {
+                ..
+            } => Ok(Some(Self::Lua(Arc::from(package.lua_source(entry)?)))),
+            #[cfg(feature = "wasm-plugins")]
+            naway_plugin::Runtime::Wasm {
+                ..
+            } => Ok(Some(Self::Wasm(Arc::from(package.wasm_source(entry)?)))),
+            _ => Ok(None),
+        }
+    }
+
+    /// 业务作用：将同一份冻结的入口和合同用于实际工作池或隔离试跑。
+    /// 参数说明:
+    /// - `contract`：当前入口允许的读取与动作范围。
+    /// - `limits`：工作进程和实际运行的额度。
+    /// - `timeout_ms`：绑定允许使用的单次期限。
+    ///
+    /// 返回：能够向对应执行器投递的程序描述，无法解释该入口材料时拒绝。
+    pub(super) fn program(
+        &self,
+        contract: &Contract,
+        limits: &super::model::Limits,
+        timeout_ms: u64,
+    ) -> Result<Program> {
+        match self {
+            #[cfg(feature = "lua-scripts")]
+            Self::Lua(source) => program(source, contract, limits, timeout_ms)
+                .map(|program| Program::Lua(Arc::new(program))),
+            #[cfg(feature = "wasm-plugins")]
+            Self::Wasm(source) => {
+                use base64::{engine::general_purpose::STANDARD, Engine as _};
+                Ok(Program::Wasm(Arc::new(wasm::Program {
+                    module_base64: STANDARD.encode(source),
+                    contract: contract.clone(),
+                    max_memory_bytes: limits.max_memory_bytes.unwrap_or(2 * 1024 * 1024),
+                    max_instructions: limits.max_instructions.unwrap_or(100_000),
+                    max_output_bytes: limits.max_output_bytes,
+                    timeout_ms,
+                })))
+            }
+        }
+    }
+}
+
+impl Program {
+    /// 业务作用：为宿主复验返回动作时提供本次执行器原始的绑定权限。
+    /// 参数说明: 无。
+    ///
+    /// 返回：签发进程前冻结的入口权限。
+    fn contract(&self) -> &Contract {
+        match self {
+            #[cfg(feature = "lua-scripts")]
+            Self::Lua(program) => &program.contract,
+            #[cfg(feature = "wasm-plugins")]
+            Self::Wasm(program) => &program.contract,
+        }
+    }
+
+    /// 业务作用：为同步控制入口取得与实际工作进程一致的等待期限。
+    /// 参数说明: 无。
+    ///
+    /// 返回：本绑定批准的毫秒预算。
+    #[cfg(feature = "lua-scripts")]
+    fn timeout_ms(&self) -> u64 {
+        match self {
+            Self::Lua(program) => program.timeout_ms,
+            #[cfg(feature = "wasm-plugins")]
+            Self::Wasm(program) => program.timeout_ms,
+        }
+    }
+}
+
+/// 业务作用：进入仅处理匿名管道消息的 Wasm 工作进程入口。
+/// 参数说明: 无。
+///
+/// 返回：输入结束时成功退出，无权限、无效工件或通信中断时拒绝启动业务执行。
+#[cfg(feature = "wasm-plugins")]
+pub(super) fn serve_wasm() -> Result<()> {
+    wasm::serve()
+}
 
 pub(super) struct Pool {
-    program: Arc<Program>,
+    program: Program,
     capacity: Arc<tokio::sync::Semaphore>,
     idle: Mutex<Vec<Worker>>,
     supervision: Arc<Mutex<Supervisor>>,
@@ -107,7 +220,7 @@ impl Pool {
     pub(super) fn start(program: Program, capacity: Arc<tokio::sync::Semaphore>) -> Result<Self> {
         let first = Worker::spawn(&program, capacity.clone().try_acquire_owned()?)?;
         Ok(Self {
-            program: Arc::new(program),
+            program,
             capacity,
             idle: Mutex::new(vec![first]),
             supervision: Arc::new(Mutex::new(Supervisor {
@@ -209,7 +322,11 @@ impl Pool {
         };
         let result = match (outcome.reply, outcome.failure.as_deref()) {
             (Some(reply), None)
-                if self.program.contract.validate_action(&reply.action).is_ok()
+                if self
+                    .program
+                    .contract()
+                    .validate_action(&reply.action)
+                    .is_ok()
                     && serde_json::to_vec(&reply.action)
                         .is_ok_and(|value| value.len() <= max_output) =>
             {
@@ -239,11 +356,35 @@ impl Pool {
 /// - `source`：已验签的 Lua 原始字节。
 ///
 /// 返回：成功的准备检查和可用的工作进程。配置检查不通过时释放候选进程。
+#[cfg(feature = "lua-scripts")]
 pub(super) fn prepare(bound: &Bound, source: &[u8]) -> Result<Pool> {
     let limits = &bound.grant.limits;
     let mut program = program(source, &bound.contract, limits, bound.binding.timeout_ms)?;
     program.startup_input = preparation::startup_input(bound)?;
-    Pool::prepare(&bound.access, program, limits.max_in_flight)
+    Pool::prepare(
+        &bound.access,
+        Program::Lua(Arc::new(program)),
+        limits.max_in_flight,
+    )
+}
+
+/// 业务作用：按签名包实际声明启动独立工作进程，等待它确认可执行后才提供运行通道。
+/// 参数说明:
+/// - `bound`：已冻结权限和资源边界的路由绑定。
+/// - `source`：包声明的唯一执行方式和入口原文。
+///
+/// 返回：按边界准备完成的工作池，收不到确认时关闭候选进程。
+pub(super) fn prepare_source(bound: &Bound, source: &Source) -> Result<Pool> {
+    match source {
+        #[cfg(feature = "lua-scripts")]
+        Source::Lua(script) => prepare(bound, script),
+        #[cfg(feature = "wasm-plugins")]
+        Source::Wasm(_) => {
+            let limits = &bound.grant.limits;
+            let program = source.program(&bound.contract, limits, bound.binding.timeout_ms)?;
+            Pool::prepare(&bound.access, program, limits.max_in_flight)
+        }
+    }
 }
 
 /// 业务作用：给独立进程传递同一份最小入口合同，保持试算和请求使用相同限制。
@@ -255,13 +396,14 @@ pub(super) fn prepare(bound: &Bound, source: &[u8]) -> Result<Pool> {
 /// - `timeout_ms`：绑定收紧后的执行期限。
 ///
 /// 返回：可提交给独立执行器的程序，非 UTF-8 源码不能执行。
-pub(super) fn program(
+#[cfg(feature = "lua-scripts")]
+fn program(
     source: &[u8],
     contract: &Contract,
     limits: &super::model::Limits,
     timeout_ms: u64,
-) -> Result<Program> {
-    Ok(Program {
+) -> Result<naway_plugin::lua::Program> {
+    Ok(naway_plugin::lua::Program {
         source: std::str::from_utf8(source)?.to_owned(),
         contract: contract.clone(),
         max_memory_bytes: limits.max_memory_bytes.unwrap_or(2 * 1024 * 1024),
@@ -286,8 +428,14 @@ impl Worker {
         local.set_write_timeout(deadline)?;
         let input = OwnedFd::from(remote.try_clone()?);
         let output = OwnedFd::from(remote);
+        let argument = match program {
+            #[cfg(feature = "lua-scripts")]
+            Program::Lua(_) => "--naway-lua-worker",
+            #[cfg(feature = "wasm-plugins")]
+            Program::Wasm(_) => "--naway-wasm-worker",
+        };
         let process = Command::new(std::env::current_exe()?)
-            .arg("--naway-lua-worker")
+            .arg(argument)
             .stdin(Stdio::from(input))
             .stdout(Stdio::from(output))
             .stderr(Stdio::null())
@@ -300,7 +448,12 @@ impl Worker {
             channel: None,
             reservation: Some(reservation),
         };
-        write_frame(&mut local, program, PREPARE_LIMIT)?;
+        match program {
+            #[cfg(feature = "lua-scripts")]
+            Program::Lua(program) => write_frame(&mut local, program.as_ref(), PREPARE_LIMIT)?,
+            #[cfg(feature = "wasm-plugins")]
+            Program::Wasm(program) => write_frame(&mut local, program.as_ref(), PREPARE_LIMIT)?,
+        }
         ensure!(
             read_frame::<bool>(&mut local, 16)?,
             "plugin factory rejected"
@@ -366,7 +519,14 @@ impl Drop for Worker {
 }
 
 impl Pool {
-    /// 在独占的候选首进程上执行一次控制面入口。只有投影、授权和完整回复均有效时才保留进程。
+    /// 业务作用：在独占的候选首进程上执行一次控制面入口。
+    ///
+    /// 参数说明:
+    /// - `input`：候选控制入口获准的投影。
+    /// - `max_output`：本次控制动作的批准上限。
+    ///
+    /// 返回：期限内收到符合入口合同的完整动作时成功，否则拒绝候选。
+    #[cfg(feature = "lua-scripts")]
     pub(super) fn evaluate(
         &mut self,
         input: &[u8],
@@ -379,7 +539,7 @@ impl Pool {
             .first_mut()
             .and_then(|w| w.channel.as_mut())
             .context("missing candidate worker")?;
-        let timeout = Duration::from_millis(self.program.timeout_ms);
+        let timeout = Duration::from_millis(self.program.timeout_ms());
         let started = Instant::now();
         channel.set_nonblocking(false)?;
         channel.set_read_timeout(Some(timeout))?;
@@ -398,7 +558,7 @@ impl Pool {
             reply.events.is_empty() && serde_json::to_vec(&reply.action)?.len() <= max_output,
             "invalid candidate response"
         );
-        self.program.contract.validate_action(&reply.action)?;
+        self.program.contract().validate_action(&reply.action)?;
         self.calls.fetch_add(1, Ordering::Relaxed);
         Ok(reply.action)
     }
