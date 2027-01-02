@@ -1336,7 +1336,7 @@ fn config_status(state: &AdminState) -> Response<BoxBody> {
 ///
 /// 返回: 当前 owner 的低敏摘要；节点没有相应运行态时为空。
 fn managed_discovery_summary(snapshot: &GatewaySnapshot) -> Option<serde_json::Value> {
-    let status = snapshot.upstreams.managed_registry_status()?;
+    let status = snapshot.upstreams.managed_registry_status(snapshot)?;
     let connections: Vec<_> = status
         .connections
         .iter()
@@ -3470,7 +3470,7 @@ fn readiness(state: &AdminState, snapshot: &GatewaySnapshot) -> Result<(), Strin
         .filter(|(_, target)| target.0.readiness_critical)
         .peekable();
     if required.peek().is_some() {
-        let registration_status = snapshot.upstreams.managed_registry_status();
+        let registration_status = snapshot.upstreams.managed_registry_status(snapshot);
         // 必需目标以自己的实时健康证明决定对外就绪；曾经注册成功不足以继续接流。
         if required.any(|(id, _)| {
             !registration_status.as_ref().is_some_and(|status| {

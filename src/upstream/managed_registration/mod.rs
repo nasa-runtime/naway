@@ -16,6 +16,12 @@ use std::{
     path::Path,
 };
 
+#[cfg(feature = "managed-registration")]
+pub(super) struct Observation {
+    pub(super) layout: [u8; 32],
+    pub(super) observer: nasa::discovery::runtime::RuntimeObserver,
+}
+
 /// 业务作用：为实际发布目标独立准备写侧连接，保持必需注册目标对启动的约束。
 /// 参数说明:
 /// - `cfg`：已通过作用域与远端键验证的配置。
@@ -131,6 +137,75 @@ pub(crate) fn same_topology(current: &GatewaySnapshot, next: &GatewaySnapshot) -
         (Ok(old), Ok(new)) => old == new,
         _ => false,
     }
+}
+
+/// 业务作用：为写入资格及只读就绪观测固定同一套实际注册目标和本地监听。
+/// 参数说明:
+/// - `cfg`：已验证的候选发现和写权配置。
+/// - `proxies`：候选 HTTP 监听。
+/// - `streams`：候选 TCP 和 UDP 监听。
+///
+/// 返回：活动注册计划的固定摘要；没有具名目标时无写入身份。
+#[cfg(feature = "managed-registration")]
+pub(crate) fn layout(
+    cfg: &DiscoveryCfg,
+    proxies: &[ProxyRuntime],
+    streams: &[StreamRuntime],
+) -> Result<Option<[u8; 32]>> {
+    use sha2::{Digest, Sha256};
+
+    if cfg.registrations.is_empty() {
+        return Ok(None);
+    }
+    let authority = cfg
+        .registration_authority
+        .as_ref()
+        .context("managed registration authority absent")?;
+    let listeners = listener_endpoints(cfg, proxies, streams)?;
+    let targets: BTreeMap<_, _> = cfg
+        .registrations
+        .iter()
+        .map(|(id, target)| (id, &target.0))
+        .collect();
+    let mut document = serde_json::to_value((
+        &authority.database_url,
+        authority.hot_handoff,
+        &listeners,
+        &targets,
+    ))?;
+    // 注册元数据的键顺序不影响权威，普通热更必须继续使用同一个实际写者。
+    document.sort_all_objects();
+    Ok(Some(Sha256::digest(serde_json::to_vec(&document)?).into()))
+}
+
+/// 业务作用：只接受在现有监听和原共享写权下能完成安全交接的本地注册拓扑。
+/// 参数说明:
+/// - `current`：当前活动配置与已经生效的本地发布许可。
+/// - `candidate`：准备交接的完整同节点配置。
+///
+/// 返回：同一权威、稳定监听及允许的消费者范围均成立时可以在线准备。
+pub(crate) fn supports_hot(current: &GatewaySnapshot, candidate: &GatewaySnapshot) -> bool {
+    #[cfg(feature = "grpc-edge")]
+    if [current, candidate].iter().any(|snapshot| {
+        snapshot
+            .grpc_edge_cluster
+            .as_ref()
+            .is_some_and(|plan| !plan.registry_sources.is_empty())
+    }) {
+        // 当前 Edge 信任材料包含真实注册写者，必须与中继证书和启动代同时重新核验。
+        return false;
+    }
+    !current.discovery.registrations.is_empty()
+        && !candidate.discovery.registrations.is_empty()
+        && current
+            .discovery
+            .registration_authority
+            .as_ref()
+            .is_some_and(|authority| {
+                authority.hot_handoff
+                    && Some(authority) == candidate.discovery.registration_authority.as_ref()
+            })
+        && current.listen_topology() == candidate.listen_topology()
 }
 
 /// 业务作用: 从数据面已绑定的固定监听生成“同一宿主可接流”的完整注册计划。

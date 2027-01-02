@@ -679,6 +679,9 @@ async fn apply_reload_input(
                 );
                 return false;
             }
+            #[cfg(feature = "managed-registration")]
+            let registration_changed =
+                !crate::upstream::managed_registration::same_topology(&old, &new_snap);
             // 持久事实必须保持同一数据库和容量合同；热更只允许关闭或恢复提案受理。
             if !crate::config::operations::same_bootstrap(
                 old.admin_operations.as_deref(),
@@ -1307,6 +1310,30 @@ async fn apply_reload_input(
             } else {
                 None
             };
+            #[cfg(feature = "managed-registration")]
+            let prepared_registration = if registration_changed {
+                // 准备只联系候选连接，尚不摘除旧目标或取得持久注册写权。
+                match runtime
+                    .discovery
+                    .prepare_registration_update(&new_snap)
+                    .await
+                {
+                    Ok(prepared) => Some(prepared),
+                    Err(error) => {
+                        tracing::error!(trigger, %error, "registration candidate prepare failed");
+                        history.record_rejected(
+                            trigger,
+                            cfg_path,
+                            old_version,
+                            next,
+                            "discovery.registrations candidate preparation failed",
+                        );
+                        return false;
+                    }
+                }
+            } else {
+                None
+            };
             let routes = new_snap.router.len();
             let guards = new_snap.interface_guard.rule_count();
             #[cfg(feature = "grpc-edge")]
@@ -1629,6 +1656,17 @@ async fn apply_reload_input(
             // 集合和预载缓存均已决定后再唤醒，读者先订阅当前来源并重读，封住换代期间漏事件的窗口。
             runtime.dynamic_store.request_refresh();
             runtime.discovery.reconcile(&new_snap);
+            #[cfg(feature = "managed-registration")]
+            if let Some(prepared) = prepared_registration {
+                // 只有监听与快照均提交后才进入写权交接，未知结果保持新注册关闭。
+                if let Err(error) = runtime
+                    .discovery
+                    .activate_registration_update(&new_snap, prepared)
+                    .await
+                {
+                    tracing::error!(trigger, %error, "registration handoff did not acquire active publication");
+                }
+            }
             if let Some(proxy) = &runtime.proxy {
                 proxy.reconcile_runtime_identities(&new_snap);
             }
@@ -1763,6 +1801,9 @@ pub(crate) fn shared_bootstrap_change(
     }
     if let Some(field) = crate::config::centers::restart_field(current, candidate) {
         return Some(field);
+    }
+    if !crate::upstream::managed_registration::same_topology(current, candidate) {
+        return Some("discovery.registrations");
     }
     if !same_discovery_bootstrap(current, candidate) {
         return Some("discovery.nacos connection/identity");

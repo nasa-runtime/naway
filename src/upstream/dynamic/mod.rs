@@ -22,7 +22,7 @@ pub struct DynamicUpstreamStore {
     /// 发布目标独立报告真实写侧状态，摘流与替换不改变出站发现的观察权。
     #[cfg(feature = "managed-registration")]
     pub(super) registration_observer:
-        arc_swap::ArcSwapOption<nasa::discovery::runtime::RuntimeObserver>,
+        arc_swap::ArcSwapOption<super::managed_registration::Observation>,
     /// 所有目录写入共用串行门，同时保存当前 EDS 整批发布者；不积累已退休身份。
     write_lock: Mutex<Option<Arc<()>>>,
 }

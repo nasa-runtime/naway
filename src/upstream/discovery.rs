@@ -3,12 +3,16 @@
 //! 请求路径不访问注册中心。后台任务监听 Nacos 或轮询 Consul/Eureka/DNS/Kubernetes，
 //! 将来源无关的实例转换为网关上游，并向 [`DynamicUpstreamStore`] 发布不可变快照。
 
+#[cfg(feature = "managed-registration")]
+use std::collections::BTreeMap;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+#[cfg(feature = "managed-registration")]
+use anyhow::ensure;
 use anyhow::{bail, Context};
 use arc_swap::ArcSwap;
 use bytes::BytesMut;
@@ -44,6 +48,10 @@ pub struct NacosDiscoveryManager {
     edge_registry_relay: OnceLock<std::sync::Weak<crate::edge::relay::EdgeRelay>>,
     #[cfg(feature = "managed-registration")]
     managed_registration: AsyncMutex<Option<RegistrationRuntime>>,
+    #[cfg(feature = "managed-registration")]
+    registration_context: OnceLock<RegistrationContext>,
+    #[cfg(feature = "managed-registration")]
+    registration_shutdown: tokio_util::sync::CancellationToken,
     log: ModuleLog,
 }
 
@@ -51,12 +59,37 @@ pub struct NacosDiscoveryManager {
 struct RegistrationRuntime {
     owner: nasa::discovery::runtime::DiscoveryOwner,
     writer: Option<managed_registration::authority::Writer>,
+    release_confirmed: bool,
+}
+
+#[cfg(feature = "managed-registration")]
+#[derive(Clone)]
+struct RegistrationContext {
+    snapshot: Arc<ArcSwap<GatewaySnapshot>>,
+    ready: Arc<AtomicBool>,
+    active_health: Arc<crate::upstream::health::ActiveHealthChecker>,
+    additional_ready: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+#[cfg(feature = "managed-registration")]
+pub(crate) struct PreparedRegistration {
+    owner: nasa::discovery::runtime::DiscoveryOwner,
+    plan: RegistrationPlan,
+}
+
+#[cfg(feature = "managed-registration")]
+struct RegistrationPlan {
+    layout: [u8; 32],
+    identity: String,
+    keys: BTreeMap<String, String>,
 }
 
 const MAX_REGISTRY_RESPONSE_BYTES_HARD: usize = 16 * 1024 * 1024;
 const MANAGED_WITHDRAW_BUDGET: Duration = Duration::from_secs(6);
 const MANAGED_CLOSE_BUDGET: Duration = Duration::from_secs(5);
 const MANAGED_RELEASE_BUDGET: Duration = Duration::from_secs(6);
+#[cfg(feature = "managed-registration")]
+const MANAGED_PUBLISH_BUDGET: Duration = Duration::from_secs(25);
 const MAX_REGISTRY_INSTANCES_HARD: usize = 4_096;
 
 /// 业务作用：解析 registry SecretSource 并 fail-fast 校验所有后台资源预算。
@@ -769,6 +802,10 @@ impl NacosDiscoveryManager {
             edge_registry_relay: OnceLock::new(),
             #[cfg(feature = "managed-registration")]
             managed_registration: AsyncMutex::new(None),
+            #[cfg(feature = "managed-registration")]
+            registration_context: OnceLock::new(),
+            #[cfg(feature = "managed-registration")]
+            registration_shutdown: tokio_util::sync::CancellationToken::new(),
             log: ModuleLog::default(),
         })
     }
@@ -825,12 +862,10 @@ impl NacosDiscoveryManager {
             .map_err(|_| anyhow::anyhow!("managed discovery observer is already active"))?;
         #[cfg(feature = "managed-registration")]
         if let Some(owner) = registration_owner {
-            self.dynamic
-                .registration_observer
-                .store(Some(Arc::new(owner.observer())));
             *self.managed_registration.lock().await = Some(RegistrationRuntime {
                 owner,
                 writer: None,
+                release_confirmed: false,
             });
         }
         Ok(())
@@ -853,9 +888,16 @@ impl NacosDiscoveryManager {
         active_health: Arc<crate::upstream::health::ActiveHealthChecker>,
         additional_ready: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> anyhow::Result<()> {
-        use nasa::discovery::runtime::Eligibility;
-
-        let current = snap.load_full();
+        let context = RegistrationContext {
+            snapshot: snap,
+            ready,
+            active_health,
+            additional_ready,
+        };
+        let current = context.snapshot.load_full();
+        self.registration_context
+            .set(context)
+            .map_err(|_| anyhow::anyhow!("managed registration eligibility already installed"))?;
         if current.discovery.registrations.is_empty() {
             return Ok(());
         }
@@ -863,24 +905,55 @@ impl NacosDiscoveryManager {
         let publication = registration
             .as_mut()
             .context("managed registration owner absent")?;
-        let authority = current
-            .discovery
-            .registration_authority
-            .as_ref()
-            .context("managed registration authority absent")?;
-        // 所有目标共享同一宿主接流证据。远端健康回查不会反向打开本地资格。
+        let plan = self.freeze_registration(&current, &publication.owner)?;
+        if let Err(error) = self.publish_registration(&current, publication, plan).await {
+            // 发布超时可能已有部分目标接纳，先启动撤销，再按逐目标确认归还写权。
+            drop(registration);
+            let deadline = Self::managed_shutdown_deadline(Duration::ZERO);
+            self.withdraw_managed(deadline).await;
+            self.close_managed(deadline).await;
+            return Err(error).context("publish managed gateway registrations");
+        }
+        Ok(())
+    }
+
+    /// 业务作用：将候选注册计划锁定到节点真实接流事实和唯一布局，冻结后仍不触发外部写入。
+    /// 参数说明:
+    /// - `snapshot`：准备启用的完整本地配置。
+    /// - `owner`：仍处于连接准备态的注册 owner。
+    ///
+    /// 返回：已绑定实际监听和写者标识的完整计划，不能在其它配置布局中继续发布。
+    #[cfg(feature = "managed-registration")]
+    fn freeze_registration(
+        &self,
+        snapshot: &GatewaySnapshot,
+        owner: &nasa::discovery::runtime::DiscoveryOwner,
+    ) -> anyhow::Result<RegistrationPlan> {
+        use nasa::discovery::runtime::Eligibility;
+
+        let layout = snapshot
+            .registration_layout
+            .context("managed registration layout absent")?;
+        let context = self
+            .registration_context
+            .get()
+            .context("managed registration eligibility absent")?
+            .clone();
+        // 配置换代时先失去原布局的续约权，普通业务热更保留相同注册事实。
         let eligibility = Eligibility::from_check(move || {
-            gateway_advertised_ready(
-                &snap.load(),
-                ready.load(Ordering::Acquire),
-                &active_health,
-                additional_ready(),
-            )
+            let active = context.snapshot.load();
+            active.registration_layout == Some(layout)
+                && gateway_advertised_ready(
+                    &active,
+                    context.ready.load(Ordering::Acquire),
+                    &context.active_health,
+                    (context.additional_ready)(),
+                )
         });
-        let (mut plans, keys) = managed_registration::live_plan(&current, eligibility)?;
+        let (mut plans, keys) = managed_registration::live_plan(snapshot, eligibility)?;
         let identity = managed_registration::authority::writer_identity()?;
         #[cfg(feature = "grpc-edge")]
-        if current
+        if snapshot
             .grpc_edge_cluster
             .as_ref()
             .is_some_and(|plan| !plan.registry_sources.is_empty())
@@ -901,19 +974,61 @@ impl NacosDiscoveryManager {
                 .insert("gateway.registration.writer".to_owned(), identity.clone());
         }
         // 先冻结整组合法目标，再持久占有其真实注册键。任一环节失败都没有远端写入。
-        publication.owner.freeze_registrations(plans)?;
-        let writer = tokio::time::timeout(
-            Duration::from_secs(6),
-            managed_registration::authority::Writer::claim(&authority.database_url, identity, keys),
-        )
-        .await
-        .context("managed registration writer acquisition timed out")??;
+        owner.freeze_registrations(plans)?;
+        Ok(RegistrationPlan {
+            layout,
+            identity,
+            keys,
+        })
+    }
+
+    /// 业务作用：只在计划仍是活动布局且已持久占有全部目标键后才发布网关注册。
+    /// 参数说明:
+    /// - `snapshot`：实际已经发布和绑定监听的配置。
+    /// - `publication`：持有本次注册任务生命周期的作用域。
+    /// - `plan`：冻结的布局标识、写者及需要占有的远端键。
+    ///
+    /// 返回：必需目标确认时成功，否则调用者根据当前真实证据关闭并保留未知写权。
+    #[cfg(feature = "managed-registration")]
+    async fn publish_registration(
+        &self,
+        snapshot: &GatewaySnapshot,
+        publication: &mut RegistrationRuntime,
+        plan: RegistrationPlan,
+    ) -> anyhow::Result<()> {
+        let authority = snapshot
+            .discovery
+            .registration_authority
+            .as_ref()
+            .context("managed registration authority absent")?;
+        let RegistrationPlan {
+            layout,
+            identity,
+            keys,
+        } = plan;
+        self.dynamic.registration_observer.store(Some(Arc::new(
+            managed_registration::Observation {
+                layout,
+                observer: publication.owner.observer(),
+            },
+        )));
+        // 先完成 PostgreSQL 同步提交再启用 provider 的写入任务。
+        let claim =
+            managed_registration::authority::Writer::claim(&authority.database_url, identity, keys);
+        let writer = tokio::select! {
+            biased;
+            _ = self.registration_shutdown.cancelled() => bail!("managed registration publication cancelled"),
+            result=tokio::time::timeout(MANAGED_RELEASE_BUDGET, claim) => {
+                result.context("managed registration writer acquisition timed out")??
+            }
+        };
         publication.writer = Some(writer);
-        if let Err(error) = publication
-            .owner
-            .publish(tokio::time::Instant::now() + Duration::from_secs(25))
-            .await
-        {
+        let result = tokio::select! {
+            biased;
+            _ = self.registration_shutdown.cancelled() => bail!("managed registration publication cancelled"),
+            result=publication.owner.publish(tokio::time::Instant::now() + MANAGED_PUBLISH_BUDGET) => result
+        };
+        if let Err(error) = result {
             if let Some(status) = publication.owner.observer().snapshot() {
                 for target in status
                     .registrations
@@ -931,12 +1046,108 @@ impl NacosDiscoveryManager {
                     });
                 }
             }
-            // 发布超时可能已有部分目标接纳，先启动撤销，再按逐目标确认归还写权。
-            drop(registration);
-            let deadline = Self::managed_shutdown_deadline(Duration::ZERO);
-            self.withdraw_managed(deadline).await;
-            self.close_managed(deadline).await;
-            return Err(error).context("publish managed gateway registrations");
+            return Err(error).context("confirm managed gateway registrations");
+        }
+        Ok(())
+    }
+
+    /// 业务作用：预先打开候选注册组所需的连接并冻结其目标，保留当前注册写者继续服务。
+    /// 参数说明:
+    /// - `snapshot`：已通过本地热交接范围检查的候选配置。
+    ///
+    /// 返回：可以在快照公布后接续的注册计划；准备出错时当前写者及就绪状态不变。
+    #[cfg(feature = "managed-registration")]
+    pub(crate) async fn prepare_registration_update(
+        &self,
+        snapshot: &GatewaySnapshot,
+    ) -> anyhow::Result<PreparedRegistration> {
+        ensure!(
+            self.managed_registration
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|active| { active.writer.is_some() || active.release_confirmed }),
+            "managed registration has no confirmed writer to hand over"
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let owner = tokio::select! {
+            biased;
+            _ = self.registration_shutdown.cancelled() => bail!("managed registration shutdown in progress"),
+            owner=managed_registration::prepare_owner(&snapshot.discovery, deadline) => {
+                owner?.context("managed registration candidate absent")?
+            }
+        };
+        let plan = self.freeze_registration(snapshot, &owner)?;
+        Ok(PreparedRegistration {
+            owner,
+            plan,
+        })
+    }
+
+    /// 业务作用：快照和监听已经切换后，停止旧目标并按真实证据归还写权，再启用新注册。
+    /// 参数说明:
+    /// - `snapshot`：本次正式发布的配置。
+    /// - `prepared`：未触发写入且已经冻结的候选注册 owner。
+    ///
+    /// 返回：旧写者完成注销及权威归还、且新组必需目标确认时成功。旧结果未知时保留阻断。
+    #[cfg(feature = "managed-registration")]
+    pub(crate) async fn activate_registration_update(
+        &self,
+        snapshot: &GatewaySnapshot,
+        prepared: PreparedRegistration,
+    ) -> anyhow::Result<()> {
+        let context = self
+            .registration_context
+            .get()
+            .context("managed registration eligibility absent")?;
+        ensure!(
+            context.snapshot.load().registration_layout == Some(prepared.plan.layout),
+            "managed registration candidate no longer owns the active layout"
+        );
+        let mut registration = self.managed_registration.lock().await;
+        let previous = registration
+            .as_mut()
+            .context("managed registration writer absent")?;
+        let deadline = Self::managed_shutdown_deadline(Duration::ZERO);
+        // 新的本地布局已生效，旧资格先停止；未确认的远端结果不能由新的写者身份覆盖。
+        let transfer = async {
+            self.quiesce_registration(previous, deadline).await;
+            self.retire_registration(previous, deadline, true).await
+        };
+        tokio::select! {
+            biased;
+            _ = self.registration_shutdown.cancelled() => bail!("managed registration shutdown in progress"),
+            result = transfer => result?,
+        }
+        let PreparedRegistration {
+            owner,
+            plan,
+        } = prepared;
+        let next = registration.insert(RegistrationRuntime {
+            owner,
+            writer: None,
+            release_confirmed: false,
+        });
+        if let Err(error) = self.publish_registration(snapshot, next, plan).await {
+            if !self.registration_shutdown.is_cancelled() {
+                // 部分发布也可能产生远端记录，只能按当前写者的证据回收，不能复活旧组。
+                let deadline = Self::managed_shutdown_deadline(Duration::ZERO);
+                let cleanup = async {
+                    self.quiesce_registration(next, deadline).await;
+                    self.retire_registration(next, deadline, false).await
+                };
+                tokio::select! {
+                    biased;
+                    // 由停机流程使用自身期限继续核对实际写权；取消等待不视为归还。
+                    _ = self.registration_shutdown.cancelled() => {},
+                    result = cleanup => {
+                        if let Err(close_error) = result {
+                            self.log.record(|| tracing::warn!(%close_error, "registration candidate withdrawal incomplete"));
+                        }
+                    }
+                }
+            }
+            return Err(error);
         }
         Ok(())
     }
@@ -949,13 +1160,29 @@ impl NacosDiscoveryManager {
     /// 返回: 在固定期限内收集逐目标注销证据，之后由关闭路径按证据归还持久写权。
     #[cfg(feature = "managed-registration")]
     pub async fn withdraw_managed(&self, deadline: tokio::time::Instant) {
+        // 停机优先于热交接，尚未归还的目标继续由原 PostgreSQL 记录持有。
+        self.registration_shutdown.cancel();
         let registration = self.managed_registration.lock().await;
-        let Some(publication) = registration
-            .as_ref()
-            .filter(|active| active.writer.is_some())
-        else {
+        if let Some(publication) = registration.as_ref() {
+            self.quiesce_registration(publication, deadline).await;
+        }
+    }
+
+    /// 业务作用：立即停止当前注册组的新增写入，并在有限等待内请求摘除。
+    /// 参数说明:
+    /// - `publication`：本进程实际持有的注册 owner。
+    /// - `deadline`：本次交接或停机的统一最晚时刻。
+    ///
+    /// 返回：已请求停止。等待超时仍需依据最终关闭报告核对写权。
+    #[cfg(feature = "managed-registration")]
+    async fn quiesce_registration(
+        &self,
+        publication: &RegistrationRuntime,
+        deadline: tokio::time::Instant,
+    ) {
+        if publication.writer.is_none() {
             return;
-        };
+        }
         // 摘流必须在关闭出站观察之前，避免在途业务因目录提前终止而失去正常回源范围。
         let drained = publication.owner.begin_quiesce(deadline);
         let until = deadline.min(tokio::time::Instant::now() + MANAGED_WITHDRAW_BUDGET);
@@ -1020,37 +1247,42 @@ impl NacosDiscoveryManager {
         let Some(publication) = registration.as_mut() else {
             return;
         };
+        if let Err(error) = self.retire_registration(publication, deadline, false).await {
+            self.log
+                .record(|| tracing::warn!(%error, "managed registration shutdown incomplete"));
+        }
+    }
+
+    /// 业务作用：读取原 owner 的完整关闭结果，为下一代写入核对全部实际注册键的归还。
+    /// 参数说明:
+    /// - `publication`：正在退役且曾拥有对应写权的注册任务。
+    /// - `deadline`：本次流程统一截止时刻。
+    /// - `require_complete`：热交接须证明所有目标都已归还，正常停机只释放确有证据的目标。
+    ///
+    /// 返回：归还已确认的目标；热交接时任一目标残留、写权不明或超时均拒绝接手。
+    #[cfg(feature = "managed-registration")]
+    async fn retire_registration(
+        &self,
+        publication: &mut RegistrationRuntime,
+        deadline: tokio::time::Instant,
+        require_complete: bool,
+    ) -> anyhow::Result<()> {
         let close = publication.owner.begin_close(deadline);
         let until = deadline.min(tokio::time::Instant::now() + MANAGED_CLOSE_BUDGET);
-        let report = match tokio::time::timeout_at(until, close.wait()).await {
-            Ok(Ok(report)) => report,
-            Ok(Err(error)) => {
-                self.log
-                    .record(|| tracing::warn!(%error, "managed registration shutdown incomplete"));
-                return;
-            }
-            Err(_) => {
-                self.log
-                    .record(|| tracing::warn!("managed registration shutdown deadline exceeded"));
-                return;
-            }
-        };
+        let report = tokio::time::timeout_at(until, close.wait())
+            .await
+            .context("managed registration shutdown deadline exceeded")??;
         // 仅保留原写者自己的证据，未知写入继续由 PostgreSQL 中的键阻止接管。
         if let Some(writer) = publication.writer.take() {
-            match tokio::time::timeout_at(
+            let fully_removed = writer.confirmed_removed(&report.registrations);
+            tokio::time::timeout_at(
                 deadline.min(tokio::time::Instant::now() + MANAGED_RELEASE_BUDGET),
                 writer.release(&report.registrations),
             )
             .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => self.log.record(|| {
-                    tracing::warn!(%error, "release managed registration authority incomplete");
-                }),
-                Err(_) => self.log.record(|| {
-                    tracing::warn!("managed registration authority release timed out");
-                }),
-            }
+            .context("managed registration authority release timed out")??;
+            publication.release_confirmed =
+                fully_removed && !report.deadline_elapsed && report.provider_errors.is_empty();
         }
         for target in report
             .registrations
@@ -1061,6 +1293,12 @@ impl NacosDiscoveryManager {
                 tracing::warn!(target = %target.id, state = ?target.state, "managed registration retained its authority");
             });
         }
+        // 有缺失的关闭或权威证据时，不把“已开始退出”当作新写者可以接管。
+        ensure!(
+            !require_complete || publication.release_confirmed,
+            "managed registration predecessor was not fully released"
+        );
+        Ok(())
     }
 
     /// 业务作用：按当前不可变策略快照调整 Nacos watch 任务集合。

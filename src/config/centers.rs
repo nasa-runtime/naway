@@ -83,8 +83,10 @@ pub(crate) fn restart_field(
         // 连接的启停、身份和服务别名随 owner 签发，热更只允许重绑已冻结的连接目录。
         return Some("discovery.connections");
     }
-    if !crate::upstream::managed_registration::same_topology(current, candidate) {
-        // 已签发写者正在管理旧远端键。只有退出时核对并归还后才能启用另一组目标。
+    if !crate::upstream::managed_registration::same_topology(current, candidate)
+        && !crate::upstream::managed_registration::supports_hot(current, candidate)
+    {
+        // 无在线交接依据时仍保留重启门禁，避免强制替换正在管理旧远端键的写者。
         return Some("discovery.registrations");
     }
     if current.config_source.enabled != candidate.config_source.enabled {

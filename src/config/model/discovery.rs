@@ -67,6 +67,9 @@ impl std::fmt::Debug for ManagedRegistryConnection {
 #[serde(deny_unknown_fields)]
 pub struct ManagedRegistrationAuthority {
     pub(crate) database_url: String,
+    /// 允许修改现有监听上的具名注册目标，沿用本机批准的持久写权数据源。
+    #[serde(default)]
+    pub(crate) hot_handoff: bool,
 }
 
 impl std::fmt::Debug for ManagedRegistrationAuthority {

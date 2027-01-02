@@ -31,6 +31,19 @@ pub(crate) fn writer_identity() -> Result<String> {
 }
 
 impl Writer {
+    /// 业务作用：复核关闭报告覆盖该持久写者实际占有的全部注册目标。
+    /// 参数说明:
+    /// - `statuses`：由本写者原 owner 交付的逐目标关闭结果。
+    ///
+    /// 返回：每个实际占用目标均确认摘除时为真，报告缺席或结果未知均保持阻断。
+    pub(crate) fn confirmed_removed(&self, statuses: &[RegistrationStatus]) -> bool {
+        self.targets.keys().all(|target| {
+            statuses
+                .iter()
+                .any(|item| item.id == *target && item.state == RegistrationState::Removed)
+        })
+    }
+
     /// 业务作用: 在任何远端注册写入前持久占有整组实际注册键，编排进程退出也不能自动接管。
     ///
     /// 参数说明:
@@ -117,7 +130,7 @@ impl Writer {
                 continue;
             };
             // 归还必须命中原写者和目标，不能因晚到的关闭通知删除另一次注册权威。
-            sqlx::query(
+            let released = sqlx::query(
                 "DELETE FROM naway_discovery_registration_writer \
                  WHERE registration_key = $1 AND writer_id = $2 AND target_id = $3",
             )
@@ -126,7 +139,12 @@ impl Writer {
             .bind(&status.id)
             .execute(&mut *tx)
             .await
-            .context("release confirmed registry writer key")?;
+            .context("release confirmed registry writer key")?
+            .rows_affected();
+            ensure!(
+                released == 1,
+                "registration writer authority changed before release"
+            );
         }
         tx.commit().await.context("commit registry writer release")
     }

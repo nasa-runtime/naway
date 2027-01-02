@@ -1377,11 +1377,13 @@ impl UpstreamDirectory {
 
     /// 业务作用: 读取各具名连接与注册目标的当前事实，不借监控抓取访问远端中心。
     ///
-    /// 参数说明: 无。
+    /// 参数说明:
+    /// - `snapshot`：当前请求所读的配置，用于核对注册写者所属计划。
     ///
     /// 返回: 分别从出站发现和实际注册 owner 取得同次无凭据观测；未启动具名发现时为空。
     pub(crate) fn managed_registry_status(
         &self,
+        snapshot: &crate::config::GatewaySnapshot,
     ) -> Option<nasa::discovery::runtime::RuntimeStatus> {
         let discovered = self.dynamic.managed_observer.get()?.snapshot()?;
         #[cfg(feature = "managed-registration")]
@@ -1393,12 +1395,15 @@ impl UpstreamDirectory {
                 .registration_observer
                 .load()
                 .as_ref()
-                .and_then(|observer| observer.snapshot())
+                .filter(|observation| Some(observation.layout) == snapshot.registration_layout)
+                .and_then(|observation| observation.observer.snapshot())
             {
                 discovered.registrations = registration.registrations;
             }
             discovered
         };
+        #[cfg(not(feature = "managed-registration"))]
+        let _ = snapshot;
         Some(discovered)
     }
 

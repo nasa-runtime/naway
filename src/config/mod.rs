@@ -177,6 +177,9 @@ pub struct GatewaySnapshot {
     pub admin_max_config_body_bytes: usize,
     /// Nacos 等发现后端配置。热路径不直接连接远端,只供 discovery manager reconcile。
     pub discovery: DiscoveryCfg,
+    /// 当前监听与注册目标共同决定的写入资格，观察者只能报告同一注册计划的健康。
+    #[cfg(feature = "managed-registration")]
+    pub(crate) registration_layout: Option<[u8; 32]>,
     /// Kubernetes Ingress/Gateway API 路由源；只供后台 controller，不进入请求热路径。
     pub kubernetes_routes: model::KubernetesRouteSourceCfg,
     /// 当前快照实际合并的 Kubernetes 物化文档身份，用于状态发布和删除确认。
@@ -1850,6 +1853,9 @@ fn build_snapshot_from_config(
     let document_paths = candidate::Paths::new(cfg_path, &cfg);
     let discovery = crate::upstream::discovery::build_runtime_config(cfg.discovery, config_dir)
         .context("build discovery runtime config")?;
+    #[cfg(feature = "managed-registration")]
+    let registration_layout =
+        crate::upstream::managed_registration::layout(&discovery, &proxies, &stream_listeners)?;
     let admin_registry_membership =
         monitor::build_registry_membership(cfg.admin.registry_membership, &discovery, &admin_auth)?;
     Ok(GatewaySnapshot {
@@ -1902,6 +1908,8 @@ fn build_snapshot_from_config(
         admin_approval: cfg.admin.approval,
         admin_max_config_body_bytes: cfg.admin.max_config_body_bytes,
         discovery,
+        #[cfg(feature = "managed-registration")]
+        registration_layout,
         kubernetes_routes: cfg.kubernetes_routes,
         kubernetes_revision,
         config_source: cfg.config_source,
