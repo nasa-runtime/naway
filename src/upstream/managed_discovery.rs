@@ -273,29 +273,27 @@ pub(super) fn owner_config(cfg: &DiscoveryCfg) -> DiscoveryConfig {
 ///
 /// 参数说明:
 /// - `cfg`：启动快照中已验证的连接目录。
+/// - `deadline`：与发布连接准备共用的启动期限。
 ///
 /// 返回: 已进入服务态的共享发现 owner；必需连接失败时回收后台任务并终止启动。
-pub(super) async fn prepare(cfg: &DiscoveryCfg) -> Result<Option<DiscoveryOwner>> {
+pub(super) async fn prepare(
+    cfg: &DiscoveryCfg,
+    deadline: Instant,
+) -> Result<Option<DiscoveryOwner>> {
     if cfg.connections.is_empty() {
         return Ok(None);
     }
-    let owner = owner_config(cfg)
-        .build()
-        .await
-        .context("build discovery owner")?;
-    let deadline = Instant::now() + Duration::from_secs(15);
+    // 出站发现和注册写入的权限分别冻结。摘除注册时保留本 owner 的在途业务观察。
+    let mut configuration = owner_config(cfg);
+    configuration.registrations.clear();
+    let owner = prepare_owner(configuration, deadline).await?;
     let started = async {
-        owner.prepare(deadline).await?;
-        // 需要向注册中心写入时先只准备连接。监听、业务资格与排他写权就绪后才能单独发布。
-        if cfg.registrations.is_empty() {
-            owner.freeze_registrations(Vec::new())?;
-            owner.publish(deadline).await?;
-        }
-        Ok::<_, nasa::discovery::runtime::managed::DiscoveryError>(())
+        owner.freeze_registrations(Vec::new())?;
+        owner.publish(deadline).await
     }
     .await;
     if let Err(error) = started {
-        // 准备失败后先撤销本代任务，后续启动不能继承未完整建立的连接证据。
+        // 从未对外注册，仍须关闭观察任务，失败的 owner 不获得目录发布权。
         let _ = owner
             .begin_close(Instant::now() + Duration::from_secs(3))
             .wait()
@@ -305,6 +303,30 @@ pub(super) async fn prepare(cfg: &DiscoveryCfg) -> Result<Option<DiscoveryOwner>
     Ok(Some(owner))
 }
 
+/// 业务作用：准备已冻结用途的具名连接，在任何注册任务启动前确认访问能力。
+/// 参数说明:
+/// - `configuration`：本次用途的连接配置和所需注册声明。
+/// - `deadline`：整个启动流程共用的最晚准备时间。
+///
+/// 返回：准备完成的 owner；失败时关闭候选，不让后续流程继承残留资源。
+pub(super) async fn prepare_owner(
+    configuration: DiscoveryConfig,
+    deadline: Instant,
+) -> Result<DiscoveryOwner> {
+    let owner = configuration
+        .build()
+        .await
+        .context("build discovery owner")?;
+    if let Err(error) = owner.prepare(deadline).await {
+        // 缺少必需访问能力时候选生命周期终止，不把部分连接的成功当作整组准备。
+        let _ = owner
+            .begin_close(Instant::now() + Duration::from_secs(3))
+            .wait()
+            .await;
+        return Err(error).context("prepare managed discovery connections");
+    }
+    Ok(owner)
+}
 /// 业务作用: 将确切具名中心的共享观察投影到本服务的独立来源槽。
 ///
 /// 参数说明:

@@ -104,6 +104,11 @@ impl Writer {
             .execute(&mut *tx)
             .await
             .context("set registry writer release deadline")?;
+        // 后续写者以本次归还为依据申请权威，确认前必须持久提交原键的删除。
+        sqlx::query("SELECT set_config('synchronous_commit', 'on', true)")
+            .execute(&mut *tx)
+            .await
+            .context("require durable registry writer release")?;
         for status in statuses
             .iter()
             .filter(|item| item.state == RegistrationState::Removed)

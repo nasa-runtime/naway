@@ -1379,11 +1379,27 @@ impl UpstreamDirectory {
     ///
     /// 参数说明: 无。
     ///
-    /// 返回: 活动 owner 的无凭据观测；未启动具名发现时为空。
+    /// 返回: 分别从出站发现和实际注册 owner 取得同次无凭据观测；未启动具名发现时为空。
     pub(crate) fn managed_registry_status(
         &self,
     ) -> Option<nasa::discovery::runtime::RuntimeStatus> {
-        self.dynamic.managed_observer.get()?.snapshot()
+        let discovered = self.dynamic.managed_observer.get()?.snapshot()?;
+        #[cfg(feature = "managed-registration")]
+        let discovered = {
+            let mut discovered = discovered;
+            // 注册就绪只读实际写者的状态，不能用出站连接准备或服务观察作替代证据。
+            if let Some(registration) = self
+                .dynamic
+                .registration_observer
+                .load()
+                .as_ref()
+                .and_then(|observer| observer.snapshot())
+            {
+                discovered.registrations = registration.registrations;
+            }
+            discovered
+        };
+        Some(discovered)
     }
 
     /// 业务作用：为各已批准来源的发现端点提供同一服务探测策略，实际探测仍沿用数据面传输身份。

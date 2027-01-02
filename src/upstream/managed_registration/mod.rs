@@ -16,6 +16,34 @@ use std::{
     path::Path,
 };
 
+/// 业务作用：为实际发布目标独立准备写侧连接，保持必需注册目标对启动的约束。
+/// 参数说明:
+/// - `cfg`：已通过作用域与远端键验证的配置。
+/// - `deadline`：与出站发现共用的启动截止时刻。
+///
+/// 返回：尚未启用写入的注册 owner；无需注册时返回空。
+#[cfg(feature = "managed-registration")]
+pub(super) async fn prepare_owner(
+    cfg: &DiscoveryCfg,
+    deadline: tokio::time::Instant,
+) -> Result<Option<nasa::discovery::runtime::DiscoveryOwner>> {
+    if cfg.registrations.is_empty() {
+        return Ok(None);
+    }
+    let mut configuration = super::managed_discovery::owner_config(cfg);
+    // 不联系只读发现使用的连接，注册 owner 的关闭也不会撤销这些连接的观察。
+    let targets = configuration
+        .registrations
+        .values()
+        .map(|registration| registration.connection_ref.as_str())
+        .collect::<BTreeSet<_>>();
+    configuration
+        .connections
+        .retain(|name, _| targets.contains(name.as_str()));
+    super::managed_discovery::prepare_owner(configuration, deadline)
+        .await
+        .map(Some)
+}
 /// 业务作用: 在节点发布前校验实际网关注册的配置、远端争用域及本地监听权威。
 ///
 /// 参数说明:

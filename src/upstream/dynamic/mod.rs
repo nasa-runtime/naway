@@ -19,6 +19,10 @@ pub struct DynamicUpstreamStore {
     pub(crate) configuration_observations: super::centers::Configuration,
     /// 共享只读观察权，后台 owner 与真实注册的停止权由启动管理器持有。
     pub(super) managed_observer: OnceLock<nasa::discovery::runtime::RuntimeObserver>,
+    /// 发布目标独立报告真实写侧状态，摘流与替换不改变出站发现的观察权。
+    #[cfg(feature = "managed-registration")]
+    pub(super) registration_observer:
+        arc_swap::ArcSwapOption<nasa::discovery::runtime::RuntimeObserver>,
     /// 所有目录写入共用串行门，同时保存当前 EDS 整批发布者；不积累已退休身份。
     write_lock: Mutex<Option<Arc<()>>>,
 }
@@ -77,6 +81,8 @@ impl Default for DynamicUpstreamStore {
             services: ArcSwap::from_pointee(HashMap::new()),
             configuration_observations: super::centers::Configuration::default(),
             managed_observer: OnceLock::new(),
+            #[cfg(feature = "managed-registration")]
+            registration_observer: arc_swap::ArcSwapOption::empty(),
             write_lock: Mutex::new(None),
         }
     }
