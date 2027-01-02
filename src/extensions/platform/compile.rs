@@ -22,6 +22,8 @@ use std::sync::Arc;
 mod listener;
 #[cfg(all(feature = "plugin-processor", feature = "mqtt-governance"))]
 pub(super) use listener::owner as listener_owner;
+mod ordering;
+pub(super) use ordering::Cycle;
 #[cfg(feature = "lua-scripts")]
 pub(super) mod variants;
 mod writers;
@@ -1110,6 +1112,9 @@ impl<'a> Registry<'a> {
         }
         for binding in &spec.bindings {
             identifier(&binding.id)?;
+            ordering::validate(binding)
+                .with_context(|| format!("plugin binding {}", binding.id))
+                .context("binding_order_invalid")?;
             if binding.builtin.is_some() {
                 #[cfg(not(feature = "plugin-processor"))]
                 anyhow::bail!("builtin rate requires plugin-processor");
@@ -1220,6 +1225,7 @@ impl<'a> Registry<'a> {
                 "id":binding.id,"workspace":binding.workspace,"installation":binding.installation,
                 "grant":binding.grant,"phase":binding.phase,"entry":binding.entry,
                 "methods":bound.methods,"order":binding.order,"when":binding.when,
+                "before":binding.before,"after":binding.after,
                 "failure_mode":binding.failure_mode,"timeout_ms":binding.timeout_ms,
                 "config_fields":binding.config.as_object().map(|obj|obj.keys().collect::<Vec<_>>()),
                 "config_paths":grant.overridable_paths.iter().filter(|path|binding.config.pointer(path).is_some()).collect::<Vec<_>>(),
@@ -2035,7 +2041,10 @@ fn bind(
         .warn_on_err
         .or(installed.spec.warn_on_err)
         .unwrap_or(warn);
-    let mut normalized = serde_json::to_value(binding)?;
+    let mut canonical = binding.clone();
+    canonical.before.sort_unstable();
+    canonical.after.sort_unstable();
+    let mut normalized = serde_json::to_value(canonical)?;
     normalized["when"] = serde_json::to_value(&when)?;
     let identity = digest(&serde_json::to_vec(&(
         installed.spec,
@@ -2133,7 +2142,7 @@ fn freeze_route_plan(
     Ok(())
 }
 
-/// 业务作用：将路由的显式引用解析成单一入口集合，按照阶段、数据依赖、业务顺序和稳定 ID 排列。
+/// 业务作用：将路由的显式引用解析成单一入口集合，按照阶段、数据与显式依赖、业务顺序和稳定 ID 排列。
 ///
 /// 参数说明:
 /// - `bindings`：已验证的工作区绑定索引。
@@ -2311,6 +2320,16 @@ fn plan(
         }
         sources.insert(id.clone(), links);
     }
+    let prerequisites = ordering::prerequisites(
+        &active,
+        sources.iter().map(|(id, links)| {
+            (
+                id.as_str(),
+                links.values().map(|(source, _)| source.as_str()),
+            )
+        }),
+    )
+    .context("binding_order_invalid")?;
     let mut steps = Vec::new();
     let mut scheduled = BTreeMap::new();
     for stage in naway_plugin::stages::STAGES {
@@ -2323,18 +2342,18 @@ fn plan(
             .filter(|entry| entry.binding.phase == phase)
             .count();
         for _ in 0..count {
-            // 先满足当前阶段所有前置依赖，再使用 order 和稳定身份消除配置书写顺序差异。
+            // 数据与显式前置共同决定就绪资格，order 不能越过任何一条约束。
             let chosen = active
                 .values()
                 .filter(|entry| {
                     entry.binding.phase == phase
                         && !scheduled.contains_key(&entry.binding.id)
-                        && sources[&entry.binding.id]
-                            .values()
-                            .all(|(source, _)| scheduled.contains_key(source))
+                        && prerequisites[entry.binding.id.as_str()]
+                            .iter()
+                            .all(|source| scheduled.contains_key(*source))
                 })
                 .min_by_key(|entry| (entry.binding.order, &entry.binding.id))
-                .context("cyclic plugin dependencies")?;
+                .ok_or_else(|| ordering::unscheduled(phase, &active, &prerequisites, &scheduled))?;
             let inputs = sources[&chosen.binding.id]
                 .iter()
                 .map(|(name, (source, output))| (name.clone(), (scheduled[source], output.clone())))

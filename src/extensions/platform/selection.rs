@@ -41,6 +41,35 @@ impl Selection {
 }
 
 impl Condition {
+    /// 业务作用：按实际使用的路径或状态判据证明前置步骤覆盖后继。
+    /// 参数说明:
+    /// - `predecessor`：前置步骤的已编译条件，缺省表示适用全部请求。
+    /// - `successor`：后继步骤的已编译条件。
+    ///
+    /// 返回：每次命中后继时必定命中前置则为真，无法证明时拒绝建立强依赖。
+    pub(super) fn covers(predecessor: Option<&Self>, successor: Option<&Self>) -> bool {
+        match (predecessor, successor) {
+            (None, _) => true,
+            (
+                Some(Self::Path {
+                    literal: ancestor,
+                    prefix: includes_children,
+                }),
+                Some(Self::Path {
+                    literal: target,
+                    prefix: matches_children,
+                }),
+            ) => {
+                (ancestor == target && !matches_children)
+                    || (*includes_children && path_element_prefix_matches(ancestor, target))
+            }
+            (Some(Self::Status(available)), Some(Self::Status(required))) => {
+                available.covers(required)
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn compile(phase: &str, raw: &Value) -> Result<Self> {
         if phase == "response_headers" {
             let condition = ResponseCondition::compile(raw)?;

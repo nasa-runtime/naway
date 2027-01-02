@@ -6,6 +6,8 @@ use naway_plugin::{digest, identifier, schema};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+const ORDER_FIELDS: [&str; 2] = ["before", "after"];
+
 /// 业务作用：在绑定的显式参数中移除一个完整字段，恢复对安装层和默认值的继承。
 ///
 /// 参数说明:
@@ -94,14 +96,14 @@ fn definitions(
     Ok(selected)
 }
 
-/// 业务作用：识别输入是否依赖需要替换的身份，避免修改其他路由仍在使用的消费者。
+/// 业务作用：识别引用了待替换身份的绑定，避免改写其他路由共用的输入或顺序声明。
 ///
 /// 参数说明:
 /// - `row`：目标路由中待判断的绑定。
 /// - `names`：本次已决定复制的旧绑定到新绑定的映射。
 /// - `installation`：拆分安装时需要替换的原安装名。
 ///
-/// 返回：输入明确选择了被替换绑定或读取被拆分安装时为真。
+/// 返回：输入使用被拆分的安装，或输入及顺序声明指向被替换绑定时为真。
 fn affected(row: &Value, names: &BTreeMap<String, String>, installation: Option<&str>) -> bool {
     row["inputs"].as_object().is_some_and(|inputs| {
         inputs.values().any(|input| {
@@ -110,7 +112,11 @@ fn affected(row: &Value, names: &BTreeMap<String, String>, installation: Option<
                 .is_some_and(|id| names.contains_key(id))
                 || installation.is_some_and(|old| input["installation"] == old)
         })
-    })
+    }) || ORDER_FIELDS
+        .iter()
+        .flat_map(|field| row[field].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .any(|target| names.contains_key(target))
 }
 
 /// 业务作用：沿显式依赖扩展本次分叉范围，为每个受影响步骤生成稳定且可复验的名称。
@@ -172,7 +178,7 @@ fn replacements(
     }
 }
 
-/// 业务作用：只在新副本内重连具名输入，不从客户端接受额外权限或动态执行计划。
+/// 业务作用：在新副本内重连具名输入和顺序声明，沿用原有许可。
 ///
 /// 参数说明:
 /// - `row`：待安装的新定义。
@@ -204,6 +210,15 @@ fn rewire(row: &mut Value, names: &BTreeMap<String, String>, action: &Action) {
             {
                 if input["installation"] == *installation {
                     input["installation"] = json!(id);
+                }
+            }
+        }
+    }
+    for field in ORDER_FIELDS {
+        if let Some(targets) = row.get_mut(field).and_then(Value::as_array_mut) {
+            for target in targets {
+                if let Some(next) = target.as_str().and_then(|old| names.get(old)) {
+                    *target = json!(next);
                 }
             }
         }

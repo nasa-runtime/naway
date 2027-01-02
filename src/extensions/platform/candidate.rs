@@ -37,16 +37,20 @@ impl std::fmt::Display for FieldRejection {
 #[cfg(feature = "lua-scripts")]
 impl std::error::Error for FieldRejection {}
 
-/// 业务作用：只在拒绝信息通过字段合同校验时公开它，避免为了定位问题而回显任意内部错误链。
+/// 业务作用：仅展示已经核验的候选拒绝信息，隔离内部错误链。
 ///
 /// 参数说明：
 /// - `error`：配置候选生成或准备返回的错误。
 ///
-/// 返回：已获批准的字段诊断，或原入口公开的错误摘要。
+///
+/// 返回：已获批准的字段诊断、只含已验证标识的绑定闭环，或原入口提供的错误摘要。
 pub(crate) fn rejection_summary(error: &anyhow::Error) -> String {
     #[cfg(feature = "lua-scripts")]
     if let Some(fields) = error.downcast_ref::<FieldRejection>() {
         return fields.to_string();
+    }
+    if let Some(cycle) = error.downcast_ref::<super::compile::Cycle>() {
+        return cycle.to_string();
     }
     error.to_string()
 }

@@ -552,8 +552,14 @@ end
 * `config_defaults`、安装配置和获准的绑定覆盖依次合成。对象按键合并，数组整体替换。绑定只能写入包与 Grant 都明确列出的 `overridable_paths`。入口只读到 `reads.config` 在 `config_read` 内的投影。
 * `request_headers` 在生成上游发送副本前执行，`response_headers` 在业务重试完成后执行。可选的 `request_headers` 接受 `when: {eq: [request.path, /docs/index/]}` 或 `when: {segment_prefix: [request.path, /docs]}`。只限普通 HTTP 直连或固定服务和显式方法。前缀匹配自身或其子段，根 `/` 匹配全部绝对路径。匹配公开路由时已合并重复斜杠，保留大小写、合法编码与尾斜杠，忽略查询串。非根前缀末尾不能带斜杠。字面量每段仅支持 ASCII 字母、数字和 `-._~`，禁止点段和空段。路径选择不会给插件附加读取路径的权限。响应阶段接受 `response.status` 的 `eq`、`in`、闭区间 `range` 与 `all`、`any`、`not` 组合。不命中时不编码、不调用，后续入口仍可执行。
 * 生产者在清单声明 `outputs: { selected: content/language@1 }`，消费者声明 `inputs: { locale: content/language@1 }`。两份清单的 `contracts` 必须登记相同的枚举。Grant 分别授予 `property.write` 和 `property.read` 并列出 `outputs: [selected]` 和 `inputs: [locale]`。消费者绑定通过 `inputs: { locale: { installation: languages, entry: choose, output: selected } }` 连接生产者。有多个候选时再指定 `binding`。
-* 入口依赖优先于 `order`，同序按绑定 ID 排列。缺少必需生产者、歧义、循环、逆向依赖、条件生产者、重复绑定与可能同时命中的同名写入均会阻止发布。请求内输出只在本次请求中可用，不需要通过上游可见的 HTTP 头传递。
+* 属性依赖与显式顺序共同决定就绪项，就绪项按 `order` 升序和绑定 ID 排列。缺少必需生产者、歧义、循环、逆向依赖、属性生产者可能跳过、重复绑定与可能同时命中的同名写入均会阻止发布。请求内输出只在本次请求中可用，不需要通过上游可见的 HTTP 头传递。
 * `extensions.route_requirements` 可声明包含 `id`、`workspace`、`target: {proxy: public, route: guide}` 和 `required_bindings: [guide-label]` 的独立保护要求。必需绑定必须移除 `when`、设置 `failure_mode: closed` 并覆盖该路由全部显式方法。删除或停用必需绑定时，候选无法发布。
+
+### 声明头部步骤的执行顺序
+
+业务 `request_headers` 和 `response_headers` 绑定可以声明 `before` 或 `after`。例如在 `render-label` 上设置 `after: [prepare-label]`，或在 `prepare-label` 上设置 `before: [render-label]`，都要求 `prepare-label` 先成功完成。
+
+目标必须在同一路由方案中显式启用，并与声明处于同一阶段。每个绑定最多声明 16 个前后关系。前置必须使用 `failure_mode: closed`，覆盖后继的所有方法以及匹配路径或最终响应状态。预检用 `binding_order_invalid` 表示无效声明，`binding_order_cycle` 表示循环。重载因循环被拒绝时，服务日志列出最短循环链。顺序沿用绑定各自的读写权限和条件，不能授权覆盖另一绑定写入的字段，也不能改变宿主必需保护的次序。管理面的执行链和静态解释显示排序与约束。分叉一个绑定时，管理面在本路由的新副本中同步重连相关顺序声明。
 
 ### 同一阶段使用多个写入者
 
@@ -846,7 +852,7 @@ flow:
 
 #### 扩展点顺序与本机支持范围
 
-在插件中心的“路由执行链”展开“按依赖排序的插件链与本机支持范围”，或读取 `GET /api/plugins/capabilities` 的 `capabilities.stages`。编号由 [SDK 阶段表](../sdk/rust/naway-plugin/src/stages.rs) 固定。按生命周期和触发事件识别分支，同阶段先满足数据依赖，再按 `order` 和绑定名排序。只有显式启用、通过预检且实际到达的步骤会运行。
+在插件中心的“路由执行链”展开“按依赖排序的插件链与本机支持范围”，或读取 `GET /api/plugins/capabilities` 的 `capabilities.stages`。编号由 [SDK 阶段表](../sdk/rust/naway-plugin/src/stages.rs) 固定。按生命周期和触发事件识别分支，同阶段先满足数据和显式排序依赖，再按 `order` 和绑定名排序。只有显式启用、通过预检且实际到达的步骤会运行。
 
 * `compiled` 表示本机编译了相应模块，具体协议、制品、权限与路由组合仍需预检。`not_compiled` 表示本机缺少必要的构建特性。
 * `included` 表示由其他阶段执行的动作。第 74 项由第 66 项派发。

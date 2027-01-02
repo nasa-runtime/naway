@@ -380,6 +380,12 @@ pub struct Binding {
     pub entry: String,
     #[serde(default)]
     pub order: i32,
+    /// 当前绑定必须先于这些同阶段绑定执行。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<String>,
+    /// 这些同阶段绑定必须先于当前绑定执行。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
     pub failure_mode: FailureMode,
     pub timeout_ms: u64,
     #[serde(default = "empty_object")]

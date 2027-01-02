@@ -43,6 +43,18 @@ impl ResponseCondition {
         self.0.iter().all(|word| *word == 0)
     }
 
+    /// 业务作用：证明另一绑定接受的所有状态也会选中当前绑定。
+    /// 参数说明:
+    /// - `other`：排序后继的响应状态集合。
+    ///
+    /// 返回：`other` 不存在当前绑定拒绝的状态时为真，可据此要求当前绑定先执行。
+    pub(super) fn covers(&self, other: &Self) -> bool {
+        self.0
+            .iter()
+            .zip(other.0)
+            .all(|(accepted, needed)| needed & !accepted == 0)
+    }
+
     /// 业务作用：按共享的深度和节点预算合并各分支，限制候选构建成本。
     ///
     /// 参数说明:

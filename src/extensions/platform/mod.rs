@@ -140,6 +140,8 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 pub(crate) fn preparation_reason(reason: &str) -> Option<&'static str> {
     const CODES: &[&str] = &[
         "artifact_version_conflict",
+        "binding_order_invalid",
+        "binding_order_cycle",
         "template_version_conflict",
         "template_target_conflict",
         "blocked_plugin_change",
@@ -815,6 +817,8 @@ impl Catalog {
                             "methods":entry.methods,
                             "when":entry.binding.when,
                             "order":entry.binding.order,
+                            "before":entry.binding.before,
+                            "after":entry.binding.after,
                             "write_headers":entry.contract.write_headers,
                             "timeout_ms":entry.binding.timeout_ms,
                             "revoked":entry.blocked(),

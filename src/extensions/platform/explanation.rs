@@ -186,7 +186,8 @@ impl Catalog {
             "grant":entry.grant.id,"write_headers":entry.contract.write_headers,
             "read_headers":entry.contract.read_headers,"read_status":entry.contract.read_status,
             "target_fields":entry.contract.read_target,
-            "order":binding.order,"inputs":inputs,"required":plan.required.contains(&binding.id),
+            "order":binding.order,"before":binding.before,"after":binding.after,
+            "inputs":inputs,"required":plan.required.contains(&binding.id),
             "timeout_ms":binding.timeout_ms,"failure_mode":binding.failure_mode,
             "parameters":self.layers.describe(entry,values)
         })
