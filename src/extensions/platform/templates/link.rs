@@ -60,6 +60,7 @@ impl Link {
                     && item.version == self.version
             })
             .ok_or_else(|| anyhow::anyhow!("linked template version missing"))?;
+        let prerequisites = template.order_dependencies()?;
         ensure!(
             (1..=32).contains(&self.placements.len()),
             "invalid template link targets"
@@ -82,6 +83,15 @@ impl Link {
                     .steps
                     .get(step)
                     .ok_or_else(|| anyhow::anyhow!("linked template step missing"))?;
+                // 关联记录也能来自配置文件，不能保存无法重新展开的前置选择。
+                ensure!(
+                    prerequisites.get(step.as_str()).is_none_or(|sources| {
+                        sources
+                            .iter()
+                            .all(|source| placement.steps.contains_key(*source))
+                    }),
+                    "linked template ordering prerequisite missing"
+                );
                 schema::override_fields(
                     &empty_object(),
                     &selected.overrides,

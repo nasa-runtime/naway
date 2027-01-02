@@ -601,7 +601,9 @@ end
 
 平台管理端可通过插件草稿的 `publish_template` 操作登记 `extensions.templates` 中的模板版本。发布一份声明不会安装包或启用入口。同一工作区用 `id` 和语义化 `version` 标识一份模板。在线候选须保留已登记的版本和原内容。新内容使用新版本。
 
-模板按 `steps` 的键固定步骤身份。每个步骤在 `package` 中声明发布命名空间、包含精确版本的 `plugin` 和完整 `artifact` 摘要。入口使用已有的 `phase`、`entry`、`timeout_ms`、`failure_mode`、`order`、`methods` 和头部条件 `when`。输入通过 `inputs.<名称>.step` 和 `inputs.<名称>.output` 指向同模板的生产者。可用 `optional: true` 允许安装者省略步骤。必选步骤的生产者也须是必选步骤。
+模板按 `steps` 的键固定步骤身份。每个步骤在 `package` 中声明发布命名空间、包含精确版本的 `plugin` 和完整 `artifact` 摘要。入口使用已有的 `phase`、`entry`、`timeout_ms`、`failure_mode`、`order`、`methods` 和头部条件 `when`。输入通过 `inputs.<名称>.step` 和 `inputs.<名称>.output` 指向同模板的生产者。头部步骤也可使用 `before` 和 `after` 引用同模板步骤，展开后会解析成该路由的绑定标识。
+
+使用 `optional: true` 允许安装者省略步骤。必选步骤的生产者和排序前置必须也是必选步骤。如果选中了有排序依赖的可选步骤，它的前置也必须被选中。可以声明必选步骤在一个可选后继之前执行，省略后继时必选步骤仍可独立运行。模板登记验证完整依赖图，复制、关联和升级再次检查实际选中的步骤、授权方法和路由条件。
 
 `GET /api/plugins/templates` 需要插件和制品读取权，返回版本和步骤摘要。管理者以 `copy_template` 为每条实际路由选定安装、授权和参数。下例复制已发布模板中的一个必选步骤。
 

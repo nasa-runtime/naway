@@ -22,7 +22,7 @@ use std::sync::Arc;
 mod listener;
 #[cfg(all(feature = "plugin-processor", feature = "mqtt-governance"))]
 pub(super) use listener::owner as listener_owner;
-mod ordering;
+pub(super) mod ordering;
 pub(super) use ordering::Cycle;
 #[cfg(feature = "lua-scripts")]
 pub(super) mod variants;

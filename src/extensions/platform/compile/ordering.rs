@@ -33,33 +33,50 @@ impl fmt::Display for Cycle {
 
 impl std::error::Error for Cycle {}
 
-/// 业务作用：限定能使用显式依赖的阶段和单绑定声明大小。
+/// 业务作用：阻止受管步骤使用业务排序，并按通用规则校验绑定的显式顺序。
 /// 参数说明:
 /// - `binding`：工作区声明的一个入口绑定。
 ///
 /// 返回：只接受受同一串行执行链约束的头部阶段，非法标识、自引用和重复声明会拒绝候选。
 pub(super) fn validate(binding: &Binding) -> Result<()> {
-    if binding.before.is_empty() && binding.after.is_empty() {
-        return Ok(());
-    }
     // 宿主管理的保护阶段由各自的固定时序调度，业务声明不能改变该时序。
     ensure!(
-        binding.builtin.is_none()
-            && matches!(
-                binding.phase.as_str(),
-                "request_headers" | "response_headers"
-            ),
+        binding.builtin.is_none() || (binding.before.is_empty() && binding.after.is_empty()),
         "before/after require a business header binding"
     );
-    unique(&binding.before, MAX_REFERENCES)?;
-    unique(&binding.after, MAX_REFERENCES)?;
+    validate_declaration(&binding.id, &binding.phase, &binding.before, &binding.after)
+}
+
+/// 业务作用：为普通绑定和模板步骤使用同一声明规则，统一限制可排序阶段、身份和成本。
+/// 参数说明:
+/// - `id`：当前声明的绑定或模板步骤标识。
+/// - `phase`：当前声明所属的执行阶段。
+/// - `before`：约束放在当前步骤之后的同阶段标识。
+/// - `after`：约束放在当前步骤之前的同阶段标识。
+///
+/// 返回：合法的有限序关系有效，越阶段能力、重复及自引用使候选失效。
+pub(in crate::extensions::platform) fn validate_declaration(
+    id: &str,
+    phase: &str,
+    before: &[String],
+    after: &[String],
+) -> Result<()> {
+    if before.is_empty() && after.is_empty() {
+        return Ok(());
+    }
     ensure!(
-        binding.before.len() + binding.after.len() <= MAX_REFERENCES,
+        matches!(phase, "request_headers" | "response_headers"),
+        "before/after require a business header binding"
+    );
+    unique(before, MAX_REFERENCES)?;
+    unique(after, MAX_REFERENCES)?;
+    ensure!(
+        before.len() + after.len() <= MAX_REFERENCES,
         "too many explicit binding dependencies"
     );
-    for target in binding.before.iter().chain(&binding.after) {
+    for target in before.iter().chain(after) {
         identifier(target)?;
-        ensure!(target != &binding.id, "binding cannot depend on itself");
+        ensure!(target != id, "binding cannot depend on itself");
     }
     Ok(())
 }

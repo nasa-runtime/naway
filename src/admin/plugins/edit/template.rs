@@ -67,7 +67,7 @@ fn binding_id(owner: &str, copy: &str, target: &Target, step: &str) -> Result<St
     Ok(format!("template-{}", &key[7..39]))
 }
 
-/// 业务作用: 将单路由选定的步骤兑现为普通业务绑定，逐项验证安装锁并显式连接生产者。
+/// 业务作用: 将单路由选定的步骤兑现为普通业务绑定，验证安装锁并连接属性生产者和顺序前置。
 ///
 /// 参数说明:
 /// - `ext`：本次候选的本地安装及授权声明。
@@ -90,6 +90,7 @@ fn definitions(
                 .all(|(id, step)| { step.optional || placement.steps.contains_key(id) }),
         "required template step missing"
     );
+    let prerequisites = template.order_dependencies()?;
     let mut definitions = BTreeMap::new();
     for (id, selected) in &placement.steps {
         let step = template.steps.get(id).context("unknown template step")?;
@@ -133,6 +134,20 @@ fn definitions(
         });
         if let Some(condition) = &step.when {
             binding["when"] = condition.clone();
+        }
+        if let Some(sources) = prerequisites.get(id.as_str()) {
+            // 只有被选中的后继承担前置义务，必选步骤仍可与省略的可选后继共用模板。
+            let after = sources
+                .iter()
+                .map(|source| {
+                    ensure!(
+                        placement.steps.contains_key(*source),
+                        "selected template step {id} requires {source}"
+                    );
+                    binding_id(&template.workspace, copy, &placement.target, source)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            binding["after"] = json!(after);
         }
         definitions.insert(id.clone(), binding);
     }
