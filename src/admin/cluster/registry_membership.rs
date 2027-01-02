@@ -1,7 +1,11 @@
 //! 具名注册中心提供管理成员观测。观测结果不参与配置发布和管理拨号授权。
 
-use crate::config::model::RegistryServiceRef;
+use crate::config::model::{DiscoveryCfg, RegistryServiceRef};
+use crate::config::GatewaySnapshot;
+use crate::observability::metrics::Metrics;
 use crate::upstream::discovery::NacosDiscoveryManager;
+use crate::upstream::{managed_discovery::same_connections, DynamicUpstreamStore};
+use arc_swap::ArcSwap;
 use http::StatusCode;
 use nasa::discovery::{runtime::Snapshot, Instance};
 use serde::Serialize;
@@ -9,23 +13,34 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use tokio::{sync::Semaphore, time::Instant};
+use tokio::{
+    sync::{Mutex, Semaphore},
+    time::{timeout_at, Instant},
+};
 
 const MAX_MEMBERS: usize = 128;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(in crate::admin) struct Runtime {
     reader: OnceLock<Arc<NacosDiscoveryManager>>,
+    observer: Mutex<Option<Observer>>,
     queries: Semaphore,
+}
+
+struct Observer {
+    sources: Arc<[RegistryServiceRef]>,
+    connections: DiscoveryCfg,
+    reader: Arc<NacosDiscoveryManager>,
 }
 
 impl Default for Runtime {
     /// 业务作用：限定管理成员观测的并发预算，等待中的请求不能自行建立发现执行者。
     /// 参数说明: 无。
-    /// 返回：没有查询权限的空执行槽和四次并发观测额度，等待启动期注入执行者。
+    /// 返回：空执行槽和四次并发观测额度，网关注入执行者，独立 Admin 按实际查询准备执行者。
     fn default() -> Self {
         Self {
             reader: OnceLock::new(),
+            observer: Mutex::new(None),
             queries: Semaphore::new(4),
         }
     }
@@ -44,6 +59,65 @@ impl Runtime {
         self.reader
             .set(reader)
             .map_err(|_| anyhow::anyhow!("registry membership reader already attached"))
+    }
+
+    /// 业务作用：共用已运行的观察通道，独立 Admin 按实际批准来源惰性建立只读连接。
+    /// 参数说明：
+    /// - `active`：当前读取绑定的管理来源及连接权威。
+    /// - `current`：用于复验连接准备期间未撤掉来源的活动快照。
+    /// - `metrics`：供只读执行者沿用的进程指标。
+    /// - `deadline`：覆盖建立连接与读取的同一次查询期限。
+    ///
+    /// 返回：与本次批准范围一致的观察执行者，预算耗尽或连接失效时返回失败。
+    async fn reader(
+        &self,
+        active: &Arc<GatewaySnapshot>,
+        current: &ArcSwap<GatewaySnapshot>,
+        metrics: &Arc<Metrics>,
+        deadline: Instant,
+    ) -> anyhow::Result<Arc<NacosDiscoveryManager>> {
+        if let Some(reader) = self.reader.get() {
+            return Ok(reader.clone());
+        }
+        timeout_at(deadline, async {
+            let mut observer = self.observer.lock().await;
+            // 并发读取等待锁时可能跨过发布，不能用已退休配置重开连接。
+            anyhow::ensure!(
+                Arc::ptr_eq(&current.load_full(), active),
+                "registry membership configuration changed"
+            );
+            // 独立管理进程只持有获准连接的读取材料。配置中的注册目标和共享写权不会传给执行者。
+            let mut connections = DiscoveryCfg::default();
+            for source in active.admin_registry_membership.iter() {
+                let mut connection = active.discovery.connections[&source.qualifier].clone();
+                connection.connection.startup_required = false;
+                connections
+                    .connections
+                    .insert(source.qualifier.clone(), connection);
+            }
+            if let Some(existing) = observer.as_ref().filter(|existing| {
+                existing.sources == active.admin_registry_membership
+                    && same_connections(&existing.connections, &connections)
+            }) {
+                return Ok(existing.reader.clone());
+            }
+            let reader =
+                NacosDiscoveryManager::with_metrics(DynamicUpstreamStore::new(), metrics.clone());
+            reader.prepare_managed(&connections).await?;
+            // 准备完成后再次核对当前许可，阻止迟到的连接覆盖新代的观察者。
+            anyhow::ensure!(
+                Arc::ptr_eq(&current.load_full(), active),
+                "registry membership configuration changed"
+            );
+            // 换代后只有等当前请求释放旧句柄才能回收连接，其结果仍须通过活动配置检查。
+            *observer = Some(Observer {
+                sources: active.admin_registry_membership.clone(),
+                connections,
+                reader: reader.clone(),
+            });
+            Ok(reader)
+        })
+        .await?
     }
 }
 
@@ -145,19 +219,19 @@ pub(in crate::admin) async fn read(
 ) -> http::Response<crate::BoxBody> {
     let active = state.snap.load_full();
     let sources = &active.admin_registry_membership;
+    let runtime = &state.registry_membership;
     if sources.is_empty() {
+        // 配置已撤去整个独立观测范围，收回不再使用的专用连接。
+        if let Ok(mut observer) = runtime.observer.try_lock() {
+            if Arc::ptr_eq(&state.snap.load_full(), &active) {
+                observer.take();
+            }
+        }
         return crate::admin::json(
             StatusCode::CONFLICT,
             json!({"ok":false, "error":"registry membership is not configured"}),
         );
     }
-    let runtime = &state.registry_membership;
-    let Some(reader) = runtime.reader.get() else {
-        return crate::admin::json(
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({"ok":false, "error":"registry membership observer unavailable"}),
-        );
-    };
     let Ok(_permit) = runtime.queries.try_acquire() else {
         return crate::admin::json(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -165,6 +239,18 @@ pub(in crate::admin) async fn read(
         );
     };
     let deadline = Instant::now() + QUERY_TIMEOUT;
+    let reader = match runtime
+        .reader(&active, &state.snap, &state.metrics, deadline)
+        .await
+    {
+        Ok(reader) => reader,
+        Err(_) => {
+            return crate::admin::json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"ok":false, "error":"registry membership observer unavailable"}),
+            );
+        }
+    };
     let observations = futures::future::join_all(
         sources
             .iter()

@@ -702,7 +702,7 @@ Sentinel 与接口守卫比较实际生效的规则字段及执行顺序；响�
 
 ### 具名注册中心的成员观测
 
-在同时运行网关与管理端口的进程中，`admin.registry_membership` 可以单独批准最多 8 个 Nacos 或 Consul 来源。`qualifier` 和 `service` 分别引用 `discovery.connections` 的连接名和该连接内的服务别名。
+`admin.registry_membership` 可以单独批准最多 8 个 Nacos 或 Consul 来源，支持独立 `naway admin` 与网关管理同进程部署。`qualifier` 和 `service` 分别引用 `discovery.connections` 的连接名和该连接内的服务别名。独立 Admin 首次查询时只建立获准来源的读取连接。
 
 ```yaml
 admin:
