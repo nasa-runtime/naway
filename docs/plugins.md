@@ -1226,7 +1226,7 @@ variant_plan:
 
 每个方案都包含 `always` 的绑定。`cases` 声明 2 至 16 个已批准的方案，同一绑定可被多个方案引用。预检逐支校验权限、依赖、字段写入和保护要求。`always` 和各方案的并集须覆盖全部已启用引用，方案内不能重复声明 `always` 中的绑定，也不能引用停用绑定。
 
-当前组合支持固定的 `authenticate`、`authorize` 与普通请求和响应头插件。允许随方案切换的步骤限于没有主体读取、主体传出、拒绝动作或必需资格的 Lua `request_headers`、`response_headers`。路由过滤器、分层、入口分组、加权和带独立动作槽的受管操作不能与本配置一起使用。
+当前组合支持 `authenticate`、固定的 `authorize` 与普通请求和响应头插件。可以切换没有主体读取、主体传出、拒绝动作或必需资格的 Lua `request_headers`、`response_headers`。也可以在要求认证的路由上为每个方案分别配置一个必需的 gRPC Processor `authenticate` 绑定。各认证入口必须满足原路由策略的发行者、主体类型和受众，并使用一致的授权投影、签发结构及有效期上限。认证结果仍经过公共授权链。路由过滤器、分层、入口分组、加权和带独立动作槽的受管操作不能与本配置一起使用。
 
 `selector` 为相同工作区的 Lua `validate_config` 绑定。为它单独批准 `config.validate`、`event.read` 和 `event.choose`，Grant 使用实际路由所在的 `scope.proxy`、唯一 `routes` ID、`methods: [CONTROL]` 与 `max_in_flight: 1`。入口仅接收已批准的参数投影和 `ctx.event.candidates`，返回 `{choice = "labeled"}`。拒绝、空选择、越界或所选分支准备失败都会保留旧活动快照。静态预检不运行选择器。正式发布前为路由准备选中方案所需的执行器，已在途的请求仍持有进入时的计划。`GET /api/plugins` 在 `routes[].variant_plan` 提供候选名称与实际选择。
 

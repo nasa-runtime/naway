@@ -176,6 +176,8 @@ impl Registry<'_> {
         let always: BTreeSet<&str> = source.always.iter().map(String::as_str).collect();
         let mut covered = always.clone();
         let mut branches = BTreeMap::new();
+        #[cfg(feature = "plugin-processor")]
+        let mut issuance = None;
         for (name, branch) in &source.cases {
             identifier(name)?;
             unique(branch, MAX_REFERENCES)?;
@@ -215,7 +217,12 @@ impl Registry<'_> {
                     "unsupported phase on route with variants"
                 );
                 if case.contains(bound.binding.id.as_str()) {
-                    // 业务开关仅能切换普通头部加工，裁决、主体传出及必需步骤必须留在公共计划。
+                    #[cfg(feature = "plugin-processor")]
+                    if bound.binding.phase == "authenticate" {
+                        self.check_variant_issuance(&branch, bound, &mut issuance)?;
+                        continue;
+                    }
+                    // 授权与主体传出必须留在公共计划，其他条件步骤只能处理批准的普通头部。
                     ensure!(matches!(bound.binding.phase.as_str(), "request_headers" | "response_headers")
                         && bound.when.is_none() && bound.contract.principal.is_none() && !bound.contract.reject
                         && bound.grant.principal_output.is_none() && !branch.required.contains(&bound.binding.id)
@@ -251,6 +258,61 @@ impl Registry<'_> {
                 record: 0,
             },
         ))
+    }
+
+    /// 业务作用：替代认证入口只能履行同一独立保护合同，选源不能改变主体的获准结构、类型和有效期。
+    /// 参数说明：
+    /// - `plan`：已经通过常规必需认证与授权检查的候选分支。
+    /// - `bound`：分支内的唯一主体发行入口。
+    /// - `expected`：其余分支共同遵守的主体发行合同串行化结果。
+    ///
+    /// 返回：具备必需签发资格且与其它分支等价时成功，否则阻断整个方案集合。
+    #[cfg(feature = "plugin-processor")]
+    fn check_variant_issuance(
+        &self,
+        plan: &Plan,
+        bound: &super::Bound,
+        expected: &mut Option<Vec<u8>>,
+    ) -> Result<()> {
+        let package = &self.packages[&bound.artifact];
+        // 每个分支都必须由同一独立路由策略要求认证。允许切换部署的许可不能解释为允许匿名。
+        ensure!(
+            plan.protection
+                .as_ref()
+                .is_some_and(|policy| policy.requirement.authentication.is_some())
+                && plan.required.contains(&bound.binding.id)
+                && matches!(package.manifest.runtime, Runtime::Grpc { .. }),
+            "route variant authentication requires a mandatory gRPC Processor"
+        );
+        let grant = bound
+            .grant
+            .principal
+            .as_ref()
+            .context("route variant principal grant missing")?;
+        let proposal = package
+            .manifest
+            .hooks
+            .iter()
+            .find(|hook| hook.entry == bound.binding.entry && hook.phase == "authenticate")
+            .and_then(|hook| hook.proposes.as_ref())
+            .context("route variant principal proposal missing")?;
+        let kinds = grant.kinds.iter().collect::<BTreeSet<_>>();
+        let contract = serde_json::to_vec(&(
+            &grant.issuer,
+            kinds,
+            grant.max_age_ms,
+            &grant.data,
+            proposal,
+        ))?;
+        // 读取依赖与节点可以各自审批，主体边界变化则需要新的路由保护合同。
+        ensure!(
+            expected
+                .as_ref()
+                .is_none_or(|existing| *existing == contract),
+            "route variant authenticators require an identical principal contract"
+        );
+        *expected = Some(contract);
+        Ok(())
     }
 
     /// 业务作用：在任何选择器启动之前核算候选全集，确保不同路径的组合也处在节点进程额度内。
