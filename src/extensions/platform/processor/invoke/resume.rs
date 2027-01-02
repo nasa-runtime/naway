@@ -3,7 +3,7 @@
 
 use super::super::{
     dependencies::{lookup_revoked, validate_lookup_permit, LookupKind, Permit},
-    lookup::current,
+    identity_lookup::current,
     remote::Member,
 };
 use super::*;
@@ -19,8 +19,13 @@ pub(super) struct Exchange<'a> {
     pub remote: &'a Remote,
     pub invocation: Invocation<'a>,
     pub deadline: Instant,
+    pub kind: LookupKind,
 }
 
+/// 业务作用：生成当前认证流独立的操作、输入与回复关联引用。
+/// 参数说明: 无。
+///
+/// 返回：不可预测的引用，随机源不可用时关闭本次认证。
 fn reference() -> Result<String, Fault> {
     let mut nonce = [0; 16];
     getrandom::getrandom(&mut nonce).map_err(|_| Fault::Unavailable)?;
@@ -37,11 +42,21 @@ struct Session {
 }
 
 impl Session {
+    /// 业务作用：在消息进入后续阶段之前扣减整条流共享的字节额度。
+    /// 参数说明:
+    /// - `size`：当前消息完整的编码长度。
+    ///
+    /// 返回：扣除本轮费用后的额度以会话状态保存，超额时中止本次认证。
     fn debit(&mut self, size: usize) -> Result<(), Fault> {
         self.remaining = self.remaining.checked_sub(size).ok_or(Fault::Capacity)?;
         Ok(())
     }
 
+    /// 业务作用：为当前轮构造独立调用身份，并限制实际送往同一处理器的消息。
+    /// 参数说明:
+    /// - `input`：本轮安全投影的启动事实或一次受管查询结果。
+    ///
+    /// 返回：在期限与单轮、累计额度内的消息；过期或超额时拒绝交付。
     fn turn(&mut self, input: Turn) -> Result<v1::LookupTurn, Fault> {
         let remaining_ms = self
             .deadline
@@ -66,6 +81,11 @@ impl Session {
         Ok(turn)
     }
 
+    /// 业务作用：确认回复属于本次请求、本轮调用及原配置代际。
+    /// 参数说明:
+    /// - `stream`：当前请求独占的处理器回复流。
+    ///
+    /// 返回：与本轮匹配的唯一请求或裁决；错序、超额、截断和异常均拒绝。
     async fn answer(
         &mut self,
         stream: &mut tonic::Streaming<v1::LookupAnswer>,
@@ -76,6 +96,7 @@ impl Session {
             .map_err(transport_fault)?
             .ok_or(Fault::InvalidReply)?;
         self.debit(reply.encoded_len())?;
+        // 其它调用或代际的回复没有操作本次依赖的权限，乱序也可能在重复请求凭据。
         if reply.call_id != self.call_id
             || reply.operation_id != self.operation_id
             || reply.generation != self.generation
@@ -87,6 +108,12 @@ impl Session {
 }
 
 impl Request<'_> {
+    /// 业务作用：把同一条按需查询的全部往返约束在原认证期限和撤权通知内。
+    /// 参数说明:
+    /// - `exchange`：原认证流、入口与独立查询边界。
+    /// - `token`：保留在宿主用于一次经批准的查询的凭据。
+    ///
+    /// 返回：完整有效的认证裁决，超时或撤回原权限会停止此流。
     pub(super) async fn resume(
         &self,
         exchange: Exchange<'_>,
@@ -122,6 +149,7 @@ impl Request<'_> {
             remote,
             invocation,
             deadline,
+            kind,
         } = exchange;
         let binding = &step.binding;
         let grant = binding
@@ -131,7 +159,6 @@ impl Request<'_> {
             .and_then(|p| p.lookup.as_ref())
             .ok_or(Fault::Unavailable)?;
         let limits = grant.resume.as_ref().ok_or(Fault::Unavailable)?;
-        let resource = remote.lookup.as_ref().ok_or(Fault::Unavailable)?;
         let permit = slot.permit()?;
         let Member::Grpc(peer) = remote.member() else {
             return Err(Fault::Unavailable);
@@ -203,6 +230,7 @@ impl Request<'_> {
                 (result, None, permit, None)
             }
             Action::Need(need) => {
+                // 只有本次首轮发出的两个引用可以触发读取，不能借用其他流或输入的权威。
                 if need.operation_ref != operation_ref || need.input_ref != input_ref {
                     return Err(Fault::InvalidReply);
                 }
@@ -210,14 +238,23 @@ impl Request<'_> {
                 if session.remaining < 192 {
                     return Err(Fault::Capacity);
                 }
+                // 先取得挂起额度再释放执行额度，饱和时请求必须停在提交依赖之前。
                 let waiting = slot.suspend()?;
                 drop(permit);
                 // 首轮可以直接拒绝。只有处理器请求受管查询并通过相关性检查后才申请依赖权限。
-                let dependency = invocation.admit_lookup(LookupKind::Redis, grant, deadline)?;
+                let dependency = invocation.admit_lookup(kind, grant, deadline)?;
+                let call = Call {
+                    slot,
+                    step,
+                    entry,
+                    started: Instant::now(),
+                    deadline,
+                    dependency: dependency.as_deref(),
+                };
                 let view = tokio::select! {
                     biased;
                     _=stream.message()=>return Err(Fault::InvalidReply),
-                    answer=resource.read(slot,step,entry,token,Instant::now(),dependency.as_deref())=>answer?,
+                    answer=remote.read_lookup(kind, call, token)=>answer?,
                 };
                 match &view.result {
                     Some(v1::lookup_input::Result::Hit(hit)) => {
@@ -227,6 +264,7 @@ impl Request<'_> {
                     Some(v1::lookup_input::Result::Miss(_)) => {}
                     None => return Err(Fault::InvalidReply),
                 }
+                // 只有重新取得该流的执行额度才能交付记录，挂起期间的撤权不会跨轮延续。
                 let permit = slot.permit()?;
                 drop(waiting);
                 let result_ref = reference()?;
@@ -234,6 +272,7 @@ impl Request<'_> {
                     result_ref: result_ref.clone(),
                     view: Some(view.clone()),
                 }))?;
+                // 传输尚未接收恢复消息，重新核验原权限以及本轮依赖许可。
                 current(slot, session.deadline)?;
                 validate_lookup_permit(dependency.as_deref())?;
                 tx.send((next, session.deadline, dependency.clone()))

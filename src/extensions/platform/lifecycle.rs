@@ -1137,9 +1137,13 @@ impl Granted {
         Ok(Permit(&auth.used))
     }
 
-    /// 等待宿主操作不占执行席位。相同工作区和授权的所有绑定与排空代共享挂起上限。
-    #[cfg(all(feature = "plugin-processor", feature = "redis-runtime"))]
+    /// 业务作用：在等待受管查询时占用独立的挂起额度，让出处理器执行席位。
+    /// 参数说明: 无。
+    ///
+    /// 返回：取得相同工作区及授权跨绑定和代际共用的额度；撤权或饱和时拒绝继续。
+    #[cfg(feature = "plugin-processor")]
     pub(super) fn suspend(&self) -> Result<Permit<'_>, Fault> {
+        // 撤权后的请求不能通过切换到挂起状态延续原流或获得依赖权限。
         if !self.valid() {
             return Err(Fault::Unavailable);
         }

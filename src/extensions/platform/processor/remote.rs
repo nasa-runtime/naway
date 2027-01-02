@@ -414,6 +414,12 @@ impl Remote {
                         .http_lookup
                         .as_ref()
                         .context("managed HTTPS lookup missing")?,
+                    bound
+                        .grant
+                        .principal
+                        .as_ref()
+                        .and_then(|grant| grant.lookup.as_ref())
+                        .is_some_and(|lookup| lookup.resume.is_some()),
                 )?)
             } else {
                 None
@@ -462,15 +468,15 @@ impl Remote {
             .and_then(|g| g.lookup.as_ref());
         let resume = lookup.is_some_and(|g| g.resume.is_some());
         if lookup.is_some() {
-            let feature = if super::http_accounts::selected(&bound.grant) {
-                "http.lookup.v1"
+            let (prefetch, continuation) = if super::http_accounts::selected(&bound.grant) {
+                (super::HTTPS_LOOKUP, super::HTTPS_LOOKUP_RESUME)
             } else {
-                "redis.lookup.v1"
+                ("redis.lookup.v1", "redis.lookup.resume.v1")
             };
-            features.push(feature.to_owned());
-        }
-        if resume {
-            features.push("redis.lookup.resume.v1".to_owned());
+            features.push(prefetch.to_owned());
+            if resume {
+                features.push(continuation.to_owned());
+            }
         }
         let client = Processor::new(
             record

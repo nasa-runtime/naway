@@ -163,7 +163,7 @@ pub(in crate::extensions::platform) fn check_grant(
             "native.execute" => native && entry.phase == "authorize",
             "config.read" | "request.target.read" | "log.emit" => true,
             "credential.bearer.read" | "principal.propose" => authenticate,
-            "service.call" => authenticate,
+            "service.call" | "service.call.resume" => authenticate,
             "redis.lookup" | "redis.lookup.resume" =>
                 authenticate && cfg!(feature = "redis-runtime"),
             "principal.read" =>
@@ -212,7 +212,9 @@ pub(in crate::extensions::platform) fn check_grant(
             .context("principal grant required")?;
         ensure!(
             entry.reads.lookup.as_ref() == issuance.lookup.as_ref().map(|g| &g.alias)
-                && has("redis.lookup.resume")
+                && (!has("service.call.resume") || has("service.call"))
+                && (!has("redis.lookup.resume") || has("redis.lookup"))
+                && (has("redis.lookup.resume") || has("service.call.resume"))
                     == issuance.lookup.as_ref().is_some_and(|g| g.resume.is_some()),
             "lookup input and grant disagree"
         );

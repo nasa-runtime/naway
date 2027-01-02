@@ -206,7 +206,7 @@ Grant 须批准同一个别名及具体资源、修订和查询预算。处理�
 
 在对应的 `naway-processors.json` 部署记录中增加 `http_lookup`，例如下列资源。认证 Grant 的
 `principal.lookup` 引用 `resource: accounts`、`revision: primary`、`alias: login`，并声明 `max_bytes`
-和 `timeout_ms`。部署方须设定同一发布者、主体类型和受众。HTTPS 账户查询使用固定预读。
+和 `timeout_ms`。部署方须设定同一发布者、主体类型和受众。默认在调用认证处理器前预读。
 
 ```json
 {
@@ -233,6 +233,24 @@ Grant 须批准同一个别名及具体资源、修订和查询预算。处理�
 网关独立核对响应大小、调用关联和主体范围，按合同投影字段，并以账户记录及本地许可中较短的期限接收身份提案。
 异常状态、无效记录和查询超时都会阻断身份发行。为该路由配置独立依赖准入后，准入拒绝发生在访问账户服务之前。
 [HTTP 认证查询准入](plugins.md#http-认证查询准入)
+
+### HTTPS 账户按需查询
+
+需要处理器先判断是否读取账户记录时，在签名清单与入口 Grant 中同时加入 `service.call.resume`，保留
+`service.call` 和相同的 `reads.lookup`。部署记录的 `http_lookup` 需要 `"allow_resume": true`，并为
+启用按需模式的资源指定新修订。入口 Grant 的 `principal.lookup` 同步指定修订，并增加挂起额度和累计字节限额。
+
+```yaml
+resume:
+  max_suspended: 2
+  max_exchange_bytes: 32768
+```
+
+每个副本须声明 `http.lookup.v1` 与 `http.lookup.resume.v1`，并实现
+[LookupProcessor.Authenticate](../sdk/rust/naway-processor/proto/processor-lookup-v1.proto)。
+宿主发送带有本次操作及输入引用的 Start。处理器可直接拒绝，或提交原样引用申请一次读取。宿主验证关联、
+挂起预算和独立依赖准入后才将凭据交给账户服务。结果仅恢复同一条流。命中时允许提交与投影一致的主体，
+未命中时无法发行主体。恢复与最终裁决共用本次认证期限，流不完整、引用不匹配或撤权时关闭认证。
 
 ## 11 的单节点 Redis 固定预读
 

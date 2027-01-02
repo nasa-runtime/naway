@@ -1047,6 +1047,7 @@ fallback:
 受管 HTTPS 账户查询使用同一阶段和路由保护声明。独立策略设置
 `http_lookup: {alias: login, resource: accounts, revision: primary}`。别名、资源、修订和传输合同必须与
 认证 Grant 及部署记录一致。许可在提交真实 HTTPS 请求前核对，连接及响应使用认证、授权和准入共同允许的最短期限。
+使用按需模式时，处理器可以在首轮直接拒绝；只有正确关联的读取请求才进入准入。
 [账户服务合同与配置](processor.md#11-的受管-https-账户查询)
 
 #### 请求正文解码准入

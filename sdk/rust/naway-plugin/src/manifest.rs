@@ -608,8 +608,9 @@ impl Hook {
             "principal export must be explicit"
         );
         ensure!(
-            !has("redis.lookup.resume") || has("redis.lookup"),
-            "resumable lookup requires the managed lookup capability"
+            (!has("redis.lookup.resume") || has("redis.lookup"))
+                && (!has("service.call.resume") || has("service.call")),
+            "resumable lookup requires the matching managed lookup capability"
         );
         if let Some(alias) = &self.reads.lookup {
             identifier(alias)?;

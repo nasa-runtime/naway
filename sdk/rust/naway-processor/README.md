@@ -13,7 +13,11 @@ Rust 服务依赖本目录的 `naway-processor` 包，默认启用 `server`。�
 
 ## 按需查询认证
 
-在同一服务实现 [LookupProcessor.Authenticate](proto/processor-lookup-v1.proto)，Rust 接口为 `v1::lookup_processor_server::LookupProcessor`。先消费 Start 并立即发送首轮答复，不能等待客户端关闭发送方向。首轮直接拒绝或报告故障时结果引用留空。若发送 Need，原样回填两个引用，等同一条流上的 Resume，再原样回填结果引用。两轮各自回填该轮的操作号、调用号、代。最终答复可按协商附一批诊断。主动以成功状态结束流。具体限制见[授权和交互顺序](../../../docs/processor.md#11-的按需查询)。
+在同一服务实现 [LookupProcessor.Authenticate](proto/processor-lookup-v1.proto)，Rust 接口为 `v1::lookup_processor_server::LookupProcessor`。先消费 Start 并立即发送首轮答复，不能等待客户端关闭发送方向。首轮直接拒绝或报告故障时结果引用留空。若发送 Need，原样回填两个引用，等同一条流上的 Resume，再原样回填结果引用。两轮各自回填该轮的操作号、调用号、代。最终答复可按协商附一批诊断。主动以成功状态结束流。
+
+服务在 Describe 中按实际实现公布 `redis.lookup.v1` 与 `redis.lookup.resume.v1`，或者 `http.lookup.v1` 与
+`http.lookup.resume.v1`。两种传输分别由宿主授权。处理器在同一协议上接收获准的记录视图。
+[Redis 按需查询配置](../../../docs/processor.md#11-的按需查询)和 [HTTPS 账户按需查询配置](../../../docs/processor.md#https-账户按需查询)。
 
 ## 接收边界
 

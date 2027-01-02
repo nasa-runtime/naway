@@ -48,6 +48,8 @@ pub(super) use remote::{prepare, Deployment, Deployments, Remote};
 pub(super) use signing::validate_targets;
 
 const DIAGNOSTICS: &str = "diagnostics.batch.v1";
+pub(super) const HTTPS_LOOKUP: &str = "http.lookup.v1";
+pub(super) const HTTPS_LOOKUP_RESUME: &str = "http.lookup.resume.v1";
 
 pub(super) enum Provider {
     Grpc(std::sync::Arc<Deployment>),

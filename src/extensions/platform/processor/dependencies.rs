@@ -34,6 +34,21 @@ pub(super) enum LookupKind {
     Https,
 }
 
+impl LookupKind {
+    /// 业务作用：为真实请求及其准入策略确定唯一受管认证传输。
+    /// 参数说明:
+    /// - `grant`：已获准并确认含查询许可的入口合同。
+    ///
+    /// 返回：批准 `service.call` 时使用 HTTPS，其余受管入口按独立 Redis 合同处理。
+    pub(super) fn for_grant(grant: &model::Grant) -> Self {
+        if super::http_accounts::selected(grant) {
+            Self::Https
+        } else {
+            Self::Redis
+        }
+    }
+}
+
 /// 业务作用：将认证依赖的读取许可绑定到其具体传输合同。
 /// 参数说明:
 /// - `rule`：独立批准的依赖策略。
@@ -305,12 +320,7 @@ fn route_lookup<'a>(
         .as_ref()
         .and_then(|issuer| issuer.lookup.as_ref())
         .context("managed lookup grant missing")?;
-    let kind = if super::http_accounts::selected(&entry.binding.grant) {
-        LookupKind::Https
-    } else {
-        LookupKind::Redis
-    };
-    Ok((kind, grant))
+    Ok((LookupKind::for_grant(&entry.binding.grant), grant))
 }
 
 /// 业务作用：把独立依赖许可和认证查询约束在相同的逻辑资源和修订上。

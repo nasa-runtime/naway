@@ -1,14 +1,16 @@
 //! 每次请求建立独立的可信主体，裁决只消费声明的字段。服务端错误文本不进入日志或响应。
 
 mod attempt;
-#[cfg(feature = "redis-runtime")]
 mod resume;
 use super::super::{
     lifecycle::{Granted, Lease},
     supervision::Fault,
     trace::{Span, Trace},
 };
-use super::{Client, Decision, Plan, Protection, Remote, Step};
+use super::{
+    dependencies::LookupKind, identity_lookup::Call, Client, Decision, Plan, Protection, Remote,
+    Step,
+};
 pub(crate) use attempt::{Attempt, Attempts};
 use http::{request::Parts, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use naway_plugin::{
@@ -853,66 +855,38 @@ impl Request<'_> {
                 .as_ref()
                 .and_then(|issuer| issuer.lookup.as_ref())
                 .ok_or(Fault::Unavailable)?;
+            let kind = LookupKind::for_grant(&binding.grant);
             if grant.resume.is_some() {
-                #[cfg(feature = "redis-runtime")]
-                {
-                    return Box::pin(self.resume(
-                        resume::Exchange {
-                            step,
-                            slot,
-                            entry,
-                            remote,
-                            invocation,
-                            deadline,
-                        },
-                        bytes,
-                    ))
-                    .await;
-                }
-                #[cfg(not(feature = "redis-runtime"))]
-                return Err(Fault::Unavailable);
+                return Box::pin(self.resume(
+                    resume::Exchange {
+                        step,
+                        slot,
+                        entry,
+                        remote,
+                        invocation,
+                        deadline,
+                        kind,
+                    },
+                    bytes,
+                ))
+                .await;
             }
-            let https = super::http_accounts::selected(&binding.grant);
-            let kind = if https {
-                super::dependencies::LookupKind::Https
-            } else {
-                super::dependencies::LookupKind::Redis
-            };
             // HTTP 与 Redis 的依赖许可各自绑定实际传输。失败时不交出凭据，也不替换资源。
             let dependency = invocation.admit_lookup(kind, grant, deadline)?;
-            let lookup = if https {
-                let resource = remote.http_lookup.as_ref().ok_or(Fault::Unavailable)?;
-                resource
-                    .read(
-                        super::http_accounts::Call {
-                            slot,
-                            step,
-                            entry,
-                            started: invocation.started,
-                            deadline,
-                            dependency: dependency.as_deref(),
-                        },
-                        bytes,
-                    )
-                    .await?
-            } else {
-                #[cfg(feature = "redis-runtime")]
-                {
-                    let resource = remote.lookup.as_ref().ok_or(Fault::Unavailable)?;
-                    resource
-                        .read(
-                            slot,
-                            step,
-                            entry,
-                            bytes,
-                            invocation.started,
-                            dependency.as_deref(),
-                        )
-                        .await?
-                }
-                #[cfg(not(feature = "redis-runtime"))]
-                return Err(Fault::Unavailable);
-            };
+            let lookup = remote
+                .read_lookup(
+                    kind,
+                    Call {
+                        slot,
+                        step,
+                        entry,
+                        started: invocation.started,
+                        deadline,
+                        dependency: dependency.as_deref(),
+                    },
+                    bytes,
+                )
+                .await?;
             let deadline = match &lookup.result {
                 Some(v1::lookup_input::Result::Hit(hit)) => {
                     deadline.min(invocation.started + Duration::from_millis(hit.ttl_ms))

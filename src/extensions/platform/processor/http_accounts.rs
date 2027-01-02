@@ -1,11 +1,11 @@
-//! 在宿主批准的固定 HTTPS 服务上读取一次认证记录。
+//! 认证入口可预读，或在原处理器流上提出一次读取。宿主将凭据交给固定账户服务。
 
 use super::{
-    super::{lifecycle::Granted, model, supervision::Fault},
-    dependencies::{lookup_revoked, validate_lookup_permit, Permit},
+    super::{model, supervision::Fault},
+    dependencies::lookup_revoked,
     http_transport,
-    identity_lookup::Record,
-    Decision, Step,
+    identity_lookup::{Call, Record},
+    HTTPS_LOOKUP, HTTPS_LOOKUP_RESUME,
 };
 use anyhow::{ensure, Result};
 use http::HeaderValue;
@@ -47,6 +47,8 @@ pub(super) struct Resource {
     connections: usize,
     max_bytes: usize,
     timeout_ms: u64,
+    #[serde(default)]
+    allow_resume: bool,
 }
 
 impl Resource {
@@ -107,7 +109,7 @@ impl Resource {
             && self.issuer == issuer.issuer
             && Some(self.audience.as_str()) == audience
             && issuer.kinds.first() == Some(&self.kind)
-            && grant.resume.is_none()
+            && (grant.resume.is_none() || self.allow_resume)
             && grant.max_bytes <= self.max_bytes
             && grant.timeout_ms <= self.timeout_ms
     }
@@ -119,15 +121,7 @@ pub(super) struct Prepared {
     client: reqwest::Client,
     capacity: Semaphore,
     sent: AtomicU64,
-}
-
-pub(super) struct Call<'a> {
-    pub(super) slot: &'a Granted,
-    pub(super) step: &'a Step,
-    pub(super) entry: &'a Decision,
-    pub(super) started: Instant,
-    pub(super) deadline: Instant,
-    pub(super) dependency: Option<&'a Permit>,
+    resume: bool,
 }
 
 #[derive(Serialize)]
@@ -148,9 +142,10 @@ impl Prepared {
     /// 业务作用：将已验证的账户服务锁定为固定地址的独立 TLS 客户端。
     /// 参数说明:
     /// - `resource`：与认证许可核对一致的本机服务配置。
+    /// - `resume`：当前绑定是否已经协商使用按需查询流。
     ///
     /// 返回：可进行有界读操作的客户端。准备不发送凭据也不联系账户服务。
-    pub(super) fn prepare(resource: &Resource) -> Result<Self> {
+    pub(super) fn prepare(resource: &Resource, resume: bool) -> Result<Self> {
         let endpoint =
             http_transport::endpoint(&resource.server_name, resource.address, &resource.path)?;
         Ok(Self {
@@ -164,6 +159,7 @@ impl Prepared {
             endpoint,
             capacity: Semaphore::new(resource.connections),
             sent: AtomicU64::new(0),
+            resume,
         })
     }
 
@@ -173,7 +169,7 @@ impl Prepared {
     /// 返回：允许公开至管理面的逻辑资源与计数。
     pub(super) fn describe(&self) -> Value {
         json!({
-            "feature": "http.lookup.v1",
+            "feature": if self.resume { HTTPS_LOOKUP_RESUME } else { HTTPS_LOOKUP },
             "resource": self.resource.id,
             "revision": self.resource.revision,
             "sent": self.sent.load(Ordering::Relaxed),
@@ -295,22 +291,5 @@ impl Prepared {
             }
             _ => Err(Fault::InvalidReply),
         }
-    }
-}
-
-impl Call<'_> {
-    /// 业务作用：在账户服务移交前后复验原认证与独立依赖权限。
-    /// 参数说明:
-    /// - `deadline`：本次依赖操作的最早截止时刻。
-    ///
-    /// 返回：请求未超时且仍持有完整授权时通过。
-    fn validate(&self, deadline: Instant) -> Result<(), Fault> {
-        if Instant::now() >= deadline {
-            return Err(Fault::Timeout);
-        }
-        if !self.slot.valid() {
-            return Err(Fault::Unavailable);
-        }
-        validate_lookup_permit(self.dependency)
     }
 }

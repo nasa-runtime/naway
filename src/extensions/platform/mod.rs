@@ -1095,6 +1095,16 @@ impl Catalog {
         };
         #[cfg(not(feature = "plugin-processor"))]
         let builtin_delivery_policies = Vec::<Value>::new();
+        #[cfg(feature = "plugin-processor")]
+        let authenticate_features = {
+            let mut features = vec![processor::HTTPS_LOOKUP, processor::HTTPS_LOOKUP_RESUME];
+            if cfg!(feature = "redis-runtime") {
+                features.extend(["redis.lookup.v1", "redis.lookup.resume.v1"]);
+            }
+            features
+        };
+        #[cfg(not(feature = "plugin-processor"))]
+        let authenticate_features = Vec::<&str>::new();
         json!({
             "generation":generation,
             "scope":"local",
@@ -1126,7 +1136,7 @@ impl Catalog {
                     "naway.sentinel.v1.RatePolicy":{"phases":["rate_limit"],"features":naway_plugin::RATE_FEATURES,
                     "mode":"managed","scope":"local","key":"route"},
                     "naway.extensions.v1.Processor":{"phases":["authenticate","authorize","admit","sign_attempt"],
-                      "authenticate_features":if cfg!(feature="redis-runtime"){json!(["redis.lookup.v1","redis.lookup.resume.v1"])}else{json!([])}},
+                      "authenticate_features":authenticate_features},
                     "naway.extensions.v1.HeaderProcessor":{"phases":["request_headers","response_headers"],
                       "feature":"headers.text.v1","read_status":"optional","target_fields":["workspace","proxy","route","method"],
                       "actions":["proceed","replace","failure"],"max_values":32,"max_bytes":131072}

@@ -7,7 +7,7 @@ use super::super::{
 };
 use super::{
     dependencies::{lookup_revoked, validate_lookup_permit, Permit},
-    identity_lookup::Record,
+    identity_lookup::{current, Record},
     Decision, Step,
 };
 use anyhow::{ensure, Context, Result};
@@ -268,16 +268,6 @@ impl Prepared {
             result: Some(result),
         })
     }
-}
-
-pub(super) fn current(slot: &Granted, deadline: Instant) -> Result<(), Fault> {
-    if !slot.valid() {
-        return Err(Fault::Unavailable);
-    }
-    if Instant::now() >= deadline {
-        return Err(Fault::Timeout);
-    }
-    Ok(())
 }
 
 impl Pool {

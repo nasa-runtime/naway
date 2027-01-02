@@ -1,11 +1,95 @@
 //! 认证入口对各种受管读取结果使用同一身份投影和时效约束。
 
-use super::Decision;
+use super::{
+    super::{lifecycle::Granted, supervision::Fault},
+    dependencies::{validate_lookup_permit, LookupKind, Permit},
+    Decision, Remote, Step,
+};
 use anyhow::{ensure, Context, Result};
 use naway_plugin::schema;
 use naway_processor::v1;
 use serde::Deserialize;
 use serde_json::Value;
+use std::time::Instant;
+
+pub(super) struct Call<'a> {
+    pub(super) slot: &'a Granted,
+    pub(super) step: &'a Step,
+    pub(super) entry: &'a Decision,
+    pub(super) started: Instant,
+    pub(super) deadline: Instant,
+    pub(super) dependency: Option<&'a Permit>,
+}
+
+impl Call<'_> {
+    /// 业务作用：在受管服务移交前后复验原认证与独立依赖权限。
+    /// 参数说明:
+    /// - `deadline`：本次依赖操作的最早截止时刻。
+    ///
+    /// 返回：请求未超时且仍持有完整授权时通过。
+    pub(super) fn validate(&self, deadline: Instant) -> Result<(), Fault> {
+        current(self.slot, deadline)?;
+        validate_lookup_permit(self.dependency)
+    }
+}
+
+impl Remote {
+    /// 业务作用：预读和按需模式使用同一获准资源、同一字段投影以及同一失败分类。
+    /// 参数说明:
+    /// - `kind`：已校验 Grant 对应的服务传输。
+    /// - `call`：原绑定的请求代际、预算和独立依赖许可。
+    /// - `token`：宿主持有的凭据，只用于当次查询。
+    ///
+    /// 返回：获准的主体记录或确切未命中。缺少协商资源、失权或失败时关闭认证。
+    pub(super) async fn read_lookup(
+        &self,
+        kind: LookupKind,
+        call: Call<'_>,
+        token: Vec<u8>,
+    ) -> Result<v1::LookupInput, Fault> {
+        // 读取前复验流程权限，并且只按这一份权威选择资源，缺失时不能尝试另一种传输。
+        call.validate(call.deadline)?;
+        match kind {
+            LookupKind::Https => {
+                let resource = self.http_lookup.as_ref().ok_or(Fault::Unavailable)?;
+                resource.read(call, token).await
+            }
+            #[cfg(feature = "redis-runtime")]
+            LookupKind::Redis => {
+                let resource = self.lookup.as_ref().ok_or(Fault::Unavailable)?;
+                resource
+                    .read(
+                        call.slot,
+                        call.step,
+                        call.entry,
+                        token,
+                        call.started,
+                        call.dependency,
+                    )
+                    .await
+            }
+            #[cfg(not(feature = "redis-runtime"))]
+            LookupKind::Redis => Err(Fault::Unavailable),
+        }
+    }
+}
+
+/// 业务作用：确保认证仍持有原代授权，并在原期限内处理查阅结果。
+/// 参数说明:
+/// - `slot`：原入口持续有效的执行授权。
+/// - `deadline`：当前操作允许的最早截止时刻。
+///
+/// 返回：同时满足授权与时间条件时通过，任何失权或过期均中止操作。
+pub(super) fn current(slot: &Granted, deadline: Instant) -> Result<(), Fault> {
+    // 失权后的结果不能进入身份投影，即使传输已经完成。
+    if !slot.valid() {
+        return Err(Fault::Unavailable);
+    }
+    if Instant::now() >= deadline {
+        return Err(Fault::Timeout);
+    }
+    Ok(())
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
