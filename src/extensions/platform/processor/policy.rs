@@ -224,8 +224,14 @@ pub(in crate::extensions::platform) fn check_grant(
         if let Some(read) = &issuance.lookup {
             if let Some(choice) = &read.choose {
                 unique(&choice.attributes, 3)?;
+                unique(&choice.sources, 8)?;
+                for alias in &choice.sources {
+                    identifier(alias)?;
+                }
                 ensure!(
-                    (1..=32).contains(&choice.max_nodes)
+                    choice.max_nodes <= 32
+                        && (choice.max_nodes != 0
+                            || (!choice.sources.is_empty() && choice.attributes.is_empty()))
                         && choice
                             .attributes
                             .iter()
@@ -364,7 +370,9 @@ impl Decision {
             + binding.entry.len()
             + manifest.plugin().len()
             + lookup.and_then(|g| g.choose.as_ref()).map_or(0, |scope| {
-                scope.max_nodes * (40 + 68 * scope.attributes.len())
+                let nodes = scope.max_nodes * (40 + 68 * scope.attributes.len());
+                let sources = scope.sources.len() * 172;
+                nodes.max(sources)
             });
         ensure!(
             grant.limits.max_input_bytes >= minimum_input && grant.limits.max_output_bytes >= 64,

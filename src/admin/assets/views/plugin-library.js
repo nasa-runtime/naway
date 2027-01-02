@@ -390,7 +390,7 @@ export function grantEditor(ui, version, hook) {
             ? { resume: { max_suspended: 1, max_exchange_bytes: 32768 } }
             : {}),
           ...(hook.requires.includes("service.choose")
-            ? { choose: { max_nodes: 8, attributes: [] } }
+            ? { choose: { max_nodes: 8, attributes: [], sources: [] } }
             : {}),
           alias: hook.reads.lookup,
           resource: "",

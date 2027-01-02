@@ -26,6 +26,8 @@ message LookupStart {
   uint32 max_batch_bytes = 12;
   // 只在独立协商选址时出现。句柄只能用于本次启动轮。
   repeated LookupCandidate candidates = 13;
+  // 多来源只投影获准的来源。该轮不混合不同来源的节点。
+  repeated LookupSource sources = 14;
 }
 
 message LookupCandidate {
@@ -33,6 +35,16 @@ message LookupCandidate {
   optional string region = 2;
   optional string zone = 3;
   optional string subzone = 4;
+}
+
+message LookupSource {
+  string source_ref = 1;
+  string alias = 2;
+}
+
+message LookupCandidates {
+  string source_ref = 1;
+  repeated LookupCandidate candidates = 2;
 }
 
 message LookupResume {
@@ -48,6 +60,7 @@ message LookupTurn {
   oneof input {
     LookupStart start = 5;
     LookupResume resume = 6;
+    LookupCandidates candidates = 7;
   }
 }
 
@@ -56,6 +69,7 @@ message LookupNeed {
   string input_ref = 2;
   // 缺席时由宿主在批准来源内选点。存在时只接受 Start 交付的本次句柄。
   optional string node_ref = 3;
+  optional string source_ref = 4;
 }
 
 message LookupFinal {

@@ -54,6 +54,8 @@ pub(super) struct Resource {
         skip_serializing_if = "Option::is_none"
     )]
     registry: Option<registry::Target>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    registry_sources: Vec<registry::Target>,
     server_name: String,
     path: String,
     ca_pem: String,
@@ -110,8 +112,26 @@ impl Resource {
             .unwrap_or(SocketAddr::from(([127, 0, 0, 1], 443)));
         http_transport::endpoint(&self.server_name, address, &self.path)?;
         crate::tls::root_store_from_ca_bytes(self.ca_pem.as_bytes(), "HTTPS account CA")?;
-        if let Some(target) = &self.registry {
-            target.validate()?;
+        if let Some(primary) = &self.registry {
+            let mut aliases = std::collections::BTreeSet::new();
+            ensure!(
+                self.registry_sources.len() <= 7
+                    && (self.registry_sources.is_empty() || self.allow_choose),
+                "invalid HTTPS account source scope"
+            );
+            for target in self.registry.iter().chain(&self.registry_sources) {
+                target.validate()?;
+                // 所有源都必须描述同一个账户服务，且每个别名有唯一的实际注册绑定。
+                ensure!(
+                    target.service == primary.service && aliases.insert(target.source.as_str()),
+                    "ambiguous HTTPS account registry source"
+                );
+            }
+        } else {
+            ensure!(
+                self.registry_sources.is_empty(),
+                "HTTPS account registry sources require a default"
+            );
         }
         Ok(())
     }
@@ -135,7 +155,15 @@ impl Resource {
             && Some(self.audience.as_str()) == audience
             && issuer.kinds.first() == Some(&self.kind)
             && (grant.resume.is_none() || self.allow_resume)
-            && (grant.choose.is_none() || self.allow_choose)
+            && grant.choose.as_ref().is_none_or(|scope| {
+                self.allow_choose
+                    && scope.sources.iter().all(|alias| {
+                        self.registry
+                            .iter()
+                            .chain(&self.registry_sources)
+                            .any(|target| target.source == *alias)
+                    })
+            })
             && grant.max_bytes <= self.max_bytes
             && grant.timeout_ms <= self.timeout_ms
     }
@@ -165,7 +193,7 @@ pub(in crate::extensions::platform) fn validate_targets(
                 .http_lookup
                 .as_ref()
                 .context("HTTPS resource missing")?;
-            if let Some(target) = &resource.registry {
+            for target in resource.registry.iter().chain(&resource.registry_sources) {
                 target.validate_scope(upstreams)?;
             }
         }
@@ -207,18 +235,44 @@ impl Prepared {
     /// 业务作用：从部署方批准的账户来源取得本次可投影候选，不申请连接容量。
     /// 参数说明:
     /// - `origin`：原认证所在节点和同代发现快照。
+    /// - `source`：明确选择的同一资源来源，省略时使用部署默认。
     /// - `limit`：该入口独立获准的候选投影上限。
     ///
     /// 返回：当前能够提供完整证据的候选层。来源无新鲜候选或投影超额时返回空集合。
     pub(super) fn candidates(
         &self,
         origin: super::identity_lookup::Origin<'_>,
+        source: Option<&str>,
         limit: usize,
     ) -> Result<Vec<crate::proxy::AccountEndpoint>, Fault> {
         let Transport::Registry(client) = &self.transport else {
             return Err(Fault::Unavailable);
         };
-        Ok(client.candidates(origin.runtime, limit))
+        client.candidates(origin.runtime, source, limit)
+    }
+
+    /// 业务作用：只投影当前进入健康层且原入口授权允许的账户来源别名。
+    /// 参数说明:
+    /// - `origin`：原请求固定的目录和健康权威。
+    /// - `scope`：入口允许观察的来源别名。
+    ///
+    /// 返回：实际可用的同源观察；目录失联或没有可用账户节点时不回显该来源。
+    pub(super) fn sources<'a>(
+        &self,
+        origin: super::identity_lookup::Origin<'_>,
+        scope: &'a [String],
+    ) -> Result<Vec<&'a str>, Fault> {
+        let Transport::Registry(client) = &self.transport else {
+            return Err(Fault::Unavailable);
+        };
+        scope
+            .iter()
+            .filter_map(|alias| match client.source_ready(origin.runtime, alias) {
+                Ok(true) => Some(Ok(alias.as_str())),
+                Ok(false) => None,
+                Err(fault) => Some(Err(fault)),
+            })
+            .collect()
     }
     /// 业务作用：将已验证的账户服务锁定为独立 TLS 客户端及唯一寻址合同。
     /// 参数说明:

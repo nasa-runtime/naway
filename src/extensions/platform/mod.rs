@@ -1101,6 +1101,7 @@ impl Catalog {
                 processor::HTTPS_LOOKUP,
                 processor::HTTPS_LOOKUP_RESUME,
                 processor::HTTPS_LOOKUP_CHOOSE,
+                processor::HTTPS_LOOKUP_SOURCES,
             ];
             if cfg!(feature = "redis-runtime") {
                 features.extend(["redis.lookup.v1", "redis.lookup.resume.v1"]);

@@ -86,11 +86,30 @@ impl Target {
 }
 
 pub(super) struct Client {
-    target: Target,
+    primary: Source,
+    other: Vec<Source>,
     name: ServerName<'static>,
     path: http::Uri,
     connector: TlsConnector,
+}
+
+struct Source {
+    target: Target,
     next: AtomicU64,
+}
+
+impl Source {
+    /// 业务作用：为部署绑定的账户来源保持独立宿主轮询状态。
+    /// 参数说明:
+    /// - `target`：获准使用的确切具名绑定。
+    ///
+    /// 返回：只适用于该来源的固定目标和私有游标。
+    fn new(target: &Target) -> Self {
+        Self {
+            target: target.clone(),
+            next: AtomicU64::new(0),
+        }
+    }
 }
 
 pub(super) struct Payload<'a> {
@@ -101,29 +120,56 @@ pub(super) struct Payload<'a> {
 }
 
 impl Client {
+    /// 业务作用：按真实账户资源的本机批准解析本次已选的源，不跨源补位。
+    /// 参数说明:
+    /// - `alias`：已核对的显式来源，缺席表示部署默认选择。
+    ///
+    /// 返回：该资源承认的源或明确拒绝；错别名不会改变认证资源。
+    fn source(&self, alias: Option<&str>) -> Result<&Source, Fault> {
+        match alias {
+            Some(alias) => std::iter::once(&self.primary)
+                .chain(&self.other)
+                .find(|source| source.target.source == alias)
+                .ok_or(Fault::Unavailable),
+            None => Ok(&self.primary),
+        }
+    }
+
+    /// 业务作用：查询本地已有的发现与健康证据，确认本次请求能展示该来源。
+    /// 参数说明:
+    /// - `runtime`：宿主固定的目录及健康权威。
+    /// - `alias`：当前入口可观察的一个确切来源别名。
+    ///
+    /// 返回：存在有效账户端点时为真。只观察本地快照，不访问注册中心或账户端点。
+    pub(super) fn source_ready(
+        &self,
+        runtime: super::super::identity_lookup::Runtime<'_>,
+        alias: &str,
+    ) -> Result<bool, Fault> {
+        Ok(!self.candidates(runtime, Some(alias), 32)?.is_empty())
+    }
+
     /// 业务作用：使用同代目录为单一批准来源提供本次合法投影的完整候选层。
     /// 参数说明:
     /// - `runtime`：宿主固定的目录及健康权威。
+    /// - `alias`：本次批准使用的源，省略时使用部署默认来源。
     /// - `limit`：认证入口取得的最大候选数量。
     ///
     /// 返回：合格候选，集合无法完整证明时为空。
     pub(super) fn candidates(
         &self,
         runtime: super::super::identity_lookup::Runtime<'_>,
+        alias: Option<&str>,
         limit: usize,
-    ) -> Vec<crate::proxy::AccountEndpoint> {
-        runtime
+    ) -> Result<Vec<crate::proxy::AccountEndpoint>, Fault> {
+        let target = &self.source(alias)?.target;
+        Ok(runtime
             .proxy
-            .account_candidates(
-                runtime.snapshot,
-                &self.target.service,
-                &self.target.source,
-                limit,
-            )
+            .account_candidates(runtime.snapshot, &target.service, &target.source, limit)
             .unwrap_or_default()
             .into_iter()
             .filter(|node| socket_address(node.origin()).is_some())
-            .collect()
+            .collect())
     }
     /// 业务作用：为具名账户来源构造独立的 TLS 验证配置，连接只在实际获批后建立。
     /// 参数说明:
@@ -141,11 +187,11 @@ impl Client {
         tls.alpn_protocols.push(b"http/1.1".to_vec());
         tls.enable_early_data = false;
         Ok(Self {
-            target: target.clone(),
+            primary: Source::new(target),
+            other: resource.registry_sources.iter().map(Source::new).collect(),
             name: ServerName::try_from(resource.server_name.clone())?,
             path: resource.path.parse()?,
             connector: TlsConnector::from(Arc::new(tls)),
-            next: AtomicU64::new(0),
         })
     }
 
@@ -164,17 +210,18 @@ impl Client {
     ) -> Result<Option<Vec<u8>>, Fault> {
         let origin = call.origin.ok_or(Fault::Unavailable)?;
         let runtime = origin.runtime;
+        let source = self.source(call.source)?;
         let default;
         let node = if let Some(node) = call.chosen {
             node
         } else {
-            let ordinal = self.next.fetch_add(1, Ordering::Relaxed);
+            let ordinal = source.next.fetch_add(1, Ordering::Relaxed);
             default = runtime
                 .proxy
                 .account_endpoint(
                     runtime.snapshot,
-                    &self.target.service,
-                    &self.target.source,
+                    &source.target.service,
+                    &source.target.source,
                     ordinal,
                 )
                 .ok_or(Fault::Unavailable)?;

@@ -343,6 +343,8 @@ pub struct LookupChoiceGrant {
     pub max_nodes: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attributes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
