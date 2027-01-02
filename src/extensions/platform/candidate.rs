@@ -7,6 +7,50 @@ use anyhow::{ensure, Result};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, sync::Arc};
 
+/// 将已核对的候选字段拒绝保留到管理面，不需要展开其它内部错误链。
+#[cfg(feature = "lua-scripts")]
+#[derive(Debug)]
+struct FieldRejection {
+    fields: Vec<naway_plugin::headers::ConfigFieldError>,
+}
+
+#[cfg(feature = "lua-scripts")]
+impl std::fmt::Display for FieldRejection {
+    /// 业务作用：按已批准的字段和原因输出候选拒绝摘要，配置内容不进入日志。
+    ///
+    /// 参数说明：
+    /// - `out`：接收管理诊断的格式化器。
+    ///
+    /// 返回：写入成功或传递格式化错误。
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("candidate configuration rejected: ")?;
+        for (index, issue) in self.fields.iter().enumerate() {
+            if index != 0 {
+                out.write_str(", ")?;
+            }
+            write!(out, "{} ({})", issue.path, issue.code)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "lua-scripts")]
+impl std::error::Error for FieldRejection {}
+
+/// 业务作用：只在拒绝信息通过字段合同校验时公开它，避免为了定位问题而回显任意内部错误链。
+///
+/// 参数说明：
+/// - `error`：配置候选生成或准备返回的错误。
+///
+/// 返回：已获批准的字段诊断，或原入口公开的错误摘要。
+pub(crate) fn rejection_summary(error: &anyhow::Error) -> String {
+    #[cfg(feature = "lua-scripts")]
+    if let Some(fields) = error.downcast_ref::<FieldRejection>() {
+        return fields.to_string();
+    }
+    error.to_string()
+}
+
 pub(super) struct Release {
     #[cfg(feature = "node-journal")]
     durable: Option<durable::Scope>,
@@ -183,7 +227,12 @@ impl Catalog {
         Ok(None)
     }
 
-    /// 正式准备许可已成立。先生成目录声明，再以其子集为候选校验参数；任何失败丢弃整代。
+    /// 业务作用：正式准备时先取得目录声明，再按同代配置校验候选，失败不能发布部分状态。
+    ///
+    /// 参数说明：
+    /// - `packages`：本候选引用且已核验的签名插件制品。
+    ///
+    /// 返回：所有目录和校验入口通过时冻结活动声明，结构化拒绝只回显获准字段和原因代码。
     #[cfg(feature = "lua-scripts")]
     pub(super) fn evaluate_catalogs(
         &mut self,
@@ -226,6 +275,15 @@ impl Catalog {
                     opening.validate()?;
                     step.metrics.calls.fetch_add(1, Relaxed);
                     let action = worker.evaluate(&input, bound.grant.limits.max_output_bytes)?;
+                    // 执行等待可能跨越准备权限期限，失权后丢弃校验诊断和方案选择。
+                    opening.validate()?;
+                    if !action.field_errors.is_empty() {
+                        // 错误只使用合同验证过的路径与原因。拒绝当前配置时不允许同时发布选中的声明。
+                        return Err(FieldRejection {
+                            fields: action.field_errors,
+                        }
+                        .into());
+                    }
                     ensure!(!action.reject, "candidate policy rejected");
                     if let Some(choice) = action.choice {
                         ensure!(candidates.contains(&&choice), "unapproved catalog variant");

@@ -81,6 +81,7 @@ pub(in crate::extensions::platform) fn diagnostic_contract(
         write_body: false,
         read_frame: false,
         error_codes: Default::default(),
+        field_error_contract: None,
         stop_retry: false,
         skip_cache: false,
         limit_cache_ttl: false,

@@ -1,6 +1,6 @@
 //! 在独立工作进程内创建没有外部 I/O 能力的 Lua 环境，每次调用使用全新的状态。
 
-use crate::headers::{decode_body, Action, Contract, Event, Reply, View};
+use crate::headers::{decode_body, Action, ConfigFieldError, Contract, Event, Reply, View};
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use mlua::{
@@ -13,6 +13,56 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+
+/// 业务作用：把校验入口的诊断解析为固定字段，阻止用额外属性回显业务原值或自由文本。
+///
+/// 参数说明：
+/// - `value`：Lua 返回的字段错误列表。
+///
+/// 返回：至多十六项按路径排序的原因。稀疏列表、形状错误或额外属性会丢弃整组动作。
+fn parse_config_field_errors(value: Value) -> Result<Vec<ConfigFieldError>> {
+    let items = value.as_table().context("field_errors must be an array")?;
+    let count = items.raw_len();
+    ensure!(
+        (1..=16).contains(&count),
+        "invalid config field error count"
+    );
+    let mut field_errors = Vec::with_capacity(count);
+    for entry in items.clone().pairs::<Value, Table>() {
+        let (index, fields) = entry?;
+        ensure!(
+            matches!(index, Value::Integer(index) if (1..=count as i64).contains(&index)),
+            "invalid config field error index"
+        );
+        for field in fields.clone().pairs::<Value, Value>() {
+            let (key, _) = field?;
+            ensure!(
+                matches!(&key, Value::String(key) if matches!(key.as_bytes().as_ref(), b"path" | b"code")),
+                "unexpected config field error property"
+            );
+        }
+        let path: Value = fields.raw_get("path")?;
+        let code: Value = fields.raw_get("code")?;
+        field_errors.push(ConfigFieldError {
+            path: path
+                .as_string()
+                .context("invalid config field path")?
+                .to_str()?
+                .to_owned(),
+            code: code
+                .as_string()
+                .context("invalid config field reason")?
+                .to_str()?
+                .to_owned(),
+        });
+    }
+    ensure!(
+        field_errors.len() == count,
+        "incomplete config field errors"
+    );
+    field_errors.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    Ok(field_errors)
+}
 
 /// 工作进程准备帧的硬上限，包含源码转义和单入口能力表。
 pub const PREPARE_LIMIT: usize = 2 * 1024 * 1024;
@@ -354,6 +404,9 @@ impl Program {
                             action.reject =
                                 value.as_boolean().context("reject must be a boolean")?;
                             ensure!(self.contract.reject, "reject field outside grant");
+                        }
+                        "field_errors" => {
+                            action.field_errors = parse_config_field_errors(value)?;
                         }
                         "retry" => {
                             use crate::headers::RetryVote;

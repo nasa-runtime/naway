@@ -1,6 +1,6 @@
 //! 普通 HTTP 入口的最小投影和原子返回值。服务地址、原始凭据与宿主内部对象不进入视图。
 
-use crate::{empty_object, schema, Diagnostic, Hook, Manifest};
+use crate::{empty_object, schema, Diagnostic, Hook, Manifest, Runtime};
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
@@ -314,6 +314,22 @@ pub struct LocalResponse {
     pub body: String,
 }
 
+/// 一条已知配置字段及其清单声明的拒绝原因，不携带字段内容。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigFieldError {
+    pub path: String,
+    pub code: String,
+}
+
+/// 候选校验入口可指认的配置投影和静态原因集合。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FieldErrorContract {
+    paths: BTreeSet<String>,
+    codes: BTreeSet<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Action {
@@ -333,6 +349,8 @@ pub struct Action {
     pub outputs: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reject: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub field_errors: Vec<ConfigFieldError>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stop_retry: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -402,6 +420,8 @@ pub struct Contract {
     pub read_frame: bool,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub error_codes: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_error_contract: Option<FieldErrorContract>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub cache_partitions: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -683,6 +703,7 @@ impl Contract {
                         | "response.body.write"
                         | "catalog.publish"
                         | "config.validate"
+                        | "config.field_errors"
                         | "event.read"
                         | "event.reject"
                         | "event.choose"
@@ -1044,6 +1065,37 @@ impl Contract {
             "log templates and capability disagree"
         );
         crate::unique(enabled_logs, 64)?;
+        let field_error_contract = if has("config.field_errors") {
+            // 只读候选校验只能用已批准的配置路径和静态原因解释拒绝，不能携带原值或产生动作。
+            ensure!(
+                matches!(manifest.runtime, Runtime::Lua { .. })
+                    && hook.phase == "validate_config"
+                    && has("config.read")
+                    && has("event.reject")
+                    && !hook.reason_codes.is_empty(),
+                "invalid config field error capability"
+            );
+            let projection = hook
+                .reads
+                .config
+                .as_ref()
+                .context("config field errors require an explicit projection")?;
+            ensure!(
+                projection.mode == "paths",
+                "config field errors require named projection paths"
+            );
+            Some(FieldErrorContract {
+                paths: projection
+                    .paths
+                    .iter()
+                    .chain(&projection.subtrees)
+                    .cloned()
+                    .collect(),
+                codes: hook.reason_codes.iter().cloned().collect(),
+            })
+        } else {
+            None
+        };
         let mut diagnostics = BTreeMap::new();
         for name in enabled_logs {
             let template = manifest
@@ -1108,6 +1160,7 @@ impl Contract {
             } else {
                 BTreeSet::new()
             },
+            field_error_contract,
             stop_retry: attempt_result && has("retry.stop"),
             skip_cache: has("cache.skip"),
             limit_cache_ttl: has("cache.ttl.limit"),
@@ -1408,6 +1461,37 @@ impl Contract {
         slots(&self.inputs, &view.inputs)
     }
 
+    /// 业务作用：核对配置拒绝只包含允许指认的路径和静态原因，屏蔽任意业务数据输出。
+    ///
+    /// 参数说明：
+    /// - `action`：候选校验返回的整组动作。
+    ///
+    /// 返回：只有明确拒绝、仅使用授权路径且原因都已声明时接纳字段信息。
+    fn validate_field_errors(&self, action: &Action) -> Result<()> {
+        if action.field_errors.is_empty() {
+            return Ok(());
+        }
+        let contract = self
+            .field_error_contract
+            .as_ref()
+            .context("config field errors outside grant")?;
+        ensure!(
+            action.reject && action.choice.is_none() && action.field_errors.len() <= 16,
+            "invalid config field error decision"
+        );
+        let mut paths = BTreeSet::new();
+        for error in &action.field_errors {
+            ensure!(
+                (1..=256).contains(&error.path.len())
+                    && contract.paths.contains(&error.path)
+                    && paths.insert(error.path.as_str())
+                    && contract.codes.contains(&error.code),
+                "unknown or duplicate config field error"
+            );
+        }
+        Ok(())
+    }
+
     /// 业务作用：整体检查普通头、尾部、实体与具名输出，禁止合法字段掩盖同组中的其他非法变更。
     ///
     /// 参数说明:
@@ -1415,6 +1499,7 @@ impl Contract {
     ///
     /// 返回：全部动作及必需输出均通过校验时成功，任一越界则整组丢弃。
     pub fn validate_action(&self, action: &Action) -> Result<()> {
+        self.validate_field_errors(action)?;
         if self.principal.is_some() {
             ensure!(
                 action.set_headers.len() == 1

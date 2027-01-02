@@ -723,6 +723,7 @@ impl Call {
                 set_headers,
                 set_trailers,
                 outputs,
+                field_errors: _,
                 reject,
                 stop_retry,
                 retry,

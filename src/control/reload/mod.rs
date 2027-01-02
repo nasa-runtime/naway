@@ -1653,8 +1653,9 @@ async fn apply_reload_input(
         }
         // 拒绝整个非法候选并保留旧快照，不能向数据面发布半完成配置。
         Err(e) => {
-            tracing::error!(trigger, error = %e, "reload rejected, keep old config");
-            history.record_rejected(trigger, cfg_path, old_version, next, e.to_string());
+            let reason = crate::extensions::platform::rejection_summary(&e);
+            tracing::error!(trigger, error = %reason, "reload rejected, keep old config");
+            history.record_rejected(trigger, cfg_path, old_version, next, reason);
             false
         }
     }

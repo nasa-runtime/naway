@@ -3,6 +3,7 @@
 mod candidate;
 #[cfg(feature = "node-journal")]
 pub(crate) use candidate::durable::{CatalogDecision, Confirmation};
+pub(crate) use candidate::rejection_summary;
 mod compile;
 mod diagnostics;
 pub(crate) mod distribution;
