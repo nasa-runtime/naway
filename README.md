@@ -86,6 +86,8 @@ yml:
 安装从同工作区用 `parameter_bindings` 引用来源 `id`，入口仍受配置读取授权约束。
 [参数映射配置](docs/plugins.md#从已加载配置映射安装参数)
 
+需要同时核对发布方时，在相应参数项配置 `publisher_proof.data_id` 和标准 Base64 编码的 Ed25519 `public_key`。证明 Data ID 也须列入必需的 `yml.imports`，并与业务原文一同纳入 `nacos.revision_data_id`。本地仍按 `sha256` 审批原文。证明无效时保留当前代。签名生成方式见[业务参数发布证明](docs/plugins.md#业务参数发布证明)。
+
 完整控制面可通过 `GET /api/config/modules` 查询当前具名模块，通过
 `GET /api/config/modules/{name}` 读取活动模块的 YAML 原文、来源、配置代和 ETag。
 Sentinel 和接口守卫分别使用对应业务权限。其它模块使用配置读取权限。响应保留模块基础文档

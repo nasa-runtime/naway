@@ -224,6 +224,20 @@ return { reject = true }
 
 对于已独立审阅的业务 YAML，可在 `extensions.parameter_documents` 中声明 `id`、`workspace`、`exports`，以及 `document.file` 和 `document.sha256`。文件必须在网关配置目录内，摘要填入审阅原文的 64 字符小写十六进制 SHA-256。宿主核验完整字节后按数据解析 YAML，占位符保留为原文。文件变化后，更新到相符摘要的候选才可生效。内联来源和文件来源共用同一个工作区来源目录及安装绑定格式。
 
+#### 业务参数发布证明
+
+在本地 Nacos 引导的 `plugin_parameter_documents` 中，可为某份业务原文明示发布方。将 `publisher_proof.data_id` 指向单独的 `.yml` Data ID，并填写发布方标准 Base64 编码的 32 字节 Ed25519 `public_key`。证明 Data ID 必须列入必需的 `yml.imports`。提交标记 `nacos.revision_data_id` 的文档摘要集合同时包含业务原文和证明原文。两者均按只读数据处理。
+
+证明原文是只含 `signature` 字段的 JSON 对象。该字段存放标准 Base64 编码的 64 字节 Ed25519 签名。签名消息从 `naway/nacos-parameter-document` 的 UTF-8 字节及一个零字节开始。随后按下列顺序追加字段，每个字段由 4 字节无符号大端长度及该字段的 UTF-8 字节组成。
+
+1. 本地引导的 `nacos.server_addr`、`nacos.namespace`、`application.name`。
+2. 提交标记的 `nacos.group`、`nacos.revision_data_id`。
+3. 参数声明的 `workspace`、`id`、参数 Data ID 的实际导入分组和 `data_id`。
+4. 证明 Data ID 的实际导入分组和 `publisher_proof.data_id`。
+5. 本地批准的参数原文 `sha256`，使用 64 字符小写十六进制。
+
+发布方先写参数原文和对应证明，再写完整提交标记。部署方在本地引导同步批准摘要。宿主复验原文、签名与整组提交标记，验证失败时拒绝该候选，正在服务的节点保留上一有效代。入口仍按工作区、导出路径和 Grant 取得投影。
+
 ### 在发布候选前检查生效参数
 
 用隔离 Lua `prepare` 在正式准备阶段检查插件配置。入口声明 `effects: [read_only]` 和 `prepare.check`，绑定使用 `failure_mode: closed`。授予 `config.read` 后，`ctx.config` 提供本入口获准的生效参数。将绑定加入路由的 `plugins.prepare`，共享同一绑定的路由共用这次候选检查。

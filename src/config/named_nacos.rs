@@ -773,8 +773,15 @@ impl Plan {
                 "invalid or conflicting Nacos revision_data_id"
             );
         }
-        let parameter_documents =
-            parameters::Documents::compile(parameter_input, &refs, &guard, &sentinel)?;
+        let parameter_documents = parameters::Documents::compile(
+            parameter_input,
+            &refs,
+            &guard,
+            &sentinel,
+            &connection,
+            &application,
+            revision.as_deref(),
+        )?;
         ensure!(
             parameter_documents.identity.is_none() || schema_version == Some(5),
             "Nacos plugin parameter documents require bootstrap schema_version: 5"
