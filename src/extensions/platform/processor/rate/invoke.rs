@@ -95,7 +95,7 @@ pub(in crate::extensions::platform) async fn admit(
         let queued = matches!(&step.binding.rate, Some(Binding::Queue(_)));
         let decision = match &step.binding.rate {
             Some(Binding::Queue(policy)) => op.schedule(lease, used, parts, *policy, expires).await,
-            _ => op.decide(lease, used, generation, expires).await,
+            _ => op.decide(lease, used, parts, generation, expires).await,
         };
         match decision {
             Ok(Decision::Allow) => {
@@ -256,6 +256,7 @@ impl Operation {
     /// 参数说明:
     /// - `lease`：控制执行和账本访问的同代许可。
     /// - `used`：当前必须联合复验的授权集合。
+    /// - `parts`：保存强制认证链已经签发的主体许可。
     /// - `generation`：投递给计算服务的配置版本。
     /// - `expires`：前序身份等保护赋予的请求级截止。
     ///
@@ -264,6 +265,7 @@ impl Operation {
         &self,
         lease: &Lease,
         used: &[bool],
+        parts: &Parts,
         generation: u64,
         expires: Option<Instant>,
     ) -> Result<Decision, Fault> {
@@ -275,10 +277,23 @@ impl Operation {
         let budget = Instant::now() + Duration::from_millis(bound.binding.timeout_ms);
         let deadline = expires.map_or(budget, |d| d.min(budget));
         let _permit = slot.permit()?;
+        // 主体维度只从已经通过认证授权的发送许可中取得，读取头部不能获得分桶资格。
+        let dimension = if self.rule.key == "principal" {
+            Some(
+                parts
+                    .extensions
+                    .get::<SendGuard>()
+                    .and_then(SendGuard::principal_key)
+                    .ok_or(Fault::Unavailable)?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
         let operation = {
             // 预留会建立或更换桶的合同，须在现役授权门内完成，避免退役请求占用新代容量。
             let _gate = lease.validate(used).map_err(|_| Fault::Unavailable)?;
-            lease.book.rates.begin(self, serial()?)?
+            lease.book.rates.begin(self, dimension, serial()?)?
         };
         for _ in 0..=self.rule.state.max_conflict_retries {
             let snap = {

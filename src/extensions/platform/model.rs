@@ -932,4 +932,7 @@ pub struct RateTarget {
     pub domain: String,
     pub policy: String,
     pub mode: String,
+    /// 受批准许的计量维度。省略时沿用路由维度。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
 }

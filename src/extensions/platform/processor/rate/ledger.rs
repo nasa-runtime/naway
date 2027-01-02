@@ -11,7 +11,7 @@ use std::{
 
 // 预留回执、容器扩容和索引空间。账本不保留配置、原始请求或已消耗的状态内容。
 pub(super) const RECEIPT_BYTES: usize = 128;
-const MAX_BUCKETS: usize = 4096;
+pub(super) const MAX_BUCKETS: usize = 4096;
 const MAX_RECEIPTS: usize = 4 * 1024 * 1024;
 
 #[derive(Default, Debug)]
@@ -20,13 +20,20 @@ pub(in crate::extensions::platform::processor) struct Ledger {
 }
 #[derive(Default, Debug)]
 struct Accounts {
-    buckets: BTreeMap<String, Bucket>,
+    policies: BTreeMap<String, Policy>,
+    buckets: usize,
     sequence: u64,
     receipts: usize,
 }
 #[derive(Default, Debug)]
-struct Bucket {
+struct Policy {
     contract: String,
+    buckets: BTreeMap<Option<String>, Bucket>,
+    pending: usize,
+    receipts: usize,
+}
+#[derive(Default, Debug)]
+struct Bucket {
     version: u64,
     state: Option<(Instant, Arc<[u8]>)>,
     pending: usize,
@@ -42,6 +49,7 @@ pub(super) enum Decision {
 pub(super) struct Pending<'a> {
     ledger: &'a Ledger,
     op: &'a Operation,
+    dimension: Option<String>,
     id: u64,
 }
 pub(super) struct Snapshot {
@@ -62,6 +70,24 @@ fn millis(t: Instant) -> u64 {
         .as_millis() as u64
 }
 impl Bucket {
+    /// 业务作用：区分仍占用状态额度的主体和只保留历史回执的主体。
+    /// 参数说明:
+    /// - `now`：账本的当前单调时刻。
+    ///
+    /// 返回：仍有计算中操作或有效算法状态时为真。
+    fn active(&self, now: Instant) -> bool {
+        self.pending != 0 || self.state.as_ref().is_some_and(|(until, _)| *until > now)
+    }
+
+    /// 业务作用：辨别能否安全回收当前维度，防止用容量压力驱逐仍在记账的主体。
+    /// 参数说明:
+    /// - `now`：账本的当前单调时刻。
+    ///
+    /// 返回：仍有在途、有效状态或未过期回执时为真。
+    fn occupied(&self, now: Instant) -> bool {
+        self.active(now) || self.expiry.last().is_some_and(|(until, _)| *until > now)
+    }
+
     /// 业务作用: 回收已越过各自期限的状态和回执。
     ///
     /// 参数说明:
@@ -88,6 +114,53 @@ impl Bucket {
         before - self.receipts.len()
     }
 }
+impl Policy {
+    /// 业务作用：在同一规则中按实际状态占用计数，历史回执继续使用自己的额度。
+    /// 参数说明:
+    /// - `now`：检查所有维度时使用的同一单调时刻。
+    ///
+    /// 返回：仍保存有效状态或保有在途操作的维度数。
+    fn active_keys(&self, now: Instant) -> usize {
+        self.buckets
+            .values()
+            .filter(|bucket| bucket.active(now))
+            .count()
+    }
+
+    /// 业务作用：在同一策略中清理已证明空闲的维度，同步调整回执和桶的占用。
+    /// 参数说明:
+    /// - `now`：同一轮回收使用的账本时间。
+    ///
+    /// 返回：收回的维度数和回执数，供节点总量同步更新。
+    fn reclaim(&mut self, now: Instant) -> (usize, usize) {
+        let previous_buckets = self.buckets.len();
+        let previous_receipts = self.receipts;
+        self.buckets.retain(|_, bucket| {
+            self.receipts -= bucket.reclaim(now);
+            bucket.occupied(now)
+        });
+        (
+            previous_buckets - self.buckets.len(),
+            previous_receipts - self.receipts,
+        )
+    }
+
+    /// 业务作用：校验整组已有状态能否交给候选计量合同，防止多维切换时默默重开桶。
+    /// 参数说明:
+    /// - `op`：需要承接该策略的候选操作。
+    /// - `now`：当前统一的账本采样时刻。
+    ///
+    /// 返回：活跃维度仍在容量内且合同能够承接时为真。
+    fn compatible(&self, op: &Operation, now: Instant) -> bool {
+        (self.buckets.len() <= op.rule.state.max_active_keys
+            || self.active_keys(now) <= op.rule.state.max_active_keys)
+            && (self.contract == op.contract
+                || (self.pending == 0
+                    && self.buckets.values().all(|bucket| {
+                        bucket.state.as_ref().is_none_or(|(until, _)| *until <= now)
+                    })))
+    }
+}
 impl Accounts {
     /// 业务作用: 在增加账本占用前按各自期限回收已失效记录。
     ///
@@ -96,10 +169,26 @@ impl Accounts {
     ///
     /// 返回: 同步更新总占用，仍有状态、回执或在途操作的桶继续保留。
     fn reclaim_all(&mut self, now: Instant) {
-        self.buckets.retain(|_, b| {
-            self.receipts -= b.reclaim(now);
-            b.pending != 0 || b.state.is_some() || !b.receipts.is_empty()
+        self.policies.retain(|_, policy| {
+            let (buckets, receipts) = policy.reclaim(now);
+            self.buckets -= buckets;
+            self.receipts -= receipts;
+            !policy.buckets.is_empty()
         });
+    }
+
+    /// 业务作用：优先回收本策略的已失效记录，避免检查新主体时扫描无关工作区。
+    /// 参数说明:
+    /// - `key`：宿主冻结的计量策略键。
+    /// - `now`：当前账本采样时刻。
+    ///
+    /// 返回：同步更新本策略及节点占用。策略尚未使用时没有副作用。
+    fn reclaim_policy(&mut self, key: &str, now: Instant) {
+        if let Some(policy) = self.policies.get_mut(key) {
+            let (buckets, receipts) = policy.reclaim(now);
+            self.buckets -= buckets;
+            self.receipts -= receipts;
+        }
     }
 }
 impl Ledger {
@@ -112,49 +201,86 @@ impl Ledger {
     /// 返回: 合同兼容或没有活跃状态和在途受理时返回真。
     pub(in crate::extensions::platform::processor) fn compatible(&self, op: &Operation) -> bool {
         let accounts = self.inner.lock();
-        accounts.buckets.get(&op.key).is_none_or(|b| {
-            b.contract == op.contract
-                || (b.pending == 0
-                    && b.state
-                        .as_ref()
-                        .is_none_or(|(until, _)| *until <= Instant::now()))
-        })
+        accounts
+            .policies
+            .get(&op.key)
+            .is_none_or(|policy| policy.compatible(op, Instant::now()))
     }
 
     /// 业务作用: 预留原操作的在途位，并按合同选择或建立唯一计量桶。
     ///
     /// 参数说明:
     /// - `op`：已复核授权及计量域的本次操作。
+    /// - `dimension`：仅由可信主体导出的维度指纹，路由计量不需要主体维度。
     /// - `id`：宿主在本进程内分配的不可复用操作号。
     ///
     /// 返回: 返回持有预留的操作句柄。活跃状态不兼容或容量不足时拒绝。
-    pub(super) fn begin<'a>(&'a self, op: &'a Operation, id: u64) -> Result<Pending<'a>, Fault> {
+    pub(super) fn begin<'a>(
+        &'a self,
+        op: &'a Operation,
+        dimension: Option<String>,
+        id: u64,
+    ) -> Result<Pending<'a>, Fault> {
         let mut accounts = self.inner.lock();
         let now = Instant::now();
-        if !accounts.buckets.contains_key(&op.key) {
+        if accounts.buckets >= MAX_BUCKETS
+            && accounts
+                .policies
+                .get(&op.key)
+                .is_none_or(|policy| !policy.buckets.contains_key(&dimension))
+        {
             accounts.reclaim_all(now);
-            if accounts.buckets.len() >= MAX_BUCKETS {
-                return Err(Fault::Capacity);
-            }
         }
-        let b = accounts.buckets.entry(op.key.clone()).or_default();
-        let expired = b.reclaim(now);
-        if b.contract != op.contract {
-            if b.pending != 0 || b.state.is_some() {
-                accounts.receipts -= expired;
-                return Err(Fault::Unavailable);
-            }
-            b.contract = op.contract.clone();
+        if accounts.policies.get(&op.key).is_some_and(|policy| {
+            policy.contract != op.contract
+                || (policy.buckets.len() >= op.rule.state.max_active_keys
+                    && !policy.buckets.contains_key(&dimension))
+        }) {
+            accounts.reclaim_policy(&op.key, now);
         }
-        if b.pending >= op.domain.max_pending {
-            accounts.receipts -= expired;
+        let Accounts {
+            policies,
+            buckets,
+            ..
+        } = &mut *accounts;
+        if *buckets >= MAX_BUCKETS
+            && policies
+                .get(&op.key)
+                .is_none_or(|policy| !policy.buckets.contains_key(&dimension))
+        {
             return Err(Fault::Capacity);
         }
-        b.pending += 1;
-        accounts.receipts -= expired;
+        let policy = policies.entry(op.key.clone()).or_default();
+        // 重新核对已有状态及在途额度，避免候选检查后晚到的旧请求改变维度交接前提。
+        if !policy.compatible(op, now) {
+            return Err(Fault::Unavailable);
+        }
+        if policy.pending >= op.domain.max_pending {
+            return Err(Fault::Capacity);
+        }
+        let active = policy
+            .buckets
+            .get(&dimension)
+            .is_some_and(|b| b.active(now));
+        // 只有即将新增的活跃维度需要再占一个状态位置。已有回执仍保留到原有效期。
+        if !active
+            && policy.buckets.len() >= op.rule.state.max_active_keys
+            && policy.active_keys(now) >= op.rule.state.max_active_keys
+        {
+            return Err(Fault::Capacity);
+        }
+        if !policy.buckets.contains_key(&dimension) {
+            *buckets += 1;
+        }
+        policy.buckets.entry(dimension.clone()).or_default().pending += 1;
+        if policy.contract != op.contract {
+            policy.contract.clone_from(&op.contract);
+        }
+        policy.pending += 1;
         Ok(Pending {
             ledger: self,
             op,
+            dimension,
             id,
         })
     }
@@ -167,9 +293,13 @@ impl Pending<'_> {
     /// 返回: 返回供本次纯计算使用的状态副本。无法定位预留桶时终止操作。
     pub(super) fn snapshot(&self) -> Result<Snapshot, Fault> {
         let mut accounts = self.ledger.inner.lock();
-        let b = accounts
-            .buckets
+        let policy = accounts
+            .policies
             .get_mut(&self.op.key)
+            .ok_or(Fault::Unavailable)?;
+        let b = policy
+            .buckets
+            .get_mut(&self.dimension)
             .ok_or(Fault::Unavailable)?;
         let captured = Instant::now();
         let expired = b.reclaim(captured);
@@ -179,6 +309,7 @@ impl Pending<'_> {
             now_ms: millis(captured),
             value: b.state.as_ref().map(|(_, v)| v.clone()),
         };
+        policy.receipts -= expired;
         accounts.receipts -= expired;
         Ok(snapshot)
     }
@@ -206,17 +337,31 @@ impl Pending<'_> {
             return Err(Fault::InvalidReply);
         }
         let mut accounts = self.ledger.inner.lock();
-        if accounts.receipts >= MAX_RECEIPTS {
-            accounts.reclaim_all(Instant::now());
-        }
         let now = Instant::now();
+        if accounts.receipts >= MAX_RECEIPTS {
+            accounts.reclaim_all(now);
+        } else if accounts
+            .policies
+            .get(&op.key)
+            .is_some_and(|policy| policy.receipts >= op.domain.max_receipts)
+        {
+            // 同一策略的旧回执共同占用域容量，清理后才可拒绝仍未获得容量的新提案。
+            accounts.reclaim_policy(&op.key, now);
+        }
         let Accounts {
-            buckets,
+            policies,
             sequence,
             receipts,
+            ..
         } = &mut *accounts;
-        let b = buckets.get_mut(&op.key).ok_or(Fault::Unavailable)?;
-        *receipts -= b.reclaim(now);
+        let policy = policies.get_mut(&op.key).ok_or(Fault::Unavailable)?;
+        let b = policy
+            .buckets
+            .get_mut(&self.dimension)
+            .ok_or(Fault::Unavailable)?;
+        let expired = b.reclaim(now);
+        *receipts -= expired;
+        policy.receipts -= expired;
         let now = Instant::now();
         // 原操作的受理期限到达后，已有回执也不能恢复本次请求的交付资格。
         if now >= deadline {
@@ -234,7 +379,7 @@ impl Pending<'_> {
         {
             return Ok(None);
         }
-        if b.receipts.len() >= op.domain.max_receipts || *receipts >= MAX_RECEIPTS {
+        if policy.receipts >= op.domain.max_receipts || *receipts >= MAX_RECEIPTS {
             return Err(Fault::Capacity);
         }
         // 回执固定采样时刻起算的重试期限，查询或投递都不能延长它。
@@ -263,6 +408,7 @@ impl Pending<'_> {
             now + Duration::from_millis(op.domain.receipt_ttl_ms),
             self.id,
         ));
+        policy.receipts += 1;
         *receipts += 1;
         Ok(Some(decision))
     }
@@ -274,8 +420,11 @@ impl Drop for Pending<'_> {
     ///
     /// 返回: 只减少该桶的占用，已提交状态和回执保留到各自期限。
     fn drop(&mut self) {
-        if let Some(b) = self.ledger.inner.lock().buckets.get_mut(&self.op.key) {
-            b.pending -= 1;
+        if let Some(policy) = self.ledger.inner.lock().policies.get_mut(&self.op.key) {
+            if let Some(bucket) = policy.buckets.get_mut(&self.dimension) {
+                bucket.pending -= 1;
+                policy.pending -= 1;
+            }
         }
     }
 }

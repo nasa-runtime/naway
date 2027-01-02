@@ -95,6 +95,7 @@ pub(in crate::extensions::platform) fn validate_grant(grant: &Grant) -> Result<(
         identifier(&t.policy)?;
         ensure!(
             t.mode == "managed"
+                && matches!(t.key.as_deref().unwrap_or("route"), "route" | "principal")
                 && grant.scope.routes.contains(&t.route)
                 && grant.scope.methods.contains(&t.method)
                 && seen.insert((&t.route, &t.method, &t.domain, &t.policy)),
@@ -161,7 +162,7 @@ impl Operation {
     /// 返回: 返回策略、提供者、绑定和域等可回显字段，不暴露算法状态。
     pub(in crate::extensions::platform) fn describe(&self) -> Value {
         json!({"policy":self.rule.id,"provider":self.rule.provider.kind,"binding":self.rule.provider.binding,
-            "domain":self.domain.id,"scope":"local","key":"route","phase":phase(&self.rule),"after":self.rule.after})
+            "domain":self.domain.id,"scope":"local","key":self.rule.key,"phase":phase(&self.rule),"after":self.rule.after})
     }
 }
 
@@ -322,7 +323,7 @@ impl Rules {
             identifier(&d.id)?;
             ensure!(
                 d.scope == "local"
-                    && d.max_active_keys == 1
+                    && (1..=ledger::MAX_BUCKETS).contains(&d.max_active_keys)
                     && (1..=65536).contains(&d.max_state_bytes)
                     && (1..=256).contains(&d.max_pending)
                     && (1..=1_000_000).contains(&d.max_receipts)
@@ -353,10 +354,17 @@ impl Rules {
                 identifier(id)?;
             }
             naway_plugin::unique(&r.after, 16)?;
+            let valid_key = match r.key.as_str() {
+                "route" => r.state.max_active_keys == 1,
+                "principal" => {
+                    phase(r) == "rate_limit"
+                        && (1..=ledger::MAX_BUCKETS).contains(&r.state.max_active_keys)
+                }
+                _ => false,
+            };
             ensure!(
-                r.key == "route"
+                valid_key
                     && r.state.scope == "local"
-                    && r.state.max_active_keys == 1
                     && (1..=65536).contains(&r.state.max_state_bytes)
                     && (1..=86_400_000).contains(&r.state.idle_ttl_ms)
                     && r.state.max_conflict_retries <= 8,
@@ -632,6 +640,7 @@ impl Rules {
     /// - `workspace`：经宿主解析的路由工作区。
     /// - `proxy`：拥有路由的代理标识。
     /// - `route`：用于复核方法、路径和回源形态的路由。
+    /// - `ownership`：用于隔离租户、环境和工作区计量状态的候选归属。
     /// - `requirement`：预先批准的强制策略集合。
     /// - `plan`：等待关联受管速率步骤的执行计划。
     ///
@@ -641,6 +650,7 @@ impl Rules {
         workspace: &str,
         proxy: &str,
         route: &RouteCfg,
+        ownership: &crate::control::ownership::OwnershipCatalog,
         requirement: Option<&RouteRequirement>,
         plan: &mut Plan,
     ) -> Result<()> {
@@ -724,6 +734,7 @@ impl Rules {
             "rate_limit requires an exact ordinary HTTP route without redirects or early data"
         );
         let methods = methods(route)?;
+        let owner = ownership.route_owner(proxy, &route.id);
         let mut ordered = BTreeSet::new();
         while !pending.is_empty() {
             // 规则依赖只能收窄现有顺序，不能提前取得排队或并发资源。
@@ -758,6 +769,7 @@ impl Rules {
                 .context("rate domain not in this workspace")?;
             ensure!(
                 self.attached.insert((workspace.to_owned(), d.id.clone()))
+                    && r.state.max_active_keys <= d.max_active_keys
                     && r.state.max_state_bytes <= d.max_state_bytes
                     && bound.binding.order == 0
                     && bound.when.is_none()
@@ -766,6 +778,17 @@ impl Rules {
                     && methods.iter().all(|m| bound.methods.contains(m)),
                 "rate domain, method, order or capacity mismatch"
             );
+            // 主体桶必须由路由自己的强制身份链提供，匿名或可跳过的策略不能建立主体状态。
+            let principal_contract = if r.key == "principal" {
+                ensure!(required.contains(&r.id), "principal rate must be required");
+                let auth = requirement
+                    .and_then(|required| required.authentication.as_ref())
+                    .filter(|auth| auth.mode == "required")
+                    .context("principal rate requires credential authentication")?;
+                Some(auth)
+            } else {
+                None
+            };
             let format = match bound.rate.as_ref().context("not a rate binding")? {
                 Binding::Builtin(_) => {
                     ensure!(r.provider.kind == "builtin", "rate provider mismatch");
@@ -795,14 +818,17 @@ impl Rules {
                                     && &t.method == method
                                     && t.domain == d.id
                                     && t.policy == r.id
-                                    && t.mode == "managed")),
+                                    && t.mode == "managed"
+                                    && t.key.as_deref().unwrap_or("route") == r.key)),
                         "rate target not granted"
                     );
                     provider.link(bound, &r, d, grant.max_state_bytes)?;
                     &provider.contract.state_format
                 }
             };
-            let key = digest(&serde_json::to_vec(&(workspace, proxy, &route.id, &r.id))?);
+            let key = digest(&serde_json::to_vec(&(
+                owner, workspace, proxy, &route.id, &r.id,
+            ))?);
             let contract = digest(&serde_json::to_vec(&(
                 &bound.artifact,
                 // 内置桶自行承接参数变化。外部实现未证明跨配置兼容前不能复用其状态。
@@ -815,6 +841,8 @@ impl Rules {
                 format,
                 &d.id,
                 &r.state.scope,
+                &r.key,
+                principal_contract,
             ))?);
             plan.digest = digest(&serde_json::to_vec(&(
                 "rate.v1",
@@ -946,6 +974,10 @@ impl Rules {
             .domains
             .get(&(workspace.to_owned(), rule.state.domain.clone()))
             .context("circuit domain not in this workspace")?;
+        ensure!(
+            domain.max_active_keys == 1,
+            "circuit domain requires a single state"
+        );
         let (acquire, a) = entries.next().context("missing circuit_acquire")?;
         let (record, r) = entries.next().context("missing circuit_record")?;
         // 上游以 5xx 结束不能证明写操作没有生效。仅安全读取可改写已发送的失败表示。

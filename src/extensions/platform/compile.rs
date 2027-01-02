@@ -1374,7 +1374,7 @@ impl<'a> Registry<'a> {
             plan.path_limits = limits;
             #[cfg(feature = "plugin-processor")]
             self.rates
-                .link(workspace, proxy, route, required, &mut plan)?;
+                .link(workspace, proxy, route, ownership, required, &mut plan)?;
             #[cfg(feature = "plugin-processor")]
             self.claims.link(route, required, &mut plan)?;
             #[cfg(feature = "plugin-processor")]
