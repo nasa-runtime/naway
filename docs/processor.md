@@ -383,9 +383,9 @@ resume:
 ## 13 读取同一笔受管账户查询
 
 授权处理器可要求主体来自同一请求中明确批准的认证查询。它的签名清单在 `reads.lookup` 声明逻辑别名，
-在 `reads.principal` 声明可见字段，并要求 `lookup.consume`。部署描述必须声明 `lookup.consume.v1`。
+在 `reads.principal` 声明可见字段，并要求 `lookup.consume`。gRPC 和受管 HTTPS JSON 的每个批准副本都须协商 `lookup.consume.v1`。
 
-授权 Grant 使用 `principal_lookup` 锁定认证绑定、部署引用、传输、查询别名、资源和修订，并用
+授权 Grant 与 Admin 授权表单均使用 `principal_lookup` 锁定认证绑定、部署引用、传输、查询别名、资源和修订，并用
 `principal_read` 批准字段。传输声明接受 `https` 或 `redis`。
 将此授权绑定列入路由保护的 `required_bindings`。下面的授权入口读取同一路由的 `verify` 对 `me` 的查询。
 

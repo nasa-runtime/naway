@@ -33,6 +33,8 @@ hooks:
 
 `deny` 只能使用签名入口列出的原因。 `failure.code` 可用 `unavailable`、`invalid_reply` 或 `capacity`。业务拒绝返回 403。授权撤销、连接异常、重复 JSON 字段、未知动作、响应超预算和关联不符均不能形成允许结果，受保护业务上游不会收到请求。此入口的原始 JSON 请求与响应以实际字节核算，无需接收原始凭据、主体元数据或主动诊断。
 
+HTTPS 授权可以独立申请 `lookup.consume`，从本次认证已完成的受管账户查询读取获准主体字段。每个 HTTPS 副本须协商 `lookup.consume.v1`。Grant 的 `principal_lookup` 固定原认证绑定、部署服务、传输、别名、资源和修订，调用输入继续使用 `authorize.identity`。原认证或先行依赖撤销时，宿主关闭未结束的授权调用。[同一笔受管账户查询配置](processor.md#13-读取同一笔受管账户查询)
+
 ## HTTPS JSON Bearer 认证
 
 签名清单在同一个 `naway.processor/v1` 运行方式下声明 `authenticate`，使用 `credential.bearer.read`、`principal.propose` 与候选主体 Schema。独立的 Grant 绑定发行者、允许的主体类别、受众、可发行字段和最长寿命。请求在同一 `invoke` 路径携带唯一的 `authenticate` 视图。[认证清单和主体 Schema](processor.md#发布方声明)

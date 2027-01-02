@@ -403,6 +403,17 @@ export function grantEditor(ui, version, hook) {
     if (hook.phase === "request_headers" && hook.reads.principal) {
       data.principal_output = { issuer: "", kind: "", audience: "", service: "" };
     }
+    if (hook.phase === "authorize" && hook.requires.includes("lookup.consume")) {
+      // 消费权限须点名原认证及其实际依赖。相同别名不具有跨部署、传输或修订的读取资格。
+      data.principal_lookup = {
+        binding: "",
+        service_ref: "",
+        transport: "",
+        alias: hook.reads.lookup,
+        resource: "",
+        revision: "",
+      };
+    }
     if (hook.phase === "admit") {
       data.admission = { policy: "", min_cost: 1, max_cost: 1 };
     }

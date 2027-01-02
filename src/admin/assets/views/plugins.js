@@ -1996,6 +1996,7 @@ export function mount(root, session, openReviews, focus = {}) {
               target_fields: item.target_fields,
               principal: item.principal,
               principal_read: item.principal_read,
+              principal_lookup: item.principal_lookup,
               principal_output: item.principal_output,
               admission: item.admission,
               signing_templates: item.signing_templates,

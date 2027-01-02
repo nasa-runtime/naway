@@ -1153,6 +1153,7 @@ impl Catalog {
                       "actions":["proceed","replace","failure"],"max_values":32,"max_bytes":131072},
                     "naway.processor/v1":{"phases":["authenticate","authorize","admit","sign_attempt"],"transport":"https",
                       "actions":["allow","deny","failure"],
+                      "authorize_features":["lookup.consume.v1"],
                       "authenticate_actions":["principal","invalid","failure"],
                       "admit_actions":["admission","deny","failure"],
                       "sign_attempt_actions":["sign_plan","deny","failure"],"max_bytes":131072}

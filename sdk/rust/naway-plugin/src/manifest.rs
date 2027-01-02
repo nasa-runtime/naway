@@ -531,10 +531,7 @@ impl Hook {
                 matches!(
                     phase,
                     "authenticate" | "authorize" | "admit" | "sign_attempt"
-                ) && !self
-                    .requires
-                    .iter()
-                    .any(|name| matches!(name.as_str(), "log.emit" | "lookup.consume"))
+                ) && !self.requires.iter().any(|name| name == "log.emit")
             }
             Runtime::Http {
                 ..
@@ -672,13 +669,14 @@ impl Hook {
         );
         if let Some(alias) = &self.reads.lookup {
             identifier(alias)?;
+            let grpc = matches!(&package.runtime, Runtime::Grpc { .. });
+            let consumer =
+                phase == "authorize" && has("lookup.consume") && self.reads.principal.is_some();
+            // 账户读取需要可表达查询输入的运行方式。授权消费只取得经过宿主验证的主体投影。
             ensure!(
-                matches!(&package.runtime, Runtime::Grpc { .. })
-                    && !has("credential.bearer.read")
-                    && ((phase == "authenticate" && !has("lookup.consume"))
-                        || (phase == "authorize"
-                            && has("lookup.consume")
-                            && self.reads.principal.is_some())),
+                !has("credential.bearer.read")
+                    && ((grpc && phase == "authenticate" && !has("lookup.consume"))
+                        || (consumer && (grpc || package.runtime.https_decision()))),
                 "managed lookup requires a dedicated authentication input or authorized consumer"
             );
         }

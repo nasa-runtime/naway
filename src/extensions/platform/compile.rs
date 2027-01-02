@@ -1778,7 +1778,8 @@ fn check_grant(grant: &Grant, package: &Package, entry: &Hook) -> Result<()> {
     ensure!(
         grant.principal_lookup.is_none()
             || (entry.phase == "authorize"
-                && matches!(&package.manifest.runtime, Runtime::Grpc { .. })),
+                && (matches!(&package.manifest.runtime, Runtime::Grpc { .. })
+                    || package.manifest.runtime.https_decision())),
         "managed lookup consumer requires a remote authorization entry"
     );
     ensure!(
