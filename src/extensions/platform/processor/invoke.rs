@@ -8,8 +8,9 @@ use super::super::{
     trace::{Span, Trace},
 };
 use super::{
-    dependencies::LookupKind, identity_lookup::Call, Client, Decision, Plan, Protection, Remote,
-    Step,
+    dependencies::LookupKind,
+    identity_lookup::{Call, Origin, Runtime},
+    Client, Decision, Plan, Protection, Remote, Step,
 };
 pub(crate) use attempt::{Attempt, Attempts};
 use http::{request::Parts, HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -307,6 +308,7 @@ struct LookupAdmission<'a> {
     lease: &'a Arc<Lease>,
     trace: &'a Trace,
     used: &'a std::sync::atomic::AtomicBool,
+    origin: Origin<'a>,
 }
 
 impl Invocation<'_> {
@@ -508,8 +510,7 @@ impl Principal {
 /// - `used`：当前请求实际依赖的授权位置。
 /// - `parts`：请求的头部和业务转发上下文。
 /// - `request_id`：宿主产生的关联标识。
-/// - `generation`：本次请求持有的快照编号。
-/// - `limiter`：节点的共享计数连接来源，仅集群额度使用。
+/// - `runtime`：请求的同代目录、节点健康权威及共享计数连接。
 ///
 /// 返回：全部裁决通过才登记发送门禁，缺失或无效凭据返回 401，无权限返回 403，其余失败返回 503。
 pub(in crate::extensions::platform) async fn authorize(
@@ -518,9 +519,10 @@ pub(in crate::extensions::platform) async fn authorize(
     used: &mut [bool],
     parts: &mut Parts,
     request_id: &str,
-    generation: u64,
-    limiter: &dyn crate::runtime::state::RateLimiter,
+    runtime: Runtime<'_>,
 ) -> Result<Option<(Value, Instant)>, StatusCode> {
+    let generation = runtime.snapshot.version;
+    let limiter = runtime.limiter;
     let policy = plan.protection.as_ref().ok_or(FAILED)?;
     if generation == 0
         || request_id.is_empty()
@@ -652,6 +654,11 @@ pub(in crate::extensions::platform) async fn authorize(
                         lease,
                         trace: &trace,
                         used: &lookup_used,
+                        origin: Origin {
+                            runtime,
+                            lease,
+                            used,
+                        },
                     }),
                 },
             )
@@ -883,6 +890,10 @@ impl Request<'_> {
                         started: invocation.started,
                         deadline,
                         dependency: dependency.as_deref(),
+                        origin: invocation
+                            .lookup_admission
+                            .as_ref()
+                            .map(|entry| entry.origin),
                     },
                     bytes,
                 )

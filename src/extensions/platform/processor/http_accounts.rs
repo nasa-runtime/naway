@@ -1,4 +1,6 @@
-//! 认证入口可预读，或在原处理器流上提出一次读取。宿主将凭据交给固定账户服务。
+//! 认证入口可预读，或在原处理器流上提出一次读取。宿主将凭据交给独立批准的账户服务。
+
+mod registry;
 
 use super::{
     super::{model, supervision::Fault},
@@ -7,7 +9,7 @@ use super::{
     identity_lookup::{Call, Record},
     HTTPS_LOOKUP, HTTPS_LOOKUP_RESUME,
 };
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use http::HeaderValue;
 use naway_plugin::identifier;
 use naway_processor::v1;
@@ -40,7 +42,18 @@ pub(super) struct Resource {
     issuer: String,
     audience: String,
     kind: String,
-    address: SocketAddr,
+    #[serde(
+        default,
+        deserialize_with = "super::super::model::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    address: Option<SocketAddr>,
+    #[serde(
+        default,
+        deserialize_with = "super::super::model::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    registry: Option<registry::Target>,
     server_name: String,
     path: String,
     ca_pem: String,
@@ -67,9 +80,12 @@ impl Resource {
             identifier(id)?;
         }
         ensure!(
-            self.address.port() != 0
-                && !self.address.ip().is_unspecified()
-                && !self.address.ip().is_multicast()
+            self.address.is_some() != self.registry.is_some()
+                && self.address.is_none_or(|address| {
+                    address.port() != 0
+                        && !address.ip().is_unspecified()
+                        && !address.ip().is_multicast()
+                })
                 && super::policy::literal(&self.path)
                 && self.path.len() <= 256
                 && !self.ca_pem.is_empty()
@@ -85,9 +101,15 @@ impl Resource {
                 && (1..=5_000).contains(&self.timeout_ms),
             "invalid managed HTTPS account resource"
         );
-        http_transport::endpoint(&self.server_name, self.address, &self.path)?;
-        let roots = reqwest::Certificate::from_pem_bundle(self.ca_pem.as_bytes())?;
-        ensure!(!roots.is_empty(), "account resource trust root missing");
+        // 此处仅校验名称和路径。具名来源的实际物理地址由绑定后的运行目录提供。
+        let address = self
+            .address
+            .unwrap_or(SocketAddr::from(([127, 0, 0, 1], 443)));
+        http_transport::endpoint(&self.server_name, address, &self.path)?;
+        crate::tls::root_store_from_ca_bytes(self.ca_pem.as_bytes(), "HTTPS account CA")?;
+        if let Some(target) = &self.registry {
+            target.validate()?;
+        }
         Ok(())
     }
 
@@ -115,10 +137,49 @@ impl Resource {
     }
 }
 
+/// 业务作用：禁止账户来源声明借用同名的任意上游绑定，在候选接流前核验精确归属。
+/// 参数说明:
+/// - `catalog`：同代已安装且路由上启用的入口。
+/// - `upstreams`：候选中可参加注册发现的逻辑服务表。
+///
+/// 返回：每个实际认证资源的具名来源均按部署绑定时通过。
+pub(in crate::extensions::platform) fn validate_targets(
+    catalog: &super::Catalog,
+    upstreams: &crate::config::model::UpstreamsCfg,
+) -> Result<()> {
+    for route in &catalog.routes {
+        for step in &route.plan.steps {
+            if !selected(&step.binding.grant) {
+                continue;
+            }
+            let resource = step
+                .binding
+                .decision
+                .as_ref()
+                .context("HTTPS decision missing")?
+                .deployment()?
+                .http_lookup
+                .as_ref()
+                .context("HTTPS resource missing")?;
+            if let Some(target) = &resource.registry {
+                target.validate_scope(upstreams)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+enum Transport {
+    Fixed {
+        endpoint: reqwest::Url,
+        client: reqwest::Client,
+    },
+    Registry(Box<registry::Client>),
+}
+
 pub(super) struct Prepared {
     resource: Resource,
-    endpoint: reqwest::Url,
-    client: reqwest::Client,
+    transport: Transport,
     capacity: Semaphore,
     sent: AtomicU64,
     resume: bool,
@@ -139,24 +200,29 @@ struct AccountReply {
 }
 
 impl Prepared {
-    /// 业务作用：将已验证的账户服务锁定为固定地址的独立 TLS 客户端。
+    /// 业务作用：将已验证的账户服务锁定为独立 TLS 客户端及唯一寻址合同。
     /// 参数说明:
     /// - `resource`：与认证许可核对一致的本机服务配置。
     /// - `resume`：当前绑定是否已经协商使用按需查询流。
     ///
     /// 返回：可进行有界读操作的客户端。准备不发送凭据也不联系账户服务。
     pub(super) fn prepare(resource: &Resource, resume: bool) -> Result<Self> {
-        let endpoint =
-            http_transport::endpoint(&resource.server_name, resource.address, &resource.path)?;
+        let transport = if let Some(target) = &resource.registry {
+            Transport::Registry(Box::new(registry::Client::prepare(resource, target)?))
+        } else {
+            let address = resource.address.context("HTTPS account address missing")?;
+            let endpoint =
+                http_transport::endpoint(&resource.server_name, address, &resource.path)?;
+            let client =
+                http_transport::client(&endpoint, address, &resource.ca_pem, resource.connections)?;
+            Transport::Fixed {
+                endpoint,
+                client,
+            }
+        };
         Ok(Self {
             resource: resource.clone(),
-            client: http_transport::client(
-                &endpoint,
-                resource.address,
-                &resource.ca_pem,
-                resource.connections,
-            )?,
-            endpoint,
+            transport,
             capacity: Semaphore::new(resource.connections),
             sent: AtomicU64::new(0),
             resume,
@@ -168,13 +234,18 @@ impl Prepared {
     ///
     /// 返回：允许公开至管理面的逻辑资源与计数。
     pub(super) fn describe(&self) -> Value {
-        json!({
+        let mut report = json!({
             "feature": if self.resume { HTTPS_LOOKUP_RESUME } else { HTTPS_LOOKUP },
             "resource": self.resource.id,
             "revision": self.resource.revision,
             "sent": self.sent.load(Ordering::Relaxed),
             "in_flight": self.resource.connections - self.capacity.available_permits(),
-        })
+        });
+        if let Some(target) = &self.resource.registry {
+            report["service"] = json!(target.service);
+            report["source"] = json!(target.source);
+        }
+        report
     }
 
     /// 业务作用：将凭据仅交给已批准的固定账户服务，并将合法结果投影给认证处理器。
@@ -224,7 +295,7 @@ impl Prepared {
             _ = lookup_revoked(call.dependency) => return Err(Fault::Unavailable),
             result = tokio::time::timeout_at(
                 deadline.into(),
-                self.fetch(authorization, body, grant.max_bytes)
+                self.fetch(&call, deadline, authorization, body, grant.max_bytes)
             ) => result.map_err(|_| Fault::Timeout)??,
         };
         call.validate(deadline)?;
@@ -258,6 +329,8 @@ impl Prepared {
 
     /// 业务作用：执行实际受管 HTTPS 查询，只将确切不存在的凭据映射为未命中。
     /// 参数说明:
+    /// - `call`：原认证请求持有的许可和已发布目录。
+    /// - `deadline`：实际提交和读取的最早截止时刻。
     /// - `authorization`：本次查询获准发送的认证头。
     /// - `body`：包含请求关联和受众的最小请求。
     /// - `limit`：原始响应正文上限。
@@ -265,31 +338,54 @@ impl Prepared {
     /// 返回：获得合法类型的账户记录，服务返回缺少有效会话时交付未命中，其余状态拒绝。
     async fn fetch(
         &self,
+        call: &Call<'_>,
+        deadline: Instant,
         authorization: HeaderValue,
         body: Vec<u8>,
         limit: usize,
     ) -> Result<Option<AccountReply>, Fault> {
-        self.sent.fetch_add(1, Ordering::Relaxed);
-        let response = self
-            .client
-            .post(self.endpoint.clone())
-            .header(http::header::AUTHORIZATION, authorization)
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .header(http::header::ACCEPT, "application/json")
-            .body(body)
-            .send()
-            .await
-            .map_err(http_transport::transport_fault)?;
-        match response.status() {
-            http::StatusCode::UNAUTHORIZED => Ok(None),
-            http::StatusCode::OK => {
-                let bytes = http_transport::read_json(response, limit).await?;
+        let bytes = match &self.transport {
+            Transport::Registry(client) => {
+                client
+                    .read(
+                        call,
+                        deadline,
+                        registry::Payload {
+                            authorization,
+                            body,
+                            limit,
+                            sent: &self.sent,
+                        },
+                    )
+                    .await?
+            }
+            Transport::Fixed {
+                endpoint,
+                client,
+            } => {
+                self.sent.fetch_add(1, Ordering::Relaxed);
+                let response = client
+                    .post(endpoint.clone())
+                    .header(http::header::AUTHORIZATION, authorization)
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .header(http::header::ACCEPT, "application/json")
+                    .body(body)
+                    .send()
+                    .await
+                    .map_err(http_transport::transport_fault)?;
+                match response.status() {
+                    http::StatusCode::UNAUTHORIZED => None,
+                    http::StatusCode::OK => Some(http_transport::read_json(response, limit).await?),
+                    _ => return Err(Fault::InvalidReply),
+                }
+            }
+        };
+        bytes
+            .map(|bytes| {
                 let raw =
                     crate::extensions::json::decode(&bytes).map_err(|_| Fault::InvalidReply)?;
-                let reply = serde_json::from_value(raw).map_err(|_| Fault::InvalidReply)?;
-                Ok(Some(reply))
-            }
-            _ => Err(Fault::InvalidReply),
-        }
+                serde_json::from_value(raw).map_err(|_| Fault::InvalidReply)
+            })
+            .transpose()
     }
 }

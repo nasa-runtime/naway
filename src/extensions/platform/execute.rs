@@ -268,17 +268,20 @@ impl Call {
     /// - `plan`：与本次请求快照同代的执行计划。
     /// - `parts`：命中路由的请求头部和转发扩展，裁决失败时不得发送。
     /// - `request_id`：宿主分配的单次请求关联。
-    /// - `generation`：执行计划所属的快照编号。
-    /// - `limiter`：当前网关持有的计数后端，只能使用已批准的共享连接。
+    /// - `snapshot`：执行计划所属的快照，提供同代账户服务观察。
+    /// - `proxy`：当前网关持有的健康权威。
+    /// - `limiter`：本节点受管的计数后端，仅集群额度使用。
     ///
     /// 返回：请求专属上下文；必需入口或输入检查失败时不允许转发。
     pub(crate) async fn begin(
         plan: &Arc<Plan>,
         parts: &mut http::request::Parts,
         request_id: &str,
-        generation: u64,
+        snapshot: &crate::config::GatewaySnapshot,
+        proxy: &crate::proxy::GatewayProxy,
         limiter: &dyn crate::runtime::state::RateLimiter,
     ) -> Result<Self, StatusCode> {
+        let generation = snapshot.version;
         let trace = parts.extensions.get::<Trace>().cloned().unwrap_or_default();
         trace.enter();
         // 在任何插件投影之前取得同代租约，防止旧连接在换代后重新占用已经回收的进程槽。
@@ -318,8 +321,11 @@ impl Call {
                 &mut call.used,
                 parts,
                 request_id,
-                generation,
-                limiter,
+                super::processor::Runtime {
+                    proxy,
+                    snapshot,
+                    limiter,
+                },
             )
             .await?
         } else {
@@ -327,7 +333,7 @@ impl Call {
         };
         #[cfg(not(feature = "plugin-processor"))]
         let principal = {
-            let _ = limiter;
+            let _ = (proxy, limiter);
             None
         };
         #[cfg(feature = "plugin-processor")]

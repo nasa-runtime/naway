@@ -225,7 +225,7 @@ Grant 须批准同一个别名及具体资源、修订和查询预算。处理�
 }
 ```
 
-宿主向固定地址发起一次 HTTPS POST。请求以 `Authorization: Bearer …` 携带凭据，JSON 只包含 `audience`
+宿主向批准的账户端点发起一次 HTTPS POST。请求以 `Authorization: Bearer …` 携带凭据，JSON 只包含 `audience`
 与本次调用的 `call_ref`。账户服务应在 200 JSON 响应中交还同一个 `call_ref`、正数 `ttl_ms` 和 `record`。
 `record` 包含 `version: 1`、`issuer`、`audience`、`kind`、`subject` 和 `data`。401 表示未找到有效会话。
 目标使用声明的 DNS 身份和 CA 验证 TLS。代理、重定向、自动重试和压缩响应均关闭。
@@ -233,6 +233,29 @@ Grant 须批准同一个别名及具体资源、修订和查询预算。处理�
 网关独立核对响应大小、调用关联和主体范围，按合同投影字段，并以账户记录及本地许可中较短的期限接收身份提案。
 异常状态、无效记录和查询超时都会阻断身份发行。为该路由配置独立依赖准入后，准入拒绝发生在访问账户服务之前。
 [HTTP 认证查询准入](plugins.md#http-认证查询准入)
+
+### 从具名注册中心选择账户端点
+
+需要账户服务实例随注册中心变化时，在 `http_lookup` 中以 `registry` 替代 `address`。保持账户服务自己的
+`server_name`、`ca_pem` 和固定检查路径。例如，批准 `account-directory` 的 `primary` 来源，使用连接
+`east` 下声明的 `introspection` 服务。
+
+```json
+{
+  "registry": {
+    "service": "account-directory",
+    "source": "primary",
+    "qualifier": "east",
+    "registry_service": "introspection"
+  }
+}
+```
+
+对应的 `upstreams.services.account-directory` 使用 `source: registry` 和 `scheme: https`。在 `sources` 中声明
+`{alias: primary, qualifier: east, service: introspection}`，负载均衡采用 `first` 或 `round_robin`，
+传输采用 HTTP/1.1 或自动协议。预读与按需模式都从这一个来源读取健康候选，最多检查 32 个端点。
+每次认证在受管账户容量内建立一次 TLS 连接。完成握手后，网关再次核对端点、主动健康、原认证和依赖许可，
+通过后才提交凭据。该来源无新鲜候选、握手失败或候选退出时返回 503。业务路由的默认来源或重试无需改动。
 
 ### HTTPS 账户按需查询
 

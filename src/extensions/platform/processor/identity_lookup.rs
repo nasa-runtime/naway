@@ -1,7 +1,10 @@
 //! 认证入口对各种受管读取结果使用同一身份投影和时效约束。
 
 use super::{
-    super::{lifecycle::Granted, supervision::Fault},
+    super::{
+        lifecycle::{Granted, Lease},
+        supervision::Fault,
+    },
     dependencies::{validate_lookup_permit, LookupKind, Permit},
     Decision, Remote, Step,
 };
@@ -19,6 +22,21 @@ pub(super) struct Call<'a> {
     pub(super) started: Instant,
     pub(super) deadline: Instant,
     pub(super) dependency: Option<&'a Permit>,
+    pub(super) origin: Option<Origin<'a>>,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::extensions::platform) struct Runtime<'a> {
+    pub proxy: &'a crate::proxy::GatewayProxy,
+    pub snapshot: &'a crate::config::GatewaySnapshot,
+    pub limiter: &'a dyn crate::runtime::state::RateLimiter,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Origin<'a> {
+    pub(super) runtime: Runtime<'a>,
+    pub(super) lease: &'a Lease,
+    pub(super) used: &'a [bool],
 }
 
 impl Call<'_> {

@@ -250,6 +250,10 @@ impl Request<'_> {
                     started: Instant::now(),
                     deadline,
                     dependency: dependency.as_deref(),
+                    origin: invocation
+                        .lookup_admission
+                        .as_ref()
+                        .map(|entry| entry.origin),
                 };
                 let view = tokio::select! {
                     biased;

@@ -1,5 +1,9 @@
 //! 上游流式转发:StripPrefix + hop-by-hop 头处理 + body 流式直通(不全量 buffer,少拷贝)。
 
+#[cfg(feature = "plugin-processor")]
+mod account;
+#[cfg(feature = "plugin-processor")]
+pub(crate) use account::Endpoint as AccountEndpoint;
 mod h2_end;
 #[cfg(any(feature = "plugin-processor", feature = "lua-scripts"))]
 mod http_pool;

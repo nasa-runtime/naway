@@ -293,6 +293,8 @@ fn request_id_logical_millis() -> u64 {
 
 /// HTTP 和 HTTPS 上游客户端。显式 HTTP/2 分片按实际流占用维护连接生命周期。
 pub(super) type UpstreamHttpClient = forward::UpstreamHttpClient;
+#[cfg(feature = "plugin-processor")]
+pub(crate) use forward::AccountEndpoint;
 /// 明文 HTTP/2 prior-knowledge client；与普通 client 隔离并使用相同冷启动单飞语义。
 pub(super) type UpstreamH2cClient = forward::DirectH2Client;
 
@@ -2276,7 +2278,8 @@ impl GatewayProxy {
                     plan,
                     &mut parts,
                     &request_id,
-                    snap.version,
+                    snap,
+                    self,
                     self.rate_limiter.as_ref(),
                 )
                 .await

@@ -338,7 +338,7 @@ fn lookup_matches(target: &model::DependencyLookup, grant: &model::LookupGrant) 
 pub(crate) struct Permit {
     pub header: HeaderPermit,
     pub timeout: Duration,
-    position: usize,
+    pub(super) position: usize,
 }
 
 impl Permit {

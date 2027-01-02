@@ -536,6 +536,8 @@ pub(crate) fn compile(
     #[cfg(feature = "plugin-processor")]
     super::processor::validate_quotas(&registry.catalog, &cfg.runtime_state.rate_limiter)?;
     #[cfg(feature = "plugin-processor")]
+    super::processor::validate_account_targets(&registry.catalog, &cfg.upstreams)?;
+    #[cfg(feature = "plugin-processor")]
     super::processor::validate_targets(&registry.catalog, &cfg.upstreams)?;
     // 审阅只能计算声明与容量。只有未改变插件的常规构建、受信部署或逐项吻合的批准才能启动执行器。
     let start = match authority {

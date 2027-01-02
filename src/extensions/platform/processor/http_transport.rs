@@ -102,7 +102,31 @@ pub(super) async fn read_json(
     mut response: reqwest::Response,
     limit: usize,
 ) -> Result<Vec<u8>, Fault> {
-    let mut content = response.headers().get_all("content-type").into_iter();
+    json_headers(response.headers(), response.content_length(), limit)?;
+    // 未知长度的正文也逐块检查，响应不会在预算之外继续读入。
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(transport_fault)? {
+        if chunk.len() > limit - bytes.len() {
+            return Err(Fault::InvalidReply);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+/// 业务作用：在读入受管 HTTPS 响应体前统一核对媒体类型、长度和编码。
+/// 参数说明:
+/// - `headers`：当前 HTTPS 响应唯一的头部集合。
+/// - `length`：传输层确认的实体长度，无法预知时由读取循环限额。
+/// - `limit`：当前实际授权的最大正文长度。
+///
+/// 返回：头部满足 JSON 合同时允许读取，编码不受支持、媒体类型不唯一或超额时拒绝。
+pub(super) fn json_headers(
+    headers: &http::HeaderMap,
+    length: Option<u64>,
+    limit: usize,
+) -> Result<(), Fault> {
+    let mut content = headers.get_all("content-type").into_iter();
     let valid = content
         .next()
         .and_then(|item| item.to_str().ok())
@@ -118,20 +142,10 @@ pub(super) async fn read_json(
         });
     if !valid
         || content.next().is_some()
-        || response.headers().contains_key("content-encoding")
-        || response
-            .content_length()
-            .is_some_and(|length| length > limit as u64)
+        || headers.contains_key("content-encoding")
+        || length.is_some_and(|length| length > limit as u64)
     {
         return Err(Fault::InvalidReply);
     }
-    // 未知长度的正文也逐块检查，响应不会在预算之外继续读入。
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(transport_fault)? {
-        if chunk.len() > limit - bytes.len() {
-            return Err(Fault::InvalidReply);
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
+    Ok(())
 }
