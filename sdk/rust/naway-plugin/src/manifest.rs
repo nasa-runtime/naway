@@ -155,7 +155,7 @@ pub struct Reads {
     pub config: Option<Projection>,
     #[serde(default)]
     pub principal: Option<Projection>,
-    /// 只描述一个逻辑输入，地址、键空间和凭据均由宿主锁定。
+    /// 只描述一个逻辑输入。认证可触发受管查询，授权只能消费当前请求中已确认的主体投影。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lookup: Option<String>,
 }
@@ -598,7 +598,9 @@ impl Hook {
         ensure!(!self.effects.is_empty(), "effects must be explicit");
         let has = |cap: &str| self.requires.iter().any(|item| item == cap);
         ensure!(
-            u8::from(has("redis.lookup")) + u8::from(has("service.call"))
+            u8::from(has("redis.lookup"))
+                + u8::from(has("service.call"))
+                + u8::from(has("lookup.consume"))
                 == u8::from(self.reads.lookup.is_some()),
             "lookup capability and input disagree"
         );
@@ -616,10 +618,13 @@ impl Hook {
         if let Some(alias) = &self.reads.lookup {
             identifier(alias)?;
             ensure!(
-                phase == "authenticate"
-                    && matches!(&package.runtime, Runtime::Grpc { .. })
-                    && !has("credential.bearer.read"),
-                "managed lookup requires a dedicated authentication input"
+                matches!(&package.runtime, Runtime::Grpc { .. })
+                    && !has("credential.bearer.read")
+                    && ((phase == "authenticate" && !has("lookup.consume"))
+                        || (phase == "authorize"
+                            && has("lookup.consume")
+                            && self.reads.principal.is_some())),
+                "managed lookup requires a dedicated authentication input or authorized consumer"
             );
         }
         ensure!(

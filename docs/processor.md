@@ -374,6 +374,33 @@ resume:
 
 同一工作区和授权下的路由、新代与旧代共享挂起上限。Admin 在 `executor` 分别展示 `suspended`、`suspension_limit` 和执行中的 `in_flight`。试跑用 `invalid` 模拟首轮拒绝，用上述三种查询样本覆盖 Need 后的结果。模拟调用按实际轮数计，查询失败没有恢复轮。
 
+## 13 读取同一笔受管账户查询
+
+授权处理器可要求主体来自同一请求中明确批准的认证查询。它的签名清单在 `reads.lookup` 声明逻辑别名，
+在 `reads.principal` 声明可见字段，并要求 `lookup.consume`。部署描述必须声明 `lookup.consume.v1`。
+
+授权 Grant 使用 `principal_lookup` 锁定认证绑定、部署引用、传输、查询别名、资源和修订，并用
+`principal_read` 批准字段。传输声明接受 `https` 或 `redis`。
+将此授权绑定列入路由保护的 `required_bindings`。下面的授权入口读取同一路由的 `verify` 对 `me` 的查询。
+
+```yaml
+principal_lookup:
+  binding: verify
+  service_ref: accounts
+  transport: https
+  alias: login
+  resource: me
+  revision: r1
+principal_read:
+  mode: paths
+  paths: [/permissions]
+```
+
+网关只在认证实际确认主体后调用授权处理器，`AuthorizeInput.identity` 仍按授权入口自己的投影编码。
+原始 Bearer、查询连接参数及未批准字段留在所属范围内。授权阶段复用已经确认的查询，外呼次数为零。
+发行者失权、事实过期或绑定与修订变化时，该授权入口无法继续使用原结果。若路由使用多套认证方案，
+每套启用该授权入口的方案都须与其批准的生产者一致。
+
 ## 把获准的主体字段写入请求头
 
 适用于同时启用 `plugin-processor` 和 `lua-scripts` 的受保护普通 HTTP 路由，目标是具名 `lb://` 服务。第 11 项用原始凭据、固定预读或按需查询产生主体。第 13 项分别按自己的授权取得投影。第 15 项在整条认证和授权链成功后，允许专用 Lua 绑定从同一主体派生一个请求头。每个入口单独授予读取和输出权限。

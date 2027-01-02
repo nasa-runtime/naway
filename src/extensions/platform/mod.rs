@@ -1110,6 +1110,10 @@ impl Catalog {
         };
         #[cfg(not(feature = "plugin-processor"))]
         let authenticate_features = Vec::<&str>::new();
+        #[cfg(feature = "plugin-processor")]
+        let authorize_features = [processor::LOOKUP_CONSUME];
+        #[cfg(not(feature = "plugin-processor"))]
+        let authorize_features: [&str; 0] = [];
         json!({
             "generation":generation,
             "scope":"local",
@@ -1141,7 +1145,7 @@ impl Catalog {
                     "naway.sentinel.v1.RatePolicy":{"phases":["rate_limit"],"features":naway_plugin::RATE_FEATURES,
                     "mode":"managed","scope":"local","key":"route"},
                     "naway.extensions.v1.Processor":{"phases":["authenticate","authorize","admit","sign_attempt"],
-                      "authenticate_features":authenticate_features},
+                      "authenticate_features":authenticate_features,"authorize_features":authorize_features},
                     "naway.extensions.v1.HeaderProcessor":{"phases":["request_headers","response_headers"],
                       "feature":"headers.text.v1","read_status":"optional","target_fields":["workspace","proxy","route","method"],
                       "actions":["proceed","replace","failure"],"max_values":32,"max_bytes":131072}

@@ -54,6 +54,7 @@ pub(super) const HTTPS_LOOKUP: &str = "http.lookup.v1";
 pub(super) const HTTPS_LOOKUP_RESUME: &str = "http.lookup.resume.v1";
 pub(super) const HTTPS_LOOKUP_CHOOSE: &str = "http.lookup.choose.v1";
 pub(super) const HTTPS_LOOKUP_SOURCES: &str = "http.lookup.sources.v1";
+pub(super) const LOOKUP_CONSUME: &str = "lookup.consume.v1";
 
 pub(super) enum Provider {
     Grpc(std::sync::Arc<Deployment>),

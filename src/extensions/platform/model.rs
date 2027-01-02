@@ -222,6 +222,12 @@ pub struct Grant {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
+    pub principal_lookup: Option<PrincipalLookup>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub principal_output: Option<PrincipalOutput>,
     #[serde(default)]
     pub admission: Option<AdmissionGrant>,
@@ -335,6 +341,18 @@ pub struct LookupGrant {
     pub revision: String,
     pub max_bytes: usize,
     pub timeout_ms: u64,
+}
+
+/// 授权入口只读取指定认证生产者已确认的当前查询，读取字段仍由独立主体投影限制。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrincipalLookup {
+    pub binding: String,
+    pub service_ref: String,
+    pub transport: String,
+    pub alias: String,
+    pub resource: String,
+    pub revision: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

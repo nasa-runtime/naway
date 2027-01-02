@@ -27,7 +27,7 @@ use tonic::transport::{Certificate, ClientTlsConfig, Endpoint};
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::extensions::platform) struct Deployment {
-    id: String,
+    pub(super) id: String,
     workspace: String,
     artifact: String,
     release: String,
@@ -460,6 +460,9 @@ impl Remote {
         let mut features = Vec::new();
         if diagnostics {
             features.push(DIAGNOSTICS.to_owned());
+        }
+        if bound.grant.principal_lookup.is_some() {
+            features.push(super::LOOKUP_CONSUME.to_owned());
         }
         let lookup = bound
             .grant

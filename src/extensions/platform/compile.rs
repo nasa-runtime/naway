@@ -830,6 +830,9 @@ impl<'a> Registry<'a> {
             if let Some(source) = &grant.registry_source {
                 view["registry_source"] = serde_json::to_value(source)?;
             }
+            if let Some(lookup) = &grant.principal_lookup {
+                view["principal_lookup"] = serde_json::to_value(lookup)?;
+            }
             if !grant.registry_sources.is_empty() {
                 view["registry_sources"] = serde_json::to_value(&grant.registry_sources)?;
             }
@@ -1734,6 +1737,12 @@ fn check_grant(grant: &Grant, package: &Package, entry: &Hook) -> Result<()> {
         "unsupported plugin budget"
     );
     let export = entry.phase == "request_headers" && entry.reads.principal.is_some();
+    ensure!(
+        grant.principal_lookup.is_none()
+            || (entry.phase == "authorize"
+                && matches!(&package.manifest.runtime, Runtime::Grpc { .. })),
+        "managed lookup consumer requires a remote authorization entry"
+    );
     ensure!(
         export == grant.principal_output.is_some(),
         "principal output grant mismatch"

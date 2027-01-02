@@ -543,7 +543,7 @@ pub(in crate::extensions::platform) async fn authorize(
         // 下游自报身份不能作为后续头部投影的来源。仅在实际业务发送时才写入已验证的值。
         parts.headers.remove(name);
     }
-    let ctx = Request {
+    let mut ctx = Request {
         policy,
         method: parts.method.as_str(),
         path: parts.uri.path(),
@@ -559,6 +559,7 @@ pub(in crate::extensions::platform) async fn authorize(
         let Some(entry) = &step.binding.decision else {
             continue;
         };
+        let shared_lookup = step.binding.grant.principal_lookup.is_some();
         used[position] = true;
         let Some(slot) = lease.slots[position].as_ref() else {
             trace
@@ -581,7 +582,12 @@ pub(in crate::extensions::platform) async fn authorize(
         };
         let input = {
             // 验证全部先前使用的授权，已撤销的发行者不能继续为下一个入口提供身份数据。
-            let _gate = lease.validate(used).map_err(|_| FAILED)?;
+            let _gate = if shared_lookup {
+                lease.validate_active(used)
+            } else {
+                lease.validate(used)
+            }
+            .map_err(|_| FAILED)?;
             if entry.hook.phase == "sign_attempt" {
                 // 此处只冻结目标入口的最小主体投影。必须等到每次选址和最后一次头处理完成后再发起签名裁决。
                 let identity = principal
@@ -635,6 +641,12 @@ pub(in crate::extensions::platform) async fn authorize(
                 _ => return Err(FAILED),
             }
         };
+        // 账户事实只能沿用发行者的原到期时刻。授权读取不会延长事实有效期或触发新的查询。
+        ctx.deadline = if shared_lookup {
+            Some(principal.as_ref().ok_or(FAILED)?.expires)
+        } else {
+            None
+        };
         let started = Instant::now();
         let lookup_used = std::sync::atomic::AtomicBool::new(false);
         #[cfg(feature = "admin-grpc")]
@@ -671,7 +683,12 @@ pub(in crate::extensions::platform) async fn authorize(
                 .ok_or(FAILED)?;
             used[position] = true;
         }
-        let _gate = lease.validate(used).map_err(|_| {
+        let gate = if shared_lookup {
+            lease.validate_active(used)
+        } else {
+            lease.validate(used)
+        };
+        let _gate = gate.map_err(|_| {
             event.finish("revoked");
             FAILED
         })?;
@@ -840,7 +857,9 @@ impl Request<'_> {
         let binding = &step.binding;
         let budget = invocation.started + Duration::from_millis(binding.binding.timeout_ms);
         let deadline = self.deadline.map_or(budget, |limit| limit.min(budget));
-        let (input, lookup, deadline, dependency) = if entry.hook.reads.lookup.is_some() {
+        let receives_account =
+            entry.hook.phase == "authenticate" && entry.hook.reads.lookup.is_some();
+        let (input, lookup, deadline, dependency) = if receives_account {
             use v1::authenticate_input::Credential;
             let Input::Authenticate(v1::AuthenticateInput {
                 credential: Some(Credential::Bearer(bytes)),
@@ -953,10 +972,63 @@ impl Request<'_> {
         let transmitted = Duration::from_millis(u64::from(request.remaining_ms));
         let deadline = deadline.min(Instant::now() + transmitted);
         let lookup_revoked = super::dependencies::lookup_revoked(dependency.as_deref());
+        let prior = if let Some(source) = &binding.grant.principal_lookup {
+            let context = invocation
+                .lookup_admission
+                .as_ref()
+                .ok_or(Fault::Unavailable)?;
+            let origin = context.origin;
+            // 授权调用发出前重新核对原发行者及其依赖。此处只读取当前请求已验过的主体。
+            let _gate = origin
+                .lease
+                .validate_active(origin.used)
+                .map_err(|_| Fault::Unavailable)?;
+            let position = context
+                .plan
+                .steps
+                .iter()
+                .position(|step| step.binding.binding.id == source.binding)
+                .ok_or(Fault::Unavailable)?;
+            if origin.used.get(position) != Some(&true) {
+                // 找到同名入口不能证明它已在本次请求生产过账户事实。
+                return Err(Fault::Unavailable);
+            }
+            let producer = origin.lease.slots[position]
+                .as_ref()
+                .ok_or(Fault::Unavailable)?;
+            let dependency = context
+                .plan
+                .dependencies
+                .as_ref()
+                .and_then(super::dependencies::Operation::lookup_position)
+                .filter(|position| origin.used.get(*position) == Some(&true))
+                .and_then(|position| origin.lease.slots[position].as_ref());
+            Some((producer, dependency))
+        } else {
+            None
+        };
+        let shared_revoked = async {
+            if let Some((producer, dependency)) = prior {
+                let dependency_revoked = async {
+                    if let Some(dependency) = dependency {
+                        dependency.revoked().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                tokio::select! {
+                    _ = producer.revoked() => {},
+                    _ = dependency_revoked => {},
+                }
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
         let result = tokio::select! {
             biased;
             _ = slot.revoked() => return Err(Fault::Unavailable),
             _ = lookup_revoked => return Err(Fault::Unavailable),
+            _ = shared_revoked => return Err(Fault::Unavailable),
             result = tokio::time::timeout_at(deadline.into(),async {
                 invocation.event.dispatched();
                 client.invoke(step,request).await

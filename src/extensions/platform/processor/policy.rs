@@ -164,6 +164,7 @@ pub(in crate::extensions::platform) fn check_grant(
             "config.read" | "request.target.read" | "log.emit" => true,
             "credential.bearer.read" | "principal.propose" => authenticate,
             "service.call" | "service.call.resume" | "service.choose" => authenticate,
+            "lookup.consume" => !native && entry.phase == "authorize",
             "redis.lookup" | "redis.lookup.resume" =>
                 authenticate && cfg!(feature = "redis-runtime"),
             "principal.read" =>
@@ -179,6 +180,33 @@ pub(in crate::extensions::platform) fn check_grant(
         (entry.phase == "admit") == grant.admission.is_some(),
         "admission grant phase mismatch"
     );
+    ensure!(
+        has("lookup.consume") == grant.principal_lookup.is_some(),
+        "managed lookup consumer capability and grant disagree"
+    );
+    if let Some(lookup) = &grant.principal_lookup {
+        for value in [
+            &lookup.binding,
+            &lookup.service_ref,
+            &lookup.alias,
+            &lookup.resource,
+            &lookup.revision,
+        ] {
+            identifier(value)?;
+        }
+        ensure!(
+            entry.reads.lookup.as_deref() == Some(lookup.alias.as_str())
+                && entry.reads.principal.is_some()
+                && grant.principal_read.is_some()
+                && matches!(lookup.transport.as_str(), "https" | "redis"),
+            "managed lookup consumer requires its own principal projection"
+        );
+    } else if !authenticate {
+        ensure!(
+            entry.reads.lookup.is_none(),
+            "missing managed lookup consumer grant"
+        );
+    }
     unique(&grant.signing_templates, 16)?;
     ensure!(
         (entry.phase == "sign_attempt") != grant.signing_templates.is_empty(),
@@ -617,6 +645,26 @@ impl Protection {
         let mut priced = false;
         let mut signer = false;
         for bound in decisions {
+            if let Some(consumer) = &bound.grant.principal_lookup {
+                let transport = if super::http_accounts::selected(&issuer.grant) {
+                    "https"
+                } else {
+                    "redis"
+                };
+                // 逻辑别名可能在不同部署中重名，先复验实际生产者、传输和资源修订再允许复用。
+                ensure!(
+                    rule.required_bindings.contains(&bound.binding.id)
+                        && consumer.binding == issuer.binding.id
+                        && consumer.service_ref == decision.deployment()?.id
+                        && consumer.transport == transport
+                        && grant.lookup.as_ref().is_some_and(|lookup| {
+                            consumer.alias == lookup.alias
+                                && consumer.resource == lookup.resource
+                                && consumer.revision == lookup.revision
+                        }),
+                    "managed lookup consumer does not match the required authentication source"
+                );
+            }
             if bound.binding.phase == "sign_attempt" {
                 let signing = rule
                     .signing
