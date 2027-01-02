@@ -969,7 +969,7 @@ struct RemoteInterestState {
 struct PeerLink {
     node_id: Box<str>,
     peer_boot_id: u64,
-    certificate: Option<Arc<str>>,
+    authority: PeerAuthority,
     generation: u64,
     outbound: mpsc::Sender<Bytes>,
     inbound: mpsc::Sender<InboundRecord>,
@@ -979,6 +979,11 @@ struct PeerLink {
     remote_interest: Mutex<RemoteInterestState>,
     closed: AtomicBool,
     closed_notify: Notify,
+}
+
+enum PeerAuthority {
+    Configured,
+    Registry(registry::PeerBinding),
 }
 
 impl PeerLink {
@@ -1186,7 +1191,7 @@ impl EdgeRelay {
             task.abort();
             let _ = task.await;
         }
-        self.registry.published.lock().take();
+        *self.registry.publication.lock() = registry::Publication::default();
         self.pending_listener.lock().take();
         self.pending_interest_rx.lock().take();
         let accept_task = { self.accept_task.lock().take() };
@@ -1356,23 +1361,29 @@ impl EdgeRelay {
         Ok(())
     }
 
-    /// 业务作用：将已启动中继的身份附到获准服务的注册计划，交由同一写者发布。
+    /// 业务作用：将实际中继的身份附到获准服务的候选注册计划，准备期间不打开任何成员资格。
     /// 参数说明:
     /// - `registrations`：已经过独立授权和监听检查的完整注册计划。
-    /// - `writer`：本轮管理注册分配的实际写者身份。
+    /// - `certificate`：候选配置编译时读取的确切证书摘要。
+    /// - `requires_binding`：启用热交接时要求每条中继链路提供本次写者声明。
     ///
-    /// 返回：写入确切来源的同代元数据，无法建立本机唯一身份或没有获准目标时拒绝注册。
+    /// 返回：写入确切来源的同代元数据，候选证书与现役不符或没有获准目标时拒绝。
     #[cfg(feature = "managed-registration")]
     pub(crate) fn prepare_registry_records(
         &self,
         registrations: &mut [nasa::discovery::runtime::RegistrationSpec],
-        writer: &str,
+        certificate: &str,
+        requires_binding: bool,
     ) -> anyhow::Result<()> {
         let tls = self
             .plan
             .tls
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Edge registry TLS missing"))?;
+        anyhow::ensure!(
+            self.active.load(Ordering::Acquire) && tls.certificate_sha256 == certificate,
+            "Edge registry registration needs the active relay certificate"
+        );
         let mut count = 0;
         for target in registrations {
             if !self.plan.registry_sources.iter().any(|source| {
@@ -1397,15 +1408,62 @@ impl EdgeRelay {
                 registry::CERTIFICATE.to_owned(),
                 tls.certificate_sha256.clone(),
             );
+            if requires_binding {
+                metadata.insert(registry::WRITER_BINDING.to_owned(), "required".to_owned());
+            }
         }
         anyhow::ensure!(
             count > 0,
             "no managed Edge membership registration available"
         );
-        self.registry
-            .writer
-            .set(writer.to_owned())
-            .map_err(|_| anyhow::anyhow!("Edge registry writer already bound"))
+        Ok(())
+    }
+
+    /// 业务作用：在注册实际发布后接入新的本机写者，随后才允许观察其远端成员证据。
+    /// 参数说明:
+    /// - `id`：已确认持久占有确切注册键的原始随机身份。
+    /// - `eligibility`：与该写者注册任务共享的当前本地资格。
+    /// - `requires_binding`：本次发布对中继传输的写者声明要求。
+    ///
+    /// 返回：现役中继没有其它写者且本机资格有效时接入；重复或失权时拒绝。
+    #[cfg(feature = "managed-registration")]
+    pub(crate) fn bind_registry_writer(
+        &self,
+        id: String,
+        eligibility: nasa::discovery::runtime::Eligibility,
+        requires_binding: bool,
+    ) -> anyhow::Result<()> {
+        let mut publication = self.registry.publication.lock();
+        // 获得注册证据之前不会产生成员视图，已退出的写者和监听不能开放中继。
+        anyhow::ensure!(
+            self.active.load(Ordering::Acquire)
+                && publication.writer.is_none()
+                && eligibility.is_ready(),
+            "Edge registry writer cannot join the active relay"
+        );
+        publication.writer = Some(Arc::new(registry::LocalWriter {
+            id,
+            eligibility,
+            requires_binding,
+        }));
+        Ok(())
+    }
+
+    /// 业务作用：旧注册组开始撤销前，先让它签发的全部中继链路失去收发资格。
+    /// 参数说明: 无。
+    ///
+    /// 返回：旧写者与成员视图同时撤销，并通知现有链路停止。
+    #[cfg(feature = "managed-registration")]
+    pub(crate) fn revoke_registry_writer(&self) {
+        let revoked = {
+            let mut publication = self.registry.publication.lock();
+            // 先关成员门再通知连接退出，尚未来得及收到通知的链路也不能继续移交业务。
+            publication.view = None;
+            publication.writer.take().is_some()
+        };
+        if revoked {
+            self.close_all_links();
+        }
     }
 
     /// 业务作用：发布新的成员身份并撤销旧链路，失去任何一个来源的证据时停止远端中继。
@@ -1418,9 +1476,18 @@ impl EdgeRelay {
             return;
         }
         let previous = {
-            let mut current = self.registry.published.lock();
+            let mut current = self.registry.publication.lock();
+            if next.as_ref().is_some_and(|view| {
+                current
+                    .writer
+                    .as_ref()
+                    .is_none_or(|writer| !Arc::ptr_eq(writer, &view.writer) || !view.current())
+            }) {
+                // 目录读取可能跨越本机写者退役，迟到的旧证据无权替换现役观察。
+                return;
+            }
             // 对入站和发送暴露新证据后才改拨号集，迟到的旧代握手不能跨过资格变化。
-            std::mem::replace(&mut *current, next.clone())
+            std::mem::replace(&mut current.view, next.clone())
         };
         if previous.as_ref().map(|view| &view.peers) == next.as_ref().map(|view| &view.peers) {
             return;
@@ -1441,7 +1508,7 @@ impl EdgeRelay {
             }
         }
         if let Err(error) = self.reconcile_membership(addresses, Some(nodes)) {
-            self.registry.published.lock().take();
+            self.registry.publication.lock().view = None;
             self.close_all_links();
             tracing::warn!(%error, "Edge registry membership could not reconcile");
         }
@@ -1456,8 +1523,9 @@ impl EdgeRelay {
             || (self.active.load(Ordering::Acquire)
                 && self
                     .registry
-                    .published
+                    .publication
                     .lock()
+                    .view
                     .as_ref()
                     .is_some_and(|view| view.current()))
     }
@@ -1481,30 +1549,91 @@ impl EdgeRelay {
             || (self.active.load(Ordering::Acquire)
                 && certificate.is_some_and(|certificate| {
                     self.registry
-                        .published
+                        .publication
                         .lock()
+                        .view
                         .as_ref()
                         .is_some_and(|view| view.admits_certificate(certificate, address))
                 }))
     }
 
-    /// 业务作用：将网络认证身份与中继节点和启动代绑定，供握手、链路发布及消息移交复验。
+    /// 业务作用：为新中继双向流固定当前本机写者，网络准备期间的换代必须另行握手。
+    /// 参数说明: 无。
+    ///
+    /// 返回：具名模式返回本次传输需要声明的有效写者，失权时拒绝；固定配置模式允许省略。
+    fn transport_writer(&self) -> anyhow::Result<Option<Arc<registry::LocalWriter>>> {
+        if self.plan.registry_sources.is_empty() {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            self.active.load(Ordering::Acquire),
+            "Edge relay is inactive"
+        );
+        let publication = self.registry.publication.lock();
+        let view = publication
+            .view
+            .as_ref()
+            .filter(|view| view.current())
+            .ok_or_else(|| anyhow::anyhow!("Edge registry membership is not current"))?;
+        Ok(Some(view.writer.clone()))
+    }
+
+    /// 业务作用：用已认证网络身份固定握手时的节点、启动代和双方注册写者。
     /// 参数说明:
     /// - `node`：对端的业务节点标识。
     /// - `boot`：该链路绑定的对端启动代。
-    /// - `certificate`：双向 TLS 验证过的叶证书摘要。
+    /// - `transport`：本次双向流中的写者声明及实际双向 TLS 证书。
     ///
-    /// 返回：允许当前 peer 本次操作时为真；失去任一来源的证据时停止对端动作。
-    fn registry_peer(&self, node: &str, boot: u64, certificate: Option<&str>) -> bool {
-        self.plan.registry_sources.is_empty()
-            || (self.active.load(Ordering::Acquire)
-                && certificate.is_some_and(|certificate| {
-                    self.registry
-                        .published
-                        .lock()
+    /// 返回：现有静态模式沿用配置授权；具名模式只交付当前证实的链路凭据。
+    fn peer_authority(
+        &self,
+        node: &str,
+        boot: u64,
+        transport: &registry::TransportIdentity,
+    ) -> Option<PeerAuthority> {
+        if self.plan.registry_sources.is_empty() {
+            return Some(PeerAuthority::Configured);
+        }
+        if !self.active.load(Ordering::Acquire) {
+            return None;
+        }
+        self.registry
+            .publication
+            .lock()
+            .view
+            .as_ref()?
+            .bind_peer(node, boot, transport)
+            .map(PeerAuthority::Registry)
+    }
+
+    /// 业务作用：禁止握手通过后的旧连接沿用同证书或同一个启动代跨写者移交业务。
+    /// 参数说明:
+    /// - `link`：已经绑定两端身份的本次连接。
+    ///
+    /// 返回：具名模式下仅在两端仍持有原有效身份时为真，静态模式遵循固定配置。
+    fn registry_link_allowed(&self, link: &PeerLink) -> bool {
+        self.with_link_authority(link, || ()).is_some()
+    }
+
+    /// 业务作用：以本次链路的确切成员资格执行有界同步动作，避免核对与移交之间重用旧写者。
+    /// 参数说明:
+    /// - `link`：本次动作需要使用的已认证链路。
+    /// - `submit`：不等待且不取得中继状态锁的同步操作。
+    ///
+    /// 返回：链路权威仍有效时执行并返回动作结果，失权时直接结束。
+    fn with_link_authority<T>(&self, link: &PeerLink, submit: impl FnOnce() -> T) -> Option<T> {
+        match &link.authority {
+            PeerAuthority::Configured => self.plan.registry_sources.is_empty().then(submit),
+            PeerAuthority::Registry(binding) => {
+                let publication = self.registry.publication.lock();
+                (self.active.load(Ordering::Acquire)
+                    && publication
+                        .view
                         .as_ref()
-                        .is_some_and(|view| view.admits_peer(node, boot, certificate))
-                }))
+                        .is_some_and(|view| view.admits_link(&link.node_id, binding)))
+                .then(submit)
+            }
+        }
     }
 
     /// 业务作用：原子对账期望成员:地址集驱动拨号任务,node_id 集(若有)驱动成员级执行——
@@ -2122,13 +2251,7 @@ impl EdgeRelay {
         seq: u64,
         encoded: &EncodedRelayData,
     ) -> Result<oneshot::Receiver<PeerRecordOutcome>, PeerRecordOutcome> {
-        if link.is_closed()
-            || !self.registry_peer(
-                &link.node_id,
-                link.peer_boot_id,
-                link.certificate.as_deref(),
-            )
-        {
+        if link.is_closed() || !self.registry_link_allowed(link) {
             return Err(PeerRecordOutcome::Down);
         }
         let record_len = encoded.total_len();
@@ -2250,11 +2373,7 @@ impl EdgeRelay {
     fn register_link(&self, link: Arc<PeerLink>) -> bool {
         let mut links = self.links.lock();
         // TLS 和 hello 期间成员证据可能已失效，不能用先前授权替换现役链路。
-        if !self.registry_peer(
-            &link.node_id,
-            link.peer_boot_id,
-            link.certificate.as_deref(),
-        ) {
+        if !self.registry_link_allowed(&link) {
             return false;
         }
         if let Some(existing) = links.get(&link.node_id) {
@@ -2343,11 +2462,7 @@ impl EdgeRelay {
     ) {
         // 入队等待可能跨越来源失联或成员换代，须在消费前重新核对对端身份。
         if link.is_closed()
-            || !self.registry_peer(
-                &link.node_id,
-                link.peer_boot_id,
-                link.certificate.as_deref(),
-            )
+            || !self.registry_link_allowed(link)
             || !self
                 .links
                 .lock()
@@ -3059,17 +3174,16 @@ async fn send_peer_chunk(relay: &EdgeRelay, link: &PeerLink, chunk: Bytes) -> bo
     let Ok(permit) = permit else {
         return false;
     };
-    if link.is_closed()
-        || !relay.registry_peer(
-            &link.node_id,
-            link.peer_boot_id,
-            link.certificate.as_deref(),
-        )
-    {
-        return false;
-    }
-    permit.send(chunk);
-    true
+    // 等待背压之后，把成员权威复验与一次同步到队交付放入同一发布门。
+    relay
+        .with_link_authority(link, || {
+            if link.is_closed() {
+                return false;
+            }
+            permit.send(chunk);
+            true
+        })
+        .unwrap_or(false)
 }
 
 /// 业务作用：串行执行单条 peer 链路的 DATA 副作用，同时让 wire 读循环持续处理 ACK，避免二跳自锁。
@@ -3128,7 +3242,7 @@ enum DialOutcome {
 /// - `inbound`：实际 HTTP/2 入站流。
 /// - `out_tx`：实际 HTTP/2 出站流的发送通道。
 /// - `role`：这次中继连接的拨号或接受角色。
-/// - `certificate`：从本次 TLS 握手固定的对端叶证书摘要。
+/// - `transport`：来自实际 TLS 握手和双向 HTTP/2 流的两端身份。
 ///
 /// 返回：链路关闭或握手失败时退出，成员资格无效时不发布链路。
 async fn run_endpoint(
@@ -3136,7 +3250,7 @@ async fn run_endpoint(
     inbound: Incoming,
     out_tx: mpsc::Sender<Bytes>,
     role: EndpointRole,
-    certificate: Option<Arc<str>>,
+    transport: registry::TransportIdentity,
 ) {
     let mut body = std::pin::pin!(inbound);
     let mut decoder = RelayRecordDecoder::new();
@@ -3159,9 +3273,9 @@ async fn run_endpoint(
         return;
     };
     // 只有目录中的真实 TLS 身份才能声明该节点和启动代，持有同一 CA 下的其它证书也不行。
-    if !relay.registry_peer(&hello.node_id, hello.boot_id, certificate.as_deref()) {
+    let Some(authority) = relay.peer_authority(&hello.node_id, hello.boot_id, &transport) else {
         return;
-    }
+    };
     // 受话侧此刻回本端 hello:身份交换先于方向裁决,错向拨号方据此转被动;
     // 拨号侧的 hello 在发起请求前已入 body 队列。
     if matches!(role, EndpointRole::Acceptor)
@@ -3219,7 +3333,7 @@ async fn run_endpoint(
     let link = Arc::new(PeerLink {
         node_id: hello.node_id.clone(),
         peer_boot_id: hello.boot_id,
-        certificate,
+        authority,
         generation,
         outbound: out_tx,
         inbound: inbound_tx,
@@ -3466,6 +3580,25 @@ async fn serve_relay_request(
     if !relay.registry_certificate(certificate.as_deref(), None) {
         return reject(403);
     }
+    let Ok(local) = relay.transport_writer() else {
+        return reject(403);
+    };
+    let mut response = http::Response::builder().status(200).header(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/naway-relay"),
+    );
+    let mut writer = None;
+    if let Some(local) = &local {
+        // 该声明随经过双向 TLS 认证的响应发送，后续 Hello 还会按确切来源复验两端写者。
+        let Ok(remote) = registry::writer_header(request.headers()) else {
+            return reject(403);
+        };
+        if remote.is_none() && local.requires_binding {
+            return reject(403);
+        }
+        writer = remote;
+        response = response.header(registry::WRITER_HEADER, local.id.as_str());
+    }
     let (out_tx, out_rx) = mpsc::channel::<Bytes>(OUTBOUND_CHANNEL_CHUNKS);
     let inbound = request.into_body();
     tokio::spawn(run_endpoint(
@@ -3473,14 +3606,13 @@ async fn serve_relay_request(
         inbound,
         out_tx,
         EndpointRole::Acceptor,
-        certificate,
+        registry::TransportIdentity {
+            local,
+            writer,
+            certificate,
+        },
     ));
-    Ok(http::Response::builder()
-        .status(200)
-        .header(
-            http::header::CONTENT_TYPE,
-            HeaderValue::from_static("application/naway-relay"),
-        )
+    Ok(response
         .body(RelayBody {
             rx: out_rx,
         })
@@ -3527,8 +3659,9 @@ async fn dial_once(relay: &Arc<EdgeRelay>, addr: SocketAddr) -> Option<DialOutco
     if !relay.plan.registry_sources.is_empty()
         && !relay
             .registry
-            .published
+            .publication
             .lock()
+            .view
             .as_ref()
             .is_some_and(|view| {
                 view.current() && view.peers.values().any(|member| member.address == addr)
@@ -3575,6 +3708,7 @@ async fn dial_transport<I>(
 where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let local = relay.transport_writer().ok()?;
     let (mut sender, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
         .handshake::<_, RelayBody>(TokioIo::new(stream))
         .await
@@ -3601,6 +3735,9 @@ where
     if let Some(secret) = relay.plan.cluster_secret.as_deref() {
         request = request.header(RELAY_SECRET_HEADER, secret);
     }
+    if let Some(writer) = &local {
+        request = request.header(registry::WRITER_HEADER, writer.id.as_str());
+    }
     let request = request
         .body(RelayBody {
             rx: out_rx,
@@ -3610,6 +3747,15 @@ where
     if response.status() != 200 {
         return None;
     }
+    let writer = if let Some(local) = &local {
+        let writer = registry::writer_header(response.headers()).ok()?;
+        if writer.is_none() && local.requires_binding {
+            return None;
+        }
+        writer
+    } else {
+        None
+    };
     let (outcome_tx, outcome_rx) = oneshot::channel();
     tokio::spawn(run_endpoint(
         relay.clone(),
@@ -3619,7 +3765,11 @@ where
             generation,
             outcome_tx,
         },
-        certificate,
+        registry::TransportIdentity {
+            local,
+            writer,
+            certificate,
+        },
     ));
     // 握手预算 + 余量;端点任务任何早退路径都会 drop outcome_tx → 此处得 None。
     tokio::time::timeout(HANDSHAKE_DEADLINE + Duration::from_secs(1), outcome_rx)

@@ -183,7 +183,7 @@ pub(crate) fn layout(
 /// - `current`：当前活动配置与已经生效的本地发布许可。
 /// - `candidate`：准备交接的完整同节点配置。
 ///
-/// 返回：同一权威、稳定监听及允许的消费者范围均成立时可以在线准备。
+/// 返回：共享同一权威、稳定监听且具名中继的成员来源和证书一致时可以在线准备。
 pub(crate) fn supports_hot(current: &GatewaySnapshot, candidate: &GatewaySnapshot) -> bool {
     #[cfg(feature = "grpc-edge")]
     if [current, candidate].iter().any(|snapshot| {
@@ -192,8 +192,17 @@ pub(crate) fn supports_hot(current: &GatewaySnapshot, candidate: &GatewaySnapsho
             .as_ref()
             .is_some_and(|plan| !plan.registry_sources.is_empty())
     }) {
-        // 当前 Edge 信任材料包含真实注册写者，必须与中继证书和启动代同时重新核验。
-        return false;
+        let (Some(old), Some(new)) = (&current.grpc_edge_cluster, &candidate.grpc_edge_cluster)
+        else {
+            return false;
+        };
+        // 只更换同一现役 relay 的注册写者。来源、证书与监听变化需要另行建立中继资格。
+        if !old.same_runtime_topology(new)
+            || !matches!((&old.tls, &new.tls), (Some(old), Some(new))
+                if old.certificate_sha256 == new.certificate_sha256)
+        {
+            return false;
+        }
     }
     !current.discovery.registrations.is_empty()
         && !candidate.discovery.registrations.is_empty()

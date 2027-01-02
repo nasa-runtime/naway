@@ -59,6 +59,8 @@ pub struct NacosDiscoveryManager {
 struct RegistrationRuntime {
     owner: nasa::discovery::runtime::DiscoveryOwner,
     writer: Option<managed_registration::authority::Writer>,
+    #[cfg(feature = "grpc-edge")]
+    edge: Option<std::sync::Weak<crate::edge::relay::EdgeRelay>>,
     release_confirmed: bool,
 }
 
@@ -82,6 +84,15 @@ struct RegistrationPlan {
     layout: [u8; 32],
     identity: String,
     keys: BTreeMap<String, String>,
+    #[cfg(feature = "grpc-edge")]
+    edge: Option<EdgeRegistration>,
+}
+
+#[cfg(all(feature = "managed-registration", feature = "grpc-edge"))]
+struct EdgeRegistration {
+    relay: Arc<crate::edge::relay::EdgeRelay>,
+    eligibility: nasa::discovery::runtime::Eligibility,
+    requires_binding: bool,
 }
 
 const MAX_REGISTRY_RESPONSE_BYTES_HARD: usize = 16 * 1024 * 1024;
@@ -865,6 +876,8 @@ impl NacosDiscoveryManager {
             *self.managed_registration.lock().await = Some(RegistrationRuntime {
                 owner,
                 writer: None,
+                #[cfg(feature = "grpc-edge")]
+                edge: None,
                 release_confirmed: false,
             });
         }
@@ -950,22 +963,45 @@ impl NacosDiscoveryManager {
                     (context.additional_ready)(),
                 )
         });
+        #[cfg(feature = "grpc-edge")]
+        let edge_eligibility = eligibility.clone();
         let (mut plans, keys) = managed_registration::live_plan(snapshot, eligibility)?;
         let identity = managed_registration::authority::writer_identity()?;
         #[cfg(feature = "grpc-edge")]
-        if snapshot
+        let edge = if let Some(plan) = snapshot
             .grpc_edge_cluster
             .as_ref()
-            .is_some_and(|plan| !plan.registry_sources.is_empty())
+            .filter(|plan| !plan.registry_sources.is_empty())
         {
-            // 仅实际活跃 relay 能产生证书和启动代；已退出的主体不能让引导配置代替发布身份。
-            self.edge_registry_relay
+            let tls = plan
+                .tls
+                .as_ref()
+                .context("Edge registry candidate TLS absent")?;
+            // 准备期只冻结现役证书与启动代，旧 relay 仍保有当前有效的注册资格。
+            let relay = self
+                .edge_registry_relay
                 .get()
                 .context("Edge registry relay not attached")?
                 .upgrade()
-                .context("Edge registry relay unavailable")?
-                .prepare_registry_records(&mut plans, &identity)?;
-        }
+                .context("Edge registry relay unavailable")?;
+            let requires_binding = snapshot
+                .discovery
+                .registration_authority
+                .as_ref()
+                .is_some_and(|authority| authority.hot_handoff);
+            relay.prepare_registry_records(
+                &mut plans,
+                &tls.certificate_sha256,
+                requires_binding,
+            )?;
+            Some(EdgeRegistration {
+                relay,
+                eligibility: edge_eligibility,
+                requires_binding,
+            })
+        } else {
+            None
+        };
         for target in &mut plans {
             target
                 .plan
@@ -979,6 +1015,8 @@ impl NacosDiscoveryManager {
             layout,
             identity,
             keys,
+            #[cfg(feature = "grpc-edge")]
+            edge,
         })
     }
 
@@ -1005,7 +1043,11 @@ impl NacosDiscoveryManager {
             layout,
             identity,
             keys,
+            #[cfg(feature = "grpc-edge")]
+            edge,
         } = plan;
+        #[cfg(feature = "grpc-edge")]
+        let edge = edge.map(|edge| (edge, identity.clone()));
         self.dynamic.registration_observer.store(Some(Arc::new(
             managed_registration::Observation {
                 layout,
@@ -1047,6 +1089,14 @@ impl NacosDiscoveryManager {
                 }
             }
             return Err(error).context("confirm managed gateway registrations");
+        }
+        #[cfg(feature = "grpc-edge")]
+        if let Some((edge, identity)) = edge {
+            // 只有持久写权与当前组的发布均确认后，活跃中继才可等待远端同代证据并重新接流。
+            edge.relay
+                .bind_registry_writer(identity, edge.eligibility, edge.requires_binding)?;
+            // 成员任务已持有发现管理器，运行记录只保留弱引用以便二者能独立退出。
+            publication.edge = Some(Arc::downgrade(&edge.relay));
         }
         Ok(())
     }
@@ -1126,6 +1176,8 @@ impl NacosDiscoveryManager {
         let next = registration.insert(RegistrationRuntime {
             owner,
             writer: None,
+            #[cfg(feature = "grpc-edge")]
+            edge: None,
             release_confirmed: false,
         });
         if let Err(error) = self.publish_registration(snapshot, next, plan).await {
@@ -1180,6 +1232,11 @@ impl NacosDiscoveryManager {
         publication: &RegistrationRuntime,
         deadline: tokio::time::Instant,
     ) {
+        #[cfg(feature = "grpc-edge")]
+        if let Some(edge) = publication.edge.as_ref().and_then(std::sync::Weak::upgrade) {
+            // 旧身份先退出中继资格，留在注册中心的延迟记录不能维持它的链路。
+            edge.revoke_registry_writer();
+        }
         if publication.writer.is_none() {
             return;
         }
