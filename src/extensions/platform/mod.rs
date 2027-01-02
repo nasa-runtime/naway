@@ -1137,6 +1137,11 @@ impl Catalog {
         };
         #[cfg(not(feature = "plugin-processor"))]
         let authenticate_features = Vec::<&str>::new();
+        let https_authenticate_features = authenticate_features
+            .iter()
+            .copied()
+            .filter(|feature| matches!(*feature, "http.lookup.v1" | "redis.lookup.v1"))
+            .collect::<Vec<_>>();
         #[cfg(feature = "plugin-processor")]
         let authorize_features = [processor::LOOKUP_CONSUME];
         #[cfg(not(feature = "plugin-processor"))]
@@ -1153,6 +1158,7 @@ impl Catalog {
                       "actions":["proceed","replace","failure"],"max_values":32,"max_bytes":131072},
                     "naway.processor/v1":{"phases":["authenticate","authorize","admit","sign_attempt"],"transport":"https",
                       "actions":["allow","deny","failure"],
+                      "authenticate_features":https_authenticate_features,
                       "authorize_features":["lookup.consume.v1"],
                       "authenticate_actions":["principal","invalid","failure"],
                       "admit_actions":["admission","deny","failure"],

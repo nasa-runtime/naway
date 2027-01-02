@@ -49,7 +49,19 @@ HTTPS 授权可以独立申请 `lookup.consume`，从本次认证已完成的受
 {"outcome":"principal","kind":"user","subject":"user-42","valid_for_ms":12000,"data":{"permissions":["read"]}}
 ```
 
-`valid_for_ms` 为整数毫秒，从本次调用开始计时，最终期限取 Grant 与候选建议的较小值。网关校验主体类别、标识、业务 Schema、字段权限及剩余期限。 `{"outcome":"invalid"}` 返回 401。未经认证的请求不进入后续授权与业务发送。当前 HTTPS 认证提供直接 Bearer 验证，受管查询及主动诊断使用对应的 gRPC 合同。
+`valid_for_ms` 为整数毫秒，从本次调用开始计时，最终期限取 Grant 与候选建议的较小值。网关校验主体类别、标识、业务 Schema、字段权限及剩余期限。 `{"outcome":"invalid"}` 返回 401。未经认证的请求不进入后续授权与业务发送。
+
+## HTTPS JSON 固定账户预读
+
+认证入口可以声明受管的 HTTPS 账户服务或 Redis 固定预读。部署及 Grant 分别锁定查询资源、修订、投影和期限。HTTPS 处理器在协商中声明实际使用的 `http.lookup.v1` 或 `redis.lookup.v1`。[HTTPS 账户服务配置](processor.md#11-的受管-https-账户查询) · [Redis 固定预读配置](processor.md#11-的单节点-redis-固定预读)
+
+宿主完成一次查询后按授权生成 `authenticate.credential`。以下是命中时的凭据对象，未命中使用 `{"kind":"miss"}` 作为 `result`。
+
+```json
+{"kind":"lookup","alias":"login","result":{"kind":"hit","subject":"user-42","ttl_ms":8000,"data":{"permissions":["read"]}}}
+```
+
+账户视图取代 Bearer 凭据。处理器提交的主体和业务字段须与本次查询投影一致，宿主将其寿命收紧至原结果的剩余期限。查询失败或失权时停止提交，按需查询、分阶段选址及主动诊断使用相应的 gRPC 合同。
 
 ## HTTPS JSON 准入成本
 

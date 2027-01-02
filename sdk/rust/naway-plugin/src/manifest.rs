@@ -670,13 +670,17 @@ impl Hook {
         if let Some(alias) = &self.reads.lookup {
             identifier(alias)?;
             let grpc = matches!(&package.runtime, Runtime::Grpc { .. });
+            let https = package.runtime.https_decision();
+            let fixed_https = https && !has("redis.lookup.resume") && !has("service.call.resume");
             let consumer =
                 phase == "authorize" && has("lookup.consume") && self.reads.principal.is_some();
-            // 账户读取需要可表达查询输入的运行方式。授权消费只取得经过宿主验证的主体投影。
+            // 固定读取使用一次裁决。恢复和分阶段选址需要保持原调用，必须由支持流式关联的执行器处理。
             ensure!(
                 !has("credential.bearer.read")
-                    && ((grpc && phase == "authenticate" && !has("lookup.consume"))
-                        || (consumer && (grpc || package.runtime.https_decision()))),
+                    && (((grpc || fixed_https)
+                        && phase == "authenticate"
+                        && !has("lookup.consume"))
+                        || (consumer && (grpc || https))),
                 "managed lookup requires a dedicated authentication input or authorized consumer"
             );
         }

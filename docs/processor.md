@@ -201,7 +201,7 @@ upstreams:
 
 ## HTTPS JSON 授权裁决
 
-受管 HTTPS JSON 服务使用 `naway.processor/v1` 协商直接 Bearer 认证和授权入口。部署记录、入口投影、应答信封和失败语义见独立协议说明。[HTTPS JSON 裁决合同](processor-https.md)
+受管 HTTPS JSON 服务使用 `naway.processor/v1` 协商认证和授权等一元入口。部署记录、入口投影、应答信封和失败语义见独立协议说明。[HTTPS JSON 裁决合同](processor-https.md)
 
 ## 11 的受管 HTTPS 账户查询
 
@@ -315,7 +315,7 @@ choose:
 
 需要独立关闭或收紧认证查询时，可按[Redis 认证查询准入](plugins.md#redis-认证查询准入)绑定获准的 Redis 资源及修订。固定预读和按需查询都在实际查询之前取得许可，缺少凭据以及按需入口直接给出拒绝时不会发起 Redis 查询。
 
-同时启用 `plugin-processor` 和 `redis-runtime`。适用于同机受信回环网络、Redis 7 及以上的独立主节点和具名只读 ACL。当前不支持远程明文、TLS Redis、集群重定向、任意命令或交互式续查。认证处理器仍走已锁定的 gRPC TLS 服务。部署方须单独保护本机端口，限制写入者和可访问的键。网关不会替管理员修改 Redis ACL。
+同时启用 `plugin-processor` 和 `redis-runtime`。适用于同机受信回环网络、Redis 7 及以上的独立主节点和具名只读 ACL。当前不支持远程明文、TLS Redis、集群重定向、任意命令或交互式续查。固定预读后的认证入口使用已锁定的 gRPC TLS 或 HTTPS JSON 服务。部署方须单独保护本机端口，限制写入者和可访问的键。网关不会替管理员修改 Redis ACL。[HTTPS JSON 固定账户预读](processor-https.md#https-json-固定账户预读)
 
 以上面的 `verify` 为例，发布方把 `requires` 中的 `credential.bearer.read` 换成 `redis.lookup`，保留原配置和目标字段，在 `reads` 增加 `lookup: login`，重新签包。每个处理器副本须在 Describe 里支持 `redis.lookup.v1`。安装方同步更新制品锁和授权，替换同一能力，并在该授权的 `principal` 内增加下面的内容。只允许一个发行者、类型和受众。
 

@@ -11,7 +11,7 @@ Rust 服务依赖本目录的 `naway-processor` 包，默认启用 `server`。�
 - 服务原样回填 `call_id` 与 `generation`。失败使用已定义的 `Failure`，不附带凭据、堆栈或业务文本。请求期限到达或流被取消时立即停止工作。
 - 仅协商了 `diagnostics.batch.v1` 时使用 [独立诊断服务](proto/processor-diagnostics-v1.proto)。将裁决按完整 `InvokeReply` 编码到 `verdict`，诊断按 `DiagnosticBatch` 单独编码到 `batch`。每项是从 1 开始连续编号的 `DiagnosticEvent`。无日志时省略批次。
 
-业务服务可以实现 `naway.processor/v1` 的 HTTPS JSON 接口，处理直接 Bearer 认证、授权、准入成本建议及签名模板选择。入口协商、字段投影、字节预算与关联号由网关按对应合同核对。[HTTPS JSON 裁决合同](../../../docs/processor-https.md)
+业务服务可以实现 `naway.processor/v1` 的 HTTPS JSON 接口，处理直接 Bearer 或固定预读认证、授权、准入成本建议及签名模板选择。入口协商、字段投影、字节预算与关联号由网关按对应合同核对。[HTTPS JSON 裁决合同](../../../docs/processor-https.md)
 
 ## 按需查询认证
 

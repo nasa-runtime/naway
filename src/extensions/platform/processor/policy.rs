@@ -139,16 +139,16 @@ pub(in crate::extensions::platform) fn check_grant(
             && grant.limits.max_instructions.is_none(),
         "unsupported processor effect, field or budget"
     );
-    // HTTPS 只携带当前裁决入口的投影。账户发起和主动诊断依赖独立协议，不能由消费许可取得。
+    // HTTPS 账户输入来自一次已确认的固定读取。恢复、选址和主动诊断另有协议与授权。
     ensure!(
         !https
             || (matches!(
                 entry.phase.as_str(),
                 "authenticate" | "authorize" | "admit" | "sign_attempt"
-            ) && grant
-                .principal
+            ) && grant.principal.as_ref().is_none_or(|issuer| issuer
+                .lookup
                 .as_ref()
-                .is_none_or(|issuer| issuer.lookup.is_none())
+                .is_none_or(|lookup| { lookup.resume.is_none() && lookup.choose.is_none() }))
                 && grant.log_templates.is_empty()),
         "unsupported HTTPS decision grant"
     );

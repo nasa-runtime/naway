@@ -1,5 +1,7 @@
 //! HTTPS 身份入口的输入与候选主体使用独立的传输投影，宿主仍决定信任边界。
 
+mod lookup;
+
 use super::Fault;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use naway_processor::v1;
@@ -20,7 +22,8 @@ pub(super) fn encode(input: &v1::AuthenticateInput) -> Result<Value, Fault> {
                 "value_base64": STANDARD.encode(token)
             }
         })),
-        // 宿主先行判定缺失和无效凭据。没有相应服务协议时不能投递任何受管查询结果。
+        Some(Credential::Lookup(input)) => lookup::encode(input),
+        // 缺失和无效凭据先由宿主判定，未获准的输入类型不向处理器投递。
         _ => Err(Fault::InvalidReply),
     }
 }
