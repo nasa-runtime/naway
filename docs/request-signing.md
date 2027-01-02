@@ -8,6 +8,8 @@
 
 在处理器清单的 `hooks` 增加入口。处理器的 `Describe` 应报告相同的入口、阶段、部署版本和消息预算。使用新清单打包后同步更新部署、授权与安装的制品摘要。
 
+模板选择可使用 gRPC 或受管 HTTPS JSON。两种传输使用相同的部署模板、入口授权和逐次发送复验。[HTTPS JSON 签名模板选择](processor-https.md#https-json-签名模板选择)
+
 ```yaml
 - phase: sign_attempt
   entry: seal

@@ -528,11 +528,13 @@ impl Hook {
                 protocol,
                 ..
             } if protocol == HTTPS_DECISION_PROTOCOL => {
-                matches!(phase, "authenticate" | "authorize" | "admit")
-                    && !self
-                        .requires
-                        .iter()
-                        .any(|name| matches!(name.as_str(), "log.emit" | "lookup.consume"))
+                matches!(
+                    phase,
+                    "authenticate" | "authorize" | "admit" | "sign_attempt"
+                ) && !self
+                    .requires
+                    .iter()
+                    .any(|name| matches!(name.as_str(), "log.emit" | "lookup.consume"))
             }
             Runtime::Http {
                 ..

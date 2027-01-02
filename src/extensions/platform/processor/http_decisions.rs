@@ -88,6 +88,7 @@ impl Http {
                         Phase::Authenticate => v1::Phase::Authenticate.into(),
                         Phase::Authorize => v1::Phase::Authorize.into(),
                         Phase::Admit => v1::Phase::Admit.into(),
+                        Phase::SignAttempt => v1::Phase::SignAttempt.into(),
                     },
                     max_input_bytes: entry.max_input_bytes,
                     max_output_bytes: entry.max_output_bytes,
@@ -97,7 +98,7 @@ impl Http {
         })
     }
 
-    /// 业务作用：向一个已经协商的副本发送一次身份或授权裁决，传输失败不重新派发。
+    /// 业务作用：向一个已经协商的副本发送一次当前阶段裁决，传输失败不重新派发。
     ///
     /// 参数说明:
     /// - `body`：同代许可下已编码并核对大小的阶段输入。
@@ -153,6 +154,7 @@ enum Phase {
     Authenticate,
     Authorize,
     Admit,
+    SignAttempt,
 }
 
 #[derive(Deserialize)]
@@ -182,6 +184,9 @@ enum Verdict {
         cost: u32,
         #[serde(default, deserialize_with = "tighter_limit")]
         tighter_limit: Option<u64>,
+    },
+    SignPlan {
+        template_id: String,
     },
     Failure {
         code: Failure,
@@ -228,6 +233,11 @@ impl Reply {
                 cost,
                 tighter_limit,
             }),
+            Verdict::SignPlan {
+                template_id,
+            } => Outcome::SignPlan(v1::SignPlan {
+                template_id,
+            }),
             Verdict::Failure {
                 code,
             } => {
@@ -272,7 +282,7 @@ fn tighter_limit<'de, D: Deserializer<'de>>(decoder: D) -> Result<Option<u64>, D
     Ok(Some(limit))
 }
 
-/// 业务作用：只转换宿主已冻结的单次身份裁决输入，转换器不读取原请求。
+/// 业务作用：只转换宿主已冻结的单次阶段裁决输入，转换器不读取原请求。
 ///
 /// 参数说明:
 /// - `request`：签名入口合同生成的阶段调用。
@@ -280,7 +290,7 @@ fn tighter_limit<'de, D: Deserializer<'de>>(decoder: D) -> Result<Option<u64>, D
 /// 返回：无歧义的 JSON 投影，未协商的阶段或未知字段类型不会投递。
 pub(super) fn encode(request: &v1::InvokeRequest) -> Result<Vec<u8>, Fault> {
     use v1::invoke_request::Input;
-    // 单一阶段决定唯一输入字段，Bearer 不能进入授权或未协商的入口。
+    // 单一阶段决定唯一输入字段，Bearer 只在认证入口编码。
     let (phase, input) = match &request.input {
         Some(Input::Authenticate(auth)) => ("authenticate", credentials::encode(auth)?),
         Some(Input::Authorize(auth)) => ("authorize", authorization(auth)?),
@@ -291,6 +301,7 @@ pub(super) fn encode(request: &v1::InvokeRequest) -> Result<Vec<u8>, Fault> {
                 "permitted_policy_ids": admit.permitted_policy_ids,
             }),
         ),
+        Some(Input::SignAttempt(sign)) => ("sign_attempt", signing(sign)?),
         _ => return Err(Fault::Unavailable),
     };
     let config =
@@ -341,6 +352,27 @@ fn authorization(input: &v1::AuthorizeInput) -> Result<Value, Fault> {
     Ok(json!({"identity": identity, "resource": resources}))
 }
 
+/// 业务作用：只交付本次发送尝试的目标别名和模板选项，实际签发材料始终由宿主持有。
+///
+/// 参数说明:
+/// - `input`：为当前业务实例和尝试独立冻结的获准投影。
+///
+/// 返回：具有主体视图、尝试身份与可选模板的裁决输入，范围外字段不被读取。
+fn signing(input: &v1::SignAttemptInput) -> Result<Value, Fault> {
+    let facts = input
+        .facts
+        .iter()
+        .map(attribute)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(json!({
+        "identity": identity(input.identity.as_ref())?,
+        "attempt_id": input.attempt_id,
+        "target_ref": input.target_ref,
+        "permitted_template_ids": input.permitted_template_ids,
+        "facts": facts,
+    }))
+}
+
 /// 业务作用：为读取主体的裁决入口提供与独立授权相符的业务视图。
 ///
 /// 参数说明:
@@ -365,10 +397,10 @@ fn identity(input: Option<&v1::IdentityView>) -> Result<Value, Fault> {
     }
 }
 
-/// 业务作用：保留资源属性的原始类型与整数精度，投递前仍遵从同一授权投影。
+/// 业务作用：保留资源或签名事实的原始类型与整数精度，投递前仍遵从同一授权投影。
 ///
 /// 参数说明:
-/// - `field`：宿主为当前授权调用生成的具名字段。
+/// - `field`：宿主为当前裁决调用生成的获准具名字段。
 ///
 /// 返回：带类型的单个字段；缺失值不会被当成默认属性发送。
 fn attribute(field: &v1::Attribute) -> Result<Value, Fault> {
