@@ -137,7 +137,7 @@ impl Guest {
         })
     }
 
-    /// 业务作用：只把当前入口允许的头部视图交给客体，并核对完整动作后再提供给宿主。
+    /// 业务作用：只把当前普通 HTTP 阶段允许的视图交给客体，并核对完整动作后再交付宿主。
     /// 参数说明:
     /// - `view`：宿主已经限额的当前调用视图。
     ///
@@ -171,7 +171,8 @@ impl Guest {
             .data(&call.store)
             .get(offset..end)
             .context("Wasm output exceeds memory")?;
-        let action: Action = serde_json::from_slice(bytes)?;
+        // 动作里的字段映射也必须保持唯一，不能用后出现的同名字段覆盖先前动作。
+        let action: Action = serde_json::from_value(crate::extensions::json::decode(bytes)?)?;
         self.contract.validate_action(&action)?;
         let (events, dropped_events) =
             diagnostics.map_or_else(|| (Vec::new(), 0), |batch| (batch.events, batch.dropped));

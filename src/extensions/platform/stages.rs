@@ -28,6 +28,7 @@ fn availability(stage: &Stage) -> &'static str {
         }
         Support::Processor | Support::Builtin => processor,
         Support::LuaOrHeaderProcessor => lua || processor || wasm,
+        Support::LuaOrWasm => lua || wasm,
         Support::LuaWithProcessor => lua && processor,
         Support::LuaWithEdge => lua && cfg!(feature = "grpc-edge"),
         Support::Lua => lua,

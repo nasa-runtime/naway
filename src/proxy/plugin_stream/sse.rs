@@ -103,7 +103,7 @@ pub(in crate::proxy) fn attach(
     let capacity = STREAMS.try_acquire().map_err(|_| Rejected::Unavailable)?;
     let (mut head, source) = response.into_parts();
     // 事件过滤与换行规范化会改变表示，不能复用旧长度和实体校验。
-    super::super::scripts::clear_entity_metadata(&mut head.headers);
+    super::clear_entity_metadata(&mut head.headers);
     let progress = SseProgress::default();
     head.extensions.insert(progress.clone());
     let (sender, receiver) = mpsc::channel(1);

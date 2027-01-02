@@ -57,10 +57,10 @@ pub(crate) use execute::complete::{CompleteScope, SseProgress};
 pub use execute::connection::ConnectionHooks;
 #[cfg(feature = "grpc-edge")]
 pub(crate) use execute::edge::EdgePermit;
-#[cfg(feature = "lua-scripts")]
+#[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
 pub(crate) use execute::entity::EntityActionError;
 pub(crate) use execute::error::ErrorScope;
-#[cfg(feature = "lua-scripts")]
+#[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
 pub(crate) use execute::stream::StreamEntity;
 pub use execute::udp::UdpSession;
 pub(crate) use execute::websocket::{WebSocketOffer, WebSocketSession};
@@ -79,8 +79,6 @@ pub(crate) use inventory::{Difference, Kind};
 use model::{Binding, Grant};
 use naway_plugin::headers::Contract;
 pub(crate) use naway_plugin::headers::ErrorKind;
-#[cfg(feature = "lua-scripts")]
-pub(crate) use naway_plugin::headers::FrameView;
 pub use naway_plugin::headers::UdpReason;
 #[cfg(all(feature = "node-actions", feature = "admin-operations-workflow-pgsql"))]
 pub(crate) use observation::Samples;
@@ -1193,9 +1191,9 @@ impl Catalog {
                 "lua_protocols":if cfg!(feature="lua-scripts") {json!({"naway.lua/v1":{"max_entries":1},
                     "naway.lua/v2":{"max_entries":32,"phases":["request_headers","response_headers"]}})} else {json!({})},
                 "wasm_protocols":if cfg!(all(unix, feature="wasm-plugins")) {json!({
-                    (naway_plugin::WASM_HEADERS_PROTOCOL):{"max_entries":1,"phases":["request_headers","response_headers"],
+                    (naway_plugin::WASM_HEADERS_PROTOCOL):{"max_entries":1,"phases":naway_plugin::WASM_HTTP_PHASES,
                     "max_module_bytes":262144,"host_imports":false,"diagnostics":false},
-                    (naway_plugin::WASM_DIAGNOSTICS_PROTOCOL):{"max_entries":1,"phases":["request_headers","response_headers"],
+                    (naway_plugin::WASM_DIAGNOSTICS_PROTOCOL):{"max_entries":1,"phases":naway_plugin::WASM_HTTP_PHASES,
                     "max_module_bytes":262144,"host_imports":true,"imports":["naway_v2.emit_log"],"diagnostics":true}
                 })} else {json!({})},
                 "native":native,"native_compiled":cfg!(feature="native-plugins")},

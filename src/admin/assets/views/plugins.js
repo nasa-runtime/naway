@@ -1204,7 +1204,9 @@ export function mount(root, session, openReviews, focus = {}) {
       timeout.max = String(grant.limits.timeout_ms);
       timeout.value = timeout.max;
       const optionalFailure =
-        ["lua", "wasm"].includes(artifact.runtime.kind) ||
+        artifact.runtime.kind === "lua" ||
+        (artifact.runtime.kind === "wasm" &&
+          ["request_headers", "response_headers"].includes(grant.phase)) ||
         ["naway.extensions.v1.HeaderProcessor", "naway.headers/v1"].includes(
           artifact.runtime.protocol,
         );

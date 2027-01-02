@@ -1,12 +1,13 @@
 //! 普通 HTTP 的流式正文入口沿单槽通道交付，通过取消信号回收正在等待的工作。
 
-use super::plugin_body::Rejected;
-use crate::extensions::platform::{Call, FrameView, StreamEntity};
+use super::plugin_body::{clear_entity_metadata, Rejected};
+use crate::extensions::platform::{Call, StreamEntity};
 use crate::io::resp::{BoxBody, BoxError};
 use bytes::Bytes;
 use http::{header, HeaderMap, HeaderValue};
 use http_body_util::{channel, BodyExt};
 use hyper::body::{Body, Frame, SizeHint};
+use naway_plugin::headers::FrameView;
 use std::{
     fmt,
     pin::Pin,
@@ -15,6 +16,7 @@ use std::{
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
+#[cfg(feature = "lua-scripts")]
 pub(super) mod sse;
 
 static STREAMS: Semaphore = Semaphore::const_new(128);
@@ -152,7 +154,7 @@ pub(super) fn attach(
     let capacity = STREAMS.try_acquire().map_err(|_| Rejected::Unavailable)?;
     if settings.writes {
         // 头部提交后不能再更换固定长度或旧实体校验值，流式输出由宿主重新分帧。
-        super::scripts::clear_entity_metadata(headers);
+        clear_entity_metadata(headers);
     }
     let cancel = CancellationToken::new();
     let producer = cancel.clone();
@@ -251,7 +253,7 @@ async fn produce(
                     return Err(Interrupted);
                 }
                 if settings.writes {
-                    super::scripts::clear_entity_metadata(&mut fields);
+                    clear_entity_metadata(&mut fields);
                 }
                 trailers = Some(fields);
             }

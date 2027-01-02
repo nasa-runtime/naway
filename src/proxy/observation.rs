@@ -65,7 +65,7 @@ impl HttpConnection {
 /// 在一次请求内借用连接身份与选定的快照，响应观察权只交付给这次请求。
 pub(super) struct Ingress<'a> {
     pub(super) conn: &'a ConnInfo,
-    #[cfg(feature = "lua-scripts")]
+    #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
     pub(super) allow_trailers: bool,
     pub(super) downstream_proto: &'static str,
     pub(super) proxy_id: &'a Arc<str>,
@@ -156,7 +156,7 @@ impl GatewayProxy {
                 Ingress {
                     conn,
                     downstream_proto,
-                    #[cfg(feature = "lua-scripts")]
+                    #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
                     allow_trailers,
                     proxy_id,
                     connection_client_ip_header,

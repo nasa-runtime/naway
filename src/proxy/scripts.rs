@@ -1,4 +1,5 @@
 //! 脚本适配只编译到显式 feature；实体所有权沿有界慢路径或带背压的逐帧路径传递。
+use super::plugin_body::clear_entity_metadata;
 use crate::{
     config::scripts::Phase,
     extensions::{
@@ -233,27 +234,6 @@ async fn whole(
         _lease: lease,
     }
     .boxed()))
-}
-/// 业务作用：在发送新实体前去掉失效的校验和、长度及范围元数据，不能沿用原表示的验证器。
-///
-/// 参数说明：
-/// - `headers`：当前实体头或尾部字段。
-///
-/// 返回：删除旧表示元数据；普通业务字段不变。
-pub(super) fn clear_entity_metadata(headers: &mut HeaderMap) {
-    for name in [
-        "content-length",
-        "content-md5",
-        "digest",
-        "content-digest",
-        "repr-digest",
-        "etag",
-        "last-modified",
-        "content-range",
-        "accept-ranges",
-    ] {
-        headers.remove(name);
-    }
 }
 /// 业务作用：只为有实体权限的脚本安装有界背压包装，每个切片与 EOF 使用独立 VM。
 ///

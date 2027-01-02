@@ -81,7 +81,7 @@ proxies:
 
 ## 签名 Wasm 头部入口
 
-在 Unix 节点使用 `wasm-plugins`。节点在 `GET /api/plugins/capabilities` 的 `wasm_protocols` 公布支持范围。签名包包含一个核心 Wasm 模块，最多 256 KiB，可绑定普通 HTTP 的请求头或响应头阶段。安装沿用精确制品摘要、入口 Grant 和显式路由引用，安装无需填写 `service_ref`。
+在 Unix 节点使用 `wasm-plugins`。节点在 `GET /api/plugins/capabilities` 的 `wasm_protocols` 公布支持范围。签名包包含一个核心 Wasm 模块，最多 256 KiB。包可选择普通 HTTP 的请求或响应头、完整正文、流式正文或尾部中的一个阶段。安装沿用精确制品摘要、入口 Grant 和显式路由引用，安装无需填写 `service_ref`。
 
 ```yaml
 apiVersion: naway.extensions/v1
@@ -105,6 +105,16 @@ hooks:
 `naway.wasm/v1` 不接受宿主导入。两种协议均禁止 WASI 和主体投影。每次调用使用新实例，按 Grant 限制线性内存、指令、调用输入输出和并发，按绑定限制等待时间。指令额度包含模块初始化与实际调用。正式准备先在独立进程核验模块导出和初始化，握手失败时拒绝发布。运行中越界、超预算或返回未获准动作时整步丢弃，后续行为取决于绑定的 `failure_mode`。合成试跑使用自己的进程。紧急撤权会关闭准备及现役通道，已取出的动作仍须通过宿主提交前的许可检查。
 
 Admin 的插件库为编入对应协议的节点开放 Wasm 安装。申请授权时可填写线性内存与指令额度，缺省分别为 2 MiB 和 100000。普通头部的可选绑定可选择跳过常规执行故障。预检检查入口、授权与容量，正式准备使用同一组预算。
+
+### Wasm 正文与尾部
+
+完整正文阶段是 `request_body` 和 `response_body`。入口用对应方向的 `*.body.read` 取得 `body_base64`，用 `*.body.write` 返回替换后的 `body_base64`。宿主在交付该方向的正文前验证完整表示。
+
+流式正文阶段是 `request_body_stream` 和 `response_body_stream`。额外声明 `frame.read` 后，`frame.index` 和 `frame.end_of_stream` 描述当前回调。宿主按输入预算划分片段，在正常输入结束时发出独立结束回调。每个回调使用一个新实例，按帧序提交。返回空动作表示保留当前片段。
+
+尾部阶段是 `request_trailers` 和 `response_trailers`。分别申请该方向的 `*.trailer.read` 和 `*.trailer.write`，在清单及 Grant 中列明字段。模块从 `trailers_base64` 读取获准的有序值，用 `set_trailers` 返回变更。无真实尾部时不调用，响应方向还须通过入口协议协商。需要明确拒绝请求尾部时，路由必须使用完整请求正文入口完成回源前核验。
+
+正文及尾部绑定须使用 `failure_mode: closed`。已提交头或片段后的流式错误终止当前传输。宿主仍控制尾部声明、累计实体约束和在途撤权。
 
 ### Wasm 主动诊断
 

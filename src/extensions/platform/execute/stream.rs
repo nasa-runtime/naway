@@ -19,6 +19,7 @@ impl Call {
     /// 业务作用: 判断最终响应是否需要经过 SSE 事件验证。
     /// 参数说明: 无。
     /// 返回: 当前路由已声明业务事件入口时为真。
+    #[cfg(feature = "lua-scripts")]
     pub(crate) fn sse(&self) -> bool {
         self.plan.sse()
     }
@@ -26,6 +27,7 @@ impl Call {
     /// 业务作用: 在有界队列出队时复验业务授权，防止撤销后继续下发暂存事件。
     /// 参数说明: 无。
     /// 返回: 参与该流的授权都连续有效时为真。
+    #[cfg(feature = "lua-scripts")]
     pub(crate) fn stream_authorized(&self) -> bool {
         self.lease.validate(&self.used).is_ok()
     }
@@ -38,6 +40,7 @@ impl Call {
     /// - `index`：业务事件序号，不含心跳。
     ///
     /// 返回: 成功允许交付，明确拒绝只过滤当前事件，其余错误终止流。
+    #[cfg(feature = "lua-scripts")]
     pub(crate) async fn sse_event(
         &mut self,
         event: String,

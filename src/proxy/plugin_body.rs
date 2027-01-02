@@ -18,6 +18,27 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 static BUFFERED: Semaphore = Semaphore::const_new(64);
 
+/// 业务作用：正文变更后同时清除头和尾部中失效的校验和、长度与范围语义。
+/// 参数说明:
+/// - `headers`：正在准备提交的实体头或尾部字段。
+///
+/// 返回：移除原表示的元数据，保留业务字段。
+pub(super) fn clear_entity_metadata(headers: &mut HeaderMap) {
+    for name in [
+        "content-length",
+        "content-md5",
+        "digest",
+        "content-digest",
+        "repr-digest",
+        "etag",
+        "last-modified",
+        "content-range",
+        "accept-ranges",
+    ] {
+        headers.remove(name);
+    }
+}
+
 struct BufferedEntity {
     body: BoxBody,
     _memory: SemaphorePermit<'static>,
@@ -207,6 +228,7 @@ pub(super) async fn response(
     allow_trailers: bool,
     response: Response<BoxBody>,
 ) -> Result<Response<BoxBody>, Rejected> {
+    #[cfg(feature = "lua-scripts")]
     if call.sse() {
         if !super::is_sse_response(&response) {
             // 普通错误仍按 HTTP 返回，成功实体不能靠切换媒体类型绕开事件策略。
@@ -354,9 +376,9 @@ async fn transform(
         .map_err(Rejected::from)?;
     if changed != entity.bytes {
         // 旧校验和、长度与范围不再适用。宿主根据完整新表示重新决定 HTTP 分帧。
-        super::scripts::clear_entity_metadata(headers);
+        clear_entity_metadata(headers);
         if let Some(fields) = &mut trailers {
-            super::scripts::clear_entity_metadata(fields);
+            clear_entity_metadata(fields);
         }
     }
     // 原传输的分块边界在收集时已消费。无实际尾部时不能让旧声明与新长度共同进入编码器。

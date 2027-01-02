@@ -20,9 +20,9 @@ mod observation;
 pub use observation::HttpConnection;
 #[cfg(feature = "plugin-processor")]
 mod delivery_budget;
-#[cfg(feature = "lua-scripts")]
+#[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
 mod plugin_body;
-#[cfg(feature = "lua-scripts")]
+#[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
 mod plugin_stream;
 pub(crate) mod request_validation;
 pub(crate) mod response_contract;
@@ -1271,7 +1271,7 @@ impl GatewayProxy {
     ) -> Result<Response<BoxBody>, Infallible> {
         let observation::Ingress {
             conn,
-            #[cfg(feature = "lua-scripts")]
+            #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
             allow_trailers,
             downstream_proto,
             proxy_id,
@@ -2285,9 +2285,9 @@ impl GatewayProxy {
                 .await
                 {
                     Ok(call) => {
-                        #[cfg(feature = "lua-scripts")]
+                        #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
                         let mut call = Box::new(call);
-                        #[cfg(feature = "lua-scripts")]
+                        #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
                         if let Err(error) = Box::pin(plugin_body::request(
                             &mut call,
                             &mut parts,
@@ -2315,7 +2315,10 @@ impl GatewayProxy {
                                 scope.start_rpc();
                             }
                         }
-                        #[cfg(not(feature = "lua-scripts"))]
+                        #[cfg(not(any(
+                            feature = "lua-scripts",
+                            all(unix, feature = "wasm-plugins")
+                        )))]
                         let call = Box::new(call);
                         plugin_call = Some(call);
                     }
@@ -3507,7 +3510,7 @@ impl GatewayProxy {
                         Box::pin(ErrorScope::apply(&mut plugin_error, &mut resp)).await;
                     }
                 } else {
-                    #[cfg(feature = "lua-scripts")]
+                    #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
                     {
                         // 完整表示的验证发生在最终响应头交付之前，失败时可由宿主选择受保护错误。
                         resp = match Box::pin(plugin_body::response(
@@ -14062,7 +14065,7 @@ async fn extract_saml_post_response(
     Ok(response)
 }
 
-#[cfg(feature = "lua-scripts")]
+#[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
 const ENTITY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct CollectedHttpEntity {

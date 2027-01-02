@@ -27,13 +27,13 @@ pub(super) mod complete;
 pub(super) mod connection;
 #[cfg(feature = "grpc-edge")]
 pub(super) mod edge;
-#[cfg(feature = "lua-scripts")]
+#[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
 pub(super) mod entity;
 pub(super) mod error;
 #[cfg(feature = "lua-scripts")]
 pub(super) mod notices;
 mod routing;
-#[cfg(feature = "lua-scripts")]
+#[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
 pub(super) mod stream;
 pub(super) mod udp;
 pub(super) mod websocket;

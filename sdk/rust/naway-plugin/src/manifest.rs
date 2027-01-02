@@ -12,6 +12,17 @@ pub const HTTPS_DECISION_PROTOCOL: &str = "naway.processor/v1";
 pub const WASM_HEADERS_PROTOCOL: &str = "naway.wasm/v1";
 /// 允许向宿主提交本入口授权诊断的核心 Wasm 合同。
 pub const WASM_DIAGNOSTICS_PROTOCOL: &str = "naway.wasm/v2";
+/// 两种核心 Wasm 合同共用的普通 HTTP 阶段。
+pub const WASM_HTTP_PHASES: &[&str] = &[
+    "request_headers",
+    "request_body",
+    "request_body_stream",
+    "request_trailers",
+    "response_headers",
+    "response_body",
+    "response_body_stream",
+    "response_trailers",
+];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -352,7 +363,7 @@ impl Manifest {
                         WASM_HEADERS_PROTOCOL | WASM_DIAGNOSTICS_PROTOCOL
                     ) && self.hooks.len() == 1
                         && file.ends_with(".wasm"),
-                    "Wasm requires one ordinary header entry and one core module"
+                    "Wasm requires one ordinary HTTP entry and one core module"
                 );
                 add(file, "wasm")?;
             }
@@ -525,7 +536,7 @@ impl Hook {
                 protocol,
                 ..
             } => {
-                headers
+                WASM_HTTP_PHASES.contains(&phase)
                     && (protocol == WASM_DIAGNOSTICS_PROTOCOL)
                         == self
                             .requires
