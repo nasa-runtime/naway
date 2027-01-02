@@ -1,6 +1,6 @@
 //! 独立执行器使用有界帧交付冻结的输入和动作。
 
-use crate::headers::Reply;
+use crate::headers::{Reply, View};
 use anyhow::{ensure, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -15,6 +15,14 @@ pub const FRAME_LIMIT: usize = 256 * 1024;
 pub struct Outcome {
     pub reply: Option<Reply>,
     pub failure: Option<String>,
+}
+
+/// 将宿主过滤提示与业务字段隔开，进入客体的数据不能扩大模板授权。
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopedInvocation {
+    pub view: View,
+    pub levels: Vec<String>,
 }
 
 /// 业务作用：读取一个完整的有界工作进程消息，长度与正文不同步时立即结束当前通道。

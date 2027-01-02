@@ -8,6 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// 受管 HTTPS JSON 一元裁决协议。
 pub const HTTPS_DECISION_PROTOCOL: &str = "naway.processor/v1";
+/// 只通过线性内存交换投影和动作的核心 Wasm 合同。
+pub const WASM_HEADERS_PROTOCOL: &str = "naway.wasm/v1";
+/// 允许向宿主提交本入口授权诊断的核心 Wasm 合同。
+pub const WASM_DIAGNOSTICS_PROTOCOL: &str = "naway.wasm/v2";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -343,7 +347,11 @@ impl Manifest {
                 file,
             } => {
                 ensure!(
-                    protocol == "naway.wasm/v1" && self.hooks.len() == 1 && file.ends_with(".wasm"),
+                    matches!(
+                        protocol.as_str(),
+                        WASM_HEADERS_PROTOCOL | WASM_DIAGNOSTICS_PROTOCOL
+                    ) && self.hooks.len() == 1
+                        && file.ends_with(".wasm"),
                     "Wasm requires one ordinary header entry and one core module"
                 );
                 add(file, "wasm")?;
@@ -514,14 +522,17 @@ impl Hook {
                     )
             }
             Runtime::Wasm {
+                protocol,
                 ..
             } => {
                 headers
+                    && (protocol == WASM_DIAGNOSTICS_PROTOCOL)
+                        == self
+                            .requires
+                            .iter()
+                            .any(|capability| capability == "log.emit")
                     && !self.requires.iter().any(|capability| {
-                        matches!(
-                            capability.as_str(),
-                            "log.emit" | "principal.read" | "principal.export"
-                        )
+                        matches!(capability.as_str(), "principal.read" | "principal.export")
                     })
             }
             Runtime::Http {

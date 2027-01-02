@@ -1,21 +1,23 @@
-//! 独立 Wasm 进程仅接收本入口的投影。核心模块不取得 WASI 或其它宿主导入。
+//! 独立 Wasm 进程仅接收本入口的投影，新实例按签名协议取得固定导入。
+
+mod diagnostics;
 
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use diagnostics::{Diagnostics, State};
 use naway_plugin::{
     headers::{Action, Contract, Reply, View},
-    worker_wire::{read_frame, write_frame, Outcome, FRAME_LIMIT, PREPARE_LIMIT},
+    worker_wire::{read_frame, write_frame, Outcome, ScopedInvocation, FRAME_LIMIT, PREPARE_LIMIT},
 };
 use serde::{Deserialize, Serialize};
-use std::io::BufRead;
-use wasmtime::{
-    Engine, Instance, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc,
-};
+use std::{io::BufRead, sync::Arc};
+use wasmtime::{Engine, InstancePre, Linker, Memory, Module, Store, StoreLimitsBuilder, TypedFunc};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::extensions::platform) struct Program {
     pub(super) module_base64: String,
+    pub(super) diagnostics: bool,
     pub(super) contract: Contract,
     pub(super) max_memory_bytes: usize,
     pub(super) max_instructions: u32,
@@ -24,21 +26,23 @@ pub(in crate::extensions::platform) struct Program {
 }
 
 struct Guest {
-    module: Module,
+    instance: InstancePre<State>,
+    contract: Arc<Contract>,
+    diagnostics: bool,
     memory: usize,
     fuel: u64,
     output_limit: usize,
 }
 
 struct Invocation {
-    store: Store<StoreLimits>,
+    store: Store<State>,
     memory: Memory,
     allocate: TypedFunc<i32, i32>,
     execute: TypedFunc<(i32, i32), i64>,
 }
 
 impl Guest {
-    /// 业务作用：只在工作进程内编译无宿主导入的签名模块，冻结其运行内存和指令上限。
+    /// 业务作用：只在工作进程内编译签名模块，按已授权协议冻结导入及资源预算。
     /// 参数说明:
     /// - `program`：由已授权绑定传入的模块字节和预算。
     ///
@@ -62,13 +66,32 @@ impl Guest {
         configuration.wasm_memory64(false);
         let engine = Engine::new(&configuration)?;
         let module = Module::new(&engine, bytes)?;
-        // 模块只能通过导出的内存交换数据，不能打开文件、网络或越过本入口投影视图。
-        ensure!(
-            module.imports().next().is_none(),
-            "Wasm imports are unavailable"
-        );
+        let mut imports = module.imports();
+        let mut linker = Linker::new(&engine);
+        // 必需诊断独立锁定到签名协议和已批准模板，旧模块或多余导入不能借链接器取得宿主访问。
+        if program.diagnostics {
+            ensure!(
+                !program.contract.diagnostics.is_empty(),
+                "Wasm log grant absent"
+            );
+            ensure!(
+                imports.len() == 1
+                    && imports.next().is_some_and(|import| {
+                        import.module() == diagnostics::MODULE && import.name() == diagnostics::EMIT
+                    }),
+                "Wasm requires exactly one approved log import"
+            );
+            linker.func_wrap(diagnostics::MODULE, diagnostics::EMIT, diagnostics::emit)?;
+        } else {
+            ensure!(
+                program.contract.diagnostics.is_empty() && imports.len() == 0,
+                "Wasm imports are unavailable"
+            );
+        }
         let guest = Self {
-            module,
+            instance: linker.instantiate_pre(&module)?,
+            contract: Arc::new(program.contract.clone()),
+            diagnostics: program.diagnostics,
             memory: program.max_memory_bytes,
             fuel: u64::from(program.max_instructions),
             output_limit: program.max_output_bytes,
@@ -90,11 +113,17 @@ impl Guest {
             .table_elements(4096)
             .trap_on_grow_failure(true)
             .build();
-        let mut store = Store::new(self.module.engine(), limits);
+        let mut store = Store::new(
+            self.instance.module().engine(),
+            State {
+                limits,
+                diagnostics: None,
+            },
+        );
         // 先设资源门再实例化，模块的初始化函数也不能在额度之外执行。
-        store.limiter(|state| state);
+        store.limiter(|state| &mut state.limits);
         store.set_fuel(self.fuel)?;
-        let instance = Instance::new(&mut store, &self.module, &[])?;
+        let instance = self.instance.instantiate(&mut store)?;
         let memory = instance
             .get_memory(&mut store, "memory")
             .context("Wasm memory export absent")?;
@@ -111,18 +140,22 @@ impl Guest {
     /// 业务作用：只把当前入口允许的头部视图交给客体，并核对完整动作后再提供给宿主。
     /// 参数说明:
     /// - `view`：宿主已经限额的当前调用视图。
-    /// - `contract`：该入口固定的数据读取和动作许可。
     ///
     /// 返回：一个经过核验的确定动作，超预算、trap 或非法输出丢弃整个回复。
-    fn invoke(&self, view: &View, contract: &Contract) -> Result<Reply> {
-        contract.validate_input(view)?;
+    fn invoke(&self, view: &View) -> Result<Reply> {
+        self.contract.validate_input(view)?;
         let mut call = self.instance()?;
         let input = serde_json::to_vec(view)?;
         let size = i32::try_from(input.len())?;
         let pointer = call.allocate.call(&mut call.store, size)?;
         call.memory
             .write(&mut call.store, usize::try_from(pointer)?, &input)?;
+        // 输入投影完整写入后才开启诊断。模块初始化与分配阶段没有可交付的业务上下文。
+        if self.diagnostics {
+            call.store.data_mut().diagnostics = Some(Diagnostics::new(self.contract.clone()));
+        }
         let output = call.execute.call(&mut call.store, (pointer, size))? as u64;
+        let diagnostics = call.store.data_mut().diagnostics.take();
         let offset = (output >> 32) as usize;
         let length = (output as u32) as usize;
         // 先检查客体给出的范围再借用字节，禁止溢出、越界和无预算的大块复制。
@@ -139,11 +172,13 @@ impl Guest {
             .get(offset..end)
             .context("Wasm output exceeds memory")?;
         let action: Action = serde_json::from_slice(bytes)?;
-        contract.validate_action(&action)?;
+        self.contract.validate_action(&action)?;
+        let (events, dropped_events) =
+            diagnostics.map_or_else(|| (Vec::new(), 0), |batch| (batch.events, batch.dropped));
         Ok(Reply {
             action,
-            events: Vec::new(),
-            dropped_events: 0,
+            events,
+            dropped_events,
         })
     }
 }
@@ -169,8 +204,12 @@ pub(super) fn serve() -> Result<()> {
     write_frame(&mut writer, &guest.is_ok(), 16)?;
     let guest = guest?;
     while !reader.fill_buf()?.is_empty() {
-        let view: View = read_frame(&mut reader, FRAME_LIMIT)?;
-        let outcome = match guest.invoke(&view, &program.contract) {
+        let view = if program.diagnostics {
+            read_frame::<ScopedInvocation>(&mut reader, FRAME_LIMIT)?.view
+        } else {
+            read_frame(&mut reader, FRAME_LIMIT)?
+        };
+        let outcome = match guest.invoke(&view) {
             Ok(reply) => Outcome {
                 reply: Some(reply),
                 failure: None,

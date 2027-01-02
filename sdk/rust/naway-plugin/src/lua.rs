@@ -63,15 +63,9 @@ fn parse_config_field_errors(value: Value) -> Result<Vec<ConfigFieldError>> {
     Ok(field_errors)
 }
 
-pub use crate::worker_wire::{read_frame, write_frame, Outcome, FRAME_LIMIT, PREPARE_LIMIT};
-
-/// 将调用方选定的过滤级别与业务字段隔开，不能通过构造业务参数扩大模板授权。
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ScopedInvocation {
-    pub view: View,
-    pub levels: Vec<String>,
-}
+pub use crate::worker_wire::{
+    read_frame, write_frame, Outcome, ScopedInvocation, FRAME_LIMIT, PREPARE_LIMIT,
+};
 
 #[derive(Deserialize)]
 #[serde(untagged)]

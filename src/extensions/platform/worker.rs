@@ -23,7 +23,10 @@ pub(super) enum Source {
     #[cfg(feature = "lua-scripts")]
     Lua(Arc<[u8]>),
     #[cfg(feature = "wasm-plugins")]
-    Wasm(Arc<[u8]>),
+    Wasm {
+        module: Arc<[u8]>,
+        diagnostics: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -52,8 +55,12 @@ impl Source {
             } => Ok(Some(Self::Lua(Arc::from(package.lua_source(entry)?)))),
             #[cfg(feature = "wasm-plugins")]
             naway_plugin::Runtime::Wasm {
+                protocol,
                 ..
-            } => Ok(Some(Self::Wasm(Arc::from(package.wasm_source(entry)?)))),
+            } => Ok(Some(Self::Wasm {
+                module: Arc::from(package.wasm_source(entry)?),
+                diagnostics: protocol == naway_plugin::WASM_DIAGNOSTICS_PROTOCOL,
+            })),
             _ => Ok(None),
         }
     }
@@ -76,10 +83,14 @@ impl Source {
             Self::Lua(source) => program(source, contract, limits, timeout_ms)
                 .map(|program| Program::Lua(Arc::new(program))),
             #[cfg(feature = "wasm-plugins")]
-            Self::Wasm(source) => {
+            Self::Wasm {
+                module,
+                diagnostics,
+            } => {
                 use base64::{engine::general_purpose::STANDARD, Engine as _};
                 Ok(Program::Wasm(Arc::new(wasm::Program {
-                    module_base64: STANDARD.encode(source),
+                    module_base64: STANDARD.encode(module),
+                    diagnostics: *diagnostics,
                     contract: contract.clone(),
                     max_memory_bytes: limits.max_memory_bytes.unwrap_or(2 * 1024 * 1024),
                     max_instructions: limits.max_instructions.unwrap_or(100_000),
@@ -379,7 +390,9 @@ pub(super) fn prepare_source(bound: &Bound, source: &Source) -> Result<Pool> {
         #[cfg(feature = "lua-scripts")]
         Source::Lua(script) => prepare(bound, script),
         #[cfg(feature = "wasm-plugins")]
-        Source::Wasm(_) => {
+        Source::Wasm {
+            ..
+        } => {
             let limits = &bound.grant.limits;
             let program = source.program(&bound.contract, limits, bound.binding.timeout_ms)?;
             Pool::prepare(&bound.access, program, limits.max_in_flight)

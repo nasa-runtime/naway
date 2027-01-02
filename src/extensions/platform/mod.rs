@@ -1193,8 +1193,10 @@ impl Catalog {
                 "lua_protocols":if cfg!(feature="lua-scripts") {json!({"naway.lua/v1":{"max_entries":1},
                     "naway.lua/v2":{"max_entries":32,"phases":["request_headers","response_headers"]}})} else {json!({})},
                 "wasm_protocols":if cfg!(all(unix, feature="wasm-plugins")) {json!({
-                    "naway.wasm/v1":{"max_entries":1,"phases":["request_headers","response_headers"],
-                    "max_module_bytes":262144,"host_imports":false}
+                    (naway_plugin::WASM_HEADERS_PROTOCOL):{"max_entries":1,"phases":["request_headers","response_headers"],
+                    "max_module_bytes":262144,"host_imports":false,"diagnostics":false},
+                    (naway_plugin::WASM_DIAGNOSTICS_PROTOCOL):{"max_entries":1,"phases":["request_headers","response_headers"],
+                    "max_module_bytes":262144,"host_imports":true,"imports":["naway_v2.emit_log"],"diagnostics":true}
                 })} else {json!({})},
                 "native":native,"native_compiled":cfg!(feature="native-plugins")},
             "artifacts":self.artifacts,

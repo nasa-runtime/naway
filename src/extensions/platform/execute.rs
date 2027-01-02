@@ -1134,15 +1134,20 @@ impl Step {
         entry.contract.validate_input(&view)?;
         Ok(view)
     }
+    /// 业务作用：按本地执行入口的协议分隔业务投影与宿主诊断提示。
+    /// 参数说明:
+    /// - `view`：已裁剪到入口许可的单次调用视图。
+    ///
+    /// 返回：独立核对投影和通道预算后的帧内容，超限时停止投递。
     pub(super) fn encode_local(&self, view: View) -> Result<Vec<u8>> {
         let entry = &self.binding;
         let max = entry.grant.limits.max_input_bytes;
         let bytes = serde_json::to_vec(&view)?;
         ensure!(bytes.len() <= max, "plugin view exceeds budget");
-        #[cfg(feature = "lua-scripts")]
+        #[cfg(any(feature = "lua-scripts", all(unix, feature = "wasm-plugins")))]
         if !entry.contract.diagnostics.is_empty() {
             // 过滤提示属于宿主控制信息，不能挤占已经确认的业务输入预算。
-            let call = naway_plugin::lua::ScopedInvocation {
+            let call = naway_plugin::worker_wire::ScopedInvocation {
                 view,
                 levels: super::diagnostics::levels()
                     .into_iter()
@@ -1151,7 +1156,7 @@ impl Step {
             };
             let frame = serde_json::to_vec(&call)?;
             ensure!(
-                frame.len() <= naway_plugin::lua::FRAME_LIMIT,
+                frame.len() <= naway_plugin::worker_wire::FRAME_LIMIT,
                 "plugin call exceeds frame limit"
             );
             return Ok(frame);
