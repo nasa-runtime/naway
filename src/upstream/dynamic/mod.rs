@@ -341,7 +341,7 @@ fn install_owner(
 /// - `previous`：同绑定、同 owner 下原已确认实例。
 /// - `instances`：完整转换和校验通过的端点。
 ///
-/// 返回：共享不可变实例切片。只在原证据连续且实例语义无变化时沿用端点身份。
+/// 返回：共享不可变实例切片。证据断档时分配新的反馈代际，语义相同且证据连续时才沿用原端点。
 fn freeze_instances(
     service: &str,
     previous: &DynamicServiceState,
@@ -362,7 +362,10 @@ fn freeze_instances(
                 .find(|old| old.health_key == instance.health_key)
             {
                 instance.created_at = old.created_at;
-                instance.feedback_generation = old.feedback_generation;
+                // 来源证据断档后不能让旧带外流在新观察恢复时继续写入原反馈代际。
+                if has_continuity {
+                    instance.feedback_generation = old.feedback_generation;
+                }
                 // 普通保鲜不替换未改变的端点身份。断档或材料变化后，旧选择不能采纳新确认。
                 if has_continuity
                     && old

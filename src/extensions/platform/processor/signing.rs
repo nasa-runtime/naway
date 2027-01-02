@@ -386,14 +386,11 @@ pub(in crate::extensions::platform) fn validate_targets(
                     });
                     default == Some(approved.resolved_alias()) && matches_target(approved)
                 } else {
-                    // 仅选源时由宿主在本源使用被动反馈。带外订阅仍只使用宿主默认来源。
+                    // 只有宿主负责选点时才把来源级负载反馈纳入原生调度。
                     service.sources.len() > 1
                         && !source_choices.is_empty()
                         && source_choices.iter().all(matches_target)
-                        && service
-                            .load_feedback
-                            .as_ref()
-                            .is_none_or(|feedback| source_only && feedback.out_of_band.is_none())
+                        && (source_only || service.load_feedback.is_none())
                 };
                 !route.plan.decides_retry()
                     && policy.requirement.signing.is_none()
