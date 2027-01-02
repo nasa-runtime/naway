@@ -308,6 +308,8 @@ impl Registry<'_> {
             workspace: workspace.to_owned(),
             principal_traffic: false,
             plan: plan.clone(),
+            #[cfg(feature = "lua-scripts")]
+            variants: None,
         });
 
         Ok(plan)

@@ -22,6 +22,8 @@ use std::sync::Arc;
 mod listener;
 #[cfg(all(feature = "plugin-processor", feature = "mqtt-governance"))]
 pub(super) use listener::owner as listener_owner;
+#[cfg(feature = "lua-scripts")]
+pub(super) mod variants;
 mod writers;
 
 type Key = (String, String);
@@ -94,6 +96,8 @@ struct Registry<'a> {
     revoked: BTreeSet<Key>,
     requirements: Index<&'a RouteRequirement>,
     bindings: Index<Arc<Bound>>,
+    #[cfg(feature = "lua-scripts")]
+    route_variants: Index<variants::Draft>,
     catalog: Catalog,
 }
 
@@ -163,7 +167,9 @@ pub(crate) fn compile(
                     .routes
                     .iter()
                     .chain(cfg.proxies.iter().flat_map(|p| &p.routes))
-                    .all(|r| r.plugins.is_none() && r.entry_group.is_none()),
+                    .all(|r| r.plugins.is_none()
+                        && r.variant_plan.is_none()
+                        && r.entry_group.is_none()),
             "plugins require schema_version: 5"
         );
         return Ok(Arc::default());
@@ -350,6 +356,8 @@ pub(crate) fn compile(
         check_owner(ownership, &policy.workspace)?;
     }
     let mut registry = Registry {
+        #[cfg(feature = "lua-scripts")]
+        route_variants: Index::new(),
         #[cfg(feature = "plugin-processor")]
         rates: super::processor::rate::Rules::new(spec, sentinel)?,
         #[cfg(feature = "plugin-processor")]
@@ -596,6 +604,15 @@ pub(crate) fn compile(
     let prepare = start;
     #[cfg(feature = "lua-scripts")]
     {
+        // 先完成审批和全分支的预算核对，再运行独立校验入口。未获准备资格的快照只保留静态视图。
+        registry.check_variant_capacity()?;
+        if prepare {
+            registry.select_variants(&mut cfg.routes, &mut cfg.proxies)?;
+        }
+        ensure!(
+            !start || prepare || registry.route_variants.is_empty(),
+            "route variant selection requires synchronized grants"
+        );
         if registry.catalog.routes.iter().any(|record| {
             record
                 .plan
@@ -1227,8 +1244,10 @@ impl<'a> Registry<'a> {
     /// - `proxy`：候选固定的路由入口。
     /// - `routes`：该入口已经物化的全部路由。
     /// - `ownership`：同一代已构建的对象归属。
+    /// - `limits`：当前监听入口的路径检查预算。
+    /// - `upstreams`：同一代可执行的回源及重试配置。
     ///
-    /// 返回：原地写入不可变计划；无引用且无保护要求的路由不持有运行时。
+    /// 返回：原地写入计划，有预批方案时保留待正式选择的完整分支；无引用且无保护要求时不挂载运行时。
     fn routes(
         &mut self,
         proxy: &str,
@@ -1241,6 +1260,11 @@ impl<'a> Registry<'a> {
         super::processor::check_resources(proxy, routes, self.requirements.values().copied())?;
         for route in routes {
             route.unified_plugins = true;
+            ensure!(
+                route.variant_plan.is_none()
+                    || (cfg!(feature = "lua-scripts") && route.plugins.is_some()),
+                "route variant plan requires explicit plugin references and lua-scripts"
+            );
             ensure!(
                 route.unrecognized.is_empty(),
                 "unknown fields on route {}: {:?}",
@@ -1283,16 +1307,29 @@ impl<'a> Registry<'a> {
                 continue;
             };
             let workspace = owner(ownership, proxy, &route.id)?;
-            let mut plan = plan(
-                &self.bindings,
-                self.catalog.generation.clone(),
-                workspace,
-                proxy,
-                route,
-                references,
-                required,
-            )
-            .with_context(|| format!("route {proxy}/{} plugin plan", route.id))?;
+            let fixed = || {
+                plan(
+                    &self.bindings,
+                    self.catalog.generation.clone(),
+                    workspace,
+                    proxy,
+                    route,
+                    references,
+                    required,
+                )
+                .with_context(|| format!("route {proxy}/{} plugin plan", route.id))
+            };
+            #[cfg(feature = "lua-scripts")]
+            let (mut plan, variant) = match &route.variant_plan {
+                Some(source) => self
+                    .compile_variants(
+                        workspace, proxy, route, references, required, limits, source,
+                    )
+                    .map(|(plan, draft)| (plan, Some(draft)))?,
+                None => (fixed()?, None),
+            };
+            #[cfg(not(feature = "lua-scripts"))]
+            let mut plan = fixed()?;
             plan.path_limits = limits;
             #[cfg(feature = "plugin-processor")]
             self.rates
@@ -1364,53 +1401,44 @@ impl<'a> Registry<'a> {
                 ))?);
                 plan.retry = Some(Box::new(policy));
             }
-            for step in &plan.steps {
-                if let Some(Condition::Path {
-                    literal,
-                    ..
-                }) = &step.binding.when
-                {
-                    limits.check(literal).with_context(|| {
-                        format!(
-                            "route {proxy}/{} binding {}",
-                            route.id, step.binding.binding.id
-                        )
-                    })?;
-                }
+            freeze_route_plan(&mut plan, route, proxy, limits)?;
+            #[cfg(all(feature = "lua-scripts", feature = "plugin-processor"))]
+            if variant.is_some() {
+                // 受管动作持有计划内的槽位位置，不能借助静态替代分支移交给另一套位置。
+                ensure!(
+                    !variants::uses_managed_actions(&plan),
+                    "route variants cannot relocate managed actions"
+                );
             }
-            plan.digest = digest(&serde_json::to_vec(&(
-                "headers.v2",
-                "normalize_path.v1",
-                limits,
-                &plan.digest,
-                &route.predicates,
-                &plan.references,
-                plan.steps
-                    .iter()
-                    .map(|s| {
-                        (
-                            &s.binding.binding.id,
-                            &s.binding.methods,
-                            &s.binding.when,
-                            &s.inputs,
-                            &s.binding.config,
-                            &s.binding.contract.write_headers,
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-            ))?);
             let plan = Arc::new(plan);
             ensure!(
                 self.catalog.routes.len() < 4096,
                 "plugin route limit exceeded"
             );
             // 同名路由扩大匹配范围会改变获准流量，须与该路由的引用开关和制品锁一同复核。
+            #[cfg(feature = "lua-scripts")]
+            let (approval, summary) = match variant {
+                Some(draft) => {
+                    let (approval, summary, draft) =
+                        draft.seal(plan.clone(), self.catalog.routes.len())?;
+                    ensure!(
+                        self.route_variants
+                            .insert((proxy.to_owned(), route.id.clone()), draft)
+                            .is_none(),
+                        "duplicate route variant coordinate"
+                    );
+                    (approval, Some(summary))
+                }
+                None => (plan.digest.clone(), None),
+            };
+            #[cfg(not(feature = "lua-scripts"))]
+            let approval = &plan.digest;
             self.catalog.inventory.record(
                 super::Kind::Route,
                 workspace,
                 proxy,
                 &route.id,
-                &(&route.predicates, &plan.digest),
+                &(&route.predicates, &approval),
             )?;
             self.catalog.routes.push(RouteRecord {
                 proxy: proxy.to_owned(),
@@ -1421,6 +1449,8 @@ impl<'a> Registry<'a> {
                     .as_ref()
                     .is_some_and(|traffic| traffic.key == "principal"),
                 plan: plan.clone(),
+                #[cfg(feature = "lua-scripts")]
+                variants: summary,
             });
             route.plugin_plan = Some(plan);
         }
@@ -2048,6 +2078,59 @@ fn bind(
         revoked,
         identity,
     })
+}
+
+/// 业务作用：冻结普通路由或单个候选方案的路径预算、输入图和配置身份，便于审批精确复验。
+/// 参数说明：
+/// - `plan`：已按实际启用引用装配的计划。
+/// - `route`：所有方案共同使用的业务路由。
+/// - `proxy`：实际监听入口的配置标识。
+/// - `limits`：同代代理的地址和路径限制。
+///
+/// 返回：路径范围可执行时更新计划摘要，否则拒绝候选。
+fn freeze_route_plan(
+    plan: &mut Plan,
+    route: &RouteCfg,
+    proxy: &str,
+    limits: PathLimits,
+) -> Result<()> {
+    plan.path_limits = limits;
+    for step in &plan.steps {
+        if let Some(Condition::Path {
+            literal,
+            ..
+        }) = &step.binding.when
+        {
+            limits.check(literal).with_context(|| {
+                format!(
+                    "route {proxy}/{} binding {}",
+                    route.id, step.binding.binding.id
+                )
+            })?;
+        }
+    }
+    plan.digest = digest(&serde_json::to_vec(&(
+        "headers.v2",
+        "normalize_path.v1",
+        limits,
+        &plan.digest,
+        &route.predicates,
+        &plan.references,
+        plan.steps
+            .iter()
+            .map(|s| {
+                (
+                    &s.binding.binding.id,
+                    &s.binding.methods,
+                    &s.binding.when,
+                    &s.inputs,
+                    &s.binding.config,
+                    &s.binding.contract.write_headers,
+                )
+            })
+            .collect::<Vec<_>>(),
+    ))?);
+    Ok(())
 }
 
 /// 业务作用：将路由的显式引用解析成单一入口集合，按照阶段、数据依赖、业务顺序和稳定 ID 排列。

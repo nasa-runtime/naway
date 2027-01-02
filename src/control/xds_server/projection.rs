@@ -299,6 +299,7 @@ fn validate_route(route: &RouteCfg) -> Result<()> {
     let RouteCfg {
         entry_group,
         plugins,
+        variant_plan,
         plugin_plan,
         unified_plugins: _,
         unrecognized: _,
@@ -387,6 +388,7 @@ fn validate_route(route: &RouteCfg) -> Result<()> {
             && casbin_authorization.is_none()
             && entry_group.is_none()
             && plugins.is_none()
+            && variant_plan.is_none()
             && plugin_plan.is_none()
             && wasm_plugins.is_empty()
             && script_plugins.is_empty()

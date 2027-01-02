@@ -109,6 +109,12 @@ pub struct RouteCfg {
         deserialize_with = "crate::extensions::platform::model::present"
     )]
     pub plugins: Option<crate::extensions::platform::model::References>,
+    /// 同一路由已启用绑定的候选组合，正式发布前由独立入口选择。
+    #[serde(
+        default,
+        deserialize_with = "crate::extensions::platform::model::present"
+    )]
+    pub variant_plan: Option<crate::extensions::platform::model::VariantPlan>,
     /// 在归属与全部来源物化后编译，不接受配置直接提供的运行句柄。
     #[serde(skip)]
     pub(crate) plugin_plan: Option<std::sync::Arc<crate::extensions::platform::Plan>>,

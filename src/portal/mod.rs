@@ -465,6 +465,7 @@ fn build_catalog(
             routes.push(RouteCfg {
                 entry_group: None,
                 plugins: None,
+                variant_plan: None,
                 plugin_plan: None,
                 unified_plugins: false,
                 unrecognized: Default::default(),

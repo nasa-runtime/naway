@@ -233,6 +233,8 @@ struct RouteRecord {
     workspace: String,
     principal_traffic: bool,
     plan: Arc<Plan>,
+    #[cfg(feature = "lua-scripts")]
+    variants: Option<compile::variants::Summary>,
 }
 
 /// 已验证且按数据依赖顺序排列的入口。未启用引用只保留来源关系。
@@ -702,7 +704,7 @@ impl Catalog {
             .routes
             .iter()
             .find(|item| item.workspace == workspace && item.proxy == proxy && item.route == route);
-        let denial = self.catalog_denial(proxy, route);
+        let denial = self.candidate_denial(proxy, route, record);
         if record.is_none() || denial.is_some() {
             let digest = if let Some(bound) = record {
                 &bound.plan.digest
@@ -898,6 +900,10 @@ impl Catalog {
                     "references":route.plan.references,
                     "steps":steps
                 });
+                #[cfg(feature = "lua-scripts")]
+                if let Some(variants) = &route.variants {
+                    row["variant_plan"] = json!(variants);
+                }
                 if route.proxy == "catalog" {
                     if let Some(catalog) = self.catalogs.get(&route.route) {
                         row["catalog"] = catalog.describe();
@@ -1164,7 +1170,7 @@ pub(crate) fn validate_tree(tree: &Value) -> Result<()> {
     for route in routes {
         if !unified {
             ensure!(
-                route.get("plugins").is_none(),
+                route.get("plugins").is_none() && route.get("variant_plan").is_none(),
                 "route plugins require explicit schema_version: 5"
             );
             continue;

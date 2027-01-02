@@ -51,6 +51,24 @@ pub(crate) fn rejection_summary(error: &anyhow::Error) -> String {
     error.to_string()
 }
 
+/// 业务作用：候选准备只接受通过的结果，拒绝时保留已经核验的字段诊断。
+/// 参数说明：
+/// - `action`：已通过 Lua 入口合同和输出预算检查的回复。
+///
+/// 返回：成功时提供可复验的方案标识。拒绝时中止候选，不返回任何选择。
+#[cfg(feature = "lua-scripts")]
+pub(super) fn accepted_choice(action: naway_plugin::headers::Action) -> Result<Option<String>> {
+    if !action.field_errors.is_empty() {
+        // 字段与原因已按独立合同校验，拒绝时不能提交回复中的任何其它选择。
+        return Err(FieldRejection {
+            fields: action.field_errors,
+        }
+        .into());
+    }
+    ensure!(!action.reject, "candidate policy rejected");
+    Ok(action.choice)
+}
+
 pub(super) struct Release {
     #[cfg(feature = "node-journal")]
     durable: Option<durable::Scope>,
@@ -173,8 +191,28 @@ impl Catalog {
         Ok(())
     }
 
-    /// 试跑和解释均先判定目录，未实际选择的候选不能假装可执行。
-    pub(super) fn catalog_denial(&self, proxy: &str, route: &str) -> Option<&'static str> {
+    /// 业务作用：试跑和解释遵守目录及路由选型的发布状态，候选代表分支没有运行资格。
+    /// 参数说明：
+    /// - `proxy`：本次试跑或解释的实际入口。
+    /// - `route`：入口内匹配的路由。
+    /// - `record`：同一归属和路由坐标下已匹配的计划记录。
+    ///
+    /// 返回：尚未选型、已撤回或目录失权时返回固定原因，其它情况可继续核对计划。
+    pub(super) fn candidate_denial(
+        &self,
+        proxy: &str,
+        route: &str,
+        record: Option<&super::RouteRecord>,
+    ) -> Option<&'static str> {
+        #[cfg(not(feature = "lua-scripts"))]
+        let _ = record;
+        #[cfg(feature = "lua-scripts")]
+        if record
+            .and_then(|record| record.variants.as_ref())
+            .is_some_and(|variants| variants.selected.is_none())
+        {
+            return Some("route_variant_unconfirmed");
+        }
         let release = self.catalogs.get(proxy)?;
         if !release.members.contains(route) {
             return None;
@@ -277,15 +315,7 @@ impl Catalog {
                     let action = worker.evaluate(&input, bound.grant.limits.max_output_bytes)?;
                     // 执行等待可能跨越准备权限期限，失权后丢弃校验诊断和方案选择。
                     opening.validate()?;
-                    if !action.field_errors.is_empty() {
-                        // 错误只使用合同验证过的路径与原因。拒绝当前配置时不允许同时发布选中的声明。
-                        return Err(FieldRejection {
-                            fields: action.field_errors,
-                        }
-                        .into());
-                    }
-                    ensure!(!action.reject, "candidate policy rejected");
-                    if let Some(choice) = action.choice {
+                    if let Some(choice) = accepted_choice(action)? {
                         ensure!(candidates.contains(&&choice), "unapproved catalog variant");
                         allowed = source
                             .variants

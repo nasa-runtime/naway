@@ -1204,6 +1204,32 @@ return {
 准备失败时保留当前活动配置，候选不能同时选择目录方案。管理诊断只回显当前许可下通过合同
 校验的路径和原因代码。
 
+#### 同一路由的执行方案
+
+在启用 `lua-scripts` 的普通固定 HTTP 转发路由上，`variant_plan` 可以让配置校验入口为该路由选择一组普通头部插件。路由的 `plugins` 声明所有允许启用的绑定。
+
+```yaml
+plugins:
+  authenticate:
+    - {binding: verify, enabled: true}
+  authorize:
+    - {binding: check, enabled: true}
+  response_headers:
+    - {binding: label-article, enabled: true}
+variant_plan:
+  selector: choose-layout
+  always: [verify, check]
+  cases:
+    labeled: [label-article]
+    plain: []
+```
+
+每个方案都包含 `always` 的绑定。`cases` 声明 2 至 16 个已批准的方案，同一绑定可被多个方案引用。预检逐支校验权限、依赖、字段写入和保护要求。`always` 和各方案的并集须覆盖全部已启用引用，方案内不能重复声明 `always` 中的绑定，也不能引用停用绑定。
+
+当前组合支持固定的 `authenticate`、`authorize` 与普通请求和响应头插件。允许随方案切换的步骤限于没有主体读取、主体传出、拒绝动作或必需资格的 Lua `request_headers`、`response_headers`。路由过滤器、分层、入口分组、加权和带独立动作槽的受管操作不能与本配置一起使用。
+
+`selector` 为相同工作区的 Lua `validate_config` 绑定。为它单独批准 `config.validate`、`event.read` 和 `event.choose`，Grant 使用实际路由所在的 `scope.proxy`、唯一 `routes` ID、`methods: [CONTROL]` 与 `max_in_flight: 1`。入口仅接收已批准的参数投影和 `ctx.event.candidates`，返回 `{choice = "labeled"}`。拒绝、空选择、越界或所选分支准备失败都会保留旧活动快照。静态预检不运行选择器。正式发布前为路由准备选中方案所需的执行器，已在途的请求仍持有进入时的计划。`GET /api/plugins` 在 `routes[].variant_plan` 提供候选名称与实际选择。
+
 #### 单节点持久目录
 
 适用于启用 `lua-scripts,node-journal` 的 Unix 本地文件部署。使用独立私有目录和支持独占锁、原子改名与目录同步的本地文件系统。网关服务的启动参数固定这份存储，配置发布者不能更改它。普通文件部署不启用此选项时保留原行为。

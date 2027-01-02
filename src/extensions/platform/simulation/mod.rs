@@ -93,10 +93,11 @@ impl Catalog {
         digest: &str,
         suite: &Suite,
     ) -> Result<Trial> {
-        let plan = self
+        let record = self
             .routes
             .iter()
-            .find(|item| item.workspace == workspace && item.proxy == proxy && item.route == route)
+            .find(|item| item.workspace == workspace && item.proxy == proxy && item.route == route);
+        let plan = record
             .map(|record| record.plan.clone())
             .or_else(|| {
                 let key = (workspace.into(), proxy.into(), route.into());
@@ -111,7 +112,7 @@ impl Catalog {
             plan.rates.is_empty(),
             "rate_limit requires an isolated rate simulation"
         );
-        if let Some(reason) = self.catalog_denial(proxy, route) {
+        if let Some(reason) = self.candidate_denial(proxy, route, record) {
             anyhow::bail!(reason);
         }
         ensure!(

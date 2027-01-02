@@ -445,6 +445,15 @@ pub struct PluginCatalog {
 
 pub type References = BTreeMap<String, Vec<Reference>>;
 
+/// 同一路由唯一的配置校验入口，以及其可选择的已启用绑定集合。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VariantPlan {
+    pub selector: String,
+    pub always: Vec<String>,
+    pub cases: BTreeMap<String, Vec<String>>,
+}
+
 /// 部署方对同一路由的独立只读出口批准。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
